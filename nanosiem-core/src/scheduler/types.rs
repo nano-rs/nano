@@ -33,6 +33,10 @@ pub struct ScheduledJob {
     pub url: String,
     /// Optional authentication headers
     pub auth_headers: Option<HashMap<String, String>>,
+    /// Optional vault credential (`cloud_credentials.id`) used for outbound auth
+    #[serde(default, with = "typeid::cloud_credential::opt")]
+    #[schema(value_type = Option<String>)]
+    pub connection_id: Option<Uuid>,
     /// Upload destination configuration
     pub destination: UploadDestination,
     /// Parser configuration for the fetched data
@@ -74,6 +78,8 @@ pub struct ScheduledJobRow {
     pub cron_expression: String,
     pub url: String,
     pub auth_headers: Option<sqlx::types::Json<HashMap<String, String>>>,
+    #[sqlx(default)]
+    pub connection_id: Option<Uuid>,
     pub destination_type: String,
     pub destination_config: sqlx::types::Json<serde_json::Value>,
     pub parser_config: sqlx::types::Json<ParserConfig>,
@@ -104,6 +110,7 @@ impl TryFrom<ScheduledJobRow> for ScheduledJob {
             cron_expression: row.cron_expression,
             url: row.url,
             auth_headers: row.auth_headers.map(|h| h.0),
+            connection_id: row.connection_id,
             destination,
             parser_config: row.parser_config.0,
             retry_policy: RetryPolicy {
@@ -227,6 +234,10 @@ pub struct NewScheduledJob {
     pub url: String,
     /// Optional authentication headers
     pub auth_headers: Option<HashMap<String, String>>,
+    /// Optional vault credential (`cloud_credentials.id`) used for outbound auth
+    #[serde(default, with = "typeid::cloud_credential::opt")]
+    #[schema(value_type = Option<String>)]
+    pub connection_id: Option<Uuid>,
     /// Upload destination configuration
     pub destination: UploadDestination,
     /// Parser configuration for the fetched data
@@ -256,6 +267,15 @@ pub struct UpdateScheduledJob {
     pub url: Option<String>,
     /// Updated authentication headers
     pub auth_headers: Option<Option<HashMap<String, String>>>,
+    /// Updated vault credential (`cloud_credentials.id`)
+    #[serde(default, with = "typeid::cloud_credential::opt")]
+    #[schema(value_type = Option<String>)]
+    pub connection_id: Option<Uuid>,
+    /// Internal flag allowing full-replace PUT handlers to detach `connection_id`
+    /// without partial updates (`..Default::default()`) accidentally clearing it.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub clear_connection_id: bool,
     /// Updated destination configuration
     pub destination: Option<UploadDestination>,
     /// Updated parser configuration

@@ -1,0 +1,38 @@
+# Official declarative BulkFeed specification for IPinfo Lite GeoIP / ASN.
+# Compiles IPv4 + IPv6 MMDB records into a deduplicated NANOIPC1 `.snap` artifact
+# serving the `ip_geo` enrichment slot across NanoStore and ClickHouse.
+version: 1
+slug: ipinfo_lite
+name: "IPinfo Lite (GeoIP & ASN)"
+description: "Country, continent, and autonomous system (ASN) enrichment for IPv4 and IPv6 endpoints."
+kind: ip_cidr
+slot: ip_geo
+schedule: "0 4 * * *"
+allow:
+  - host: ipinfo.io
+    path_prefixes:
+      - "/data/"
+    redirect_hosts:
+      - "storage.googleapis.com"
+      - "cdn.ipinfo.io"
+auth:
+  type: bearer
+  credential: IPINFO_TOKEN
+source:
+  url: "https://ipinfo.io/data/ipinfo_lite.mmdb"
+  compression: none
+  format: mmdb
+  max_decompressed_bytes: 536870912
+extract:
+  country: country
+  country_code: country_code
+  continent: continent
+  continent_code: continent_code
+  asn: asn
+  as_name: as_name
+  as_domain: as_domain
+ocsf_stamp:
+  endpoints:
+    - src_endpoint
+    - dst_endpoint
+  namespace: ipinfo

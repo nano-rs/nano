@@ -7,6 +7,7 @@ publish = false
 description = "nano/spool: native OCSF 1.10.0 ingest front door, columnar storage engine, WAL, compactor, Tier-0 detections, OTLP, and Two-Gear Native-nPL (Rust + Embedded MIT DuckDB)"
 
 [dependencies]
+nano-budget = { path = "../nano-budget" }
 # Embedded MIT DuckDB + zero-copy Arrow C Data Interface (re-exports arrow 5x/60)
 duckdb = { version = "1.20001.0", features = ["bundled", "vtab-arrow", "appender-arrow", "json", "parquet", "vscalar", "vscalar-arrow"] }
 # Native Pure-Rust Cold-Tier Parquet reader (T3.3 — matches workspace arrow 60.2.0, zero DuckDB spin-up)

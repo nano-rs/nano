@@ -80,6 +80,21 @@ fn main() -> Result<()> {
     if let Some(error) = enterprise_only_argument(std::env::args().nth(1).as_deref()) {
         return Err(error);
     }
+    // Scale default PG_MAX_CONNECTIONS via `nano-budget` when unset / `"auto"` BEFORE spawning
+    // Tokio worker threads (strictly single-threaded!) so `DualPoolConfig::from_env()` honors
+    // dynamic sizing while preserving any explicit operator override.
+    let pg_max_is_auto = std::env::var("PG_MAX_CONNECTIONS")
+        .ok()
+        .map(|s| nano_budget::is_auto_or_empty(&s))
+        .unwrap_or(true);
+    if pg_max_is_auto {
+        let budget_pg = nano_budget::RuntimeResourceBudget::detect().pg_pool_max_connections();
+        // SAFETY: strictly single-threaded main() before Tokio runtime or any background thread starts.
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var("PG_MAX_CONNECTIONS", budget_pg.to_string());
+        }
+    }
     // NAN-4917 + cgroup-bounded Tokio runtime: preserve the 8 MiB AST stack while
     // bounding worker + blocking thread pools to container CPU/RAM instead of
     // Tokio's default 512 blocking threads.
@@ -96,20 +111,31 @@ where
 {
     let parse_pos = |key: &str| -> Option<usize> {
         lookup(key)
+            .filter(|s| !nano_budget::is_auto_or_empty(s))
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&n| n > 0)
     };
+    let budget = nano_budget::RuntimeResourceBudget::for_testing(
+        mem_mib.saturating_mul(nano_budget::MIB),
+        cpus.max(1),
+    );
     let default_workers = if mem_mib <= 5_120 {
-        cpus.clamp(2, 4)
+        budget.search_worker_threads().min(4)
     } else {
-        cpus.clamp(2, 8)
+        budget.search_worker_threads()
     };
     let worker_threads = parse_pos("NANO_API_WORKER_THREADS")
         .or_else(|| parse_pos("TOKIO_WORKER_THREADS"))
         .map(|n| n.clamp(1, 64))
         .unwrap_or(default_workers);
 
-    let default_blocking = if mem_mib <= 5_120 { 32 } else { 64 };
+    let default_blocking = if mem_mib <= 5_120 {
+        32
+    } else if mem_mib <= 20_480 {
+        64
+    } else {
+        128
+    };
     let max_blocking_threads = parse_pos("NANO_API_MAX_BLOCKING_THREADS")
         .map(|n| n.clamp(4, 256))
         .unwrap_or(default_blocking);
@@ -118,10 +144,12 @@ where
 }
 
 fn build_bounded_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
-    let cpus = nano_spool::sizing::effective_container_cpus();
-    let mem_mib = nano_spool::sizing::effective_container_memory_mib();
-    let (worker_threads, max_blocking_threads) =
-        resolve_tokio_runtime_limits(|key| std::env::var(key).ok(), cpus, mem_mib);
+    let budget = nano_budget::RuntimeResourceBudget::detect();
+    let (worker_threads, max_blocking_threads) = resolve_tokio_runtime_limits(
+        |key| std::env::var(key).ok(),
+        budget.effective_cpus,
+        budget.memory_mib(),
+    );
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(worker_threads)
@@ -172,6 +200,7 @@ async fn async_main() -> Result<()> {
     let _tracing_guard = nanosiem_core::telemetry::init_tracing("nanosiem-api");
     // NAN-6097: zero-new-crate opt-in Sentry Envelope v7 telemetry (no-op unless SENTRY_DSN is set).
     let _sentry_guard = nanosiem_core::sentry_telemetry::init_from_env("nanosiem-api");
+    nano_budget::RuntimeResourceBudget::detect().log_resolved("nanosiem-api");
 
     tracing::info!("Starting NanoSIEM API server");
     // Security review 2026-11-08: surface insecure-but-accepted deployment

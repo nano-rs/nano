@@ -392,12 +392,19 @@ fn is_valid_field(
                     return Ok(());
                 }
             }
+            // Ingest-time & `| resolve_identity` IP-reassignment provenance fields
+            // (`identity_source`, `identity_confidence`, `reassignment_suspected`,
+            // `identity_gap_secs`, `identity_candidates` + prefixed variants) are valid
+            // both when stamped at ingest by `enrich.rs` and downstream of `| resolve_identity`.
+            let lower = field_name.to_lowercase();
+            if is_identity_provenance_field(&lower) {
+                return Ok(());
+            }
             // Format already passed above, so `err` here is an "unknown field".
             // Compute minimum edit distance to any UDM field. Use a tight threshold
             // (≤ 33% of name length, min 2) to catch likely typos while allowing
             // legitimate ext fields. The suggestion list uses a looser threshold
             // (max(3, len/2)) which would false-flag long ext field names.
-            let lower = field_name.to_lowercase();
             let min_distance = UdmField::all()
                 .iter()
                 .map(|f| levenshtein_distance(&lower, f.column_name()))
@@ -418,6 +425,38 @@ fn is_valid_field(
 /// is a lookup column, never a refused log field (NAN-5348). Not a valid field
 /// name, so it can never collide with a real one.
 const LOOKUP_ROWS_MARKER: &str = "\u{0}inputlookup-rows";
+
+/// Whitelist of identity provenance & non-DHCP IP reassignment guard fields
+/// stamped either at ingest time (`nano-spool/src/ingest/enrich.rs`) or by
+/// `| resolve_identity` (both unprefixed and `src_`/`dest_`/`user_`/`host_` prefixed).
+fn is_identity_provenance_field(lower: &str) -> bool {
+    if matches!(
+        lower,
+        "identity_source"
+            | "identity_confidence"
+            | "reassignment_suspected"
+            | "identity_gap_secs"
+            | "identity_candidates"
+    ) {
+        return true;
+    }
+    for pfx in [
+        "src_identity_",
+        "dest_identity_",
+        "user_identity_",
+        "host_identity_",
+    ] {
+        if let Some(rest) = lower.strip_prefix(pfx) {
+            if matches!(
+                rest,
+                "source" | "confidence" | "reassignment_suspected" | "gap_secs" | "candidates"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Refuse a bare legacy name the active schema has no single target for
 /// (NAN-5348, the NAN-3893 direction): `host`, `src`, `app`, … under OCSF
@@ -1480,6 +1519,20 @@ mod tests {
             "identity_source",
             "identity_fqdn",
             "identity_ip",
+            "reassignment_suspected",
+            "identity_gap_secs",
+            "identity_candidates",
+            // prefixed provenance & reassignment outputs
+            "src_identity_source",
+            "src_identity_confidence",
+            "src_identity_reassignment_suspected",
+            "src_identity_gap_secs",
+            "src_identity_candidates",
+            "dest_identity_source",
+            "dest_identity_confidence",
+            "dest_identity_reassignment_suspected",
+            "dest_identity_gap_secs",
+            "dest_identity_candidates",
         ] {
             let q = format!(r#"* | resolve_identity | where {f}="x""#);
             let query = parse_query(&q).unwrap_or_else(|e| panic!("parse {q}: {e}"));
@@ -1488,6 +1541,26 @@ mod tests {
                 errors.len(),
                 0,
                 "bare identity alias must pass after resolve_identity: {q} -> {errors:?}"
+            );
+        }
+
+        // Ingest-stamped identity provenance & reassignment fields also pass in base search predicates.
+        for f in [
+            "identity_source",
+            "identity_confidence",
+            "reassignment_suspected",
+            "identity_gap_secs",
+            "identity_candidates",
+            "src_identity_confidence",
+            "dest_identity_reassignment_suspected",
+        ] {
+            let q = format!(r#"{f}="ambiguous""#);
+            let query = parse_query(&q).unwrap_or_else(|e| panic!("parse {q}: {e}"));
+            let errors = validate_query_fields(&query);
+            assert_eq!(
+                errors.len(),
+                0,
+                "ingest-stamped identity provenance field must pass validation: {q} -> {errors:?}"
             );
         }
     }

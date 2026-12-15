@@ -2732,6 +2732,39 @@ pub fn create_router(state: AppState) -> Router {
             "/api/parsers/forge/promote",
             post(handlers::parsers_forge::forge_promote),
         )
+        // nano/etch parser change proposals, impact analysis & verified migrations
+        .route(
+            "/api/parsers/forge/proposals",
+            get(handlers::etch_impact::list_etch_proposals),
+        )
+        .route(
+            "/api/parsers/forge/proposals/preview",
+            post(handlers::etch_impact::preview_etch_proposal_impact),
+        )
+        .route(
+            "/api/parsers/forge/proposals/{id}",
+            get(handlers::etch_impact::get_etch_proposal),
+        )
+        .route(
+            "/api/parsers/forge/proposals/{id}/migrate",
+            post(handlers::etch_impact::migrate_etch_proposal),
+        )
+        .route(
+            "/api/parsers/forge/proposals/{id}/items/{item_id}",
+            put(handlers::etch_impact::update_etch_impact_item),
+        )
+        .route(
+            "/api/parsers/forge/proposals/{id}/approve",
+            post(handlers::etch_impact::approve_etch_proposal),
+        )
+        .route(
+            "/api/parsers/forge/proposals/{id}/reject",
+            post(handlers::etch_impact::reject_etch_proposal),
+        )
+        .route(
+            "/api/parsers/forge/proposals/{id}/rollback",
+            post(handlers::etch_impact::rollback_etch_proposal),
+        )
         .route(
             "/api/parsers/forge/{name}/revisions",
             get(handlers::parsers_forge::forge_list_revisions),

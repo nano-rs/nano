@@ -58,6 +58,18 @@ pub struct IpEnrichmentResult {
     pub as_domain: Option<String>,
 }
 
+/// Additive IP context enrichment lookup result (`ip_context_trie_dict` / `ip_context_attrs_dict`,
+/// migration 205 / Fable P1-9), carrying merged BulkFeed context attributes (e.g. Spur).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct IpContextResult {
+    /// Context namespace (e.g. `"spur"`, or `"multi"` when multiple feeds match one CIDR).
+    pub namespace: String,
+    /// Contributing BulkFeed slug (or comma-joined sorted slugs when multiple feeds match).
+    pub slug: String,
+    /// Parsed JSON attributes object from `ip_context_attrs_dict.attrs_json`.
+    pub attrs: serde_json::Value,
+}
+
 /// Sync status for enrichment sources
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]

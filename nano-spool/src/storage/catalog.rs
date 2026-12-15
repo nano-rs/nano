@@ -207,6 +207,32 @@ pub(crate) fn parse_prevalence_delta_gen_from_key(delta_key: &str) -> Option<u64
     digits.parse::<u64>().ok()
 }
 
+/// True ONLY when an entity-directory `.idl` delta object key carries BOTH a valid `g<gen>_`
+/// generation prefix AND the reserved `fdr_` filename prefix (`g{gen}_fdr_<hash>.idl`).
+pub(crate) fn is_fdr_lookup_delta_key(delta_key: &str) -> bool {
+    let Some(fname) = delta_key.rsplit('/').next() else {
+        return false;
+    };
+    if !fname.ends_with(".idl") {
+        return false;
+    }
+    let Some(rest) = fname.strip_prefix('g') else {
+        return false;
+    };
+    let Some((digits, suffix)) = rest.split_once('_') else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && suffix.starts_with("fdr_")
+}
+
+/// Maximum number of delta objects fetched per individual chunk inside compactor delta drains
+/// (`<= 512`, P2-5) so fencing, shutdown, and decoded-bytes budgets are enforced promptly.
+const MAX_DELTA_DRAIN_CHUNK_KEYS: usize = 512;
+/// Maximum aggregate decoded delta bytes processed in a single compactor drain cycle (`256 MiB`, P2-5).
+const MAX_DELTA_DRAIN_DECODED_BYTES_PER_CYCLE: usize = 256 * 1024 * 1024;
+
 /// Storage-side generation marker key (`<parent>/prevalence.gen`) updated by GDPR erasure and
 /// verified/written by the leader under the shielded prevalence namespace lock (`P0-06`).
 pub(crate) fn prevalence_generation_marker_object_key(prevalence_object_key: &str) -> String {
@@ -667,31 +693,62 @@ pub const DEFAULT_RETENTION_EXPIRE_BATCH_LIMIT: usize = 5_000;
 /// Number of deleted tombstone blobs committed per `delete_tombstones_fenced` checkpoint (`D30-2`).
 const TOMBSTONE_GC_DELETE_CHECKPOINT: usize = 100;
 
-/// Bounded concurrent remote object DELETEs per tombstone GC wave (`D30-2`).
+/// Default floor for concurrent remote object DELETEs per tombstone GC wave (`D30-2`).
 const TOMBSTONE_GC_DELETE_CONCURRENCY: usize = 16;
 
-/// Resolve configured per-cycle compaction chunk cap (`NANO_COMPACTOR_MAX_CHUNKS_PER_CYCLE`).
+/// Resolve configured concurrent remote object DELETEs per tombstone GC wave
+/// (`NANO_COMPACTOR_TOMBSTONE_GC_CONCURRENCY`; unset/`"auto"` scales via
+/// [`nano_budget::RuntimeResourceBudget::compactor_tombstone_gc_concurrency`], `16..=128`).
+pub fn configured_tombstone_gc_delete_concurrency() -> usize {
+    if let Ok(raw) = std::env::var("NANO_COMPACTOR_TOMBSTONE_GC_CONCURRENCY") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                return n.clamp(1, 256);
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect()
+        .compactor_tombstone_gc_concurrency()
+        .max(TOMBSTONE_GC_DELETE_CONCURRENCY)
+}
+
+/// Resolve configured per-cycle compaction chunk cap (`NANO_COMPACTOR_MAX_CHUNKS_PER_CYCLE`;
+/// unset/`"auto"` scales via [`nano_budget::RuntimeResourceBudget::compactor_max_chunks_per_cycle`]).
 pub fn configured_compactor_max_chunks_per_cycle() -> usize {
-    std::env::var("NANO_COMPACTOR_MAX_CHUNKS_PER_CYCLE")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_COMPACTOR_MAX_CHUNKS_PER_CYCLE)
+    if let Ok(raw) = std::env::var("NANO_COMPACTOR_MAX_CHUNKS_PER_CYCLE") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                return n;
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect().compactor_max_chunks_per_cycle()
 }
 
-/// Resolve configured per-cycle cold-tier export cap (`NANO_COMPACTOR_MAX_COLD_PER_CYCLE`).
+/// Resolve configured per-cycle cold-tier export cap (`NANO_COMPACTOR_MAX_COLD_PER_CYCLE`;
+/// unset/`"auto"` scales via [`nano_budget::RuntimeResourceBudget::compactor_max_cold_per_cycle`]).
 pub fn configured_compactor_max_cold_per_cycle() -> usize {
-    std::env::var("NANO_COMPACTOR_MAX_COLD_PER_CYCLE")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_COMPACTOR_MAX_COLD_PER_CYCLE)
+    if let Ok(raw) = std::env::var("NANO_COMPACTOR_MAX_COLD_PER_CYCLE") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                return n;
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect().compactor_max_cold_per_cycle()
 }
 
-/// Resolve configured per-cycle tombstone GC cap (`NANO_COMPACTOR_MAX_TOMBSTONES_PER_CYCLE`).
+/// Resolve configured per-cycle tombstone GC cap (`NANO_COMPACTOR_MAX_TOMBSTONES_PER_CYCLE`;
+/// unset/`"auto"` scales via [`nano_budget::RuntimeResourceBudget::compactor_max_tombstones_per_cycle`]).
 pub fn configured_compactor_max_tombstones_per_cycle() -> usize {
-    std::env::var("NANO_COMPACTOR_MAX_TOMBSTONES_PER_CYCLE")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_COMPACTOR_MAX_TOMBSTONES_PER_CYCLE)
+    if let Ok(raw) = std::env::var("NANO_COMPACTOR_MAX_TOMBSTONES_PER_CYCLE") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                return n;
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect().compactor_max_tombstones_per_cycle()
 }
 
 /// Resolve configured remote OTel GC cadence in seconds (`NANO_OTEL_GC_INTERVAL_SECS`).
@@ -754,10 +811,18 @@ pub const DEFAULT_DISTRIBUTED_COMPACT_MAX_BATCH_RAW_BYTES: u64 = 64 * 1024 * 102
 /// Resolve Multi-VM compactor batch wire-byte budget from `NANO_OCSF_COMPACTION_MAX_BATCH_WIRE_BYTES`
 /// (defaults to [`DEFAULT_DISTRIBUTED_COMPACT_MAX_BATCH_WIRE_BYTES`] = `16 MiB`; set `0` for row cap only).
 pub fn configured_distributed_compaction_max_batch_wire_bytes() -> u64 {
-    std::env::var(COMPACTION_MAX_BATCH_WIRE_BYTES_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_DISTRIBUTED_COMPACT_MAX_BATCH_WIRE_BYTES)
+    if let Ok(raw) = std::env::var(COMPACTION_MAX_BATCH_WIRE_BYTES_ENV) {
+        let trimmed = raw.trim();
+        if !nano_budget::is_auto_or_empty(trimmed) {
+            if trimmed == "0" {
+                return 0;
+            }
+            if let Some(bytes) = nano_budget::parse_human_memory_bytes_u64(trimmed) {
+                return bytes;
+            }
+        }
+    }
+    DEFAULT_DISTRIBUTED_COMPACT_MAX_BATCH_WIRE_BYTES
 }
 
 /// Resolve Multi-VM compactor batch row cap from `NANO_OCSF_COMPACTION_MAX_BATCH_ROWS`
@@ -765,8 +830,10 @@ pub fn configured_distributed_compaction_max_batch_wire_bytes() -> u64 {
 /// = `262_144` above; `0` uses `max_rows_per_l2`).
 pub fn configured_distributed_compaction_max_batch_rows() -> usize {
     if let Ok(raw) = std::env::var(COMPACTION_MAX_BATCH_ROWS_ENV) {
-        if let Ok(n) = raw.trim().parse::<usize>() {
-            return n;
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                return n;
+            }
         }
     }
     if crate::sizing::effective_container_memory_mib() <= 5_120 {
@@ -777,19 +844,22 @@ pub fn configured_distributed_compaction_max_batch_rows() -> usize {
 }
 
 /// Resolve Multi-VM compactor uncompressed raw-wire byte budget from
-/// `NANO_OCSF_COMPACTION_MAX_BATCH_RAW_BYTES` (defaults to `32 MiB` on `<= 5 GiB` containers and
-/// [`DEFAULT_DISTRIBUTED_COMPACT_MAX_BATCH_RAW_BYTES`] = `64 MiB` above; `0` disables raw-wire gating).
+/// `NANO_OCSF_COMPACTION_MAX_BATCH_RAW_BYTES` (unset/`"auto"` scales via
+/// [`nano_budget::RuntimeResourceBudget::compactor_max_batch_raw_bytes`], `32 MiB..=512 MiB`;
+/// `"0"` disables raw-wire gating).
 pub fn configured_distributed_compaction_max_batch_raw_bytes() -> u64 {
     if let Ok(raw) = std::env::var(COMPACTION_MAX_BATCH_RAW_BYTES_ENV) {
-        if let Ok(n) = raw.trim().parse::<u64>() {
-            return n;
+        let trimmed = raw.trim();
+        if !nano_budget::is_auto_or_empty(trimmed) {
+            if trimmed == "0" {
+                return 0;
+            }
+            if let Some(bytes) = nano_budget::parse_human_memory_bytes_u64(trimmed) {
+                return bytes;
+            }
         }
     }
-    if crate::sizing::effective_container_memory_mib() <= 5_120 {
-        32 * 1024 * 1024
-    } else {
-        DEFAULT_DISTRIBUTED_COMPACT_MAX_BATCH_RAW_BYTES
-    }
+    nano_budget::RuntimeResourceBudget::detect().compactor_max_batch_raw_bytes()
 }
 
 /// Resolve configured orphan-sweep interval seconds from `NANO_ORPHAN_SWEEP_INTERVAL_SECS`
@@ -855,13 +925,19 @@ pub const DEFAULT_NVME_CACHE_HIGH_WATER_PCT: u64 = 80;
 pub const DEFAULT_CATALOG_MAX_CONNECTIONS: u32 = 8;
 
 /// Resolve configured PostgreSQL catalog pool size from `NANO_CATALOG_MAX_CONNECTIONS`
-/// (default [`DEFAULT_CATALOG_MAX_CONNECTIONS`] = `8`, clamped `1..=256`).
+/// (unset/`"auto"` scales via [`nano_budget::RuntimeResourceBudget::pg_pool_max_connections`],
+/// clamped `1..=256`).
 pub fn configured_catalog_max_connections() -> u32 {
-    std::env::var("NANO_CATALOG_MAX_CONNECTIONS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .map(|n| n.clamp(1, 256))
-        .unwrap_or(DEFAULT_CATALOG_MAX_CONNECTIONS)
+    if let Ok(raw) = std::env::var("NANO_CATALOG_MAX_CONNECTIONS") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<u32>() {
+                return n.clamp(1, 256);
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect()
+        .pg_pool_max_connections()
+        .clamp(1, 256)
 }
 
 /// Default object key for periodic Multi-VM `PrevalenceSnapshot` uploads on `ObjectStore`.
@@ -14487,16 +14563,18 @@ impl DistributedCompactorGc {
         // catalog sequence counter BEFORE issuing an object-store `LIST prevalence/delta/` call
         // (guarantees 0 extra S3/GCS LIST ops on single-replica or idle deployments, AND still
         // drains any leftover deltas if `NANO_COMPACTOR_SHARDED_WORKERS` was toggled off, P3 #16!).
-        const MAX_PREVALENCE_DELTAS_PER_UPLOAD: usize = 512;
+        let max_deltas_per_batch =
+            nano_budget::RuntimeResourceBudget::detect().prevalence_deltas_per_upload();
+        const DELTA_DRAIN_TIME_SLICE: Duration = Duration::from_secs(30);
         let current_delta_seq = self.catalog.prevalence_delta_seq().await.unwrap_or(0);
         let last_folded_delta_seq = self.last_folded_prevalence_delta_seq.load(Ordering::Acquire);
         let should_list_deltas = current_delta_seq > last_folded_delta_seq;
         let mut listed_more_than_cap = false;
         let mut had_delta_io_error = false;
-        let delta_keys: Vec<String> = if should_list_deltas {
+        let all_delta_keys: Vec<String> = if should_list_deltas {
             let store_list = Arc::clone(&self.store);
             let delta_prefix = prevalence_delta_prefix(&self.cfg.prevalence_object_key);
-            let (keys, truncated, list_err) =
+            let (keys, list_err) =
                 tokio::task::spawn_blocking(move || match store_list.list_prefix(&delta_prefix) {
                     Ok(mut objs) => {
                         objs.sort_by(|a, b| a.key.cmp(&b.key));
@@ -14505,12 +14583,7 @@ impl DistributedCompactorGc {
                             .filter(|o| o.key.ends_with(".snap"))
                             .map(|o| o.key)
                             .collect();
-                        let truncated = filtered.len() > MAX_PREVALENCE_DELTAS_PER_UPLOAD;
-                        let keys = filtered
-                            .into_iter()
-                            .take(MAX_PREVALENCE_DELTAS_PER_UPLOAD)
-                            .collect();
-                        (keys, truncated, false)
+                        (filtered, false)
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -14518,19 +14591,18 @@ impl DistributedCompactorGc {
                             error = %err,
                             "failed listing standby prevalence delta sidecars; proceeding with leader folds only"
                         );
-                        (Vec::new(), true, true)
+                        (Vec::new(), true)
                     }
                 })
                 .await
-                .unwrap_or((Vec::new(), true, true));
-            listed_more_than_cap = truncated;
+                .unwrap_or((Vec::new(), true));
             had_delta_io_error |= list_err;
             keys
         } else {
             Vec::new()
         };
 
-        if !self.prevalence_dirty.load(Ordering::Acquire) && delta_keys.is_empty() {
+        if !self.prevalence_dirty.load(Ordering::Acquire) && all_delta_keys.is_empty() {
             if should_list_deltas && !listed_more_than_cap && !had_delta_io_error {
                 self.last_folded_prevalence_delta_seq
                     .store(current_delta_seq, Ordering::Release);
@@ -14636,144 +14708,201 @@ impl DistributedCompactorGc {
         let mut stale_delete_delta_keys: Vec<String> = Vec::new();
         let mut has_in_flight_uncommitted_delta = false;
         let mut saw_newer_delta_erasure_gen = false;
-        if !delta_keys.is_empty() {
-            let store_get = Arc::clone(&self.store);
-            let (fetched_deltas, read_io_err) = tokio::task::spawn_blocking(move || {
-                let mut decoded: Vec<(String, Option<StandbyPrevalenceDeltaEnvelope>)> =
-                    Vec::with_capacity(delta_keys.len());
-                let mut any_io_err = false;
-                for key in delta_keys {
-                    match store_get.get_all(&key) {
-                        Ok(raw) => {
-                            let parsed = crate::storage::zstd_decode_stream_bounded(
-                                &raw,
-                                MAX_DECOMPRESSED_CHUNK_BYTES,
-                            )
-                            .ok()
-                            .and_then(|json| {
-                                serde_json::from_slice::<StandbyPrevalenceDeltaEnvelope>(&json).ok()
-                            });
-                            if parsed.is_none() {
-                                tracing::warn!(
-                                    key = %key,
-                                    "discarding unreadable standby prevalence delta sidecar"
-                                );
-                            }
-                            decoded.push((key, parsed));
-                        }
-                        Err(StorageError::NotFound { .. }) => {}
-                        Err(err) => {
-                            any_io_err = true;
-                            tracing::warn!(
-                                key = %key,
-                                error = %err,
-                                "transient error reading standby prevalence delta; will retry next upload"
-                            );
-                        }
-                    }
-                }
-                (decoded, any_io_err)
-            })
-            .await
-            .unwrap_or((Vec::new(), true));
-            had_delta_io_error |= read_io_err;
-
-            if !fetched_deltas.is_empty() {
-                let candidate_l2_keys: Vec<String> = fetched_deltas
-                    .iter()
-                    .filter_map(|(_, env)| env.as_ref().map(|e| e.l2_object_key.clone()))
-                    .collect();
-                match self
-                    .catalog
-                    .filter_active_object_keys(&candidate_l2_keys)
-                    .await
+        if !all_delta_keys.is_empty() {
+            let drain_started = Instant::now();
+            // P2-5: Keep each drain chunk <= 512 keys, check shutdown/time-slice/bytes INSIDE
+            // the per-key GET loop, and cap aggregate decoded bytes per cycle so termination
+            // grace (180s) and memory budgets are never breached.
+            let chunk_size = max_deltas_per_batch.clamp(1, MAX_DELTA_DRAIN_CHUNK_KEYS);
+            let total_chunks = all_delta_keys.len().div_ceil(chunk_size);
+            let mut total_decoded_bytes: usize = 0;
+            for (chunk_idx, key_chunk) in all_delta_keys.chunks(chunk_size).enumerate() {
+                if self.is_shutdown_requested()
+                    || (chunk_idx > 0
+                        && (drain_started.elapsed() >= DELTA_DRAIN_TIME_SLICE
+                            || total_decoded_bytes >= MAX_DELTA_DRAIN_DECODED_BYTES_PER_CYCLE))
                 {
-                    Ok(active_l2_keys) => {
-                        if let Ok(mut pb) = self.prevalence_builder.lock() {
-                            for (key, env_opt) in fetched_deltas {
-                                match env_opt {
-                                    None => {
-                                        stale_delete_delta_keys.push(key);
-                                    }
-                                    Some(env) => {
-                                        // P0-06: Enforce prevalence erasure generation fence on
-                                        // standby deltas (BOTH key-embedded `g<gen>_` AND envelope
-                                        // `erasure_generation`) so pre-scrub deltas can NEVER
-                                        // resurrect erased PII into the leader builder!
-                                        let effective_delta_gen = match (
-                                            parse_prevalence_delta_gen_from_key(&key),
-                                            env.erasure_generation,
+                    listed_more_than_cap = true;
+                    break;
+                }
+                if chunk_idx > 0 {
+                    self.assert_fencing_epoch(fencing_epoch).await?;
+                }
+                let delta_keys: Vec<String> = key_chunk.to_vec();
+                let store_get = Arc::clone(&self.store);
+                let shutdown_cl = Arc::clone(&self.shutdown);
+                let remaining_bytes_cap =
+                    MAX_DELTA_DRAIN_DECODED_BYTES_PER_CYCLE.saturating_sub(total_decoded_bytes);
+                let (fetched_deltas, read_io_err, chunk_decoded_bytes, stopped_early) =
+                    tokio::task::spawn_blocking(move || {
+                        let mut decoded: Vec<(String, Option<StandbyPrevalenceDeltaEnvelope>)> =
+                            Vec::with_capacity(delta_keys.len());
+                        let mut any_io_err = false;
+                        let mut decoded_bytes: usize = 0;
+                        let mut early = false;
+                        for (idx, key) in delta_keys.into_iter().enumerate() {
+                            if idx > 0
+                                && (shutdown_cl.load(Ordering::Acquire)
+                                    || drain_started.elapsed() >= DELTA_DRAIN_TIME_SLICE
+                                    || decoded_bytes >= remaining_bytes_cap)
+                            {
+                                early = true;
+                                break;
+                            }
+                            match store_get.get_all(&key) {
+                                Ok(raw) => {
+                                    let (parsed, raw_dec_len) =
+                                        match crate::storage::zstd_decode_stream_bounded(
+                                            &raw,
+                                            MAX_DECOMPRESSED_CHUNK_BYTES,
                                         ) {
-                                            (Some(kgen), Some(egen)) => Some(kgen.min(egen)),
-                                            (Some(kgen), None) => Some(kgen),
-                                            (None, Some(egen)) => Some(egen),
-                                            (None, None) => None,
+                                            Ok(json) => {
+                                                let len = json.len();
+                                                let env = serde_json::from_slice::<
+                                                    StandbyPrevalenceDeltaEnvelope,
+                                                >(
+                                                    &json
+                                                )
+                                                .ok();
+                                                (env, len)
+                                            }
+                                            Err(_) => (None, raw.len()),
                                         };
-                                        match effective_delta_gen {
-                                            Some(delta_gen) if delta_gen < builder_gen => {
-                                                tracing::warn!(
-                                                    delta_key = %key,
-                                                    delta_gen,
-                                                    builder_gen,
-                                                    "deleting stale pre-scrub standby prevalence delta (erasure_generation < current, P0-06)"
-                                                );
-                                                stale_delete_delta_keys.push(key);
-                                                continue;
-                                            }
-                                            Some(delta_gen) if delta_gen > builder_gen => {
-                                                tracing::warn!(
-                                                    delta_key = %key,
-                                                    delta_gen,
-                                                    builder_gen,
-                                                    "standby prevalence delta carries newer erasure_generation than leader builder; deferring fold to re-bootstrap (P0-06)"
-                                                );
-                                                saw_newer_delta_erasure_gen = true;
-                                                continue;
-                                            }
-                                            None if builder_gen > 0 => {
-                                                tracing::warn!(
-                                                    delta_key = %key,
-                                                    builder_gen,
-                                                    "deleting untagged N-1 standby prevalence delta after GDPR prevalence erasure (P0-06 fail-closed)"
-                                                );
-                                                stale_delete_delta_keys.push(key);
-                                                continue;
-                                            }
-                                            _ => {}
+                                    decoded_bytes = decoded_bytes.saturating_add(raw_dec_len);
+                                    if parsed.is_none() {
+                                        tracing::warn!(
+                                            key = %key,
+                                            "discarding unreadable standby prevalence delta sidecar"
+                                        );
+                                    }
+                                    decoded.push((key, parsed));
+                                }
+                                Err(StorageError::NotFound { .. }) => {}
+                                Err(err) => {
+                                    any_io_err = true;
+                                    tracing::warn!(
+                                        key = %key,
+                                        error = %err,
+                                        "transient error reading standby prevalence delta; will retry next upload"
+                                    );
+                                }
+                            }
+                        }
+                        (decoded, any_io_err, decoded_bytes, early)
+                    })
+                    .await
+                    .unwrap_or((Vec::new(), true, 0, true));
+                had_delta_io_error |= read_io_err;
+                total_decoded_bytes = total_decoded_bytes.saturating_add(chunk_decoded_bytes);
+                if stopped_early {
+                    listed_more_than_cap = true;
+                }
+
+                if !fetched_deltas.is_empty() {
+                    let candidate_l2_keys: Vec<String> = fetched_deltas
+                        .iter()
+                        .filter_map(|(_, env)| env.as_ref().map(|e| e.l2_object_key.clone()))
+                        .collect();
+                    match self
+                        .catalog
+                        .filter_active_object_keys(&candidate_l2_keys)
+                        .await
+                    {
+                        Ok(active_l2_keys) => {
+                            if let Ok(mut pb) = self.prevalence_builder.lock() {
+                                for (key, env_opt) in fetched_deltas {
+                                    match env_opt {
+                                        None => {
+                                            stale_delete_delta_keys.push(key);
                                         }
-                                        if active_l2_keys.contains(&env.l2_object_key) {
-                                            let combined = env.into_combined_sidecar();
-                                            if !combined.observations.is_empty() {
-                                                pb.fold_sidecar(&combined);
-                                                self.prevalence_dirty.store(true, Ordering::Release);
+                                        Some(env) => {
+                                            // P0-06: Enforce prevalence erasure generation fence on
+                                            // standby deltas (BOTH key-embedded `g<gen>_` AND envelope
+                                            // `erasure_generation`) so pre-scrub deltas can NEVER
+                                            // resurrect erased PII into the leader builder!
+                                            let effective_delta_gen = match (
+                                                parse_prevalence_delta_gen_from_key(&key),
+                                                env.erasure_generation,
+                                            ) {
+                                                (Some(kgen), Some(egen)) => Some(kgen.min(egen)),
+                                                (Some(kgen), None) => Some(kgen),
+                                                (None, Some(egen)) => Some(egen),
+                                                (None, None) => None,
+                                            };
+                                            match effective_delta_gen {
+                                                Some(delta_gen) if delta_gen < builder_gen => {
+                                                    tracing::warn!(
+                                                        delta_key = %key,
+                                                        delta_gen,
+                                                        builder_gen,
+                                                        "deleting stale pre-scrub standby prevalence delta (erasure_generation < current, P0-06)"
+                                                    );
+                                                    stale_delete_delta_keys.push(key);
+                                                    continue;
+                                                }
+                                                Some(delta_gen) if delta_gen > builder_gen => {
+                                                    tracing::warn!(
+                                                        delta_key = %key,
+                                                        delta_gen,
+                                                        builder_gen,
+                                                        "standby prevalence delta carries newer erasure_generation than leader builder; deferring fold to re-bootstrap (P0-06)"
+                                                    );
+                                                    saw_newer_delta_erasure_gen = true;
+                                                    continue;
+                                                }
+                                                None if builder_gen > 0 => {
+                                                    tracing::warn!(
+                                                        delta_key = %key,
+                                                        builder_gen,
+                                                        "deleting untagged N-1 standby prevalence delta after GDPR prevalence erasure (P0-06 fail-closed)"
+                                                    );
+                                                    stale_delete_delta_keys.push(key);
+                                                    continue;
+                                                }
+                                                _ => {}
                                             }
-                                            consumed_delta_keys.push(key);
-                                        } else {
-                                            let age_ms = now_ms.saturating_sub(env.created_at_ms);
-                                            if age_ms >= PREVALENCE_DELTA_UNCOMMITTED_GC_MS {
-                                                tracing::warn!(
-                                                    delta_key = %key,
-                                                    l2_object_key = %env.l2_object_key,
-                                                    age_ms,
-                                                    "deleting stale uncommitted/tombstoned standby prevalence delta without folding"
-                                                );
-                                                stale_delete_delta_keys.push(key);
+                                            if active_l2_keys.contains(&env.l2_object_key) {
+                                                let combined = env.into_combined_sidecar();
+                                                if !combined.observations.is_empty() {
+                                                    pb.fold_sidecar(&combined);
+                                                    self.prevalence_dirty
+                                                        .store(true, Ordering::Release);
+                                                }
+                                                consumed_delta_keys.push(key);
                                             } else {
-                                                has_in_flight_uncommitted_delta = true;
+                                                let age_ms =
+                                                    now_ms.saturating_sub(env.created_at_ms);
+                                                if age_ms >= PREVALENCE_DELTA_UNCOMMITTED_GC_MS {
+                                                    tracing::warn!(
+                                                        delta_key = %key,
+                                                        l2_object_key = %env.l2_object_key,
+                                                        age_ms,
+                                                        "deleting stale uncommitted/tombstoned standby prevalence delta without folding"
+                                                    );
+                                                    stale_delete_delta_keys.push(key);
+                                                } else {
+                                                    has_in_flight_uncommitted_delta = true;
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                        Err(err) => {
+                            had_delta_io_error = true;
+                            tracing::warn!(
+                                error = %err,
+                                "failed verifying active L2 catalog rows for standby prevalence deltas; deferring delta fold"
+                            );
+                        }
                     }
-                    Err(err) => {
-                        had_delta_io_error = true;
-                        tracing::warn!(
-                            error = %err,
-                            "failed verifying active L2 catalog rows for standby prevalence deltas; deferring delta fold"
-                        );
+                }
+                if saw_newer_delta_erasure_gen || had_delta_io_error || stopped_early {
+                    if chunk_idx + 1 < total_chunks {
+                        listed_more_than_cap = true;
                     }
+                    break;
                 }
             }
         }
@@ -16292,7 +16421,9 @@ impl DistributedCompactorGc {
 
         // Check the cheap catalog delta sequence BEFORE issuing `LIST entity_directory/delta/`
         // (guarantees 0 extra S3/GCS LIST ops on idle or single-replica clusters, mirroring Phase 1c!).
-        const MAX_ENTITY_DIR_DELTAS_PER_UPLOAD: usize = 512;
+        let max_ed_deltas_per_batch =
+            nano_budget::RuntimeResourceBudget::detect().entity_dir_deltas_per_upload();
+        const ED_DELTA_DRAIN_TIME_SLICE: Duration = Duration::from_secs(30);
         let current_delta_seq = self.catalog.prevalence_delta_seq().await.unwrap_or(0);
         let last_folded_delta_seq = self
             .last_folded_entity_dir_delta_seq
@@ -16300,10 +16431,10 @@ impl DistributedCompactorGc {
         let should_list_deltas = current_delta_seq > last_folded_delta_seq;
         let mut listed_more_than_cap = false;
         let mut had_delta_io_error = false;
-        let delta_objs: Vec<ObjectMeta> = if should_list_deltas {
+        let all_delta_objs: Vec<ObjectMeta> = if should_list_deltas {
             let delta_prefix = entity_dir_delta_prefix(&prefix);
             let store_list = Arc::clone(&self.store);
-            let (objs, truncated, list_err) =
+            let (objs, list_err) =
                 tokio::task::spawn_blocking(move || match store_list.list_prefix(&delta_prefix) {
                     Ok(mut objs) => {
                         objs.sort_by(|a, b| a.key.cmp(&b.key));
@@ -16311,26 +16442,20 @@ impl DistributedCompactorGc {
                             .into_iter()
                             .filter(|o| o.key.ends_with(".idl"))
                             .collect();
-                        let truncated = filtered.len() > MAX_ENTITY_DIR_DELTAS_PER_UPLOAD;
-                        let batch = filtered
-                            .into_iter()
-                            .take(MAX_ENTITY_DIR_DELTAS_PER_UPLOAD)
-                            .collect();
-                        (batch, truncated, false)
+                        (filtered, false)
                     }
-                    Err(StorageError::NotFound { .. }) => (Vec::new(), false, false),
+                    Err(StorageError::NotFound { .. }) => (Vec::new(), false),
                     Err(err) => {
                         tracing::warn!(
                             prefix = %delta_prefix,
                             error = %err,
                             "failed listing entity directory .idl deltas; proceeding with leader folds only"
                         );
-                        (Vec::new(), true, true)
+                        (Vec::new(), true)
                     }
                 })
                 .await
-                .unwrap_or((Vec::new(), true, true));
-            listed_more_than_cap = truncated;
+                .unwrap_or((Vec::new(), true));
             had_delta_io_error |= list_err;
             objs
         } else {
@@ -16343,7 +16468,7 @@ impl DistributedCompactorGc {
                 .lock()
                 .map(|b| b.is_dirty())
                 .unwrap_or(false);
-        if !builder_dirty_flag && delta_objs.is_empty() {
+        if !builder_dirty_flag && all_delta_objs.is_empty() {
             if should_list_deltas && !listed_more_than_cap && !had_delta_io_error {
                 self.last_folded_entity_dir_delta_seq
                     .store(current_delta_seq, Ordering::Release);
@@ -16356,162 +16481,241 @@ impl DistributedCompactorGc {
         let mut has_in_flight_uncommitted_delta = false;
         let mut saw_newer_delta_gen = false;
 
-        if !delta_objs.is_empty() {
-            let mut eligible_objs: Vec<ObjectMeta> = Vec::with_capacity(delta_objs.len());
-            for obj in delta_objs {
-                match parse_prevalence_delta_gen_from_key(&obj.key) {
-                    Some(delta_gen) if delta_gen < builder_gen => {
-                        tracing::warn!(
-                            delta_key = %obj.key,
-                            delta_gen,
-                            builder_gen,
-                            "deleting stale pre-scrub entity directory .idl delta"
-                        );
-                        stale_delete_delta_keys.push(obj.key);
-                    }
-                    Some(delta_gen) if delta_gen > builder_gen => {
-                        tracing::warn!(
-                            delta_key = %obj.key,
-                            delta_gen,
-                            builder_gen,
-                            "entity directory .idl delta carries newer erasure_generation than leader builder; deferring to re-bootstrap"
-                        );
-                        saw_newer_delta_gen = true;
-                    }
-                    None if builder_gen > 0 => {
-                        tracing::warn!(
-                            delta_key = %obj.key,
-                            builder_gen,
-                            "deleting untagged entity directory .idl delta after GDPR erasure (fail-closed)"
-                        );
-                        stale_delete_delta_keys.push(obj.key);
-                    }
-                    _ => eligible_objs.push(obj),
+        if !all_delta_objs.is_empty() {
+            let drain_started = Instant::now();
+            // P2-5: Keep each drain chunk <= 512 keys, check shutdown/time-slice/bytes INSIDE
+            // the per-key GET loop, and cap aggregate decoded bytes per cycle so termination
+            // grace (180s) and memory budgets are never breached.
+            let chunk_size = max_ed_deltas_per_batch.clamp(1, MAX_DELTA_DRAIN_CHUNK_KEYS);
+            let total_chunks = all_delta_objs.len().div_ceil(chunk_size);
+            let mut total_decoded_bytes: usize = 0;
+            for (chunk_idx, obj_chunk) in all_delta_objs.chunks(chunk_size).enumerate() {
+                if self.is_shutdown_requested()
+                    || (chunk_idx > 0
+                        && (drain_started.elapsed() >= ED_DELTA_DRAIN_TIME_SLICE
+                            || total_decoded_bytes >= MAX_DELTA_DRAIN_DECODED_BYTES_PER_CYCLE))
+                {
+                    listed_more_than_cap = true;
+                    break;
                 }
-            }
-
-            if !eligible_objs.is_empty() && !saw_newer_delta_gen {
-                enum DecodedIdlDelta {
-                    Valid(SegmentIdentitySidecar),
-                    FutureVersion,
-                    Corrupt,
+                if chunk_idx > 0 {
+                    self.assert_fencing_epoch(fencing_epoch).await?;
                 }
-                let store_get = Arc::clone(&self.store);
-                let (fetched_deltas, read_io_err) = tokio::task::spawn_blocking(move || {
-                    let mut out: Vec<(ObjectMeta, DecodedIdlDelta)> =
-                        Vec::with_capacity(eligible_objs.len());
-                    let mut any_io_err = false;
-                    for obj in eligible_objs {
-                        match store_get.get_all(&obj.key) {
-                            Ok(raw) => match decode_identity_sidecar_zstd(&raw) {
-                                Ok(sc) => out.push((obj, DecodedIdlDelta::Valid(sc))),
-                                Err(err)
-                                    if err.chain().any(|c| {
-                                        matches!(
-                                            c.downcast_ref::<StorageError>(),
-                                            Some(StorageError::UnsupportedVersion(v))
-                                                if *v > crate::storage::entity_directory::ENTITY_DIR_SIDECAR_VERSION as u32
-                                        )
-                                    }) =>
-                                {
-                                    tracing::warn!(
-                                        key = %obj.key,
-                                        error = %err,
-                                        "skipping future-version entity directory .idl delta without deleting"
-                                    );
-                                    out.push((obj, DecodedIdlDelta::FutureVersion));
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        key = %obj.key,
-                                        error = %err,
-                                        "discarding unreadable entity directory .idl delta"
-                                    );
-                                    out.push((obj, DecodedIdlDelta::Corrupt));
-                                }
-                            },
-                            Err(StorageError::NotFound { .. }) => {}
-                            Err(err) => {
-                                any_io_err = true;
-                                tracing::warn!(
-                                    key = %obj.key,
-                                    error = %err,
-                                    "transient error reading entity directory .idl delta; will retry next cycle"
-                                );
-                            }
+                let mut eligible_objs: Vec<ObjectMeta> = Vec::with_capacity(obj_chunk.len());
+                for obj in obj_chunk {
+                    match parse_prevalence_delta_gen_from_key(&obj.key) {
+                        Some(delta_gen) if delta_gen < builder_gen => {
+                            tracing::warn!(
+                                delta_key = %obj.key,
+                                delta_gen,
+                                builder_gen,
+                                "deleting stale pre-scrub entity directory .idl delta"
+                            );
+                            stale_delete_delta_keys.push(obj.key.clone());
                         }
+                        Some(delta_gen) if delta_gen > builder_gen => {
+                            tracing::warn!(
+                                delta_key = %obj.key,
+                                delta_gen,
+                                builder_gen,
+                                "entity directory .idl delta carries newer erasure_generation than leader builder; deferring to re-bootstrap"
+                            );
+                            saw_newer_delta_gen = true;
+                        }
+                        None if builder_gen > 0 => {
+                            tracing::warn!(
+                                delta_key = %obj.key,
+                                builder_gen,
+                                "deleting untagged entity directory .idl delta after GDPR erasure (fail-closed)"
+                            );
+                            stale_delete_delta_keys.push(obj.key.clone());
+                        }
+                        _ => eligible_objs.push(obj.clone()),
                     }
-                    (out, any_io_err)
-                })
-                .await
-                .unwrap_or((Vec::new(), true));
-                had_delta_io_error |= read_io_err;
+                }
 
-                if !fetched_deltas.is_empty() {
-                    let candidate_seg_ids: Vec<String> = fetched_deltas
-                        .iter()
-                        .filter_map(|(_, dec)| match dec {
-                            DecodedIdlDelta::Valid(s) if !s.segment_id.is_empty() => {
-                                Some(s.segment_id.clone())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    match self
-                        .catalog
-                        .filter_active_segment_ids(&candidate_seg_ids)
-                        .await
-                    {
-                        Ok(active_seg_ids) => {
-                            if let Ok(mut edb) = self.entity_dir_builder.lock() {
-                                for (obj, dec) in fetched_deltas {
-                                    match dec {
-                                        DecodedIdlDelta::Corrupt => {
-                                            stale_delete_delta_keys.push(obj.key);
-                                        }
-                                        DecodedIdlDelta::FutureVersion => {
-                                            // Preserve future-version sidecars untouched so a
-                                            // newer-version leader can fold them cleanly.
-                                            has_in_flight_uncommitted_delta = true;
-                                        }
-                                        DecodedIdlDelta::Valid(sc) => {
-                                            if active_seg_ids.contains(&sc.segment_id) {
-                                                if !sc.is_empty() {
-                                                    edb.fold_sidecar(&sc);
-                                                    self.entity_dir_dirty
-                                                        .store(true, Ordering::Release);
-                                                }
-                                                consumed_delta_keys.push(obj.key);
-                                            } else {
-                                                let age_ms = obj
-                                                    .last_modified_ms
-                                                    .map(|lm| now_ms.saturating_sub(lm))
-                                                    .unwrap_or(0);
-                                                if age_ms >= PREVALENCE_DELTA_UNCOMMITTED_GC_MS {
-                                                    tracing::warn!(
-                                                        delta_key = %obj.key,
-                                                        segment_id = %sc.segment_id,
-                                                        age_ms,
-                                                        "deleting stale uncommitted/tombstoned entity directory .idl delta without folding"
+                let mut stopped_early = false;
+                if !eligible_objs.is_empty() && !saw_newer_delta_gen {
+                    enum DecodedIdlDelta {
+                        Valid(SegmentIdentitySidecar),
+                        FutureVersion,
+                        Corrupt,
+                    }
+                    let store_get = Arc::clone(&self.store);
+                    let shutdown_cl = Arc::clone(&self.shutdown);
+                    let remaining_bytes_cap =
+                        MAX_DELTA_DRAIN_DECODED_BYTES_PER_CYCLE.saturating_sub(total_decoded_bytes);
+                    let (fetched_deltas, read_io_err, chunk_decoded_bytes, early) =
+                        tokio::task::spawn_blocking(move || {
+                            let mut out: Vec<(ObjectMeta, DecodedIdlDelta)> =
+                                Vec::with_capacity(eligible_objs.len());
+                            let mut any_io_err = false;
+                            let mut decoded_bytes: usize = 0;
+                            let mut stopped = false;
+                            for (idx, obj) in eligible_objs.into_iter().enumerate() {
+                                if idx > 0
+                                    && (shutdown_cl.load(Ordering::Acquire)
+                                        || drain_started.elapsed() >= ED_DELTA_DRAIN_TIME_SLICE
+                                        || decoded_bytes >= remaining_bytes_cap)
+                                {
+                                    stopped = true;
+                                    break;
+                                }
+                                match store_get.get_all(&obj.key) {
+                                    Ok(raw) => {
+                                        let raw_len = raw.len();
+                                        match decode_identity_sidecar_zstd(&raw) {
+                                            Ok(sc) => {
+                                                // Conservative decoded byte charge per sidecar.
+                                                let est_dec = raw_len
+                                                    .saturating_mul(3)
+                                                    .max(
+                                                        sc.sid_bindings
+                                                            .len()
+                                                            .saturating_add(sc.sensor_bindings.len())
+                                                            .saturating_add(sc.ip_intervals.len())
+                                                            .saturating_mul(128),
                                                     );
-                                                    stale_delete_delta_keys.push(obj.key);
+                                                decoded_bytes =
+                                                    decoded_bytes.saturating_add(est_dec);
+                                                out.push((obj, DecodedIdlDelta::Valid(sc)));
+                                            }
+                                            Err(err)
+                                                if err.chain().any(|c| {
+                                                    matches!(
+                                                        c.downcast_ref::<StorageError>(),
+                                                        Some(StorageError::UnsupportedVersion(v))
+                                                            if *v > crate::storage::entity_directory::ENTITY_DIR_SIDECAR_VERSION as u32
+                                                    )
+                                                }) =>
+                                            {
+                                                tracing::warn!(
+                                                    key = %obj.key,
+                                                    error = %err,
+                                                    "skipping future-version entity directory .idl delta without deleting"
+                                                );
+                                                out.push((obj, DecodedIdlDelta::FutureVersion));
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    key = %obj.key,
+                                                    error = %err,
+                                                    "discarding unreadable entity directory .idl delta"
+                                                );
+                                                out.push((obj, DecodedIdlDelta::Corrupt));
+                                            }
+                                        }
+                                    }
+                                    Err(StorageError::NotFound { .. }) => {}
+                                    Err(err) => {
+                                        any_io_err = true;
+                                        tracing::warn!(
+                                            key = %obj.key,
+                                            error = %err,
+                                            "transient error reading entity directory .idl delta; will retry next cycle"
+                                        );
+                                    }
+                                }
+                            }
+                            (out, any_io_err, decoded_bytes, stopped)
+                        })
+                        .await
+                        .unwrap_or((Vec::new(), true, 0, true));
+                    had_delta_io_error |= read_io_err;
+                    total_decoded_bytes = total_decoded_bytes.saturating_add(chunk_decoded_bytes);
+                    stopped_early = early;
+                    if stopped_early {
+                        listed_more_than_cap = true;
+                    }
+
+                    if !fetched_deltas.is_empty() {
+                        // P0-2: Only query `filter_active_segment_ids` for segment-backed deltas;
+                        // bypass it ONLY when BOTH the object key carries the reserved `g{gen}_fdr_`
+                        // prefix AND the decoded sidecar `segment_id` starts with `"fdr_"`.
+                        let candidate_seg_ids: Vec<String> = fetched_deltas
+                            .iter()
+                            .filter_map(|(obj, dec)| match dec {
+                                DecodedIdlDelta::Valid(s)
+                                    if !s.segment_id.is_empty()
+                                        && !(is_fdr_lookup_delta_key(&obj.key)
+                                            && s.segment_id.starts_with("fdr_")) =>
+                                {
+                                    Some(s.segment_id.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let active_res = if candidate_seg_ids.is_empty() {
+                            Ok(std::collections::HashSet::new())
+                        } else {
+                            self.catalog
+                                .filter_active_segment_ids(&candidate_seg_ids)
+                                .await
+                        };
+                        match active_res {
+                            Ok(active_seg_ids) => {
+                                if let Ok(mut edb) = self.entity_dir_builder.lock() {
+                                    for (obj, dec) in fetched_deltas {
+                                        match dec {
+                                            DecodedIdlDelta::Corrupt => {
+                                                stale_delete_delta_keys.push(obj.key);
+                                            }
+                                            DecodedIdlDelta::FutureVersion => {
+                                                // Preserve future-version sidecars untouched so a
+                                                // newer-version leader can fold them cleanly.
+                                                has_in_flight_uncommitted_delta = true;
+                                            }
+                                            DecodedIdlDelta::Valid(sc) => {
+                                                let is_fdr_lookup_delta =
+                                                    is_fdr_lookup_delta_key(&obj.key)
+                                                        && sc.segment_id.starts_with("fdr_");
+                                                if is_fdr_lookup_delta
+                                                    || active_seg_ids.contains(&sc.segment_id)
+                                                {
+                                                    if !sc.is_empty() {
+                                                        edb.fold_sidecar(&sc);
+                                                        self.entity_dir_dirty
+                                                            .store(true, Ordering::Release);
+                                                    }
+                                                    consumed_delta_keys.push(obj.key);
                                                 } else {
-                                                    has_in_flight_uncommitted_delta = true;
+                                                    let age_ms = obj
+                                                        .last_modified_ms
+                                                        .map(|lm| now_ms.saturating_sub(lm))
+                                                        .unwrap_or(0);
+                                                    if age_ms >= PREVALENCE_DELTA_UNCOMMITTED_GC_MS
+                                                    {
+                                                        tracing::warn!(
+                                                            delta_key = %obj.key,
+                                                            segment_id = %sc.segment_id,
+                                                            age_ms,
+                                                            "deleting stale uncommitted/tombstoned entity directory .idl delta without folding"
+                                                        );
+                                                        stale_delete_delta_keys.push(obj.key);
+                                                    } else {
+                                                        has_in_flight_uncommitted_delta = true;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                        Err(err) => {
-                            had_delta_io_error = true;
-                            tracing::warn!(
-                                error = %err,
-                                "failed verifying active catalog segments for entity directory .idl deltas; deferring fold"
-                            );
+                            Err(err) => {
+                                had_delta_io_error = true;
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed verifying active catalog segments for entity directory .idl deltas; deferring fold"
+                                );
+                            }
                         }
                     }
+                }
+                if saw_newer_delta_gen || had_delta_io_error || stopped_early {
+                    if chunk_idx + 1 < total_chunks {
+                        listed_more_than_cap = true;
+                    }
+                    break;
                 }
             }
         }
@@ -16959,12 +17163,13 @@ impl DistributedCompactorGc {
                     Ok(())
                 };
 
+            let delete_concurrency = configured_tombstone_gc_delete_concurrency();
             for seg in checkpoint_chunk {
                 if self.is_shutdown_requested() {
                     report.aborted_for_shutdown = true;
                     break;
                 }
-                if join_set.len() >= TOMBSTONE_GC_DELETE_CONCURRENCY {
+                if join_set.len() >= delete_concurrency {
                     if let Some(joined) = join_set.join_next().await {
                         collect_delete_result(joined)?;
                     }
@@ -25562,12 +25767,13 @@ mod tests {
     async fn rc12_multivm_parallel_compactor_workers_and_ram_budget_clamp() {
         use std::sync::atomic::AtomicUsize;
 
-        // 1. RAM-budget clamping helper checks (1 worker per 4 GiB, clamped 1..=8).
+        // 1. RAM-budget clamping helper checks (1 worker per 4 GiB, clamped 1..=32).
         const GIB: u64 = 1024 * 1024 * 1024;
         assert_eq!(resolve_distributed_compaction_workers_for(4, Some(2 * GIB)), 1);
         assert_eq!(resolve_distributed_compaction_workers_for(4, Some(8 * GIB)), 2);
         assert_eq!(resolve_distributed_compaction_workers_for(4, Some(16 * GIB)), 4);
-        assert_eq!(resolve_distributed_compaction_workers_for(16, Some(64 * GIB)), 8);
+        assert_eq!(resolve_distributed_compaction_workers_for(16, Some(64 * GIB)), 16);
+        assert_eq!(resolve_distributed_compaction_workers_for(64, Some(256 * GIB)), 32);
         assert_eq!(resolve_distributed_compaction_workers_for(6, None), 6);
 
         // 2. Wrap InMemoryObjectStore to measure peak concurrent PUTs across workers!
@@ -30102,6 +30308,147 @@ mod tests {
             store.head(&entity_dir_gen_marker_key("prod")).is_ok(),
             "Phase 1d must write entity_dir.gen marker and orphan sweep must preserve it"
         );
+    }
+
+    #[tokio::test]
+    async fn p0_2_fdr_lookup_delta_uploaded_via_multivm_folds_in_compactor_and_resolves_sensor_and_sid()
+    {
+        use crate::ingest::fdr_lookups::parse_fdr_lookups_payload;
+        use crate::storage::entity_directory::{
+            EntityIpLookupResult, DEFAULT_ENTITY_DIR_MAX_LEASE_AGE_MS,
+        };
+
+        assert!(is_fdr_lookup_delta_key(
+            "prod/entity_directory/delta/g0_fdr_0123456789abcdef.idl"
+        ));
+        assert!(!is_fdr_lookup_delta_key(
+            "prod/entity_directory/delta/g0_l2_0123456789abcdef.idl"
+        ));
+        assert!(!is_fdr_lookup_delta_key(
+            "prod/entity_directory/delta/fdr_no_gen.idl"
+        ));
+
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let scratch = tempfile::tempdir().unwrap();
+        let now_ms = now_unix_ms();
+
+        // 1. Parse and upload authentic FDR aidmaster + userinfo batch via `upload_fdr_lookups_sidecar`.
+        let payload = serde_json::to_vec(&json!([
+            {
+                "table": "aidmaster",
+                "aid": "fdr-aid-p02-0001",
+                "ComputerName": "ENG-WORKSTATION-99",
+                "MachineDomain": "corp.example.com",
+                "LocalAddressIP4": "10.88.4.12",
+                "aip": "198.51.100.77",
+                "Time": now_ms - 5_000
+            },
+            {
+                "table": "userinfo",
+                "UserSid_readable": "S-1-5-21-999-888-777-2025",
+                "UserName": "fdr_alice",
+                "UserPrincipal": "fdr_alice@corp.example.com",
+                "Email": "fdr_alice@example.com",
+                "observed_at_ms": now_ms - 5_000
+            }
+        ]))
+        .unwrap();
+        let batch = parse_fdr_lookups_payload(&payload, Some("tenant-fdr"), now_ms).unwrap();
+        let uploaded = crate::storage::multivm::upload_fdr_lookups_sidecar(
+            store.clone(),
+            catalog.clone(),
+            "prod",
+            "ingest-1",
+            &batch.batch_hash_16,
+            batch.sidecar,
+        )
+        .await
+        .unwrap();
+        assert!(uploaded, "upload_fdr_lookups_sidecar must PUT g0_fdr_<hash>.idl");
+
+        // 2. Also plant a non-`fdr_` object key whose payload tries to claim `segment_id = "fdr_spoof"`
+        //    to verify the bypass requires BOTH the key prefix AND `sc.segment_id.starts_with("fdr_")`!
+        let spoof_sc = crate::storage::entity_directory::SegmentIdentitySidecar {
+            segment_id: "fdr_spoofed_key".to_string(),
+            tenant_id: "tenant-fdr".to_string(),
+            min_event_time_ms: now_ms - 1_000,
+            max_event_time_ms: now_ms - 1_000,
+            source_type_names: std::collections::BTreeMap::from([(
+                99u16,
+                "crowdstrike_fdr_aidmaster".to_string(),
+            )]),
+            sid_bindings: Vec::new(),
+            sensor_bindings: vec![crate::storage::entity_directory::IdentitySensorObservation {
+                sensor_id: "spoof-sensor-99".to_string(),
+                hostname: "SPOOF-HOST".to_string(),
+                fqdn: None,
+                os_name: None,
+                source_type_id: 99,
+                observed_at_ms: now_ms - 1_000,
+            }],
+            ip_intervals: Vec::new(),
+        };
+        let spoof_key = entity_dir_delta_key("prod", 0, "l2_not_fdr_prefix");
+        let spoof_bytes = encode_identity_sidecar_zstd(&spoof_sc).unwrap();
+        store.put_if_match(&spoof_key, &spoof_bytes, None).unwrap();
+
+        // 3. Run compactor cycle -> MUST fold the authentic FDR delta and publish `entity_dir.snap`!
+        let mut cfg = CompactorGcConfig::new("comp-fdr-leader", scratch.path())
+            .with_orphan_sweep_interval_secs(3_600);
+        cfg.object_prefix = "prod".into();
+        cfg.prevalence_enabled = false;
+        cfg.prevalence_upload_interval_secs = 0;
+        cfg.otel_gc_enabled = false;
+        let leader = DistributedCompactorGc::new(cfg, catalog.clone(), store.clone());
+
+        let rep = leader.run_cycle(now_ms + 1_000).await.unwrap();
+        assert!(rep.acquired_leadership);
+        assert_eq!(rep.entity_directory_snapshots_uploaded, 1);
+
+        let ed_bytes = store
+            .get_all(&entity_dir_object_key("prod"))
+            .expect("compactor must publish prod/entity_directory/entity_dir.snap");
+        let snap = decode_entity_directory_snapshot_bytes(&ed_bytes).unwrap();
+
+        let sensor = snap
+            .lookup_sensor("tenant-fdr", "fdr-aid-p02-0001")
+            .expect("published snapshot must resolve FDR aidmaster sensor");
+        assert_eq!(sensor.hostname, "ENG-WORKSTATION-99");
+        assert_eq!(
+            sensor.fqdn.as_deref(),
+            Some("ENG-WORKSTATION-99.corp.example.com")
+        );
+
+        let sid = snap
+            .lookup_sid("tenant-fdr", "S-1-5-21-999-888-777-2025")
+            .expect("published snapshot must resolve FDR userinfo SID");
+        assert_eq!(sid.username, "fdr_alice");
+        assert_eq!(sid.email.as_deref(), Some("fdr_alice@example.com"));
+
+        assert!(matches!(
+            snap.lookup_ip_at(
+                "tenant-fdr",
+                "10.88.4.12",
+                now_ms,
+                DEFAULT_ENTITY_DIR_MAX_LEASE_AGE_MS,
+                None
+            ),
+            EntityIpLookupResult::Hit(ref l) if l.hostname.as_deref() == Some("ENG-WORKSTATION-99")
+        ));
+        assert!(
+            snap.lookup_sensor("tenant-fdr", "spoof-sensor-99").is_none(),
+            "delta without g<gen>_fdr_ key prefix must NOT bypass filter_active_segment_ids"
+        );
+
+        // Consumed FDR delta must be deleted; young spoof delta without active catalog segment remains untouched.
+        let remaining: Vec<String> = store
+            .list_prefix(&entity_dir_delta_prefix("prod"))
+            .unwrap()
+            .into_iter()
+            .map(|o| o.key)
+            .collect();
+        assert_eq!(remaining, vec![spoof_key]);
     }
 
     #[tokio::test]

@@ -217,6 +217,8 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         handlers::backup_status::BackupStatusApiDoc::openapi(),
         // NAN-6099: Register Parser Forge and ClickHouse-to-nanostore storage migration sub-docs.
         handlers::parsers_forge::ParsersForgeApiDoc::openapi(),
+        // nano/etch parser change proposals, downstream impact analysis, and verified migrations (open + enterprise).
+        handlers::etch_impact::EtchImpactApiDoc::openapi(),
         handlers::storage_migration::StorageMigrationApiDoc::openapi(),
     ];
 
@@ -1005,8 +1007,14 @@ mod tests {
         // +4 -> enterprise 833.
         // Enterprise runner API key admin rebind endpoint (/api/hunts/runners/{id}/rebind-key):
         // +1 -> enterprise 834.
+        // nano/etch parser change proposals & impact analysis (EtchImpactApiDoc, both editions):
+        // /api/parsers/forge/proposals, /preview, /{id}, /{id}/migrate, /{id}/items/{item_id},
+        // /{id}/approve, /{id}/reject, /{id}/rollback: +8 -> enterprise 842 / open 461.
+        // Enterprise custom HTTP SOAR packs + atomic egress allowlist entry upsert (SoarApiDoc):
+        // /api/soar/custom-packs, /validate, /draft, /{name}, /api/soar/egress-allowlist/entries:
+        // +5 -> enterprise 847.
         #[cfg(feature = "enterprise")]
-        let min_paths = 834;
+        let min_paths = 847;
         #[cfg(not(feature = "enterprise"))]
         // Open core excludes the hunts, playbooks and AI tuning surfaces along
         // with their enterprise-only relations (481 -> 415), plus NAN-5044's
@@ -1032,7 +1040,8 @@ mod tests {
         // Internal ClickHouse -> nanostore cutover backfill auto-start & rollback pause (+2): 451.
         // Proactive 85% headroom report adds GET /api/system/headroom (+1): 452.
         // POST /api/admin/storage-migration/dismiss (+1): 453.
-        let min_paths = 453;
+        // EtchImpactApiDoc registers 8 /api/parsers/forge/proposals* paths in both editions (+8): 461.
+        let min_paths = 461;
 
         assert!(
             path_count >= min_paths,
@@ -1108,6 +1117,46 @@ mod tests {
             assert!(
                 spec.paths.paths.contains_key(expected),
                 "{expected} must be registered in build_openapi()"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_etch_impact_proposal_paths_are_documented() {
+        let spec = build_openapi();
+        for expected in [
+            "/api/parsers/forge/proposals",
+            "/api/parsers/forge/proposals/preview",
+            "/api/parsers/forge/proposals/{id}",
+            "/api/parsers/forge/proposals/{id}/migrate",
+            "/api/parsers/forge/proposals/{id}/items/{item_id}",
+            "/api/parsers/forge/proposals/{id}/approve",
+            "/api/parsers/forge/proposals/{id}/reject",
+            "/api/parsers/forge/proposals/{id}/rollback",
+        ] {
+            assert!(
+                spec.paths.paths.contains_key(expected),
+                "{expected} must be registered via EtchImpactApiDoc in build_openapi()"
+            );
+        }
+        let components = spec.components.expect("spec should have components");
+        for schema in [
+            "EtchFieldDiff",
+            "EtchValidationReport",
+            "EtchChangeProposal",
+            "EtchImpactItem",
+            "ListProposalsResponse",
+            "ProposalDetailResponse",
+            "PreviewImpactResponse",
+            "MigrateProposalResponse",
+            "UpdateImpactItemQueryResponse",
+            "ApproveProposalResponse",
+            "RejectProposalResponse",
+            "RollbackProposalResponse",
+        ] {
+            assert!(
+                components.schemas.contains_key(schema),
+                "OpenAPI spec missing EtchImpactApiDoc schema {schema}"
             );
         }
     }

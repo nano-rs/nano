@@ -113,6 +113,7 @@ async fn owner_download_refused_after_later_restriction() {
             true,
             false,
             true,
+            Some(false),
         )
         .await
         .expect("store success");
@@ -201,6 +202,7 @@ async fn disjoint_manifest_still_serves_restricted_requester() {
         true,
         false,
         true,
+        Some(false),
     )
     .await
     .expect("store");
@@ -335,6 +337,7 @@ async fn get_run_carries_manifest_for_metadata_gate() {
         true,
         false,
         true,
+        Some(false),
     )
     .await
     .expect("store");

@@ -246,10 +246,23 @@ fn dictionary_sources_use_the_dictionary_identity() {
         }
     }
     let from = regex::Regex::new(r"FROM nanosiem\.([a-z_]+)").unwrap();
-    let read_tables: BTreeSet<String> = source
-        .captures_iter(&read("clickhouse/202_dictionary_source_user.sql"))
-        .flat_map(|c| from.captures_iter(&c[1]).map(|t| t[1].to_string()).collect::<Vec<_>>())
-        .collect();
+    let read_tables: BTreeSet<String> = [
+        "clickhouse/202_dictionary_source_user.sql",
+        "clickhouse/205_bulk_feed_slots.sql",
+    ]
+    .into_iter()
+    .flat_map(|rel| {
+        let sql = read(rel);
+        source
+            .captures_iter(&sql)
+            .flat_map(|c| {
+                from.captures_iter(&c[1])
+                    .map(|t| t[1].to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    })
+    .collect();
     let xml = read("clickhouse/workload-users/nanosiem-workload-users.xml");
     let block = xml.split("<nanosiem_dict>").nth(1).unwrap().split("</nanosiem_dict>").next().unwrap();
     let grant = regex::Regex::new(r"<query>GRANT SELECT ON nanosiem\.([a-z_]+)</query>").unwrap();

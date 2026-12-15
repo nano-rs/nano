@@ -352,6 +352,9 @@ pub struct SearchState {
     /// P0-5: Shared Agent Lane control-plane gate for async `last_used_at` and
     /// `agentlane_usage_hourly` accounting (`None` in standalone/test mode).
     pub agentlane_gate: Option<Arc<dyn AgentLaneGateStore>>,
+    /// True when booted via `SearchState::new_standalone` / `new_nano_ocsf(..., standalone = true)`
+    /// without a reachable PostgreSQL control plane.
+    is_standalone: bool,
 }
 
 impl SearchState {
@@ -617,6 +620,7 @@ impl SearchState {
             nano_ocsf: None,
             agentlane: Arc::new(AgentLaneExecutor::from_env()),
             agentlane_gate,
+            is_standalone: false,
         }
     }
 
@@ -860,6 +864,7 @@ impl SearchState {
             nano_ocsf: Some(nano_ocsf),
             agentlane: Arc::new(AgentLaneExecutor::from_env()),
             agentlane_gate,
+            is_standalone: standalone,
         }
     }
 
@@ -1517,6 +1522,226 @@ pub(crate) async fn redact_gdpr_values_for_tenant(
         }
         redact_json_value(row, &tombstones, salt.as_deref());
     }
+}
+
+/// Return `true` when any string leaf inside `value` (excluding structural tenant routing keys)
+/// matches an active GDPR Art. 17 erasure tombstone.
+fn json_value_matches_gdpr_tombstone(
+    value: &serde_json::Value,
+    tombstones: &[nanosiem_core::search::external_executor::GdprTombstone],
+    salt: Option<&str>,
+) -> bool {
+    use nanosiem_core::search::external_executor::redact_string;
+
+    match value {
+        serde_json::Value::String(s) => !s.is_empty() && redact_string(s, tombstones, salt) != *s,
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| json_value_matches_gdpr_tombstone(item, tombstones, salt)),
+        serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
+            if k == "tenant_id" || k == "metadata.tenant_uid" || k == "tenant_uid" {
+                return false;
+            }
+            json_value_matches_gdpr_tombstone(v, tombstones, salt)
+        }),
+        _ => false,
+    }
+}
+
+/// Fable R3-13 / P2-3: Refuse serving stored results of an identity-enrichment search job
+/// (`410 Gone`, directing the caller to re-run the query) whenever the caller's tenant has any
+/// active GDPR Art. 17 erasure tombstone newer than or equal to the job's execution/completion
+/// timestamp (or when the job or erasure timestamp cannot be verified — fail closed).
+///
+/// Row-level tombstone matching alone misses queries that project away the erased identifier
+/// (e.g., `| resolve_identity src_endpoint.ip | table src_endpoint.ip, identity_name` after
+/// erasing `actor.user.name`). Invalidating pre-erasure identity jobs by timestamp closes that
+/// gap regardless of projection or aggregation; `drop_gdpr_matching_*` remains active as
+/// defense-in-depth for post-erasure jobs.
+pub(crate) async fn check_identity_job_gdpr_invalidation(
+    state: &SearchState,
+    tenant_id: Option<&str>,
+    job_started_at: Option<chrono::DateTime<chrono::Utc>>,
+    job_completed_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<(), crate::error::SearchError> {
+    const INVALIDATED_MSG: &str = "Stored results for this identity-enriched search job were invalidated by a subsequent GDPR erasure; please re-run the query.";
+
+    let Some((caller_tenant, tombstones, _salt)) = load_gdpr_redaction_context(tenant_id).await
+    else {
+        return Ok(());
+    };
+
+    // Fail closed if the job lacks verified execution/completion timestamps while the tenant has
+    // active GDPR erasures. Use `min(started_at, completed_at)` so a job that started reading
+    // pre-erasure identity snapshots before an erasure committed is always invalidated.
+    let Some(job_exec_ts) = job_started_at
+        .zip(job_completed_at)
+        .map(|(started, completed)| started.min(completed))
+    else {
+        return Err(crate::error::SearchError::JobResultsInvalidated(
+            INVALIDATED_MSG.to_string(),
+        ));
+    };
+
+    let mut latest_erasure_ts: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut pg_covers_all_tombstones = false;
+
+    if !state.is_standalone {
+        let pool = state.dual_pool.postgres();
+        let pg_res = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            sqlx::query_as::<_, (Option<chrono::DateTime<chrono::Utc>>, i64)>(
+                r#"
+                SELECT MAX(COALESCE(r.completed_at, t.created_at)), COUNT(*)
+                FROM gdpr_erasure_tombstones t
+                LEFT JOIN gdpr_anonymization_requests r ON r.id = t.request_id
+                WHERE t.tenant_id = $1 AND t.active = TRUE
+                "#,
+            )
+            .bind(&caller_tenant)
+            .fetch_one(pool),
+        )
+        .await;
+
+        let pg_row = match pg_res {
+            Ok(Ok(row)) => Some(row),
+            Ok(Err(sqlx::Error::Database(ref db_err))) if db_err.code().as_deref() == Some("42P01") => {
+                // Minimal schema without `gdpr_anonymization_requests`: fall back to tombstone `created_at`.
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    sqlx::query_as::<_, (Option<chrono::DateTime<chrono::Utc>>, i64)>(
+                        r#"
+                        SELECT MAX(created_at), COUNT(*)
+                        FROM gdpr_erasure_tombstones
+                        WHERE tenant_id = $1 AND active = TRUE
+                        "#,
+                    )
+                    .bind(&caller_tenant)
+                    .fetch_one(pool),
+                )
+                .await
+                {
+                    Ok(Ok(row)) => Some(row),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+
+        match pg_row {
+            Some((Some(pg_ts), pg_count)) => {
+                latest_erasure_ts = Some(pg_ts);
+                pg_covers_all_tombstones = pg_count >= tombstones.len() as i64;
+            }
+            _ => {
+                // Active tombstones exist for this tenant, yet we could not confirm PostgreSQL's
+                // authoritative erasure timestamp -> fail closed.
+                return Err(crate::error::SearchError::JobResultsInvalidated(
+                    INVALIDATED_MSG.to_string(),
+                ));
+            }
+        }
+    }
+
+    let mut any_unknown_tombstone_ts = false;
+    for t in &tombstones {
+        match t.request_id.get_timestamp() {
+            Some(ts) => {
+                let (secs, nanos) = ts.to_unix();
+                if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, nanos)
+                {
+                    latest_erasure_ts = Some(latest_erasure_ts.map_or(dt, |cur| cur.max(dt)));
+                } else {
+                    any_unknown_tombstone_ts = true;
+                }
+            }
+            None => {
+                if !pg_covers_all_tombstones {
+                    any_unknown_tombstone_ts = true;
+                }
+            }
+        }
+    }
+
+    if any_unknown_tombstone_ts {
+        return Err(crate::error::SearchError::JobResultsInvalidated(
+            INVALIDATED_MSG.to_string(),
+        ));
+    }
+    let Some(erasure_ts) = latest_erasure_ts else {
+        return Err(crate::error::SearchError::JobResultsInvalidated(
+            INVALIDATED_MSG.to_string(),
+        ));
+    };
+
+    // Compare at millisecond resolution (matching UUIDv7 granularity) with `<=` so same-millisecond
+    // or pre-erasure jobs fail closed. On PG-backed multi-node stacks, add a 6s margin covering
+    // the 5s GDPR tombstone cache TTL (`external_executor.rs`) + clock skew (Fable R2 P3-C).
+    let cache_skew_margin_ms: i64 = if state.is_standalone { 0 } else { 6_000 };
+    if job_exec_ts.timestamp_millis()
+        <= erasure_ts
+            .timestamp_millis()
+            .saturating_add(cache_skew_margin_ms)
+    {
+        return Err(crate::error::SearchError::JobResultsInvalidated(
+            INVALIDATED_MSG.to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Fable R3-13: Drop any stored result row matching an active GDPR Art. 17 tombstone for
+/// `tenant_id` (used for stored identity-enrichment job results so pre-erasure IP-to-hostname
+/// bindings are never left behind via field-by-field redaction).
+pub(crate) async fn drop_gdpr_matching_rows_for_tenant(
+    rows: &mut Vec<serde_json::Value>,
+    tenant_id: Option<&str>,
+) -> usize {
+    use nanosiem_core::search::external_executor::{
+        extract_row_tenant_id, normalize_gdpr_tenant_id,
+    };
+
+    let Some((caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
+    else {
+        return 0;
+    };
+    let before = rows.len();
+    rows.retain(|row| {
+        if let Some(row_tenant) = extract_row_tenant_id(row) {
+            if normalize_gdpr_tenant_id(&row_tenant) != caller_tenant {
+                return true;
+            }
+        }
+        !json_value_matches_gdpr_tombstone(row, &tombstones, salt.as_deref())
+    });
+    before.saturating_sub(rows.len())
+}
+
+/// Fable R3-13: Drop matching erased rows completely from a stored identity-enrichment
+/// `SearchResponse` (including rebuilding `fields` from surviving rows so dropped hostnames/IPs
+/// cannot leak via `FieldInfo.top_values`), then run standard response metadata redaction.
+pub(crate) async fn drop_gdpr_matching_identity_response_for_tenant(
+    resp: &mut nanosiem_core::search::SearchResponse,
+    tenant_id: Option<&str>,
+) {
+    let dropped = drop_gdpr_matching_rows_for_tenant(&mut resp.results, tenant_id).await;
+    if dropped > 0 {
+        resp.total_count = resp.total_count.saturating_sub(dropped as u64);
+        if !resp.fields.is_empty() {
+            if resp.results.is_empty() {
+                resp.fields.clear();
+            } else {
+                let mut stats = nanosiem_core::search::FieldStatistics::new();
+                for row in &resp.results {
+                    stats.process_row(row);
+                }
+                resp.fields = stats.get_field_info(5);
+            }
+        }
+    }
+    nanosiem_core::search::external_executor::redact_search_response_for_tenant(resp, tenant_id)
+        .await;
 }
 
 /// Redact a single JSON document/payload strictly scoped to `tenant_id`.

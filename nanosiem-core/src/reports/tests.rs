@@ -726,3 +726,53 @@ fn report_execution_fails_closed_when_owner_changes_tenants() {
     );
     assert!(matches!(malformed, Err(ReportError::AuthorizationDenied(_))));
 }
+
+#[test]
+fn r2_14_effective_enrichment_views_access_fails_closed_for_scheduled_and_manual_runs() {
+    use crate::reports::service::effective_report_enrichment_views_access;
+
+    // Scheduled runs (`None`): strictly follows owner's live grant, never ambient true.
+    assert!(!effective_report_enrichment_views_access(false, None));
+    assert!(effective_report_enrichment_views_access(true, None));
+
+    // Manual runs (`Some(req)`): requires BOTH owner and requester to hold `enrichments:view`.
+    assert!(!effective_report_enrichment_views_access(false, Some(false)));
+    assert!(!effective_report_enrichment_views_access(false, Some(true)));
+    assert!(!effective_report_enrichment_views_access(true, Some(false)));
+    assert!(effective_report_enrichment_views_access(true, Some(true)));
+
+    // Source invariant: `run_and_record` must enforce requester + owner enrichments:view
+    // and bind `with_enrichment_views_access` before `self.produce(...)`.
+    let source = include_str!("service.rs");
+    let start = source
+        .find("    async fn run_and_record(")
+        .expect("run_and_record must exist");
+    let end = source[start..]
+        .find("\n    /// Resolve the report owner's per-source deny scope")
+        .map(|offset| start + offset)
+        .expect("run_and_record end marker must exist");
+    let body = &source[start..end];
+    let authorize = body
+        .find("self.authorize_execution(def)")
+        .expect("authorize_execution");
+    let requester_enr = body
+        .find("requester_can_view_enrichments == Some(false)")
+        .expect("manual requester enrichments:view TOCTOU recheck");
+    let effective_enr = body
+        .find("effective_report_enrichment_views_access(")
+        .expect("effective_report_enrichment_views_access");
+    let bind_enr = body
+        .find("with_enrichment_views_access(")
+        .expect("with_enrichment_views_access binding");
+    let produce = body
+        .find("self.produce(def, &scope, &authorization)")
+        .expect("self.produce");
+
+    assert!(
+        authorize < requester_enr
+            && requester_enr < effective_enr
+            && effective_enr < bind_enr
+            && bind_enr < produce,
+        "R2-14: enrichments:view authorization and task-local binding must precede execution"
+    );
+}

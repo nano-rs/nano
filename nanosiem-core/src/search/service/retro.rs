@@ -599,10 +599,15 @@ impl SearchService {
             total_indicators: None,
             rows: None,
             no_hits: None,
+            no_hits_total: None,
             pivot_rows: None,
             offset: None,
             limit: None,
             has_more: None,
+            indicators_truncated: None,
+            rows_truncated: None,
+            partial: None,
+            warnings: None,
         })
     }
 
@@ -821,11 +826,16 @@ impl SearchService {
             indicator: None,
             total_indicators: Some(indicators.len() as u64),
             rows: Some(rows),
+            no_hits_total: Some(no_hits.len()),
             no_hits: Some(no_hits),
             pivot_rows: None,
             offset: Some(offset),
             limit: Some(limit),
             has_more: Some(has_more),
+            indicators_truncated: None,
+            rows_truncated: None,
+            partial: None,
+            warnings: None,
         })
     }
 
@@ -921,10 +931,15 @@ impl SearchService {
             total_indicators: None,
             rows: None,
             no_hits: None,
+            no_hits_total: None,
             pivot_rows: Some(pivot_rows),
             offset: Some(offset),
             limit: Some(limit),
             has_more: Some(has_more),
+            indicators_truncated: None,
+            rows_truncated: None,
+            partial: None,
+            warnings: None,
         })
     }
 

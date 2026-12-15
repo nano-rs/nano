@@ -8,12 +8,15 @@
 //! the request permission cache so a scheduler cannot keep executing after a
 //! role or dashboard share is revoked.
 
+use sqlparser::dialect::ClickHouseDialect;
+use sqlparser::tokenizer::{Token, Tokenizer};
 use sqlx::PgPool;
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::auth::permissions;
 use crate::db::repository::DashboardRepositoryError;
+use crate::query::{parse_query, Command, EvalExpression, Query, RiskScoreExpr, SearchExpr};
 use crate::{Dashboard, DashboardRepository};
 
 use super::{ReportDefinition, ReportSourceType};
@@ -79,12 +82,208 @@ pub fn dashboard_executes_search_sql(dashboard: &Dashboard) -> bool {
         })
 }
 
+fn eval_expr_uses_identity_enrichment(expr: &EvalExpression) -> bool {
+    match expr {
+        EvalExpression::FunctionCall { name, args } => {
+            name.eq_ignore_ascii_case("resolve_identity")
+                || args.iter().any(eval_expr_uses_identity_enrichment)
+        }
+        EvalExpression::BinaryOp { left, right, .. } => {
+            eval_expr_uses_identity_enrichment(left) || eval_expr_uses_identity_enrichment(right)
+        }
+        EvalExpression::Field(_) | EvalExpression::Literal(_) => false,
+    }
+}
+
+fn search_expr_uses_identity_enrichment(expr: &SearchExpr) -> bool {
+    match expr {
+        SearchExpr::And(l, r) | SearchExpr::Or(l, r) => {
+            search_expr_uses_identity_enrichment(l) || search_expr_uses_identity_enrichment(r)
+        }
+        SearchExpr::Not(i) | SearchExpr::Group(i) => search_expr_uses_identity_enrichment(i),
+        SearchExpr::InSubsearch { subsearch, .. } => parsed_query_uses_identity_enrichment(subsearch),
+        SearchExpr::FunctionFilter { function, .. }
+        | SearchExpr::FieldFunctionFilter { function, .. }
+        | SearchExpr::BooleanFunction(function)
+        | SearchExpr::EvalPredicate(function) => eval_expr_uses_identity_enrichment(function),
+        _ => false,
+    }
+}
+
+/// True if a parsed nPL pipeline uses `| resolve_identity` / `| resolve-identity`,
+/// `| asset`, or `resolve_identity(...)` anywhere in its AST — including inside
+/// `| join`, `| append`, `field IN [search ...]`, `| where`, `| eval`, aggregations,
+/// `| transaction`, `| sequence`, `| funnel`, and `| risk` (R2-14).
+pub fn parsed_query_uses_identity_enrichment(query: &Query) -> bool {
+    match query {
+        Query::Search(expr) => search_expr_uses_identity_enrichment(expr),
+        Query::Piped { source, command } => {
+            let cmd_uses = match command {
+                Command::ResolveIdentity { .. } | Command::Asset { .. } => true,
+                Command::Where { condition } => search_expr_uses_identity_enrichment(condition),
+                Command::Eval { assignments } => assignments
+                    .iter()
+                    .any(|a| eval_expr_uses_identity_enrichment(&a.expression)),
+                Command::Stats { aggregations, .. }
+                | Command::EventStats { aggregations, .. }
+                | Command::StreamStats { aggregations, .. }
+                | Command::Chart { aggregations, .. }
+                | Command::Timechart { aggregations, .. } => aggregations.iter().any(|a| {
+                    a.field_expr
+                        .as_ref()
+                        .is_some_and(eval_expr_uses_identity_enrichment)
+                        || a.condition
+                            .as_ref()
+                            .is_some_and(eval_expr_uses_identity_enrichment)
+                }),
+                Command::Join { subsearch, .. } | Command::Append { subsearch, .. } => {
+                    parsed_query_uses_identity_enrichment(subsearch)
+                }
+                Command::Transaction {
+                    startswith,
+                    endswith,
+                    ..
+                } => {
+                    startswith
+                        .as_ref()
+                        .is_some_and(search_expr_uses_identity_enrichment)
+                        || endswith
+                            .as_ref()
+                            .is_some_and(search_expr_uses_identity_enrichment)
+                }
+                Command::Sequence { conditions, .. } => {
+                    conditions.iter().any(search_expr_uses_identity_enrichment)
+                }
+                Command::Funnel { steps, .. } => steps
+                    .iter()
+                    .any(|(_, cond)| search_expr_uses_identity_enrichment(cond)),
+                Command::Risk { score, factor, .. } => {
+                    matches!(score, RiskScoreExpr::Dynamic(e) if eval_expr_uses_identity_enrichment(e))
+                        || factor
+                            .as_ref()
+                            .is_some_and(eval_expr_uses_identity_enrichment)
+                }
+                _ => false,
+            };
+            cmd_uses || parsed_query_uses_identity_enrichment(source)
+        }
+    }
+}
+
+/// Whether an nPL query requires `enrichments:view` (R2-14).
+///
+/// Fails closed (`true`) when the query cannot be parsed so malformed or
+/// unrecognized templates can never bypass the identity-enrichment gate.
+pub fn npl_query_requires_enrichments_view(query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok((npl, _)) = crate::search::query_processing::resolve_dataset_selector(trimmed, None)
+    else {
+        return true;
+    };
+    let Ok(parsed) = parse_query(&npl) else {
+        return true;
+    };
+    parsed_query_uses_identity_enrichment(&parsed)
+}
+
+/// Whether a search report's stored `source_query` requires `enrichments:view` (R2-14).
+///
+/// Missing, blank, or unparseable queries fail closed (`true`).
+pub fn report_search_query_requires_enrichments_view(source_query: Option<&str>) -> bool {
+    match source_query.map(str::trim).filter(|q| !q.is_empty()) {
+        Some(q) => npl_query_requires_enrichments_view(q),
+        None => true,
+    }
+}
+
+/// Whether a raw-SQL report panel references `entity_directory_leases` or
+/// `entity_directory_sensors` and therefore requires `enrichments:view` (R2-14).
+///
+/// Fails closed (`true`) on SQL tokenization errors.
+pub fn sql_query_requires_enrichments_view(sql: &str) -> bool {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let now = chrono::Utc::now();
+    let expanded = crate::sql_hygiene::expand_sql_time_macros_rfc3339(trimmed, &now, &now);
+    let dialect = ClickHouseDialect {};
+    let Ok(tokens) = Tokenizer::new(&dialect, &expanded).tokenize() else {
+        return true;
+    };
+    tokens.iter().any(|tok| match tok {
+        Token::Word(w) => {
+            w.value.eq_ignore_ascii_case("entity_directory_leases")
+                || w.value.eq_ignore_ascii_case("entity_directory_sensors")
+        }
+        _ => false,
+    })
+}
+
+/// Whether this exact stored dashboard panel requires `enrichments:view` (R2-14).
+///
+/// Shares metric/empty-query filtering with [`dashboard_panel_executes_search_sql`]
+/// and `ReportService::run_panel`.
+pub fn dashboard_panel_requires_enrichments_view(panel: &serde_json::Value) -> bool {
+    let visualization_type = panel
+        .get("visualizationType")
+        .and_then(|value| value.as_str())
+        .unwrap_or("table");
+    let is_metric = visualization_type == "obs_metric"
+        || panel
+            .get("metricConfig")
+            .is_some_and(|value| !value.is_null());
+    if is_metric {
+        return false;
+    }
+    let Some(query) = panel
+        .get("query")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    else {
+        return false;
+    };
+    if dashboard_panel_executes_search_sql(panel) {
+        sql_query_requires_enrichments_view(query)
+    } else {
+        npl_query_requires_enrichments_view(query)
+    }
+}
+
+/// Whether any executable panel in a dashboard requires `enrichments:view` (R2-14).
+pub fn dashboard_requires_enrichments_view(dashboard: &Dashboard) -> bool {
+    dashboard.panels.as_array().is_some_and(|panels| {
+        panels
+            .iter()
+            .take(MAX_DASHBOARD_PANELS)
+            .any(dashboard_panel_requires_enrichments_view)
+    })
+}
+
+/// Whether a report definition's template requires `enrichments:view` (R2-14).
+pub fn report_definition_requires_enrichments_view(
+    definition: &ReportDefinition,
+    dashboard_requires_enrichments_view: bool,
+) -> bool {
+    match definition.source_type {
+        ReportSourceType::Search => {
+            report_search_query_requires_enrichments_view(definition.source_query.as_deref())
+        }
+        ReportSourceType::Dashboard => dashboard_requires_enrichments_view,
+    }
+}
+
 /// Current dashboard object authorization facts used by request handlers and
 /// execution authorization.
 #[derive(Debug, Clone)]
 pub struct ReportDashboardAuthorization {
     dashboard: Dashboard,
     requires_search_sql: bool,
+    requires_enrichments_view: bool,
 }
 
 impl ReportDashboardAuthorization {
@@ -94,6 +293,10 @@ impl ReportDashboardAuthorization {
 
     pub fn requires_search_sql(&self) -> bool {
         self.requires_search_sql
+    }
+
+    pub fn requires_enrichments_view(&self) -> bool {
+        self.requires_enrichments_view
     }
 }
 
@@ -107,22 +310,39 @@ pub struct ReportExecutionAuthorization {
     /// NAN-5612: the owner lacks `detections:view`, so the run's scope
     /// refuses `dataset=signals` (re-resolved every run, like the rest).
     signals_denied: bool,
+    /// R2-14: whether the authorized template (search query or dashboard snapshot)
+    /// uses identity enrichment (`| resolve_identity`, `| asset`, `entity_directory_*`)
+    /// or fails to parse (fail-closed).
+    requires_enrichments_view: bool,
+    /// R2-14: whether the owner currently holds `enrichments:view` (fail-closed default `false`).
+    owner_allows_enrichment_views: bool,
 }
 
 impl ReportExecutionAuthorization {
-    fn search() -> Self {
-        Self { dashboard: None, signals_denied: true }
+    fn search(requires_enrichments_view: bool) -> Self {
+        Self {
+            dashboard: None,
+            signals_denied: true,
+            requires_enrichments_view,
+            owner_allows_enrichment_views: false,
+        }
     }
 
     fn dashboard(authorization: ReportDashboardAuthorization) -> Self {
+        let requires_enrichments_view = authorization.requires_enrichments_view();
         Self {
             dashboard: Some(authorization),
             signals_denied: true,
+            requires_enrichments_view,
+            owner_allows_enrichment_views: false,
         }
     }
 
     fn with_owner_permissions(mut self, permissions: &[String]) -> Self {
         self.signals_denied = !permissions.iter().any(|p| p == permissions::DETECTIONS_VIEW);
+        self.owner_allows_enrichment_views = permissions
+            .iter()
+            .any(|p| p == permissions::ENRICHMENTS_VIEW);
         self
     }
 
@@ -139,6 +359,16 @@ impl ReportExecutionAuthorization {
         self.dashboard
             .as_ref()
             .is_some_and(ReportDashboardAuthorization::requires_search_sql)
+    }
+
+    /// R2-14: whether the authorized template requires `enrichments:view`.
+    pub fn requires_enrichments_view(&self) -> bool {
+        self.requires_enrichments_view
+    }
+
+    /// R2-14: whether the report owner currently holds `enrichments:view`.
+    pub fn owner_allows_enrichment_views(&self) -> bool {
+        self.owner_allows_enrichment_views
     }
 }
 
@@ -196,7 +426,22 @@ impl ReportAuthorizer {
         }
 
         if definition.source_type == ReportSourceType::Search {
-            return Ok(ReportExecutionAuthorization::search().with_owner_permissions(&current_permissions));
+            let requires_enrichments_view =
+                report_search_query_requires_enrichments_view(definition.source_query.as_deref());
+            if requires_enrichments_view
+                && !current_permissions
+                    .iter()
+                    .any(|permission| permission == permissions::ENRICHMENTS_VIEW)
+            {
+                return Err(ReportAuthorizationError::Denied(format!(
+                    "report owner no longer has required permission {}; run skipped",
+                    permissions::ENRICHMENTS_VIEW
+                )));
+            }
+            return Ok(
+                ReportExecutionAuthorization::search(requires_enrichments_view)
+                    .with_owner_permissions(&current_permissions),
+            );
         }
 
         let dashboard_id = definition.source_dashboard_id.ok_or_else(|| {
@@ -215,6 +460,16 @@ impl ReportAuthorizer {
             return Err(ReportAuthorizationError::Denied(format!(
                 "report owner no longer has required permission {}; run skipped",
                 permissions::SEARCH_SQL
+            )));
+        }
+        if dashboard_authorization.requires_enrichments_view()
+            && !current_permissions
+                .iter()
+                .any(|permission| permission == permissions::ENRICHMENTS_VIEW)
+        {
+            return Err(ReportAuthorizationError::Denied(format!(
+                "report owner no longer has required permission {}; run skipped",
+                permissions::ENRICHMENTS_VIEW
             )));
         }
 
@@ -258,9 +513,11 @@ impl ReportAuthorizer {
             ));
         }
         let requires_search_sql = dashboard_executes_search_sql(&dashboard);
+        let requires_enrichments_view = dashboard_requires_enrichments_view(&dashboard);
         Ok(ReportDashboardAuthorization {
             dashboard,
             requires_search_sql,
+            requires_enrichments_view,
         })
     }
 
@@ -418,18 +675,172 @@ mod tests {
 #[cfg(test)]
 mod signals_authorization_tests {
     use super::*;
+    use serde_json::json;
 
     /// NAN-5612: a report run refuses dataset=signals unless the owner holds
     /// detections:view right now.
     #[test]
     fn report_runs_need_detections_view_for_signals() {
-        let without = ReportExecutionAuthorization::search()
+        let without = ReportExecutionAuthorization::search(false)
             .with_owner_permissions(&[permissions::SEARCH_EXECUTE.to_string()]);
         assert!(without.signals_denied());
-        let with = ReportExecutionAuthorization::search().with_owner_permissions(&[
+        let with = ReportExecutionAuthorization::search(false).with_owner_permissions(&[
             permissions::SEARCH_EXECUTE.to_string(),
             permissions::DETECTIONS_VIEW.to_string(),
         ]);
         assert!(!with.signals_denied());
+    }
+
+    /// R2-14: ReportExecutionAuthorization defaults fail-closed for `enrichments:view`
+    /// and reflects the owner's live permission grant.
+    #[test]
+    fn report_execution_authorization_tracks_enrichments_view_fail_closed() {
+        let bare = ReportExecutionAuthorization::search(true);
+        assert!(bare.requires_enrichments_view());
+        assert!(!bare.owner_allows_enrichment_views());
+
+        let without = ReportExecutionAuthorization::search(true)
+            .with_owner_permissions(&[permissions::SEARCH_EXECUTE.to_string()]);
+        assert!(!without.owner_allows_enrichment_views());
+
+        let with = ReportExecutionAuthorization::search(true).with_owner_permissions(&[
+            permissions::SEARCH_EXECUTE.to_string(),
+            permissions::ENRICHMENTS_VIEW.to_string(),
+        ]);
+        assert!(with.owner_allows_enrichment_views());
+    }
+
+    /// R2-14: AST classifier catches direct/nested `| resolve_identity`, `| asset`,
+    /// `resolve_identity(...)`, and fails closed on parse errors or missing queries.
+    #[test]
+    fn r2_14_npl_identity_enrichment_classifier_detects_direct_nested_and_parse_errors() {
+        for privileged in [
+            "class_uid=4001 | resolve_identity",
+            "class_uid=4001 | resolve-identity field=src_endpoint.ip",
+            "src_endpoint.ip=\"10.0.0.5\" | asset",
+            "dataset=logs class_uid=4001 | resolve_identity | head 50",
+            "class_uid=4001 | eval host=resolve_identity(src_endpoint.ip)",
+            "class_uid=4001 | join src_endpoint.ip [ search class_uid=3002 | resolve_identity ]",
+            "class_uid=4001 | append [ search class_uid=3002 | asset ]",
+            "src_endpoint.ip IN [ search class_uid=4001 | resolve_identity | fields src_endpoint.ip ]",
+            // Unparseable nPL must fail closed!
+            "not valid nPL ((( | | |",
+            "class_uid=4001 | where (",
+        ] {
+            assert!(
+                npl_query_requires_enrichments_view(privileged),
+                "expected enrichments:view requirement (or fail-closed parse error) for: {privileged}"
+            );
+        }
+
+        for plain in [
+            "class_uid=3002 | stats count by user.name | sort -count | head 100",
+            "dataset=signals class_uid=2004 | table timestamp, severity",
+            "error | timechart span=1h count",
+            "message=\"resolve_identity\" | head 10",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !npl_query_requires_enrichments_view(plain),
+                "plain query must not require enrichments:view: {plain}"
+            );
+        }
+
+        // Missing or blank search-report query fails closed on artifact reads.
+        assert!(report_search_query_requires_enrichments_view(None));
+        assert!(report_search_query_requires_enrichments_view(Some("   ")));
+        assert!(!report_search_query_requires_enrichments_view(Some(
+            "class_uid=3002 | head 10"
+        )));
+    }
+
+    /// R2-14: SQL and dashboard classifiers catch `entity_directory_*` views,
+    /// piped identity panels, fail closed on SQL/nPL parse errors, and respect the panel cap.
+    #[test]
+    fn r2_14_sql_and_dashboard_classifiers_enforce_enrichments_view_fail_closed() {
+        for privileged_sql in [
+            "SELECT * FROM entity_directory_leases LIMIT 10",
+            "SELECT * FROM ENTITY_DIRECTORY_SENSORS",
+            "SELECT ip FROM \"entity_directory_leases\" WHERE $__timeFilter(timestamp)",
+            "SELECT * FROM ocsf_events JOIN `entity_directory_sensors` ON 1=1",
+            // Unterminated string literal -> tokenizer error -> fail closed!
+            "SELECT 'unterminated FROM ocsf_events",
+        ] {
+            assert!(
+                sql_query_requires_enrichments_view(privileged_sql),
+                "expected enrichments:view requirement for SQL: {privileged_sql}"
+            );
+        }
+
+        for plain_sql in [
+            "SELECT count() FROM ocsf_events WHERE $__timeFilter(timestamp)",
+            "SELECT 'entity_directory_leases' AS label FROM ocsf_events LIMIT 5",
+            "",
+        ] {
+            assert!(
+                !sql_query_requires_enrichments_view(plain_sql),
+                "plain SQL must not require enrichments:view: {plain_sql}"
+            );
+        }
+
+        // Metric widgets are not executed and must not require enrichments:view.
+        assert!(!dashboard_panel_requires_enrichments_view(&json!({
+            "queryMode": "piped",
+            "query": "class_uid=4001 | resolve_identity",
+            "visualizationType": "obs_metric"
+        })));
+        // Empty query panels are not executed.
+        assert!(!dashboard_panel_requires_enrichments_view(&json!({
+            "queryMode": "piped",
+            "query": "   ",
+            "visualizationType": "table"
+        })));
+        // Piped identity panel requires enrichments:view.
+        assert!(dashboard_panel_requires_enrichments_view(&json!({
+            "queryMode": "piped",
+            "query": "class_uid=4001 | resolve_identity | head 20",
+            "visualizationType": "table"
+        })));
+        // Raw-SQL entity_directory panel requires enrichments:view.
+        assert!(dashboard_panel_requires_enrichments_view(&json!({
+            "queryMode": "sql",
+            "query": "SELECT * FROM entity_directory_leases LIMIT 5",
+            "visualizationType": "table"
+        })));
+
+        // Respect MAX_DASHBOARD_PANELS cap.
+        let mut panels = vec![
+            json!({
+                "queryMode": "piped",
+                "query": "class_uid=3002 | head 5",
+                "visualizationType": "table"
+            });
+            MAX_DASHBOARD_PANELS
+        ];
+        panels.push(json!({
+            "queryMode": "piped",
+            "query": "class_uid=4001 | resolve_identity",
+            "visualizationType": "table"
+        }));
+        let mut dashboard = Dashboard {
+            id: Uuid::now_v7(),
+            name: "r2-14-panel-cap".to_string(),
+            description: None,
+            layout: json!({}),
+            panels: serde_json::Value::Array(panels),
+            refresh_interval: None,
+            owner_id: None,
+            visibility: "private".to_string(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        assert!(!dashboard_requires_enrichments_view(&dashboard));
+        dashboard.panels[MAX_DASHBOARD_PANELS - 1] = json!({
+            "queryMode": "piped",
+            "query": "class_uid=4001 | resolve_identity",
+            "visualizationType": "table"
+        });
+        assert!(dashboard_requires_enrichments_view(&dashboard));
     }
 }

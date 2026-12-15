@@ -89,10 +89,14 @@ pub async fn get_asset_events(
     // so it is part of result identity — fold it into the cache key.
     let scope = super::search::effective_scope(&auth);
     let caller_tenant = auth.explicit_tenant_id();
+    let allow_identity_enrichment = auth
+        .claims
+        .has_permission(nanosiem_core::auth::permissions::ENRICHMENTS_VIEW);
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "aevents",
         &[
             caller_tenant.as_deref().unwrap_or("").as_bytes(),
+            if allow_identity_enrichment { b"1" } else { b"0" },
             request.identifier_field.as_bytes(),
             request.identifier_value.as_bytes(),
             serde_json::to_string(&request.identities)
@@ -120,6 +124,7 @@ pub async fn get_asset_events(
     }
 
     if let Some(ref nano) = state.nano_ocsf {
+        let nano = nano.with_identity_enrichment(allow_identity_enrichment);
         let result = nano
             .asset_events_paginated_for_tenant(
                 &request.identifier_field,
@@ -279,10 +284,14 @@ pub async fn get_cloud_events(
 
     let scope = super::search::effective_scope(&auth);
     let caller_tenant = auth.explicit_tenant_id();
+    let allow_identity_enrichment = auth
+        .claims
+        .has_permission(nanosiem_core::auth::permissions::ENRICHMENTS_VIEW);
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "cevents",
         &[
             caller_tenant.as_deref().unwrap_or("").as_bytes(),
+            if allow_identity_enrichment { b"1" } else { b"0" },
             request.query.as_bytes(),
             request.time_range.start.timestamp_micros().to_string().as_bytes(),
             request.time_range.end.timestamp_micros().to_string().as_bytes(),
@@ -306,6 +315,7 @@ pub async fn get_cloud_events(
     }
 
     if let Some(ref nano) = state.nano_ocsf {
+        let nano = nano.with_identity_enrichment(allow_identity_enrichment);
         let result = nano
             .cloud_events_paginated_for_tenant(
                 &request.query,
@@ -439,10 +449,14 @@ pub async fn get_cloud_user_timeline(
 
     let scope = super::search::effective_scope(&auth);
     let caller_tenant = auth.explicit_tenant_id();
+    let allow_identity_enrichment = auth
+        .claims
+        .has_permission(nanosiem_core::auth::permissions::ENRICHMENTS_VIEW);
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "cusertl",
         &[
             caller_tenant.as_deref().unwrap_or("").as_bytes(),
+            if allow_identity_enrichment { b"1" } else { b"0" },
             request.query.as_bytes(),
             request.time_range.start.timestamp_micros().to_string().as_bytes(),
             request.time_range.end.timestamp_micros().to_string().as_bytes(),
@@ -465,6 +479,7 @@ pub async fn get_cloud_user_timeline(
     }
 
     if let Some(ref nano) = state.nano_ocsf {
+        let nano = nano.with_identity_enrichment(allow_identity_enrichment);
         let result = nano
             .cloud_user_timeline_for_tenant(
                 &request.query,
@@ -572,10 +587,14 @@ pub async fn get_cloud_entity_pivot(
 
     let scope = super::search::effective_scope(&auth);
     let caller_tenant = auth.explicit_tenant_id();
+    let allow_identity_enrichment = auth
+        .claims
+        .has_permission(nanosiem_core::auth::permissions::ENRICHMENTS_VIEW);
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "centity",
         &[
             caller_tenant.as_deref().unwrap_or("").as_bytes(),
+            if allow_identity_enrichment { b"1" } else { b"0" },
             request.query.as_bytes(),
             request.time_range.start.timestamp_micros().to_string().as_bytes(),
             request.time_range.end.timestamp_micros().to_string().as_bytes(),
@@ -599,6 +618,7 @@ pub async fn get_cloud_entity_pivot(
     }
 
     if let Some(ref nano) = state.nano_ocsf {
+        let nano = nano.with_identity_enrichment(allow_identity_enrichment);
         let result = nano
             .cloud_entity_pivot_for_tenant(
                 &request.query,
@@ -720,10 +740,14 @@ pub async fn get_asset_true_time_range(
     // scan, so the effective scope is both execution input and cache identity.
     let scope = super::search::effective_scope(&auth);
     let caller_tenant = auth.explicit_tenant_id();
+    let allow_identity_enrichment = auth
+        .claims
+        .has_permission(nanosiem_core::auth::permissions::ENRICHMENTS_VIEW);
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "atruerange",
         &[
             caller_tenant.as_deref().unwrap_or("").as_bytes(),
+            if allow_identity_enrichment { b"1" } else { b"0" },
             request.identifier_field.as_bytes(),
             request.identifier_value.as_bytes(),
             serde_json::to_string(&request.identities)
@@ -746,6 +770,7 @@ pub async fn get_asset_true_time_range(
     }
 
     if let Some(ref nano) = state.nano_ocsf {
+        let nano = nano.with_identity_enrichment(allow_identity_enrichment);
         let (first_seen, last_seen) = nano
             .asset_true_time_range_for_tenant(
                 &request.identifier_field,
@@ -968,10 +993,14 @@ pub async fn get_asset_artifacts(
 
     let scope = super::search::effective_scope(&auth);
     let caller_tenant = auth.explicit_tenant_id();
+    let allow_identity_enrichment = auth
+        .claims
+        .has_permission(nanosiem_core::auth::permissions::ENRICHMENTS_VIEW);
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "aartifacts",
         &[
             caller_tenant.as_deref().unwrap_or("").as_bytes(),
+            if allow_identity_enrichment { b"1" } else { b"0" },
             request.identifier_field.as_bytes(),
             request.identifier_value.as_bytes(),
             serde_json::to_string(&request.identities)
@@ -999,6 +1028,7 @@ pub async fn get_asset_artifacts(
     }
 
     if let Some(ref nano) = state.nano_ocsf {
+        let nano = nano.with_identity_enrichment(allow_identity_enrichment);
         let rarity_threshold = nano.rarity_threshold();
         let mut response = nano
             .asset_artifacts_for_tenant(

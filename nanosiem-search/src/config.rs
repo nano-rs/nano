@@ -19,20 +19,25 @@ pub const DEFAULT_MAX_BLOCKING_THREADS: usize = 64;
 /// blocking-thread stacks and concurrent scan arenas bounded inside a 4 GiB cgroup limit.
 pub const SMALL_CONTAINER_MAX_BLOCKING_THREADS: usize = 24;
 
-/// Pure cgroup-RAM-aware default Tokio blocking thread cap: `24` on `<= 5_120 MiB`, `64` above.
+/// Pure cgroup-RAM-aware default Tokio blocking thread cap: `24` on `<= 5_120 MiB`,
+/// `64` on `<= 20_480 MiB`, `128` above.
 #[inline]
 pub fn default_max_blocking_threads_for_mem_mib(mem_mib: u64) -> usize {
     if mem_mib <= 5_120 {
         SMALL_CONTAINER_MAX_BLOCKING_THREADS
-    } else {
+    } else if mem_mib <= 20_480 {
         DEFAULT_MAX_BLOCKING_THREADS
+    } else {
+        128
     }
 }
 
 /// Default Tokio blocking thread cap sized to effective container RAM.
 #[inline]
 pub fn default_max_blocking_threads() -> usize {
-    default_max_blocking_threads_for_mem_mib(nano_spool::sizing::effective_container_memory_mib())
+    default_max_blocking_threads_for_mem_mib(
+        nano_budget::RuntimeResourceBudget::detect().memory_mib(),
+    )
 }
 
 /// Default idle timeout (seconds) before Tokio retires unused blocking threads.
@@ -57,12 +62,15 @@ pub struct SearchRuntimeConfig {
 }
 
 impl SearchRuntimeConfig {
-    /// Load bounded Tokio runtime settings from process environment variables.
+    /// Load bounded Tokio runtime settings from process environment variables and
+    /// [`nano_budget::RuntimeResourceBudget::detect`] (cgroup-CPU and host-RAM aware).
     pub fn from_env() -> Self {
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        Self::from_lookup_with_cpus(|key| std::env::var(key).ok(), cpus)
+        let budget = nano_budget::RuntimeResourceBudget::detect();
+        Self::from_lookup_with_cpus_and_mem_mib(
+            |key| std::env::var(key).ok(),
+            budget.effective_cpus,
+            budget.memory_mib(),
+        )
     }
 
     /// Deterministic constructor using a caller-supplied env lookup and CPU count (unit-testable).
@@ -73,7 +81,7 @@ impl SearchRuntimeConfig {
         Self::from_lookup_with_cpus_and_mem_mib(
             lookup,
             available_cpus,
-            nano_spool::sizing::effective_container_memory_mib(),
+            nano_budget::RuntimeResourceBudget::detect().memory_mib(),
         )
     }
 
@@ -86,8 +94,13 @@ impl SearchRuntimeConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let default_workers = available_cpus.clamp(2, 8);
+        let budget = nano_budget::RuntimeResourceBudget::for_testing(
+            mem_mib.saturating_mul(nano_budget::MIB),
+            available_cpus.max(1),
+        );
+        let default_workers = budget.search_worker_threads();
         let worker_threads = lookup("NANO_SEARCH_WORKER_THREADS")
+            .filter(|s| !nano_budget::is_auto_or_empty(s))
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&n| n > 0)
             .map(|n| n.clamp(1, 64))
@@ -95,12 +108,14 @@ impl SearchRuntimeConfig {
 
         let default_blocking = default_max_blocking_threads_for_mem_mib(mem_mib);
         let max_blocking_threads = lookup("NANO_SEARCH_MAX_BLOCKING_THREADS")
+            .filter(|s| !nano_budget::is_auto_or_empty(s))
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&n| n > 0)
             .map(|n| n.clamp(4, 256))
             .unwrap_or(default_blocking);
 
         let thread_keep_alive_secs = lookup("NANO_SEARCH_BLOCKING_KEEP_ALIVE_SECS")
+            .filter(|s| !nano_budget::is_auto_or_empty(s))
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|&n| n > 0)
             .map(|n| n.clamp(1, 300))
@@ -330,7 +345,7 @@ mod tests {
     #[test]
     fn runtime_config_defaults_are_bounded_and_preserve_stack_size() {
         let cfg = SearchRuntimeConfig::from_lookup_with_cpus(|_| None, 16);
-        assert_eq!(cfg.worker_threads, 8);
+        assert_eq!(cfg.worker_threads, 16);
         assert_eq!(DEFAULT_MAX_BLOCKING_THREADS, 64);
         assert_eq!(cfg.max_blocking_threads, default_max_blocking_threads());
         assert_eq!(cfg.thread_keep_alive_secs, DEFAULT_BLOCKING_KEEP_ALIVE_SECS);
@@ -338,17 +353,20 @@ mod tests {
             cfg.thread_stack_size,
             nanosiem_core::query::complexity::RUNTIME_THREAD_STACK_SIZE
         );
-        // Idle worker threads + blocking cap stay cleanly bounded
-        assert!(cfg.worker_threads <= 8);
-        assert!(cfg.max_blocking_threads <= 64);
+        // High-core hosts cap default worker threads at 32 (`nano-budget` search_worker_threads)
+        let big_cpu = SearchRuntimeConfig::from_lookup_with_cpus(|_| None, 64);
+        assert_eq!(big_cpu.worker_threads, 32);
 
-        // 4 GiB container caps default blocking threads to 24; 16 GiB keeps 64.
+        // 4 GiB container caps default blocking threads to 24; 16 GiB keeps 64; 64 GiB unlocks 128.
         let small_mem =
             SearchRuntimeConfig::from_lookup_with_cpus_and_mem_mib(|_| None, 16, 4 * 1024);
         assert_eq!(small_mem.max_blocking_threads, 24);
         let large_mem =
             SearchRuntimeConfig::from_lookup_with_cpus_and_mem_mib(|_| None, 16, 16 * 1024);
         assert_eq!(large_mem.max_blocking_threads, DEFAULT_MAX_BLOCKING_THREADS);
+        let xl_mem =
+            SearchRuntimeConfig::from_lookup_with_cpus_and_mem_mib(|_| None, 32, 64 * 1024);
+        assert_eq!(xl_mem.max_blocking_threads, 128);
 
         // Low-core host clamps worker_threads to minimum 2
         let small = SearchRuntimeConfig::from_lookup_with_cpus(|_| None, 1);

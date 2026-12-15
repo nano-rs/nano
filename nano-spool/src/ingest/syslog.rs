@@ -1522,10 +1522,10 @@ impl Default for SyslogListenerConfig {
             default_timezone: resolve_syslog_timezone(),
             allow_cidrs: resolve_syslog_allow_cidrs_env(),
             max_frame_bytes: MAX_SYSLOG_FRAME_BYTES,
-            max_tcp_connections: DEFAULT_MAX_SYSLOG_TCP_CONNECTIONS,
+            max_tcp_connections: configured_max_syslog_tcp_connections(),
             tcp_idle_timeout: Duration::from_secs(DEFAULT_SYSLOG_TCP_IDLE_TIMEOUT_SECS),
             tcp_framing: resolve_syslog_tcp_framing(),
-            max_udp_queued_bytes: MAX_UDP_QUEUED_BYTES,
+            max_udp_queued_bytes: configured_syslog_udp_queued_bytes(),
             tenant_id: resolve_syslog_tenant_id(),
             shard_id: 0,
             pause_gate: Arc::new(IngestPauseGate::new()),
@@ -1542,8 +1542,68 @@ impl Default for SyslogListenerConfig {
     }
 }
 
-/// Default maximum concurrent blocking parse/sink jobs across syslog listeners.
+/// Default maximum concurrent blocking parse/sink jobs across syslog listeners (floor).
 const DEFAULT_MAX_SYSLOG_INFLIGHT_PARSES: usize = 64;
+
+fn configured_max_syslog_inflight_parses() -> usize {
+    if let Ok(raw) = std::env::var("NANO_OCSF_SYSLOG_MAX_INFLIGHT_PARSES") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                if n > 0 {
+                    return n.clamp(1, 4_096);
+                }
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect()
+        .ingest_max_inflight_batches()
+        .max(DEFAULT_MAX_SYSLOG_INFLIGHT_PARSES)
+}
+
+fn configured_max_syslog_tcp_connections() -> usize {
+    if let Ok(raw) = std::env::var("NANO_OCSF_SYSLOG_MAX_TCP_CONNECTIONS") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                if n > 0 {
+                    return n.clamp(1, 65_536);
+                }
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect()
+        .ingest_max_vector_native_conns()
+        .max(DEFAULT_MAX_SYSLOG_TCP_CONNECTIONS)
+}
+
+fn configured_syslog_udp_queued_bytes() -> usize {
+    if let Ok(raw) = std::env::var("NANO_OCSF_SYSLOG_MAX_UDP_QUEUED_BYTES") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Some(bytes) = nano_budget::parse_human_memory_bytes(&raw) {
+                return bytes.clamp(1024 * 1024, 2 * 1024 * 1024 * 1024);
+            }
+        }
+    }
+    (nano_budget::RuntimeResourceBudget::detect().ingest_max_inflight_bytes() / 2)
+        .clamp(MAX_UDP_QUEUED_BYTES, 512 * 1024 * 1024)
+}
+
+fn configured_syslog_tcp_global_buffered_bytes() -> usize {
+    if let Ok(raw) = std::env::var("NANO_OCSF_SYSLOG_TCP_GLOBAL_BUFFERED_BYTES") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Some(bytes) = nano_budget::parse_human_memory_bytes(&raw) {
+                return bytes.clamp(1024 * 1024, 2 * 1024 * 1024 * 1024);
+            }
+        }
+    }
+    (nano_budget::RuntimeResourceBudget::detect().ingest_max_inflight_bytes() / 2)
+        .clamp(MAX_SYSLOG_TCP_GLOBAL_BUFFERED_BYTES, 512 * 1024 * 1024)
+}
+
+fn configured_max_concurrent_udp_flush_batches() -> usize {
+    nano_budget::RuntimeResourceBudget::detect()
+        .ingest_flush_concurrency()
+        .max(MAX_CONCURRENT_UDP_FLUSH_BATCHES)
+}
 
 #[derive(Clone)]
 struct SyslogDispatch {
@@ -1565,6 +1625,7 @@ struct SyslogDispatch {
     allowlist: Option<Arc<SyslogIpAllowlist>>,
     reject_log_limiter: Arc<RejectLogRateLimiter>,
     tcp_buffered_bytes: Arc<AtomicUsize>,
+    tcp_global_buffered_bytes_cap: usize,
     metrics: Arc<SyslogMetrics>,
 }
 
@@ -2285,13 +2346,14 @@ pub async fn start_syslog_listeners(
         pause_gate: config.pause_gate,
         startup_hydrated: config.startup_hydrated,
         disk_pressure: config.disk_pressure,
-        parse_sem: Arc::new(Semaphore::new(DEFAULT_MAX_SYSLOG_INFLIGHT_PARSES)),
+        parse_sem: Arc::new(Semaphore::new(configured_max_syslog_inflight_parses())),
         tenant_id: config.tenant_id,
         shard_id: config.shard_id,
         default_tz_offset,
         allowlist: allowlist.clone(),
         reject_log_limiter: Arc::new(RejectLogRateLimiter::new(SYSLOG_REJECT_LOG_INTERVAL)),
         tcp_buffered_bytes: Arc::new(AtomicUsize::new(0)),
+        tcp_global_buffered_bytes_cap: configured_syslog_tcp_global_buffered_bytes(),
         metrics: Arc::clone(&metrics),
     };
 
@@ -2432,9 +2494,10 @@ async fn run_udp_batch_consumer(
         });
     };
 
+    let max_concurrent_udp_flush = configured_max_concurrent_udp_flush_batches();
     loop {
         while in_flight.try_join_next().is_some() {}
-        while in_flight.len() >= MAX_CONCURRENT_UDP_FLUSH_BATCHES {
+        while in_flight.len() >= max_concurrent_udp_flush {
             let _ = in_flight.join_next().await;
         }
 
@@ -3282,7 +3345,7 @@ async fn wait_for_tcp_ingest_and_budget_ready(
     while dispatch.is_paused()
         || dispatch.is_backpressured()
         || dispatch.tcp_buffered_bytes.load(Ordering::Acquire)
-            >= MAX_SYSLOG_TCP_GLOBAL_BUFFERED_BYTES
+            >= dispatch.tcp_global_buffered_bytes_cap
     {
         let wait = if dispatch.is_paused() || dispatch.is_backpressured() {
             Duration::from_millis(50)
@@ -3419,7 +3482,7 @@ async fn handle_stream_client<S: AsyncRead + Unpin>(
         while batch.len() < DEFAULT_SYSLOG_TCP_BATCH_SIZE
             && buffered.bytes() < MAX_SYSLOG_TCP_BATCH_BYTES
             && dispatch.tcp_buffered_bytes.load(Ordering::Acquire)
-                < MAX_SYSLOG_TCP_GLOBAL_BUFFERED_BYTES
+                < dispatch.tcp_global_buffered_bytes_cap
         {
             if dispatch.is_paused() || dispatch.is_backpressured() {
                 break;
@@ -4755,6 +4818,7 @@ mod tests {
             allowlist: None,
             reject_log_limiter: Arc::new(RejectLogRateLimiter::new(SYSLOG_REJECT_LOG_INTERVAL)),
             tcp_buffered_bytes: Arc::clone(&tcp_buffered_bytes),
+            tcp_global_buffered_bytes_cap: MAX_SYSLOG_TCP_GLOBAL_BUFFERED_BYTES,
             metrics: Arc::new(SyslogMetrics::default()),
         };
 

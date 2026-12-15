@@ -649,7 +649,9 @@ impl CredentialRepository {
             "DELETE FROM cloud_credentials cc \
              WHERE cc.id = $1 \
                AND NOT EXISTS (SELECT 1 FROM source_configurations sc WHERE sc.credential_id = cc.id) \
-               AND NOT EXISTS (SELECT 1 FROM connector_feeds cf WHERE cf.credential_id = cc.id)"
+               AND NOT EXISTS (SELECT 1 FROM connector_feeds cf WHERE cf.credential_id = cc.id) \
+               AND NOT EXISTS (SELECT 1 FROM scheduled_jobs sj WHERE sj.connection_id = cc.id) \
+               AND NOT EXISTS (SELECT 1 FROM bulk_feed_installs bfi WHERE bfi.connection_id = cc.id)"
         };
         let result = sqlx::query(sql).bind(id).execute(&mut *tx).await;
         let result = match result {
@@ -706,6 +708,10 @@ impl CredentialRepository {
             "SELECT 'source configuration' AS kind, name FROM source_configurations WHERE credential_id = $1 \
              UNION ALL \
              SELECT 'pull feed' AS kind, name FROM connector_feeds WHERE credential_id = $1 \
+             UNION ALL \
+             SELECT 'scheduled lookup job' AS kind, name FROM scheduled_jobs WHERE connection_id = $1 \
+             UNION ALL \
+             SELECT 'bulk feed' AS kind, slug AS name FROM bulk_feed_installs WHERE connection_id = $1 \
              ORDER BY 1, 2"
         };
         let rows: Vec<(String, String)> = sqlx::query_as(sql).bind(id).fetch_all(&self.pool).await?;
@@ -754,6 +760,8 @@ const ENTERPRISE_DELETE_SQL: &str = "DELETE FROM cloud_credentials cc \
      WHERE cc.id = $1 \
        AND NOT EXISTS (SELECT 1 FROM source_configurations sc WHERE sc.credential_id = cc.id) \
        AND NOT EXISTS (SELECT 1 FROM connector_feeds cf WHERE cf.credential_id = cc.id) \
+       AND NOT EXISTS (SELECT 1 FROM scheduled_jobs sj WHERE sj.connection_id = cc.id) \
+       AND NOT EXISTS (SELECT 1 FROM bulk_feed_installs bfi WHERE bfi.connection_id = cc.id) \
        AND NOT EXISTS (SELECT 1 FROM custom_enrichments ce WHERE ce.credential_id = cc.id)";
 #[cfg(not(feature = "enterprise"))]
 const ENTERPRISE_DELETE_SQL: &str = "";
@@ -763,6 +771,10 @@ const ENTERPRISE_DELETE_SQL: &str = "";
 const ENTERPRISE_USERS_SQL: &str = "SELECT 'source configuration' AS kind, name FROM source_configurations WHERE credential_id = $1 \
      UNION ALL \
      SELECT 'pull feed' AS kind, name FROM connector_feeds WHERE credential_id = $1 \
+     UNION ALL \
+     SELECT 'scheduled lookup job' AS kind, name FROM scheduled_jobs WHERE connection_id = $1 \
+     UNION ALL \
+     SELECT 'bulk feed' AS kind, slug AS name FROM bulk_feed_installs WHERE connection_id = $1 \
      UNION ALL \
      SELECT 'custom enrichment' AS kind, name FROM custom_enrichments WHERE credential_id = $1 \
      ORDER BY 1, 2";

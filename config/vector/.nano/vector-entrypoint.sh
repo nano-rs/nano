@@ -124,6 +124,200 @@ nano_validate() {
     env -i PATH=/usr/bin:/bin timeout 90 "$VECTOR" validate --skip-healthchecks --config-dir "$1" > "$2" 2>&1
 }
 
+FDR_LOOKUPS_PLATFORM='# nano-platform-fdr-lookups: v1'
+
+# Strip `[sources.*]` (when `strip_sources=1`) and every transform/sink referencing
+# `"<src>.<output>"` (named outputs such as CrowdStrike FDR `<src>.lookups`) transitively,
+# plus any downstream components consuming those stripped components. Because the inert
+# filter stub that replaces `<src>` has no named outputs (e.g. `.lookups`), keeping such a
+# reference would make Vector refuse the entire topology.
+# BEGIN nano-fdr-quarantine-guard
+FDR_LOOKUPS_DISABLED_SENTINEL='.nano-fdr-lookups-disabled'
+
+QUARANTINE_STRIP_AWK='
+BEGIN {
+    n = 0
+    kind[0] = ""
+    comp[0] = ""
+    body[0] = ""
+}
+/^\[(sources|transforms|sinks)\.[A-Za-z0-9_]+(\.[^]]+)?\][ \t]*$/ {
+    hdr = $0
+    sub(/^\[/, "", hdr)
+    sub(/\][ \t]*$/, "", hdr)
+    split(hdr, parts, ".")
+    k = parts[1]
+    c = parts[2]
+    if (n == 0 || kind[n] != k || comp[n] != c) {
+        n++
+        kind[n] = k
+        comp[n] = c
+        body[n] = ""
+    }
+    body[n] = body[n] $0 "\n"
+    next
+}
+{
+    body[n] = body[n] $0 "\n"
+}
+END {
+    for (i = 1; i <= n; i++) {
+        if (strip_sources && kind[i] == "sources") {
+            drop[i] = 1
+        }
+        if (src != "" && !drop[i] && index(body[i], "\"" src ".") > 0) {
+            drop[i] = 1
+            dropped_id[comp[i]] = 1
+        }
+    }
+    changed = 1
+    while (changed) {
+        changed = 0
+        for (i = 1; i <= n; i++) {
+            if (drop[i]) continue
+            if (kind[i] != "transforms" && kind[i] != "sinks") continue
+            matched = 0
+            for (id in dropped_id) {
+                if (index(body[i], "\"" id "\"") > 0 || index(body[i], "\"" id ".") > 0) {
+                    matched = 1
+                    break
+                }
+            }
+            if (matched) {
+                drop[i] = 1
+                new_drop[i] = 1
+                changed = 1
+            }
+        }
+        for (i in new_drop) {
+            dropped_id[comp[i]] = 1
+            delete new_drop[i]
+        }
+    }
+    for (i = 0; i <= n; i++) {
+        if (!drop[i]) {
+            printf "%s", body[i]
+        }
+    }
+}'
+
+nano_fdr_lookups_ref_source() {
+    awk '
+        match($0, /"[A-Za-z0-9_]+\.lookups"/) {
+            s = substr($0, RSTART + 1, RLENGTH - 2)
+            sub(/\.lookups$/, "", s)
+            print s
+            exit
+        }
+    ' "$1"
+}
+
+nano_fdr_lookups_has_live_source() {
+    _lsd="$1"
+    _lcf="$2"
+    _lref="$3"
+    [ -n "$_lref" ] || return 1
+    for _sf in "$_lsd"/*.toml; do
+        [ -f "$_sf" ] && [ ! -L "$_sf" ] || continue
+        [ "$_sf" = "$_lcf" ] && continue
+        if grep -Eq "^\[sources\.${_lref}\][[:space:]]*$" "$_sf"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Quarantine any orphaned platform-owned `_fdr_lookups_*.toml` whose referenced source ID
+# (`"<src>.lookups"`) does not exist as an active `[sources.<src>]` table in `$1` (R2-16).
+# Protects startup if API crashed between source deletion and companion cleanup, or if the
+# source was previously stubbed into `[transforms.<src>]` (which has no `.lookups` output).
+nano_quarantine_orphan_fdr_lookups() {
+    _sd="$1"
+    _q="$2"
+    for _cf in "$_sd"/_fdr_lookups_*.toml; do
+        [ -f "$_cf" ] && [ ! -L "$_cf" ] || continue
+        _first=$(head -n 1 "$_cf")
+        [ "$_first" = "$FDR_LOOKUPS_PLATFORM" ] || continue
+        grep -q '^\[sources\.' "$_cf" && continue
+        _ref_src=$(nano_fdr_lookups_ref_source "$_cf")
+        if ! nano_fdr_lookups_has_live_source "$_sd" "$_cf" "$_ref_src"; then
+            _cbase=$(basename "$_cf")
+            _ot=$(mktemp -d)
+            if cp "$_cf" "$_ot/oq.toml" && nano_own_like_dir "$_ot/oq.toml" "$_q" quiet && mv -f "$_ot/oq.toml" "$_q/$_cbase"; then
+                rm -f "$_cf"
+            else
+                rm -f "$_cf"
+            fi
+            rm -rf "$_ot"
+            echo "nano: quarantined orphaned FDR lookups file $_cf (missing live [sources.${_ref_src:-unknown}])" >&2
+        fi
+    done
+}
+
+# Quarantine platform-owned `_fdr_lookups_*.toml` companion files when
+# `NANO_FDR_LOOKUPS_TOKEN` is unset or blank (R3-6 + P2-6), and persist the
+# `.nano-fdr-lookups-disabled` dot-file sentinel in `$_sd` so dynamic router updates
+# in `nano-api` never re-create quarantined lookups files while Vector has no token.
+# When `NANO_FDR_LOOKUPS_TOKEN` is set, remove the sentinel and restore any quarantined
+# platform lookups files whose referenced `[sources.<src>]` is currently live.
+nano_quarantine_fdr_lookups_without_token() {
+    _sd="$1"
+    _q="$2"
+    [ -d "$_sd" ] && [ ! -L "$_sd" ] || return 0
+    _sentinel="$_sd/$FDR_LOOKUPS_DISABLED_SENTINEL"
+    _tok=$(printf '%s' "${NANO_FDR_LOOKUPS_TOKEN:-}" | tr -d '[:space:]')
+    if [ -n "$_tok" ]; then
+        if [ -f "$_sentinel" ] && [ ! -L "$_sentinel" ]; then
+            rm -f "$_sentinel"
+        fi
+        if [ -d "$_q" ] && [ ! -L "$_q" ]; then
+            for _qf in "$_q"/_fdr_lookups_*.toml; do
+                [ -f "$_qf" ] && [ ! -L "$_qf" ] || continue
+                _first=$(head -n 1 "$_qf")
+                [ "$_first" = "$FDR_LOOKUPS_PLATFORM" ] || continue
+                grep -q '^\[sources\.' "$_qf" && continue
+                _cbase=$(basename "$_qf")
+                [ ! -e "$_sd/$_cbase" ] || continue
+                _ref_src=$(nano_fdr_lookups_ref_source "$_qf")
+                if nano_fdr_lookups_has_live_source "$_sd" "$_qf" "$_ref_src"; then
+                    _ot=$(mktemp -d)
+                    if cp "$_qf" "$_ot/rq.toml" && nano_own_like_dir "$_ot/rq.toml" "$_sd" quiet && mv -f "$_ot/rq.toml" "$_sd/$_cbase"; then
+                        rm -f "$_qf"
+                        echo "nano: restored quarantined FDR lookups file $_sd/$_cbase (NANO_FDR_LOOKUPS_TOKEN is set)" >&2
+                    fi
+                    rm -rf "$_ot"
+                fi
+            done
+        fi
+        return 0
+    fi
+    if [ ! -f "$_sentinel" ] && [ ! -L "$_sentinel" ]; then
+        _ot=$(mktemp -d)
+        if printf 'disabled: NANO_FDR_LOOKUPS_TOKEN is unset or empty\n' > "$_ot/disabled" \
+            && nano_own_like_dir "$_ot/disabled" "$_sd" quiet \
+            && mv -f "$_ot/disabled" "$_sentinel"; then
+            :
+        fi
+        rm -rf "$_ot"
+    fi
+    for _cf in "$_sd"/_fdr_lookups_*.toml; do
+        [ -f "$_cf" ] && [ ! -L "$_cf" ] || continue
+        _first=$(head -n 1 "$_cf")
+        [ "$_first" = "$FDR_LOOKUPS_PLATFORM" ] || continue
+        grep -q '^\[sources\.' "$_cf" && continue
+        _cbase=$(basename "$_cf")
+        _ot=$(mktemp -d)
+        if cp "$_cf" "$_ot/oq.toml" && nano_own_like_dir "$_ot/oq.toml" "$_q" quiet && mv -f "$_ot/oq.toml" "$_q/$_cbase"; then
+            rm -f "$_cf"
+        else
+            rm -f "$_cf"
+        fi
+        rm -rf "$_ot"
+        echo "nano: WARNING: quarantined FDR lookups file $_cf (NANO_FDR_LOOKUPS_TOKEN is unset or empty; set NANO_FDR_LOOKUPS_TOKEN to enable Vector FDR lookups)" >&2
+    done
+}
+# END nano-fdr-quarantine-guard
+
 # --- responder ----------------------------------------------------------------------------
 (
     # Guard: no stray HUP may kill an in-flight validation (it inherits this).
@@ -136,6 +330,9 @@ nano_validate() {
         n=$(( (n + 1) % 30 ))
         for r in "$V"/reload/*.request; do
             [ -f "$r" ] || continue
+            for _rsd in $SOURCE_DIRS; do
+                nano_quarantine_fdr_lookups_without_token "$_rsd" "$Q"
+            done
             if [ "$(readlink /proc/1/exe 2>/dev/null)" = "$VECTOR" ] && kill -HUP 1; then
                 mv -f "$r" "${r%.request}.done"
             else
@@ -298,10 +495,21 @@ migrate() {
 }
 
 # Source configs (NAN-4936): nano's own content has no `$`, so the whole file is escaped.
+# Platform-owned `_fdr_lookups_*.toml` carries live `${NANO_FDR_LOOKUPS_TOKEN:-}` /
+# `${NANO_TENANT_ID:-default}` interpolations and zero tenant text (no `[sources.*]` table),
+# so it is left unescaped just like `_pipeline.toml`.
 for sd in $SOURCE_DIRS; do
     for f in "$sd"/*.toml; do
         [ -f "$f" ] || continue
-        [ "$(head -n 1 "$f")" = "$ESCAPED" ] && continue
+        first=$(head -n 1 "$f")
+        [ "$first" = "$ESCAPED" ] && continue
+        case "$(basename "$f")" in
+            _fdr_lookups_*.toml)
+                if [ "$first" = "$FDR_LOOKUPS_PLATFORM" ] && ! grep -q '^\[sources\.' "$f"; then
+                    continue
+                fi
+                ;;
+        esac
         migrate "$f" "$ESCAPED" all NAN-4936
     done
 done
@@ -426,9 +634,11 @@ for f in "$sd"/*.toml; do
         cp "$f" "$t/q.toml" && nano_own_like_dir "$t/q.toml" "$Q" quiet && mv -f "$t/q.toml" "$Q/$base.toml"
         cp "$t/output" "$t/q.reason" && nano_own_like_dir "$t/q.reason" "$Q" quiet && mv -f "$t/q.reason" "$Q/$base.reason"
         # Keep every component id the rest of the config names (the router and
-        # parser filters read `<name>_route`): replace only the source tables
-        # with an inert stand-in of the same id that emits nothing.
-        awk '/^\[/ { skip = ($0 ~ /^\[sources\./) } !skip' "$f" > "$t/stub.toml"
+        # parser filters read `<name>_route`): replace the source tables with an
+        # inert stand-in of the same id that emits nothing, and drop any component
+        # referencing `<src>.<named_output>` (plus its downstream sinks) because a
+        # filter stub has no named outputs.
+        awk -v strip_sources=1 -v src="$src" "$QUARANTINE_STRIP_AWK" "$f" > "$t/stub.toml"
         printf '\n# nano: source quarantined at startup (cannot build); see %s\n[transforms.%s]\ntype = "filter"\ninputs = ["internal_logs"]\ncondition = "false"\n' \
             "$Q/$base.reason" "$src" >> "$t/stub.toml"
         # NAN-5610: mode and owner set in the root-only temp dir, before the move.
@@ -436,10 +646,39 @@ for f in "$sd"/*.toml; do
         [ -z "$mode" ] || chmod "$mode" "$t/stub.toml" 2>/dev/null
         nano_own_like_dir "$t/stub.toml" "$(dirname "$f")" quiet
         mv -f "$t/stub.toml" "$f"
+        # Also clean up companion files (e.g. `_fdr_lookups_<safe>.toml`) that consume
+        # `<src>.<named_output>`, so the quarantined filter stub never leaves a dangling
+        # named-output input elsewhere in `$sd`.
+        if [ -n "$src" ]; then
+            for cf in "$sd"/*.toml; do
+                [ -f "$cf" ] && [ ! -L "$cf" ] || continue
+                [ "$cf" = "$f" ] && continue
+                grep -Fq "\"${src}." "$cf" || continue
+                cbase=$(basename "$cf")
+                case "$cbase" in
+                    _fdr_lookups_*.toml)
+                        if ! grep -q '^\[sources\.' "$cf"; then
+                            cp "$cf" "$t/cq.toml" && nano_own_like_dir "$t/cq.toml" "$Q" quiet && mv -f "$t/cq.toml" "$Q/$cbase"
+                            rm -f "$cf"
+                            echo "nano: quarantined companion lookups file $cf alongside $f" >&2
+                            continue
+                        fi
+                        ;;
+                esac
+                awk -v strip_sources=0 -v src="$src" "$QUARANTINE_STRIP_AWK" "$cf" > "$t/cstub.toml"
+                cmode=$(stat -c '%a' "$cf" 2>/dev/null) || cmode=""
+                [ -z "$cmode" ] || chmod "$cmode" "$t/cstub.toml" 2>/dev/null
+                nano_own_like_dir "$t/cstub.toml" "$(dirname "$cf")" quiet
+                mv -f "$t/cstub.toml" "$cf"
+                echo "nano: stripped components referencing ${src}.<output> from $cf after quarantining $f" >&2
+            done
+        fi
         echo "nano: quarantined the source in $f at startup: Vector cannot build it (reason in $Q/$base.reason)" >&2
     fi
     rm -rf "$t"
 done
+nano_quarantine_orphan_fdr_lookups "$sd" "$Q"
+nano_quarantine_fdr_lookups_without_token "$sd" "$Q"
 done
 # Release the lock before Vector starts (Vector must not inherit it).
 exec 9<&-
@@ -550,6 +789,9 @@ if [ "${NANO_VECTOR_INGEST_GATE:-}" = on ]; then
     nano_ingest_gate_setup \
         || echo "nano-vector: WARNING: could not set up the ingest gate; ingest stays open across backups and restarts" >&2
 fi
+
+# Dedicated narrow-scope NANO_FDR_LOOKUPS_TOKEN is required for FDR lookups (R2-3);
+# Vector must never fall back to NANO_INTERNAL_CONTROL_TOKEN (broad control-plane auth).
 
 if [ -n "$NANO_INGEST_GATE_CONFIG_DIR" ]; then
     exec "$VECTOR" "$@" --config-dir "$NANO_INGEST_GATE_CONFIG_DIR"

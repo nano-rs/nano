@@ -256,6 +256,7 @@ pub fn response_has_uncacheable_warnings(
         matches!(
             code.as_str(),
             "PARTIAL_RESULTS_DEGRADED"
+                | "HISTOGRAM_PARTIAL"
                 | "ENRICHMENT_DEGRADED"
                 | "JOIN_SUBSEARCH_TRUNCATED"
                 | "JOIN_OUTPUT_TRUNCATED"
@@ -394,7 +395,9 @@ pub(crate) fn reads_state_outside_the_events_parsed(
             }
         }
     }
-    parsed.map_or(true, node)
+    parsed.map_or(true, |q| {
+        node(q) || crate::nano_ocsf::backend::query_ast_uses_identity_enrichment(q)
+    })
 }
 
 /// Bound on one Redis round trip. While Valkey is down the
@@ -1564,6 +1567,7 @@ mod tests {
 
         for uncacheable in [
             "PARTIAL_RESULTS_DEGRADED",
+            "HISTOGRAM_PARTIAL",
             "JOIN_SUBSEARCH_TRUNCATED",
             "PREVALENCE_UNAVAILABLE",
             "ENRICHMENT_DEGRADED",

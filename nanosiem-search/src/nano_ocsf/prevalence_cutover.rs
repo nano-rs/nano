@@ -65,28 +65,40 @@ const RESTRICTED_PREVALENCE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const EXPLORER_PAGE_CACHE_MAX_ENTRIES: usize = 64;
 const EXPLORER_PAGE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
+fn configured_detail_scan_cap() -> usize {
+    DETAIL_SCAN_CAP.saturating_mul(
+        nano_budget::RuntimeResourceBudget::detect().scale_tier_multiplier(),
+    )
+}
+
+fn configured_inline_context_scan_cap() -> usize {
+    INLINE_CONTEXT_SCAN_CAP.saturating_mul(
+        nano_budget::RuntimeResourceBudget::detect().scale_tier_multiplier(),
+    )
+}
+
+fn configured_rbac_artifact_scan_cap() -> usize {
+    RBAC_ARTIFACT_SCAN_CAP.saturating_mul(
+        nano_budget::RuntimeResourceBudget::detect().scale_tier_multiplier(),
+    )
+}
+
 fn configured_unrestricted_prevalence_cache_max_bytes() -> usize {
-    if nano_spool::sizing::effective_container_memory_mib() <= 5_120 {
-        16 * 1024 * 1024
-    } else {
-        UNRESTRICTED_PREVALENCE_CACHE_MAX_BYTES
-    }
+    let mem = nano_budget::RuntimeResourceBudget::detect().effective_memory_bytes;
+    let scaled = ((mem as u128).saturating_mul(2) / 100) as usize;
+    scaled.clamp(UNRESTRICTED_PREVALENCE_CACHE_MAX_BYTES / 4, 512 * 1024 * 1024)
 }
 
 fn configured_restricted_prevalence_cache_max_bytes() -> usize {
-    if nano_spool::sizing::effective_container_memory_mib() <= 5_120 {
-        8 * 1024 * 1024
-    } else {
-        RESTRICTED_PREVALENCE_CACHE_MAX_BYTES
-    }
+    let mem = nano_budget::RuntimeResourceBudget::detect().effective_memory_bytes;
+    let scaled = ((mem as u128) / 100) as usize;
+    scaled.clamp(RESTRICTED_PREVALENCE_CACHE_MAX_BYTES / 2, 128 * 1024 * 1024)
 }
 
 fn configured_explorer_page_cache_max_bytes() -> usize {
-    if nano_spool::sizing::effective_container_memory_mib() <= 5_120 {
-        8 * 1024 * 1024
-    } else {
-        EXPLORER_PAGE_CACHE_MAX_BYTES
-    }
+    let mem = nano_budget::RuntimeResourceBudget::detect().effective_memory_bytes;
+    let scaled = ((mem as u128) / 100) as usize;
+    scaled.clamp(EXPLORER_PAGE_CACHE_MAX_BYTES / 2, 128 * 1024 * 1024)
 }
 
 // ============================================================================
@@ -915,7 +927,7 @@ impl NanoOcsfBackend {
                         field: "event_time_ms".to_string(),
                         descending: true,
                     }]),
-                    PipeStage::Head(DETAIL_SCAN_CAP),
+                    PipeStage::Head(configured_detail_scan_cap()),
                     PipeStage::Table(project_cols.into_iter().collect()),
                 ],
             });
@@ -2080,7 +2092,7 @@ impl NanoOcsfBackend {
         let search = with_time_bounds(FilterExpr::True, start_ms, end_ms);
         let plan = optimize_plan(NplPlan {
             search,
-            stages: vec![PipeStage::Table(all_cols), PipeStage::Head(RBAC_ARTIFACT_SCAN_CAP)],
+            stages: vec![PipeStage::Table(all_cols), PipeStage::Head(configured_rbac_artifact_scan_cap())],
         });
         let (qres, _) = self
             .engine()
@@ -2253,7 +2265,7 @@ impl NanoOcsfBackend {
                     field: "event_time_ms".to_string(),
                     descending: true,
                 }]),
-                PipeStage::Head(INLINE_CONTEXT_SCAN_CAP),
+                PipeStage::Head(configured_inline_context_scan_cap()),
                 PipeStage::Table(needed_cols.into_iter().collect()),
             ],
         });

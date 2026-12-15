@@ -170,6 +170,9 @@ export interface QuarantinedFingerprintEntry {
   source_hint?: string | null;
 }
 
+export type EtchImpactPolicy = 'review_required' | 'pivt_auto_migrate' | 'auto_promote_notify';
+export type EtchMigrateSurface = 'detection_rule' | 'hunt' | 'dashboard' | 'saved_search' | 'report';
+
 export interface EtchAutoHealSettings {
   enabled: boolean;
   effective_enabled: boolean;
@@ -181,6 +184,12 @@ export interface EtchAutoHealSettings {
   last_cycle_at?: string | null;
   last_action?: string | null;
   ingest_configured?: boolean;
+  impact_policy?: EtchImpactPolicy;
+  pivt_auto_migrate?: boolean;
+  migrate_surfaces?: EtchMigrateSurface[];
+  pivt_available?: boolean;
+  pivt_unavailable_reason?: string | null;
+  pending_review_count?: number;
 }
 
 export interface UpdateEtchAutoHealSettingsRequest {
@@ -188,6 +197,185 @@ export interface UpdateEtchAutoHealSettingsRequest {
   use_ai_provider?: boolean;
   max_heals_per_day?: number;
   min_quarantine_samples?: number;
+  impact_policy?: EtchImpactPolicy;
+  pivt_auto_migrate?: boolean;
+  migrate_surfaces?: EtchMigrateSurface[];
+}
+
+export interface EtchMovedField {
+  old_path: string;
+  new_path: string;
+  confidence: number;
+  sample_matches: number;
+}
+
+export interface EtchTypeChange {
+  path: string;
+  old_type: string;
+  new_type: string;
+}
+
+export interface EtchClassChange {
+  old_class_uid: number;
+  new_class_uid: number;
+  is_base_event_recovery: boolean;
+}
+
+export interface EtchFieldDiff {
+  added_fields: string[];
+  removed_fields: string[];
+  moved_fields: EtchMovedField[];
+  type_changes: EtchTypeChange[];
+  class_uid_changes: EtchClassChange[];
+  samples_compared: number;
+}
+
+export interface EtchValidationReport {
+  parse_ok: boolean;
+  removed_fields_cleared: boolean;
+  live_exec_ok: boolean;
+  live_exec_ms: number;
+  live_row_count: number | null;
+  sample_check_ok: boolean;
+  realtime_compat_ok: boolean;
+  projection_ok: boolean;
+  errors: string[];
+  warnings: string[];
+}
+
+export type EtchProposalStatus =
+  | 'pending_review'
+  | 'auto_migrating'
+  | 'promoted_auto'
+  | 'promoted_after_review'
+  | 'promoted_pivt_auto'
+  | 'rejected'
+  | 'rolled_back'
+  | 'superseded';
+
+export interface EtchChangeProposal {
+  id: string;
+  tenant_id: string;
+  parser_name: string;
+  source_type: string;
+  trigger_kind: string;
+  status: EtchProposalStatus;
+  prior_revision: number | null;
+  promoted_revision: number | null;
+  change_reason: string;
+  field_diff: EtchFieldDiff;
+  breaking_count: number;
+  beneficial_count: number;
+  pivt_summary: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  promoted_at: string | null;
+  rolled_back_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type EtchImpactSeverity = 'breaking' | 'beneficial' | 'informational';
+export type EtchRewriteSource = 'deterministic_ast' | 'pivt_ai' | 'manual';
+export type EtchValidationStatus = 'unvalidated' | 'passed' | 'failed' | 'skipped';
+export type EtchApplyStatus = 'pending' | 'applied' | 'failed' | 'skipped' | 'rolled_back';
+
+export interface EtchImpactItem {
+  id: string;
+  proposal_id: string;
+  object_type: EtchMigrateSurface;
+  object_id: string;
+  sub_object_id: string;
+  object_name: string;
+  owner_id: string | null;
+  impact_severity: EtchImpactSeverity;
+  affected_fields: string[];
+  original_query: string;
+  proposed_query: string | null;
+  rewrite_source: EtchRewriteSource | null;
+  rewrite_rationale: string | null;
+  validation_status: EtchValidationStatus;
+  validation_report: EtchValidationReport | null;
+  apply_status: EtchApplyStatus;
+  applied_at: string | null;
+  apply_error: string | null;
+}
+
+export interface EtchProposalListResponse {
+  proposals: EtchChangeProposal[];
+  total: number;
+  pending_review_count: number;
+}
+
+export interface EtchProposalDetailResponse {
+  proposal: EtchChangeProposal;
+  items: EtchImpactItem[];
+}
+
+export interface EtchPreviewImpactRequest {
+  parser_name: string;
+  source_type?: string;
+  candidate_yaml: string;
+  samples?: string[];
+}
+
+export interface EtchPreviewImpactResponse {
+  field_diff: EtchFieldDiff;
+  items: EtchImpactItem[];
+  breaking_count: number;
+  beneficial_count: number;
+}
+
+export interface EtchMigrateProposalRequest {
+  item_id?: string;
+  use_pivt?: boolean;
+}
+
+export interface EtchMigrateProposalResponse {
+  proposal: EtchChangeProposal;
+  items: EtchImpactItem[];
+  all_breaking_validated: boolean;
+}
+
+export interface EtchUpdateImpactItemQueryRequest {
+  proposed_query: string;
+  proposed_required_fields?: string[];
+}
+
+export interface EtchUpdateImpactItemQueryResponse {
+  item: EtchImpactItem;
+}
+
+export interface EtchApproveProposalRequest {
+  apply_migrations?: boolean;
+  force_promote_without_migrations?: boolean;
+}
+
+export interface EtchApproveProposalResponse {
+  proposal: EtchChangeProposal;
+  items: EtchImpactItem[];
+  promoted: boolean;
+  promoted_revision: number | null;
+}
+
+export interface EtchRejectProposalRequest {
+  reason?: string;
+}
+
+export interface EtchRejectProposalResponse {
+  proposal: EtchChangeProposal;
+}
+
+export interface EtchRollbackProposalRequest {
+  reason?: string;
+}
+
+export interface EtchRollbackProposalResponse {
+  proposal: EtchChangeProposal;
+  items: EtchImpactItem[];
+  rolled_back_items: number;
+  items_failed?: number;
+  parser_rolled_back: boolean;
 }
 
 export interface ForgeStatusResponse {
@@ -526,6 +714,22 @@ export interface ForgeProfilesSyncResponse extends ForgeProfilesListResponse {
   sync_complete: boolean;
 }
 
+/** Format a proposal trigger kind into a concise human label. */
+export function formatEtchProposalTrigger(trigger: string): string {
+  switch (trigger) {
+    case 'auto_heal_drift':
+      return 'Auto-heal drift';
+    case 'auto_heal_quarantine':
+      return 'Auto-heal quarantine';
+    case 'manual_repair':
+      return 'Manual repair';
+    case 'manual_promote':
+      return 'Manual promote';
+    default:
+      return trigger.replace(/_/g, ' ');
+  }
+}
+
 /**
  * Format the active `ocsf-forge` synthesis backend without hardcoding any LLM vendor/model names.
  */
@@ -847,6 +1051,104 @@ export class ParsersForgeApi {
     return this.request('/api/settings/etch-auto-heal', {
       method: 'PUT',
       body: JSON.stringify(req),
+    });
+  }
+
+  async listProposals(params?: {
+    status?: string;
+    parser_name?: string;
+    limit?: number;
+  }): Promise<EtchProposalListResponse> {
+    const query = new URLSearchParams();
+    if (params?.status) query.set('status', params.status);
+    if (params?.parser_name) query.set('parser_name', params.parser_name);
+    if (params?.limit !== undefined) query.set('limit', String(params.limit));
+    const qs = query.toString();
+    return this.request(qs ? `/api/parsers/forge/proposals?${qs}` : '/api/parsers/forge/proposals');
+  }
+
+  async getProposal(id: string): Promise<EtchProposalDetailResponse> {
+    return this.request(`/api/parsers/forge/proposals/${encodeURIComponent(id)}`);
+  }
+
+  async previewProposalImpact(body: EtchPreviewImpactRequest): Promise<EtchPreviewImpactResponse> {
+    return this.request('/api/parsers/forge/proposals/preview', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async migrateProposal(
+    id: string,
+    body: EtchMigrateProposalRequest = {},
+  ): Promise<EtchMigrateProposalResponse> {
+    const payload: EtchMigrateProposalRequest = {
+      ...(body.item_id !== undefined ? { item_id: body.item_id } : {}),
+      ...(body.use_pivt !== undefined ? { use_pivt: body.use_pivt } : {}),
+    };
+    return this.request(
+      `/api/parsers/forge/proposals/${encodeURIComponent(id)}/migrate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      { timeoutMs: 200_000 },
+    );
+  }
+
+  async updateImpactItemQuery(
+    proposalId: string,
+    itemId: string,
+    body: EtchUpdateImpactItemQueryRequest,
+  ): Promise<EtchUpdateImpactItemQueryResponse> {
+    return this.request(
+      `/api/parsers/forge/proposals/${encodeURIComponent(proposalId)}/items/${encodeURIComponent(itemId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      },
+    );
+  }
+
+  async approveProposal(
+    id: string,
+    body: EtchApproveProposalRequest = {},
+  ): Promise<EtchApproveProposalResponse> {
+    const payload: EtchApproveProposalRequest = {
+      ...(body.apply_migrations !== undefined ? { apply_migrations: body.apply_migrations } : {}),
+      ...(body.force_promote_without_migrations !== undefined
+        ? { force_promote_without_migrations: body.force_promote_without_migrations }
+        : {}),
+    };
+    return this.request(`/api/parsers/forge/proposals/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async rejectProposal(
+    id: string,
+    body: EtchRejectProposalRequest = {},
+  ): Promise<EtchRejectProposalResponse> {
+    const payload: EtchRejectProposalRequest = {
+      ...(body.reason !== undefined ? { reason: body.reason } : {}),
+    };
+    return this.request(`/api/parsers/forge/proposals/${encodeURIComponent(id)}/reject`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async rollbackProposal(
+    id: string,
+    body: EtchRollbackProposalRequest = {},
+  ): Promise<EtchRollbackProposalResponse> {
+    const payload: EtchRollbackProposalRequest = {
+      ...(body.reason !== undefined ? { reason: body.reason } : {}),
+    };
+    return this.request(`/api/parsers/forge/proposals/${encodeURIComponent(id)}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   }
 }

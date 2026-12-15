@@ -569,6 +569,68 @@ pub async fn lookup_identity_user(
     Ok(Json(user))
 }
 
+/// Load tenant-scoped GDPR Art. 17 tombstones + redaction salt (matching `nanosiem-search`).
+async fn load_gdpr_redaction_context_for_tenant(
+    tenant_id: Option<&str>,
+) -> Option<(
+    String,
+    Vec<nanosiem_core::search::external_executor::GdprTombstone>,
+    Option<String>,
+)> {
+    use nanosiem_core::search::external_executor::{
+        current_gdpr_tenant, global_gdpr_redaction_cache, normalize_gdpr_tenant_id,
+        resolve_default_gdpr_tenant_id,
+    };
+
+    let caller_tenant = tenant_id
+        .map(normalize_gdpr_tenant_id)
+        .or_else(current_gdpr_tenant)
+        .unwrap_or_else(resolve_default_gdpr_tenant_id);
+    let cache = global_gdpr_redaction_cache();
+    let tombstones = cache.tombstones_for_tenant(&caller_tenant).await;
+    if tombstones.is_empty() {
+        return None;
+    }
+    Some((caller_tenant, tombstones, cache.salt()))
+}
+
+/// Fable R2-34: Apply whole-profile GDPR Art. 17 redaction to a nanostore
+/// [`IdentityResolveResponse`] (matching `nanosiem-search/src/handlers/identity.rs`).
+/// If ANY attribute (`ip`, `hostname`, `user`, `department`, `title`, or extra profile/candidate
+/// strings such as `email` / `display_name` / candidates) matches an active tombstone, drop the
+/// entire `r#match` binding so secondary attributes of an erased subject are never returned.
+fn redact_identity_resolve_response_with_tombstones(
+    resp: &mut IdentityResolveResponse,
+    extra_subject_values: &[&str],
+    tombstones: &[nanosiem_core::search::external_executor::GdprTombstone],
+    salt: Option<&str>,
+) {
+    if tombstones.is_empty() {
+        return;
+    }
+    let matches_tombstone = |val: &str| -> bool {
+        !val.is_empty()
+            && nanosiem_core::search::external_executor::redact_string(val, tombstones, salt) != val
+    };
+    let match_erased = resp.r#match.as_ref().is_some_and(|m| {
+        m.hostname.as_deref().is_some_and(matches_tombstone)
+            || m.user.as_deref().is_some_and(matches_tombstone)
+            || m.department.as_deref().is_some_and(matches_tombstone)
+            || m.title.as_deref().is_some_and(matches_tombstone)
+    });
+    let any_erased = matches_tombstone(&resp.ip)
+        || match_erased
+        || extra_subject_values.iter().copied().any(matches_tombstone);
+    if any_erased {
+        let scrubbed_ip =
+            nanosiem_core::search::external_executor::redact_string(&resp.ip, tombstones, salt);
+        if scrubbed_ip != resp.ip {
+            resp.ip = scrubbed_ip;
+        }
+        resp.r#match = None;
+    }
+}
+
 /// Resolve an IP address directly from nanostore OCSF observations (zero ClickHouse).
 pub(crate) async fn resolve_identity_ip_nano_ocsf(
     nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
@@ -581,14 +643,41 @@ pub(crate) async fn resolve_identity_ip_nano_ocsf(
         .await
         .map_err(|e| map_nano_identity_error("Identity resolution failed", e))?;
 
+    let gdpr_ctx = load_gdpr_redaction_context_for_tenant(nano.tenant_filter()).await;
+
     let Some(obs) = obs else {
-        return Ok(IdentityResolveResponse {
+        let mut resp = IdentityResolveResponse {
             ip: ip.to_string(),
             r#match: None,
-        });
+        };
+        if let Some((_, ref tombstones, ref salt)) = gdpr_ctx {
+            redact_identity_resolve_response_with_tombstones(
+                &mut resp,
+                &[],
+                tombstones,
+                salt.as_deref(),
+            );
+        }
+        return Ok(resp);
     };
 
-    Ok(IdentityResolveResponse {
+    let mut extra_values: Vec<&str> = Vec::new();
+    if let Some(ref dn) = obs.display_name {
+        extra_values.push(dn.as_str());
+    }
+    if let Some(ref em) = obs.email {
+        extra_values.push(em.as_str());
+    }
+    for cand in &obs.identity_candidates {
+        if let Some(ref h) = cand.hostname {
+            extra_values.push(h.as_str());
+        }
+        if let Some(ref u) = cand.user {
+            extra_values.push(u.as_str());
+        }
+    }
+
+    let mut resp = IdentityResolveResponse {
         ip: ip.to_string(),
         r#match: Some(IdentityResolveMatchResponse {
             hostname: obs.hostname,
@@ -599,7 +688,16 @@ pub(crate) async fn resolve_identity_ip_nano_ocsf(
             source: obs.source,
             last_seen: Some(obs.observed_at.to_rfc3339()),
         }),
-    })
+    };
+    if let Some((_, ref tombstones, ref salt)) = gdpr_ctx {
+        redact_identity_resolve_response_with_tombstones(
+            &mut resp,
+            &extra_values,
+            tombstones,
+            salt.as_deref(),
+        );
+    }
+    Ok(resp)
 }
 
 /// Resolve an IP address to the most recent observed identity mapping.
@@ -1168,5 +1266,73 @@ mod nano_ocsf_identity_tests {
         assert_eq!(m.confidence, "high");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fable_r2_34_nanosiem_api_identity_resolve_applies_whole_profile_gdpr_redaction() {
+        use nanosiem_core::search::external_executor::GdprTombstone;
+
+        let mk_resp = || IdentityResolveResponse {
+            ip: "10.77.88.99".to_string(),
+            r#match: Some(IdentityResolveMatchResponse {
+                hostname: Some("ws-fin-01".to_string()),
+                user: Some("carol".to_string()),
+                department: Some("Finance".to_string()),
+                title: Some("VP Finance".to_string()),
+                confidence: "high".to_string(),
+                source: Some("dhcp".to_string()),
+                last_seen: Some("2026-12-14T10:00:00Z".to_string()),
+            }),
+        };
+
+        // Tombstone on `user` drops ENTIRE profile (hostname, department, title, source).
+        let tombstones_user = vec![GdprTombstone {
+            tenant_id: "default".to_string(),
+            subject_identifier: "carol".to_string(),
+            subject_hash: None,
+            subject_type: "username".to_string(),
+            request_id: Uuid::nil(),
+        }];
+        let mut resp = mk_resp();
+        redact_identity_resolve_response_with_tombstones(&mut resp, &[], &tombstones_user, None);
+        assert!(
+            resp.r#match.is_none(),
+            "R2-34: erased user must drop entire identity resolve match: {resp:?}"
+        );
+
+        // Tombstone on secondary profile field (`email` passed via extra_subject_values) also drops entire profile!
+        let tombstones_email = vec![GdprTombstone {
+            tenant_id: "default".to_string(),
+            subject_identifier: "carol@corp.io".to_string(),
+            subject_hash: None,
+            subject_type: "email".to_string(),
+            request_id: Uuid::nil(),
+        }];
+        let mut resp_email = mk_resp();
+        redact_identity_resolve_response_with_tombstones(
+            &mut resp_email,
+            &["carol@corp.io"],
+            &tombstones_email,
+            None,
+        );
+        assert!(
+            resp_email.r#match.is_none(),
+            "R2-34: erased email must drop entire identity resolve match: {resp_email:?}"
+        );
+
+        // Non-matching tombstone leaves profile intact.
+        let tombstones_other = vec![GdprTombstone {
+            tenant_id: "default".to_string(),
+            subject_identifier: "dave".to_string(),
+            subject_hash: None,
+            subject_type: "username".to_string(),
+            request_id: Uuid::nil(),
+        }];
+        let mut resp_clean = mk_resp();
+        redact_identity_resolve_response_with_tombstones(&mut resp_clean, &[], &tombstones_other, None);
+        assert!(
+            resp_clean.r#match.is_some(),
+            "non-matching tombstone must keep clean identity profile intact"
+        );
     }
 }

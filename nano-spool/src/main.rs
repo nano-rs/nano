@@ -29,9 +29,11 @@ use nano_spool::detection::{
 };
 use nano_spool::ingest::forge_bridge::{ForgeDaemon, ForgeDaemonConfig, ForgeDaemonHandle};
 use nano_spool::ingest::server::{
-    build_http_tls_acceptor, build_router_with_config, DEFAULT_IDEMPOTENCY_MAX_KEYS,
+    build_http_tls_acceptor, build_router_with_config,
     DEFAULT_IDEMPOTENCY_TTL_SECS, DEFAULT_TENANT_BURST_SECS, MAX_TENANT_BURST_SECS,
 };
+#[cfg(test)]
+use nano_spool::ingest::server::DEFAULT_IDEMPOTENCY_MAX_KEYS;
 use nano_spool::ingest::syslog::{
     resolve_syslog_allow_cidrs_env, resolve_syslog_timezone, resolve_syslog_udp_workers,
     serve_syslog_tls, SyslogIpAllowlist, MAX_SYSLOG_UDP_WORKERS, SYSLOG_ALLOW_CIDRS_ENV,
@@ -416,10 +418,10 @@ fn resolve_env_u8(cli_val: Option<u8>, env_key: &str, default: u8) -> Result<u8>
         return Ok(v);
     }
     match std::env::var(env_key) {
-        Ok(raw) if !raw.trim().is_empty() => raw
+        Ok(raw) if !nano_budget::is_auto_or_empty(&raw) => raw
             .trim()
             .parse::<u8>()
-            .with_context(|| format!("invalid {env_key}={raw:?} (expected u8 0..=100)")),
+            .with_context(|| format!("invalid {env_key}={raw:?} (expected u8 0..=100 or \"auto\")")),
         _ => Ok(default),
     }
 }
@@ -429,10 +431,10 @@ fn resolve_env_u32(cli_val: Option<u32>, env_key: &str, default: u32) -> Result<
         return Ok(v);
     }
     match std::env::var(env_key) {
-        Ok(raw) if !raw.trim().is_empty() => raw
+        Ok(raw) if !nano_budget::is_auto_or_empty(&raw) => raw
             .trim()
             .parse::<u32>()
-            .with_context(|| format!("invalid {env_key}={raw:?} (expected u32)")),
+            .with_context(|| format!("invalid {env_key}={raw:?} (expected u32 or \"auto\")")),
         _ => Ok(default),
     }
 }
@@ -442,10 +444,10 @@ fn resolve_env_u64(cli_val: Option<u64>, env_key: &str, default: u64) -> Result<
         return Ok(v);
     }
     match std::env::var(env_key) {
-        Ok(raw) if !raw.trim().is_empty() => raw
+        Ok(raw) if !nano_budget::is_auto_or_empty(&raw) => raw
             .trim()
             .parse::<u64>()
-            .with_context(|| format!("invalid {env_key}={raw:?} (expected u64)")),
+            .with_context(|| format!("invalid {env_key}={raw:?} (expected u64 or \"auto\")")),
         _ => Ok(default),
     }
 }
@@ -469,10 +471,10 @@ fn resolve_env_usize(cli_val: Option<usize>, env_key: &str, default: usize) -> R
         return Ok(v);
     }
     match std::env::var(env_key) {
-        Ok(raw) if !raw.trim().is_empty() => raw
+        Ok(raw) if !nano_budget::is_auto_or_empty(&raw) => raw
             .trim()
             .parse::<usize>()
-            .with_context(|| format!("invalid {env_key}={raw:?} (expected usize)")),
+            .with_context(|| format!("invalid {env_key}={raw:?} (expected usize or \"auto\")")),
         _ => Ok(default),
     }
 }
@@ -551,8 +553,10 @@ impl IngestServerHardeningEnv {
             .clamp(1, MAX_TENANT_BURST_SECS);
         let idempotency_ttl_secs =
             parse_u64("NANO_INGEST_IDEMPOTENCY_TTL_SECS", DEFAULT_IDEMPOTENCY_TTL_SECS)?;
-        let idempotency_max_keys =
-            parse_usize("NANO_INGEST_IDEMPOTENCY_MAX_KEYS", DEFAULT_IDEMPOTENCY_MAX_KEYS)?;
+        let idempotency_max_keys = parse_usize(
+            "NANO_INGEST_IDEMPOTENCY_MAX_KEYS",
+            nano_spool::ingest::server::default_idempotency_max_keys_for_host(),
+        )?;
 
         Ok(Self {
             tls_cert_path,
@@ -2099,6 +2103,7 @@ async fn async_main() -> Result<()> {
             .with(nano_spool::sentry_telemetry::tracing_layer())
             .init();
     }
+    nano_budget::RuntimeResourceBudget::detect().log_resolved("nano-spool");
     let cli = Cli::parse();
 
     match cli.cmd {
@@ -2542,7 +2547,7 @@ async fn async_main() -> Result<()> {
                         let flusher = Arc::new(MultiVmIngestFlusher::open(
                             flusher_cfg,
                             Arc::clone(&store),
-                            catalog,
+                            Arc::clone(&catalog),
                         )?);
                         // P1-24: Bind the upgradeable HTTP/HTTPS listener BEFORE awaited WAL/spill
                         // recovery so Kubernetes startupProbe (`/livez`) immediately receives
@@ -2868,6 +2873,33 @@ async fn async_main() -> Result<()> {
                     server_cfg.shared_state.clone(),
                 ),
             ));
+                        // Wire `POST /internal/entity-directory/fdr-lookups` on Multi-VM ingest
+                        // nodes via the fast-lane `OCSFIDL1` delta protocol (`fdr_{batch_hash_16}`).
+                        {
+                            let store_fdr = Arc::clone(&store);
+                            let catalog_fdr = Arc::clone(&catalog);
+                            let prefix_fdr = multivm_cfg.key_prefix.clone();
+                            let node_id_fdr = multivm_cfg.node_id.clone();
+                            let fdr_handler: nano_spool::ingest::FdrLookupsIngestHandler =
+                                Arc::new(move |batch| {
+                                    let store_cl = Arc::clone(&store_fdr);
+                                    let catalog_cl = Arc::clone(&catalog_fdr);
+                                    let prefix_cl = prefix_fdr.clone();
+                                    let node_cl = node_id_fdr.clone();
+                                    Box::pin(async move {
+                                        nano_spool::storage::multivm::upload_fdr_lookups_sidecar(
+                                            store_cl,
+                                            catalog_cl,
+                                            &prefix_cl,
+                                            &node_cl,
+                                            &batch.batch_hash_16,
+                                            batch.sidecar,
+                                        )
+                                        .await
+                                    })
+                                });
+                            server_cfg.fdr_lookups_handler = Some(fdr_handler);
+                        }
                         // Round 3 #7: physical GDPR erasure on a multi-VM ingest node (its buffer
                         // and WAL, then the tenant's segments in the shared object store).
                         {
@@ -3743,6 +3775,23 @@ async fn async_main() -> Result<()> {
                     server_cfg.shared_state.clone(),
                 ),
             ));
+            if let Some(ref ph) = pipeline_handle {
+                let ed_handle = ph.entity_directory_sync_handle();
+                let fdr_handler: nano_spool::ingest::FdrLookupsIngestHandler =
+                    Arc::new(move |batch| {
+                        let ed_h = ed_handle.clone();
+                        Box::pin(async move {
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            let count = tokio::task::spawn_blocking(move || {
+                                ed_h.apply_identity_sidecar(&batch.sidecar, now_ms)
+                            })
+                            .await
+                            .context("join single-VM FDR lookups sidecar apply task")??;
+                            Ok(count > 0)
+                        })
+                    });
+                server_cfg.fdr_lookups_handler = Some(fdr_handler);
+            }
             let forge_bridge = Arc::new(
                 ForgeAutoSynthesizer::from_env().with_builtin_parsers_dir(parsers_dir.clone()),
             );

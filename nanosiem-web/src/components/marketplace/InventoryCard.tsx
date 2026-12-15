@@ -54,8 +54,9 @@ export function InventoryCard({ item, onOpen, airGap = false }: { item: Inventor
   // A browsing card describes the integration; once it needs attention the
   // reason takes over the body.
   const body = item.reason && item.reason !== 'not_installed' ? inventoryReason(item) : item.description || inventoryReason(item);
+  const isBulkFeed = item.entry?.execution_backend === 'bulk_feed';
   return <CatalogCard id={item.id} name={item.name} onOpen={onOpen}
-    meta={<>{item.provided_by_bundle ? <><MetaBadge>nano <Term nested id="feed-bundle">feed bundle</Term></MetaBadge> · {item.provided_by_bundle.revision !== null && <span data-testid="inventory-card-bundle-rev">rev {item.provided_by_bundle.revision} · </span>}</> : null}{item.kind} · {humanizeEnum(item.category)} · {inventoryHealthLabel(item.effective_health)}{item.sandbox && <> · <SandboxBadge item={item} /></>}</>}
+    meta={<>{item.provided_by_bundle ? <><MetaBadge>nano <Term nested id="feed-bundle">feed bundle</Term></MetaBadge> · {item.provided_by_bundle.revision !== null && <span data-testid="inventory-card-bundle-rev">rev {item.provided_by_bundle.revision} · </span>}</> : null}{isBulkFeed && <><MetaBadge><span data-testid="bulk-feed-badge">Declarative Bulk Feed</span></MetaBadge> · </>}{item.kind} · {humanizeEnum(item.category)} · {inventoryHealthLabel(item.effective_health)}{item.sandbox && <> · <SandboxBadge item={item} /></>}</>}
     body={body}
     footerLabel={executionStageLabel(item.execution_stage)}
     footerAction={<span className={item.requirement || item.provided_by_bundle ? 'text-muted-foreground' : 'text-primary'}>{inventoryAction(item)}</span>}

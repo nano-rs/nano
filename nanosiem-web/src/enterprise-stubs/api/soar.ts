@@ -14,4 +14,42 @@ export class SoarApi {
   settings(): Promise<never> {
     return ENTERPRISE_ONLY();
   }
+  connections(): Promise<never> {
+    return ENTERPRISE_ONLY();
+  }
+  getConnections(): Promise<never> {
+    return ENTERPRISE_ONLY();
+  }
+  listCustomPacks(): Promise<never> {
+    return ENTERPRISE_ONLY();
+  }
+  getCustomPack(_name: string): Promise<never> {
+    void _name;
+    return ENTERPRISE_ONLY();
+  }
+  validateCustomPack(_yaml: string): Promise<never> {
+    void _yaml;
+    return ENTERPRISE_ONLY();
+  }
+  createCustomPack(_body: unknown): Promise<never> {
+    void _body;
+    return ENTERPRISE_ONLY();
+  }
+  updateCustomPack(_name: string, _body: unknown): Promise<never> {
+    void _name;
+    void _body;
+    return ENTERPRISE_ONLY();
+  }
+  deleteCustomPack(_name: string): Promise<never> {
+    void _name;
+    return ENTERPRISE_ONLY();
+  }
+  draftCustomPack(_body: unknown): Promise<never> {
+    void _body;
+    return ENTERPRISE_ONLY();
+  }
+  upsertEgressAllowlistEntry(_body: unknown): Promise<never> {
+    void _body;
+    return ENTERPRISE_ONLY();
+  }
 }

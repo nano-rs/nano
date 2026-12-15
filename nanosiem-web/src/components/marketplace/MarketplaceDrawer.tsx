@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   AlertTriangle, Check, CheckCircle, Code as CodeIcon, Copy, Download,
-  Eye, EyeOff, FileDown, Info, KeyRound, Lock, Plug, RefreshCw, Save,
+  Eye, EyeOff, FileDown, Info, KeyRound, Layers, Lock, Plug, RefreshCw, Save,
   Settings as SettingsIcon, Trash2, Zap,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
@@ -19,14 +19,20 @@ import { PreviewModal } from './PreviewModal';
 import { useAuth } from '@/contexts/AuthContext';
 import { api } from '@/lib/api';
 import { useAirGap } from '@/hooks/use-air-gap';
-import type { CredentialFieldDef, MarketplaceCatalogEntry } from '@/lib/api/marketplace';
+import type { ConfigureRequest, CredentialFieldDef, MarketplaceCatalogEntry } from '@/lib/api/marketplace';
 import { useToast } from '@/hooks/use-toast';
 import { formatNumber, formatUTCCompact } from '@/lib/date-utils';
 import { cn } from '@/lib/utils';
-import { isDataFeed, isIpInfoEntry } from '@/lib/api/marketplace';
+import {
+  bulkFeedSupportsIpGeoReplacement,
+  getBulkFeedSpec,
+  isDataFeed,
+  isIpInfoEntry,
+} from '@/lib/api/marketplace';
 import { ConnectionsTab } from './ConnectionsTab';
 import { MonoSwatch, getCategoryTone } from './MonoSwatch';
-import { humanizeEnum } from '@/lib/marketplace-labels';
+import { executionBackendLabel, humanizeEnum } from '@/lib/marketplace-labels';
+import { VaultConnectionSelect } from '@/components/credentials/VaultConnectionSelect';
 import { StateBadge, getIntegrationState, IpInfoCredit } from './IntegrationCard';
 import { BundleFeedStatus } from './BundleFeedStatus';
 import { bundleProvisions, platformFeedForEntry, type BundleProvision } from '@/lib/api/marketplace-inventory';
@@ -109,6 +115,15 @@ export function MarketplaceDrawer({
   const [showSecrets, setShowSecrets] = useState<Record<string, boolean>>({});
   const [savingCreds, setSavingCreds] = useState(false);
   const [credsDirty, setCredsDirty] = useState(false);
+  const [bulkConnectionId, setBulkConnectionId] = useState<string | undefined>(undefined);
+  const [initialBulkConnectionId, setInitialBulkConnectionId] = useState<string | undefined>(undefined);
+  const [bulkReplaceIpGeo, setBulkReplaceIpGeo] = useState(false);
+  const [initialBulkReplaceIpGeo, setInitialBulkReplaceIpGeo] = useState(false);
+  const [confirmReplaceSlotOpen, setConfirmReplaceSlotOpen] = useState(false);
+  const [savingBulkConfig, setSavingBulkConfig] = useState(false);
+  const bulkConnectionDirty = (bulkConnectionId ?? '') !== (initialBulkConnectionId ?? '');
+  const bulkReplaceDirty = bulkReplaceIpGeo !== initialBulkReplaceIpGeo;
+  const bulkConfigDirty = bulkConnectionDirty || bulkReplaceDirty;
   const [syncing, setSyncing] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -128,6 +143,11 @@ export function MarketplaceDrawer({
     setPristineCredentials({});
     setShowSecrets({});
     setCredsDirty(false);
+    setBulkConnectionId(undefined);
+    setInitialBulkConnectionId(undefined);
+    setBulkReplaceIpGeo(false);
+    setInitialBulkReplaceIpGeo(false);
+    setConfirmReplaceSlotOpen(false);
     setUninstallOpen(false);
     setDeleteOpen(false);
     setTab(initialTab === 'connections' && (!sandboxAvailable || !canViewConnections) ? 'config' : initialTab);
@@ -143,6 +163,21 @@ export function MarketplaceDrawer({
         }
         setPristineCredentials(initialReadable);
         setCredentials(initialReadable);
+        if (loaded.execution_backend === 'bulk_feed') {
+          // P2-25: Hydrate from stored `bulk_feed_install` state (never from spec default).
+          const storedConn =
+            loaded.bulk_feed_install?.connection_id ??
+            (typeof loaded.config?.connection_id === 'string' ? loaded.config.connection_id : undefined);
+          const normalizedConn = storedConn || undefined;
+          const storedReplacesIpGeo = loaded.bulk_feed_install
+            ? loaded.bulk_feed_install.replaces_slot === 'ip_geo'
+            : loaded.config?.replaces_slot === 'ip_geo';
+          setInitialBulkConnectionId(normalizedConn);
+          setBulkConnectionId(normalizedConn);
+          setInitialBulkReplaceIpGeo(storedReplacesIpGeo);
+          setBulkReplaceIpGeo(storedReplacesIpGeo);
+          setConfirmReplaceSlotOpen(false);
+        }
       })
       .catch(err =>
         toast({
@@ -398,6 +433,61 @@ export function MarketplaceDrawer({
     }
   };
 
+  const executeSaveBulkFeedConfig = async () => {
+    if (!entry || entry.execution_backend !== 'bulk_feed') return;
+    setSavingBulkConfig(true);
+    try {
+      const supportsIpGeo = bulkFeedSupportsIpGeoReplacement(entry);
+      // P2-25: Send `replaces_slot` ONLY when the user explicitly toggled it, and
+      // pass `clear_connection_id: true` when switching a stored binding back to "None".
+      const payload: ConfigureRequest = {};
+      if (bulkConnectionDirty) {
+        if (bulkConnectionId) {
+          payload.connection_id = bulkConnectionId;
+        } else if (initialBulkConnectionId) {
+          payload.clear_connection_id = true;
+        }
+      }
+      if (supportsIpGeo && bulkReplaceDirty) {
+        payload.replaces_slot = bulkReplaceIpGeo ? 'ip_geo' : '';
+      }
+      const updated = await api.marketplace.configureEnrichment(entry.slug, payload);
+      setEntry(updated);
+      const nextConn =
+        updated.bulk_feed_install?.connection_id ??
+        (bulkConnectionDirty ? bulkConnectionId : initialBulkConnectionId) ??
+        undefined;
+      const nextReplacesIpGeo = updated.bulk_feed_install
+        ? updated.bulk_feed_install.replaces_slot === 'ip_geo'
+        : bulkReplaceIpGeo;
+      setInitialBulkConnectionId(nextConn || undefined);
+      setBulkConnectionId(nextConn || undefined);
+      setInitialBulkReplaceIpGeo(nextReplacesIpGeo);
+      setBulkReplaceIpGeo(nextReplacesIpGeo);
+      setConfirmReplaceSlotOpen(false);
+      onUpdated();
+      toast({ title: 'Bulk feed saved', description: `${entry.name} settings updated` });
+    } catch (err) {
+      toast({
+        title: 'Could not save bulk feed settings',
+        description: err instanceof Error && err.message ? err.message : 'Failed to save settings',
+        variant: 'destructive',
+      });
+    } finally {
+      setSavingBulkConfig(false);
+    }
+  };
+
+  // R2-33: Gate fleet-wide `replaces_slot` transitions to/from `ip_geo` behind ConfirmDialog.
+  const handleSaveBulkFeedConfig = async () => {
+    if (!entry || entry.execution_backend !== 'bulk_feed') return;
+    if (bulkFeedSupportsIpGeoReplacement(entry) && bulkReplaceDirty) {
+      setConfirmReplaceSlotOpen(true);
+      return;
+    }
+    await executeSaveBulkFeedConfig();
+  };
+
   const handleSaveCredentials = async () => {
     if (!entry) return;
     setSavingCreds(true);
@@ -483,6 +573,13 @@ export function MarketplaceDrawer({
               handleUpdate={handleUpdate}
               handleExport={handleExport}
               handleSaveCredentials={handleSaveCredentials}
+              bulkConnectionId={bulkConnectionId}
+              setBulkConnectionId={setBulkConnectionId}
+              bulkReplaceIpGeo={bulkReplaceIpGeo}
+              setBulkReplaceIpGeo={setBulkReplaceIpGeo}
+              bulkConfigDirty={bulkConfigDirty}
+              savingBulkConfig={savingBulkConfig}
+              handleSaveBulkFeedConfig={handleSaveBulkFeedConfig}
               syncing={syncing}
               updating={updating}
               exporting={exporting}
@@ -495,6 +592,40 @@ export function MarketplaceDrawer({
           )}
         </SheetContent>
       </Sheet>
+      <ConfirmDialog
+        open={confirmReplaceSlotOpen}
+        onOpenChange={setConfirmReplaceSlotOpen}
+        icon={<AlertTriangle className="h-4 w-4 text-amber-500" strokeWidth={1.5} />}
+        title={
+          bulkReplaceIpGeo
+            ? 'Replace default IP geolocation?'
+            : 'Restore default IP geolocation?'
+        }
+        description={
+          bulkReplaceIpGeo ? (
+            <>
+              Saving will replace the built-in{' '}
+              <span className="font-medium text-foreground">IPinfo Lite</span> geolocation feed
+              with <span className="font-medium text-foreground">{entry?.name}</span> for the
+              fleet-wide <span className="font-mono text-foreground">ip_geo</span> slot across
+              all ingest and search nodes.
+            </>
+          ) : (
+            <>
+              Saving will stop routing the fleet-wide{' '}
+              <span className="font-mono text-foreground">ip_geo</span> slot through{' '}
+              <span className="font-medium text-foreground">{entry?.name}</span> and restore the
+              built-in <span className="font-medium text-foreground">IPinfo Lite</span>{' '}
+              geolocation feed across all ingest and search nodes.
+            </>
+          )
+        }
+        confirmLabel={bulkReplaceIpGeo ? 'Replace IPinfo Lite' : 'Restore IPinfo Lite'}
+        loadingLabel="Saving…"
+        variant="warning"
+        loading={savingBulkConfig}
+        onConfirm={() => void executeSaveBulkFeedConfig()}
+      />
       <ConfirmDialog
         open={uninstallOpen}
         onOpenChange={setUninstallOpen}
@@ -563,6 +694,13 @@ interface DrawerInnerProps {
   handleUpdate: () => Promise<void>;
   handleExport: () => Promise<void>;
   handleSaveCredentials: () => Promise<void>;
+  bulkConnectionId: string | undefined;
+  setBulkConnectionId: (cid: string | undefined) => void;
+  bulkReplaceIpGeo: boolean;
+  setBulkReplaceIpGeo: (next: boolean) => void;
+  bulkConfigDirty: boolean;
+  savingBulkConfig: boolean;
+  handleSaveBulkFeedConfig: () => Promise<void>;
   syncing: boolean;
   updating: boolean;
   exporting: boolean;
@@ -582,6 +720,8 @@ function DrawerInner(props: DrawerInnerProps) {
     showSecrets, setShowSecrets, generateToken,
     handleToggleEnabled, handleSync, onRequestUninstall, prepareCustomCollectorDelete,
     handleUpdate, handleExport, handleSaveCredentials,
+    bulkConnectionId, setBulkConnectionId, bulkReplaceIpGeo, setBulkReplaceIpGeo,
+    bulkConfigDirty, savingBulkConfig, handleSaveBulkFeedConfig,
     syncing, updating, exporting, savingCreds,
     canPreview, canDeleteCustomCollector, canViewConnections, checkingDelete, sandboxAvailable,
     onOpenPreview, bundleProvision,
@@ -605,10 +745,19 @@ function DrawerInner(props: DrawerInnerProps) {
           <div className="text-[11.5px] text-muted-foreground mt-1 line-clamp-2" style={{ textWrap: 'pretty' }}>
             {entry.description}
           </div>
-          <div className="mt-2 flex items-center gap-1.5 text-[10px] font-mono text-muted-foreground">
+          <div className="mt-2 flex items-center gap-1.5 text-[10px] font-mono text-muted-foreground flex-wrap">
             <span className="px-1.5 py-px rounded bg-muted/40 border border-border/60 uppercase tracking-[0.08em]">
               {humanizeEnum(entry.category)}
             </span>
+            {entry.execution_backend === 'bulk_feed' && (
+              <span
+                data-testid="drawer-bulk-feed-badge"
+                className="inline-flex items-center gap-1 px-1.5 py-px rounded bg-primary/10 border border-primary/30 text-primary"
+              >
+                <Layers className="w-2.5 h-2.5" strokeWidth={1.75} />
+                {executionBackendLabel('bulk_feed')}
+              </span>
+            )}
             <span>·</span>
             <span>{entry.author || 'core-enrichments'}@v{entry.installed_version ?? entry.manifest_version}</span>
           </div>
@@ -680,6 +829,13 @@ function DrawerInner(props: DrawerInnerProps) {
             canDeleteCustomCollector={canDeleteCustomCollector}
             checkingDelete={checkingDelete}
             handleSaveCredentials={handleSaveCredentials}
+            bulkConnectionId={bulkConnectionId}
+            setBulkConnectionId={setBulkConnectionId}
+            bulkReplaceIpGeo={bulkReplaceIpGeo}
+            setBulkReplaceIpGeo={setBulkReplaceIpGeo}
+            bulkConfigDirty={bulkConfigDirty}
+            savingBulkConfig={savingBulkConfig}
+            handleSaveBulkFeedConfig={handleSaveBulkFeedConfig}
             canConfigure={canPreview}
             syncing={syncing}
             savingCreds={savingCreds}
@@ -744,7 +900,11 @@ function AboutTab({ entry }: { entry: MarketplaceCatalogEntry }) {
         ? 'CC BY-SA 4.0'
         : null;
   const runtimeLabel =
-    entry.execution_backend === 'deno' ? 'wasm sandbox' : entry.execution_backend;
+    entry.execution_backend === 'deno'
+      ? 'wasm sandbox'
+      : entry.execution_backend === 'bulk_feed'
+        ? executionBackendLabel('bulk_feed')
+        : entry.execution_backend;
   const usageCopy =
     entry.execution_backend === 'collector'
       ? 'Pulls scheduled vendor events into Log Sources through configured tenant connections.'
@@ -810,6 +970,13 @@ interface ConfigTabProps {
   canDeleteCustomCollector: boolean;
   checkingDelete: boolean;
   handleSaveCredentials: () => Promise<void>;
+  bulkConnectionId: string | undefined;
+  setBulkConnectionId: (cid: string | undefined) => void;
+  bulkReplaceIpGeo: boolean;
+  setBulkReplaceIpGeo: (next: boolean) => void;
+  bulkConfigDirty: boolean;
+  savingBulkConfig: boolean;
+  handleSaveBulkFeedConfig: () => Promise<void>;
   canConfigure: boolean;
   syncing: boolean;
   savingCreds: boolean;
@@ -824,8 +991,19 @@ function ConfigTab(props: ConfigTabProps) {
     showSecrets, setShowSecrets, generateToken,
     handleToggleEnabled, handleSync, onRequestUninstall, prepareCustomCollectorDelete,
     handleSaveCredentials, canConfigure, canDeleteCustomCollector, checkingDelete,
+    bulkConnectionId, setBulkConnectionId, bulkReplaceIpGeo, setBulkReplaceIpGeo,
+    bulkConfigDirty, savingBulkConfig, handleSaveBulkFeedConfig,
     syncing, savingCreds, hasUpdate, handleUpdate, updating,
   } = props;
+
+  const isBulkFeed = entry.execution_backend === 'bulk_feed';
+  const bulkFeedSpec = isBulkFeed ? getBulkFeedSpec(entry) : null;
+  const bulkInstall = isBulkFeed ? entry.bulk_feed_install ?? null : null;
+  const supportsIpGeoReplace = isBulkFeed && bulkFeedSupportsIpGeoReplacement(entry);
+  const displayRecordCount = bulkInstall ? bulkInstall.last_record_count : entry.record_count;
+  const displayLastSyncAt = bulkInstall?.last_sync_at ?? entry.last_sync_at;
+  const displayLastSyncStatus = bulkInstall?.last_sync_status ?? entry.last_sync_status;
+  const displayLastError = bulkInstall?.last_sync_error ?? entry.last_error;
 
   const credentialFields: CredentialFieldDef[] = entry.credential_fields ?? [];
   const needsCreds = entry.requires_credential !== 'none' && credentialFields.length > 0;
@@ -869,29 +1047,110 @@ function ConfigTab(props: ConfigTabProps) {
       )}
 
       {/* Status + record_count + last_sync + last_error */}
-      {entry.installed && (isDataFeed(entry) || entry.last_sync_at || entry.last_error) && (
+      {entry.installed && (isDataFeed(entry) || displayLastSyncAt || displayLastError) && (
         <div className="rounded-md border border-border/60 bg-card divide-y divide-border/60">
-          {isDataFeed(entry) && entry.record_count > 0 && (
+          {isDataFeed(entry) && displayRecordCount > 0 && (
             <div className="px-3 py-2.5 flex items-center justify-between">
               <span className="text-[12px] text-muted-foreground">Records</span>
-              <span className="font-mono text-[12px] text-foreground">{formatNumber(entry.record_count)}</span>
-            </div>
-          )}
-          {entry.last_sync_at && (
-            <div className="px-3 py-2.5 flex items-center justify-between">
-              <span className="text-[12px] text-muted-foreground">Last sync</span>
-              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-foreground">
-                {entry.last_sync_status === 'success' && <CheckCircle className="w-3.5 h-3.5 text-emerald-500" />}
-                {entry.last_sync_status === 'failed' && <AlertTriangle className="w-3.5 h-3.5 text-red-500" />}
-                {formatUTCCompact(entry.last_sync_at)}
+              <span className="font-mono text-[12px] text-foreground" data-testid="drawer-record-count">
+                {formatNumber(displayRecordCount)}
               </span>
             </div>
           )}
-          {entry.last_error && (
-            <div className="px-3 py-2.5 text-[11px] text-red-500 font-mono whitespace-pre-wrap break-words">
-              {entry.last_error}
+          {displayLastSyncAt && (
+            <div className="px-3 py-2.5 flex items-center justify-between">
+              <span className="text-[12px] text-muted-foreground">Last sync</span>
+              <span
+                className="inline-flex items-center gap-1.5 font-mono text-[11px] text-foreground"
+                data-testid="drawer-last-sync"
+              >
+                {displayLastSyncStatus === 'success' && <CheckCircle className="w-3.5 h-3.5 text-emerald-500" />}
+                {displayLastSyncStatus === 'failed' && <AlertTriangle className="w-3.5 h-3.5 text-red-500" />}
+                {formatUTCCompact(displayLastSyncAt)}
+              </span>
             </div>
           )}
+          {displayLastError && (
+            <div className="px-3 py-2.5 text-[11px] text-red-500 font-mono whitespace-pre-wrap break-words">
+              {displayLastError}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Declarative BulkFeed configuration (saved vault connection + optional ip_geo replacement) */}
+      {entry.installed && isBulkFeed && (
+        <div className="space-y-3" data-testid="bulk-feed-config-section">
+          <div className="flex items-center gap-2">
+            <Layers className="w-[12px] h-[12px] text-primary" strokeWidth={1.75} />
+            <Eyebrow>Declarative Bulk Feed</Eyebrow>
+            {(bulkInstall?.slot || bulkFeedSpec?.slot) && (
+              <span className="ml-auto font-mono text-[10px] text-muted-foreground">
+                slot: <span className="text-foreground">{bulkInstall?.slot || bulkFeedSpec?.slot}</span>
+              </span>
+            )}
+          </div>
+          <div className="rounded-md border border-border/60 bg-card p-3 space-y-3">
+            <VaultConnectionSelect
+              label="Connection (optional)"
+              value={bulkConnectionId}
+              onChange={setBulkConnectionId}
+              disabled={!canConfigure}
+              noneLabel="None — use feed credentials below (or public feed)"
+              testId="bulk-feed-config-connection-select"
+              helpText="Bind a saved HTTP/SaaS vault credential for outbound feed fetches."
+            />
+
+            {supportsIpGeoReplace && (
+              <div className="space-y-2">
+                <div className="flex items-start justify-between gap-3 rounded-md border border-border/60 bg-muted/20 px-3 py-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <Label
+                      htmlFor="drawer-replace-ip-geo"
+                      className="text-[12px] text-foreground cursor-pointer"
+                    >
+                      Replace default IP geolocation (IPinfo Lite)
+                    </Label>
+                    <p className="text-[11px] text-muted-foreground leading-snug">
+                      Overrides <code className="font-mono text-[10.5px]">ip_geo</code> with this feed
+                      (<code className="font-mono text-[10.5px]">replaces_slot: &quot;ip_geo&quot;</code>).
+                    </p>
+                  </div>
+                  <Switch
+                    id="drawer-replace-ip-geo"
+                    data-testid="bulk-feed-config-replaces-slot-toggle"
+                    checked={bulkReplaceIpGeo}
+                    onCheckedChange={setBulkReplaceIpGeo}
+                    disabled={!canConfigure}
+                  />
+                </div>
+                {bulkReplaceIpGeo && (
+                  <div
+                    data-testid="bulk-feed-config-ip-geo-warning"
+                    className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-700 dark:text-amber-300"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" strokeWidth={1.75} />
+                    <span>
+                      Replacing <strong>IPinfo Lite</strong> switches fleet-wide IP geolocation lookups to this feed
+                      once synced. Disable or uninstall to revert to IPinfo Lite.
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {bulkConfigDirty && canConfigure && (
+              <Button
+                size="sm"
+                className="h-8 rounded-md"
+                onClick={handleSaveBulkFeedConfig}
+                disabled={savingBulkConfig}
+              >
+                {savingBulkConfig ? <LoadingIcon className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+                Save bulk feed settings
+              </Button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1120,13 +1379,24 @@ interface CodeTabProps {
 }
 
 function CodeTab({ entry, handleExport, exporting }: CodeTabProps) {
-  const code = entry.code || `// ${entry.name} enrichment\n// configure & activate to start using it\n\ninterface AgentEnrichmentResult {\n  raw: string;\n  enrich_type: "domain" | "hash" | "ip";\n  risk_score: number;\n  tags?: string[];\n  cache?: "warming" | "ready";\n}\n\nasync function enrich(\n  ev: EnrichEvent,\n  ctx: EnrichCtx\n): Promise<AgentEnrichmentResult>`;
+  const bulkYaml =
+    entry.execution_backend === 'bulk_feed' && typeof entry.config?.bulk_feed_yaml === 'string'
+      ? entry.config.bulk_feed_yaml
+      : null;
+  const code =
+    bulkYaml ||
+    entry.code ||
+    `// ${entry.name} enrichment\n// configure & activate to start using it\n\ninterface AgentEnrichmentResult {\n  raw: string;\n  enrich_type: "domain" | "hash" | "ip";\n  risk_score: number;\n  tags?: string[];\n  cache?: "warming" | "ready";\n}\n\nasync function enrich(\n  ev: EnrichEvent,\n  ctx: EnrichCtx\n): Promise<AgentEnrichmentResult>`;
 
   return (
     <div className="p-0">
       <div className="px-5 py-2 border-b border-border flex items-center gap-2 bg-muted/20">
         <span className="font-mono text-[11px] text-muted-foreground">
-          {entry.execution_backend === 'collector' ? 'collector.ts' : 'code.ts'}
+          {entry.execution_backend === 'bulk_feed'
+            ? 'bulk_feed.yaml'
+            : entry.execution_backend === 'collector'
+              ? 'collector.ts'
+              : 'code.ts'}
         </span>
         <div className="flex-1" />
         {entry.execution_backend === 'deno' && entry.custom_enrichment_id && (

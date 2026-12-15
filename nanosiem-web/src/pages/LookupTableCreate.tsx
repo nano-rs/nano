@@ -49,6 +49,7 @@ import { cn } from '@/lib/utils';
 import { Checkbox } from '@/components/ui/checkbox';
 import { firstRowIsHeader, urlFirstRowIsHeader } from '@/lib/lookup-header';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { VaultConnectionSelect } from '@/components/credentials/VaultConnectionSelect';
 
 
 // --------------------------------------------------------------------
@@ -1294,6 +1295,8 @@ function UrlMode({ onBack, onCancel, onSaved }: { onBack: () => void; onCancel: 
   const [cron, setCron] = useState('0 0 * * *');
   const [mode, setMode] = useState<'replace' | 'append'>('replace');
   const [enabled, setEnabled] = useState(true);
+  const [connectionId, setConnectionId] = useState<string | undefined>(undefined);
+  const [authHeaders, setAuthHeaders] = useState<Array<{ key: string; value: string }>>([]);
   const [saving, setSaving] = useState(false);
 
   const saveEnabled = !!name.trim() && !!url.trim();
@@ -1310,9 +1313,16 @@ function UrlMode({ onBack, onCancel, onSaved }: { onBack: () => void; onCancel: 
         columns: [{ name: '_placeholder', data_type: 'text', nullable: true }],
       });
       createdPlaceholder = true;
+      const cleanedHeaders: Record<string, string> = {};
+      for (const row of authHeaders) {
+        const k = row.key.trim();
+        if (k) cleanedHeaders[k] = row.value;
+      }
       const ingestionReq: UpsertLookupIngestionRequest = {
         url,
         cron_expression: cron,
+        connection_id: connectionId || undefined,
+        ...(Object.keys(cleanedHeaders).length > 0 ? { auth_headers: cleanedHeaders } : {}),
         parser_config: { format: format === 'tsv' ? 'csv' : format, csv_delimiter: format === 'tsv' ? '\t' : undefined, has_header: headerEdited ? hasHeader : undefined },
         mode,
         enabled,
@@ -1410,6 +1420,74 @@ function UrlMode({ onBack, onCancel, onSaved }: { onBack: () => void; onCancel: 
             <Checkbox checked={hasHeader} onCheckedChange={(value) => { setHasHeader(Boolean(value)); setHeaderEdited(true); }} />
             First row is header
           </label>
+
+          {/* Authentication (optional saved vault connection or inline headers) */}
+          <div className="rounded-md border border-border bg-card p-4 space-y-3">
+            <VaultConnectionSelect
+              label="Connection (optional)"
+              value={connectionId}
+              onChange={setConnectionId}
+              noneLabel="None — public URL or inline auth headers"
+              testId="lookup-create-connection-select"
+              helpText={
+                connectionId
+                  ? 'Vault credentials are injected automatically; inline auth headers are optional.'
+                  : 'Use a saved HTTP/SaaS vault credential, or add inline auth headers below if the endpoint requires authentication.'
+              }
+            />
+
+            {authHeaders.length > 0 && (
+              <div className="space-y-1.5" data-testid="lookup-create-inline-auth-headers">
+                <div className="text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground/70">
+                  inline auth headers {connectionId ? '(optional override)' : ''}
+                </div>
+                {authHeaders.map((row, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <input
+                      value={row.key}
+                      onChange={(e) =>
+                        setAuthHeaders((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, key: e.target.value } : item)),
+                        )
+                      }
+                      placeholder="Header name (e.g. Authorization)"
+                      aria-label={`Auth header name ${idx + 1}`}
+                      className="flex-1 h-[30px] rounded-md border border-border bg-background px-2 text-[12px] text-foreground placeholder:text-muted-foreground/60 outline-none focus:border-primary/50 font-mono"
+                    />
+                    <input
+                      type="password"
+                      value={row.value}
+                      onChange={(e) =>
+                        setAuthHeaders((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, value: e.target.value } : item)),
+                        )
+                      }
+                      placeholder="Header value"
+                      aria-label={`Auth header value ${idx + 1}`}
+                      className="flex-1 h-[30px] rounded-md border border-border bg-background px-2 text-[12px] text-foreground placeholder:text-muted-foreground/60 outline-none focus:border-primary/50 font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setAuthHeaders((prev) => prev.filter((_, i) => i !== idx))}
+                      className="h-[30px] w-[30px] shrink-0 rounded-md border border-border text-muted-foreground hover:text-destructive inline-flex items-center justify-center"
+                      aria-label={`Remove header ${row.key || idx + 1}`}
+                    >
+                      <X className="w-3 h-3" strokeWidth={2} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setAuthHeaders((prev) => [...prev, { key: '', value: '' }])}
+              className="inline-flex items-center gap-1 text-[10.5px] font-mono text-muted-foreground hover:text-foreground"
+            >
+              <Plus className="w-3 h-3" strokeWidth={2} />
+              {authHeaders.length > 0 ? 'Add another header' : 'Add inline auth header (optional)'}
+            </button>
+          </div>
 
           {/* Schedule */}
           <div className="rounded-md border border-border bg-card p-4">

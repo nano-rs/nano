@@ -35,7 +35,7 @@ import { useToast } from '@/hooks/use-toast';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
-import type { MarketplaceCatalogEntry } from '@/lib/api/marketplace';
+import type { InstallRequest, MarketplaceCatalogEntry } from '@/lib/api/marketplace';
 import { CoverageHero } from '@/components/marketplace/CoverageHero';
 import { InstallDialog } from '@/components/marketplace/InstallDialog';
 import { MarketplacePageShell, StatsStrip, Section, SECTIONS, EmptyState, LoadErrorState, SourcesMenu } from '@/components/marketplace/MarketplaceShell';
@@ -158,9 +158,9 @@ export function Marketplace() {
     && (connectionTab === 'connections' ? canViewConnections : canConfigure);
 
   // ── Mutations ───────────────────────────────────────────────────────
-  const install = async (slug: string, credentials?: Record<string, string>) => {
+  const install = async (slug: string, request?: InstallRequest) => {
     try {
-      await api.marketplace.installEnrichment(slug, credentials ? { credentials } : undefined);
+      await api.marketplace.installEnrichment(slug, request);
       toast({ title: 'Installed', description: 'Integration installed and enabled' });
       refreshInventory();
     } catch (error) {
@@ -171,8 +171,14 @@ export function Marketplace() {
   const startInstall = (item: InventoryItem) => {
     const entry = item.entry;
     if (!entry) return;
-    if (entry.requires_credential !== 'none' && entry.credential_fields.length > 0) setInstallEntry(entry);
-    else void install(entry.slug).catch(() => {});
+    if (
+      entry.execution_backend === 'bulk_feed' ||
+      (entry.requires_credential !== 'none' && entry.credential_fields.length > 0)
+    ) {
+      setInstallEntry(entry);
+    } else {
+      void install(entry.slug).catch(() => {});
+    }
   };
   const mutation = useMutation({
     mutationFn: async ({ item, action }: { item: InventoryItem; action: 'toggle' | 'uninstall' }) => {

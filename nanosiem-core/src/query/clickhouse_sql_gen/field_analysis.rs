@@ -1096,8 +1096,22 @@ pub(crate) fn collect_computed_field_names(query: &Query) -> HashSet<String> {
             "identity_source",
             "identity_fqdn",
             "identity_ip",
+            "reassignment_suspected",
+            "identity_gap_secs",
+            "identity_candidates",
         ] {
             computed.insert(f.to_string());
+        }
+        for pfx in ["src_identity", "dest_identity", "user_identity", "host_identity"] {
+            for suffix in [
+                "source",
+                "confidence",
+                "reassignment_suspected",
+                "gap_secs",
+                "candidates",
+            ] {
+                computed.insert(format!("{pfx}_{suffix}"));
+            }
         }
     }
     if resolve_identity_count == 1 {

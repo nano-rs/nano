@@ -155,3 +155,67 @@ fn only_missing_servers_count_as_unreachable() {
     )));
     assert!(!is_unreachable_replica_error(&Error::Custom("x".to_string())));
 }
+
+const MIGRATION_205: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../clickhouse/205_bulk_feed_slots.sql"
+));
+
+#[test]
+fn fable_p1_9_ip_context_attr_expr_and_bulk_lookup_sql_match_migration_205() {
+    for attr in IP_CONTEXT_ATTRIBUTES {
+        assert!(
+            MIGRATION_205.contains(&format!("{attr} String DEFAULT ''")),
+            "migration 205 ip_context_attrs_dict must declare attribute '{attr}'"
+        );
+        let expr = ip_context_attr_expr(attr, "ip");
+        assert!(
+            expr.contains("dictGetOrDefault('nanosiem.ip_context_attrs_dict'"),
+            "{expr}"
+        );
+        assert!(
+            expr.contains(&format!("'{attr}'")),
+            "{expr}"
+        );
+        assert!(
+            expr.contains("dictGetOrDefault('nanosiem.ip_context_trie_dict', 'ctx_id', toIPv4OrDefault(ip), toUInt64(0))")
+                && expr.contains("dictGetOrDefault('nanosiem.ip_context_trie_dict', 'ctx_id', toIPv6OrDefault(ip), toUInt64(0))"),
+            "ip_context_attr_expr must branch IPv4/IPv6 against ip_context_trie_dict: {expr}"
+        );
+    }
+
+    let sql = bulk_ip_context_lookup_sql();
+    assert!(sql.starts_with("SELECT ip, "), "{sql}");
+    assert!(sql.ends_with("FROM (SELECT arrayJoin(?) AS ip)"), "{sql}");
+    for attr in IP_CONTEXT_ATTRIBUTES {
+        assert!(
+            sql.contains(&ip_context_attr_expr(attr, "ip")),
+            "bulk_ip_context_lookup_sql must include ip_context_attr_expr('{attr}', 'ip'): {sql}"
+        );
+    }
+
+    let geo_sql = bulk_ip_geo_lookup_sql();
+    assert!(geo_sql.starts_with("SELECT ip, "), "{geo_sql}");
+    assert!(geo_sql.ends_with("FROM (SELECT arrayJoin(?) AS ip)"), "{geo_sql}");
+    for attr in IP_GEO_ATTRIBUTES {
+        assert!(
+            geo_sql.contains(&geo_attr_expr(attr, "ip")),
+            "bulk_ip_geo_lookup_sql must include geo_attr_expr('{attr}', 'ip'): {geo_sql}"
+        );
+    }
+}
+
+#[test]
+fn fable_p1_9_ip_context_reload_order_is_attrs_then_trie_and_honors_on_cluster() {
+    assert_eq!(
+        ip_context_reload_statements(""),
+        vec![
+            "SYSTEM RELOAD DICTIONARY nanosiem.ip_context_attrs_dict".to_string(),
+            "SYSTEM RELOAD DICTIONARY nanosiem.ip_context_trie_dict".to_string(),
+        ]
+    );
+    assert_eq!(
+        ip_context_reload_statements(" ON CLUSTER 'c'")[1],
+        "SYSTEM RELOAD DICTIONARY ON CLUSTER 'c' nanosiem.ip_context_trie_dict"
+    );
+}

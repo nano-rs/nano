@@ -74,6 +74,10 @@ pub enum ExecutionBackend {
     /// run by the enterprise threat-intel service. Installing one configures
     /// that provider; no code is installed or run in a sandbox.
     Lookup,
+    /// Unified declarative `BulkFeed` engine (zero executable code; streaming
+    /// IP/CIDR `.snap` or IOC JSON feeds across NanoStore and ClickHouse).
+    #[serde(rename = "bulk_feed")]
+    BulkFeed,
 }
 
 /// NAN-5284: the official lookup specs (`nano-connector/lookups/*.yaml`) a
@@ -98,6 +102,7 @@ impl std::fmt::Display for ExecutionBackend {
             ExecutionBackend::Identity => write!(f, "identity"),
             ExecutionBackend::Collector => write!(f, "collector"),
             ExecutionBackend::Lookup => write!(f, "lookup"),
+            ExecutionBackend::BulkFeed => write!(f, "bulk_feed"),
         }
     }
 }
@@ -112,6 +117,7 @@ impl std::str::FromStr for ExecutionBackend {
             "identity" => Ok(ExecutionBackend::Identity),
             "collector" => Ok(ExecutionBackend::Collector),
             "lookup" => Ok(ExecutionBackend::Lookup),
+            "bulk_feed" => Ok(ExecutionBackend::BulkFeed),
             _ => Err(format!("Invalid execution backend: {}", s)),
         }
     }
@@ -329,8 +335,31 @@ pub struct MarketplaceCatalogEntry {
     #[sqlx(skip)]
     pub platform_feed_id: Option<String>,
 
+    /// Runtime installation state for declarative `bulk_feed` entries (`bulk_feed_installs`),
+    /// exposing the bound vault credential, active `replaces_slot`, and sync status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(skip)]
+    pub bulk_feed_install: Option<BulkFeedInstallState>,
+
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Persisted install & runtime sync state for a declarative `BulkFeed` (`bulk_feed_installs`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, FromRow, utoipa::ToSchema)]
+pub struct BulkFeedInstallState {
+    pub slug: String,
+    #[serde(default, with = "typeid::cloud_credential::opt")]
+    #[schema(value_type = Option<String>)]
+    pub connection_id: Option<Uuid>,
+    pub slot: String,
+    #[serde(default)]
+    pub replaces_slot: Option<String>,
+    pub enabled: bool,
+    pub last_sync_at: Option<DateTime<Utc>>,
+    pub last_sync_status: Option<String>,
+    pub last_sync_error: Option<String>,
+    pub last_record_count: i64,
 }
 
 impl MarketplaceCatalogEntry {
@@ -379,6 +408,8 @@ impl MarketplaceCatalogEntry {
             "collector" => true,
             // NAN-5284: an external threat-intel API.
             "lookup" => true,
+            // Declarative BulkFeed pulls remote HTTPS IP/IOC feeds.
+            "bulk_feed" => true,
             _ => false,
         }
     }
@@ -438,6 +469,25 @@ pub struct InstallRequest {
     /// Optional configuration overrides
     #[serde(default)]
     pub config: Option<serde_json::Value>,
+    /// Optional vault credential (`cloud_credentials.id`) bound to a `bulk_feed` install
+    #[serde(default, with = "typeid::cloud_credential::opt")]
+    #[schema(value_type = Option<String>)]
+    pub connection_id: Option<Uuid>,
+    /// Optional slot replacement override for a `bulk_feed` install (e.g. `"ip_geo"`)
+    #[serde(default)]
+    pub replaces_slot: Option<String>,
+}
+
+/// Distinguish JSON field absence (`None`) from explicit `null` (`Some(None)`) or
+/// string value (`Some(Some(s))`) so callers updating only `connection_id` never
+/// accidentally overwrite or clear `replaces_slot` (P2-25).
+fn deserialize_double_option_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 /// Request to configure an installed enrichment
@@ -452,6 +502,24 @@ pub struct ConfigureRequest {
     /// Enable or disable
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Optional vault credential (`cloud_credentials.id`) bound to a `bulk_feed` install
+    #[serde(default, with = "typeid::cloud_credential::opt")]
+    #[schema(value_type = Option<String>)]
+    pub connection_id: Option<Uuid>,
+    /// Explicitly detach the linked vault credential (`connection_id = NULL`) on a `bulk_feed` install
+    #[serde(default)]
+    pub clear_connection_id: bool,
+    /// Optional slot replacement update for a `bulk_feed` install:
+    /// - omitted (`None`): preserve existing `replaces_slot` unchanged
+    /// - `null` (`Some(None)`) or `""` (`Some(Some(""))`): clear `replaces_slot`
+    /// - `"ip_geo"` (`Some(Some("ip_geo"))`): replace `ip_geo`
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option_string"
+    )]
+    #[schema(value_type = Option<String>, nullable = true)]
+    pub replaces_slot: Option<Option<String>>,
 }
 
 /// Filter for listing catalog entries
@@ -596,6 +664,14 @@ pub struct MarketplaceManifest {
     /// The declarative spec next to the manifest (`connector.yaml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connector_spec: Option<String>,
+
+    /// Adjacent declarative BulkFeed spec filename (`bulk_feed.yaml`, relative to manifest dir).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulk_feed: Option<String>,
+
+    /// Parsed declarative BulkFeed specification metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulk_feed_spec: Option<serde_json::Value>,
 }
 
 /// The inverse of `sync_service::effective_config`: pulls a collector's
@@ -868,5 +944,32 @@ mod infer_type_tests {
         assert_eq!(infer_enrichment_type("agent", &json!({})), "agent");
         // An unknown/legacy category with no config markers defaults to agent.
         assert_eq!(infer_enrichment_type("security", &json!({})), "agent");
+    }
+
+    #[test]
+    fn configure_request_three_state_replaces_slot_and_clear_connection_id() {
+        use super::ConfigureRequest;
+
+        // Omitted fields preserve existing state (`replaces_slot == None`, `clear_connection_id == false`).
+        let omitted: ConfigureRequest = serde_json::from_value(json!({ "enabled": true })).unwrap();
+        assert_eq!(omitted.replaces_slot, None);
+        assert!(!omitted.clear_connection_id);
+        assert_eq!(omitted.connection_id, None);
+
+        // Explicit `null` clears `replaces_slot` (`Some(None)`) and `clear_connection_id: true` clears link.
+        let cleared: ConfigureRequest = serde_json::from_value(json!({
+            "clear_connection_id": true,
+            "replaces_slot": null
+        }))
+        .unwrap();
+        assert_eq!(cleared.replaces_slot, Some(None));
+        assert!(cleared.clear_connection_id);
+
+        // Explicit string sets `replaces_slot` (`Some(Some("ip_geo"))`).
+        let set_slot: ConfigureRequest = serde_json::from_value(json!({
+            "replaces_slot": "ip_geo"
+        }))
+        .unwrap();
+        assert_eq!(set_slot.replaces_slot, Some(Some("ip_geo".to_string())));
     }
 }

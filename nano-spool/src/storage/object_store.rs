@@ -3814,12 +3814,36 @@ impl ColdTierConfig {
             None => DEFAULT_COLD_TIER_CHECK_SECS,
         }
         .max(1);
-        let cache_max_bytes = match get("NANO_COLD_TIER_CACHE_MAX_BYTES") {
-            Some(ref raw) => raw.parse::<u64>().map_err(|_| StorageError::ObjectStore {
-                backend: "ColdTierConfig",
-                detail: format!("invalid NANO_COLD_TIER_CACHE_MAX_BYTES={raw:?} (expected u64)"),
-            })?,
-            None => DEFAULT_COLD_CACHE_MAX_BYTES,
+        let cache_max_bytes = match get("NANO_COLD_TIER_CACHE_MAX_BYTES")
+            .or_else(|| get("NANO_COLD_CACHE_MAX_BYTES"))
+        {
+            Some(ref raw) if !nano_budget::is_auto_or_empty(raw) => {
+                let trimmed = raw.trim();
+                if trimmed == "0" {
+                    0
+                } else {
+                    nano_budget::parse_human_memory_bytes_u64(trimmed).ok_or_else(|| {
+                        StorageError::ObjectStore {
+                            backend: "ColdTierConfig",
+                            detail: format!(
+                                "invalid NANO_COLD_TIER_CACHE_MAX_BYTES={raw:?} (expected u64, human size, or `auto`)"
+                            ),
+                        }
+                    })?
+                }
+            }
+            _ => {
+                let probe_path = get("NANO_COLD_TIER_CACHE_DIR")
+                    .or_else(|| get("NANO_OCSF_CACHE_DIR"))
+                    .or_else(|| get("NANO_OCSF_SCRATCH_DIR"))
+                    .or_else(|| get("NANO_OCSF_DATA_DIR"))
+                    .map(PathBuf::from);
+                probe_path
+                    .as_deref()
+                    .and_then(nano_budget::disk_budget)
+                    .map(|d| d.nvme_cache_cap_bytes())
+                    .unwrap_or(DEFAULT_COLD_CACHE_MAX_BYTES)
+            }
         };
 
         let (access_key_id, secret_access_key, session_token) = match provider {
@@ -11129,7 +11153,7 @@ const COMPACT_FULL_SEG_BIT: u64 = 1u64 << 63;
 /// `lru_order`, and `tracked_rel_hashes` (~160 B vs ~1.25 KiB before interning).
 const ESTIMATED_INDEX_ENTRY_BYTES: usize = 160;
 const MIN_AUTO_INDEX_RAM_BYTES: usize = 16 * 1024 * 1024;
-const MAX_AUTO_INDEX_RAM_BYTES: usize = 256 * 1024 * 1024;
+const MAX_AUTO_INDEX_RAM_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 #[inline]
 fn hash32_prefix_u128(hash: &[u8; 32]) -> u128 {
@@ -11533,8 +11557,8 @@ impl Drop for InflightWriteGuard<'_> {
 }
 
 const RAM_CACHE_SHARDS: usize = 16;
-const MIN_AUTO_RAM_RANGE_CACHE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_AUTO_RAM_RANGE_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const MIN_AUTO_RAM_RANGE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_AUTO_RAM_RANGE_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MIN_DISK_BYTES_FOR_RAM_TIER: u64 = 1024 * 1024;
 const MAX_RAM_RANGE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -11556,31 +11580,41 @@ struct RamRangeShard {
 
 #[inline]
 fn auto_ram_range_cache_bytes_for_mem(effective_mem_bytes: u64) -> u64 {
-    // Scale safely with container cgroup RAM (~3.1% of RAM: 32 MiB on 1 GiB pods,
-    // 64 MiB on 2 GiB pods, 128 MiB on 4 GiB pods, capped at 256 MiB on >= 8 GiB hosts).
-    (effective_mem_bytes / 32).clamp(
-        MIN_AUTO_RAM_RANGE_CACHE_BYTES,
-        MAX_AUTO_RAM_RANGE_CACHE_BYTES,
-    )
+    // Unified `nano-budget` formula: `clamp(6% RAM, 32 MiB, 8 GiB)`.
+    (nano_budget::RuntimeResourceBudget::for_testing(effective_mem_bytes, 4)
+        .ram_range_cache_bytes() as u64)
+        .clamp(
+            MIN_AUTO_RAM_RANGE_CACHE_BYTES,
+            MAX_AUTO_RAM_RANGE_CACHE_BYTES,
+        )
 }
 
 #[inline]
 fn auto_max_index_ram_bytes_for_mem(effective_mem_bytes: u64) -> usize {
-    let scaled = usize::try_from(effective_mem_bytes / 50).unwrap_or(MAX_AUTO_INDEX_RAM_BYTES);
-    scaled.clamp(MIN_AUTO_INDEX_RAM_BYTES, MAX_AUTO_INDEX_RAM_BYTES)
+    // Unified `nano-budget` formula: `clamp(2% RAM, 16 MiB, 2 GiB)`.
+    nano_budget::RuntimeResourceBudget::for_testing(effective_mem_bytes, 4)
+        .index_ram_budget_bytes()
+        .clamp(MIN_AUTO_INDEX_RAM_BYTES, MAX_AUTO_INDEX_RAM_BYTES)
 }
 
 fn configured_index_limits() -> (usize, usize) {
-    let mem_bytes = crate::sizing::effective_container_memory_bytes();
+    let mem_bytes = nano_budget::RuntimeResourceBudget::detect().effective_memory_bytes;
     let max_index_ram_bytes = std::env::var("NANO_RANGE_CACHE_MAX_INDEX_RAM_BYTES")
         .ok()
-        .filter(|s| !crate::sizing::is_auto_or_empty(s))
-        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|s| !nano_budget::is_auto_or_empty(s))
+        .and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed == "0" {
+                Some(0)
+            } else {
+                nano_budget::parse_human_memory_bytes(trimmed)
+            }
+        })
         .unwrap_or_else(|| auto_max_index_ram_bytes_for_mem(mem_bytes));
     let default_entries = (max_index_ram_bytes / ESTIMATED_INDEX_ENTRY_BYTES).max(1_024);
     let max_entries = std::env::var("NANO_RANGE_CACHE_MAX_ENTRIES")
         .ok()
-        .filter(|s| !crate::sizing::is_auto_or_empty(s))
+        .filter(|s| !nano_budget::is_auto_or_empty(s))
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(default_entries);
     (max_entries, max_index_ram_bytes)
@@ -11592,16 +11626,25 @@ fn configured_ram_cache_per_shard(max_disk_bytes: u64) -> u64 {
     }
     let env_override = std::env::var("NANO_RANGE_RAM_CACHE_BYTES")
         .ok()
-        .filter(|s| !crate::sizing::is_auto_or_empty(s))
+        .filter(|s| !nano_budget::is_auto_or_empty(s))
         .or_else(|| {
             std::env::var("NANO_OCSF_RAM_CACHE_MAX_BYTES")
                 .ok()
-                .filter(|s| !crate::sizing::is_auto_or_empty(s))
+                .filter(|s| !nano_budget::is_auto_or_empty(s))
         })
-        .and_then(|s| s.trim().parse::<u64>().ok());
+        .and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed == "0" {
+                Some(0)
+            } else {
+                nano_budget::parse_human_memory_bytes_u64(trimmed)
+            }
+        });
     let total = env_override
         .unwrap_or_else(|| {
-            auto_ram_range_cache_bytes_for_mem(crate::sizing::effective_container_memory_bytes())
+            auto_ram_range_cache_bytes_for_mem(
+                nano_budget::RuntimeResourceBudget::detect().effective_memory_bytes,
+            )
         })
         .min(max_disk_bytes);
     total / (RAM_CACHE_SHARDS as u64)
@@ -19395,18 +19438,30 @@ mod tests {
 
     #[test]
     fn cf2_nvme_cache_index_eviction_ram_order_cleanup_and_cgroup_scaling() {
-        // 1. Cgroup-scaled RAM range cache sizing (NOT hardcoded 256 MiB on small pods).
+        // 1. Unified `nano-budget` RAM range cache & index RAM scaling (6% RAM 32M..8G; 2% RAM 16M..2G).
         assert_eq!(
             auto_ram_range_cache_bytes_for_mem(512 * 1024 * 1024),
-            16 * 1024 * 1024
+            32 * 1024 * 1024
         );
         assert_eq!(
-            auto_ram_range_cache_bytes_for_mem(2 * 1024 * 1024 * 1024),
-            64 * 1024 * 1024
+            auto_ram_range_cache_bytes_for_mem(4 * 1024 * 1024 * 1024),
+            (4u64 * 1024 * 1024 * 1024 * 6) / 100
         );
         assert_eq!(
             auto_ram_range_cache_bytes_for_mem(16 * 1024 * 1024 * 1024),
-            256 * 1024 * 1024
+            (16u64 * 1024 * 1024 * 1024 * 6) / 100
+        );
+        assert_eq!(
+            auto_ram_range_cache_bytes_for_mem(256 * 1024 * 1024 * 1024),
+            8 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            auto_max_index_ram_bytes_for_mem(512 * 1024 * 1024),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            auto_max_index_ram_bytes_for_mem(256 * 1024 * 1024 * 1024),
+            2 * 1024 * 1024 * 1024
         );
 
         // 2. NvmeCacheIndex max_entries cap evicts LRU entries cleanly even with large disk budget.

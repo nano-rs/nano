@@ -20,6 +20,7 @@ name = "nano-shim"
 path = "src/bin/nano-shim.rs"
 
 [dependencies]
+nano-budget = { path = "../nano-budget" }
 # Async runtime & web server (ZERO sqlx, clickhouse, duckdb, or nanosiem-core!)
 tokio = { workspace = true }
 axum = { workspace = true }

@@ -83,11 +83,11 @@ use crate::query::gear2_duckdb::{
     DEFAULT_RESULT_LIMIT, EXECUTED_GEAR_GEAR2_DUCKDB,
 };
 use crate::query::npl::{
-    bounded_rex_sed_replace, compile_cached_rex_regex, is_gear1_fast_path_eligible,
-    is_pre_agg_prefix_stage, is_single_key_time_sort, AggFunc, AggSpec, BinSpec, CiCompiledFilter,
-    CiFilterNode, CiOp, ClassUidSet, EvalAggKind, EvalExpr, EvalStringBudget, ExecutionGear,
-    OptimizedNplPlan, PipeStage, SortKey, TypedCellRef,
-    GEAR1_MAX_GROUPS, GEAR1_MAX_TIME_TOPK_HEAD, GEAR1_MAX_TOPK_HEAD, GEAR1_REX_MAX_MATCHES,
+    bounded_rex_sed_replace, compile_cached_rex_regex, configured_gear1_max_groups,
+    is_gear1_fast_path_eligible, is_pre_agg_prefix_stage, is_single_key_time_sort, AggFunc,
+    AggSpec, BinSpec, CiCompiledFilter, CiFilterNode, CiOp, ClassUidSet, EvalAggKind, EvalExpr,
+    EvalStringBudget, ExecutionGear, OptimizedNplPlan, PipeStage, SortKey, TypedCellRef,
+    GEAR1_MAX_TIME_TOPK_HEAD, GEAR1_MAX_TOPK_HEAD, GEAR1_REX_MAX_MATCHES,
 };
 use crate::storage::{
     ColdCachePinnedFull, ColdSegmentRef, LiveSegment, NvmeLruCache, ObjectStore,
@@ -104,6 +104,11 @@ pub const DEFAULT_COLD_PARQUET_BATCH_SIZE: usize = 8_192;
 
 /// Default strict heap-byte ceiling (`64 MiB`) enforced by [`Gear1ByteBudget`].
 pub const DEFAULT_COLD_GEAR1_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Fixed per-entry heap accounting cost (bytes) for integer/fixed-width group entries (e.g.
+/// `i64` histogram buckets, `Top`/`Rare` count entries, `Dedup` key-to-slot entries) so byte
+/// budgets guard against high-cardinality group OOMs when `max_groups` scales up to 2M (P2-6).
+const COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES: usize = 48;
 
 /// Default maximum cold Parquet files pinned simultaneously per bounded fetch wave.
 pub const DEFAULT_COLD_FETCH_WAVE_SIZE: usize = 4;
@@ -141,7 +146,7 @@ impl Default for ColdGear1Config {
     fn default() -> Self {
         Self {
             batch_size: DEFAULT_COLD_PARQUET_BATCH_SIZE,
-            max_groups: GEAR1_MAX_GROUPS,
+            max_groups: configured_gear1_max_groups(),
             max_bytes: DEFAULT_COLD_GEAR1_MAX_BYTES,
             fetch_wave_size: DEFAULT_COLD_FETCH_WAVE_SIZE,
             result_limit: DEFAULT_RESULT_LIMIT,
@@ -4226,6 +4231,7 @@ fn apply_trailing_stages_columnar(
         .collect();
     let post_budget = Arc::new(Gear1ByteBudget::new(configured_post_agg_budget_bytes()));
     let max_values_list_bytes = configured_values_list_finalize_max_bytes();
+    let max_groups = configured_gear1_max_groups();
     let mut post_truncated = false;
 
     for stage in trailing {
@@ -4695,7 +4701,7 @@ fn apply_trailing_stages_columnar(
                             if !update_post_slots(slots, row, ord as u64, budget) {
                                 return Ok(None);
                             }
-                        } else if groups.len() < GEAR1_MAX_GROUPS {
+                        } else if groups.len() < max_groups {
                             let key_bytes = gk
                                 .0
                                 .iter()
@@ -4848,7 +4854,13 @@ fn apply_trailing_stages_columnar(
                     let gk = ColdGroupKey(cells);
                     if let Some(c) = counts.get_mut(&gk) {
                         *c += 1;
-                    } else if counts.len() < GEAR1_MAX_GROUPS {
+                    } else if counts.len() < max_groups {
+                        let entry_bytes = gk
+                            .heap_bytes()
+                            .saturating_add(COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES);
+                        if !post_budget.charge(entry_bytes) {
+                            return Ok(None);
+                        }
                         counts.insert(gk, 1);
                     } else {
                         post_truncated = true;
@@ -4925,7 +4937,13 @@ fn apply_trailing_stages_columnar(
                         if ts > kept[slot].0 {
                             kept[slot] = (ts, (row, budget));
                         }
-                    } else if key_to_slot.len() < GEAR1_MAX_GROUPS {
+                    } else if key_to_slot.len() < max_groups {
+                        let entry_bytes = gk
+                            .heap_bytes()
+                            .saturating_add(COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES);
+                        if !post_budget.charge(entry_bytes) {
+                            return Ok(None);
+                        }
                         let slot = kept.len();
                         key_to_slot.insert(gk, slot);
                         kept.push((ts, (row, budget)));
@@ -7485,6 +7503,7 @@ fn execute_bounded_sort_head_federated(
     let mut scan_stats = ScanStats::default();
     let mut fused_hist_buckets: BTreeMap<i64, u64> = BTreeMap::new();
     let mut fused_hist_total: u64 = 0;
+    let mut fused_hist_partial = false;
     let mut hot_truncated = false;
     let budget = Gear1ByteBudget::new(config.max_bytes);
 
@@ -7566,16 +7585,22 @@ fn execute_bounded_sort_head_federated(
             scan_stats.rows_matched += hs.rows_matched;
             if let Some(fh) = hot_res.histogram.take() {
                 for (b, c) in fh.buckets {
-                    if !fused_hist_buckets.contains_key(&b)
-                        && fused_hist_buckets.len() >= config.max_groups
-                    {
-                        return Ok(ColdGear1Outcome::FallbackToDuckDb {
-                            reason: "histogram_buckets_exceeded",
-                        });
+                    if !fused_hist_buckets.contains_key(&b) {
+                        if fused_hist_buckets.len() >= config.max_groups {
+                            return Ok(ColdGear1Outcome::FallbackToDuckDb {
+                                reason: "histogram_buckets_exceeded",
+                            });
+                        }
+                        if !budget.charge(COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES) {
+                            return Ok(ColdGear1Outcome::FallbackToDuckDb {
+                                reason: "byte_budget_exceeded",
+                            });
+                        }
                     }
                     *fused_hist_buckets.entry(b).or_insert(0) += c;
                 }
                 fused_hist_total = fused_hist_total.saturating_add(fh.total_count);
+                fused_hist_partial |= fh.partial;
             } else if histogram_spec.is_some() {
                 return Ok(ColdGear1Outcome::FallbackToDuckDb {
                     reason: "hot_histogram_missing",
@@ -7967,15 +7992,26 @@ fn execute_bounded_sort_head_federated(
                         if let Some(hspec) = histogram_spec {
                             let ts = view.event_time_ms(r).unwrap_or(0);
                             let bucket = ts.div_euclid(hspec.span_ms).saturating_mul(hspec.span_ms);
-                            if !file_hist_buckets.contains_key(&bucket)
-                                && !fused_hist_buckets.contains_key(&bucket)
-                                && fused_hist_buckets.len().saturating_add(file_hist_buckets.len())
-                                    >= config.max_groups
-                            {
-                                budget.release(file_heap_charged);
-                                return Ok(ColdGear1Outcome::FallbackToDuckDb {
-                                    reason: "histogram_buckets_exceeded",
-                                });
+                            if !file_hist_buckets.contains_key(&bucket) {
+                                if !fused_hist_buckets.contains_key(&bucket)
+                                    && fused_hist_buckets
+                                        .len()
+                                        .saturating_add(file_hist_buckets.len())
+                                        >= config.max_groups
+                                {
+                                    budget.release(file_heap_charged);
+                                    return Ok(ColdGear1Outcome::FallbackToDuckDb {
+                                        reason: "histogram_buckets_exceeded",
+                                    });
+                                }
+                                if !budget.charge(COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES) {
+                                    budget.release(file_heap_charged);
+                                    return Ok(ColdGear1Outcome::FallbackToDuckDb {
+                                        reason: "byte_budget_exceeded",
+                                    });
+                                }
+                                file_heap_charged = file_heap_charged
+                                    .saturating_add(COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES);
                             }
                             *file_hist_buckets.entry(bucket).or_insert(0) += 1;
                             file_hist_total = file_hist_total.saturating_add(1);
@@ -8060,9 +8096,9 @@ fn execute_bounded_sort_head_federated(
             scan_stats.rows_evaluated += file_eval;
             scan_stats.rows_matched += file_matched;
             for (b, c) in file_hist_buckets {
-                if !fused_hist_buckets.contains_key(&b)
-                    && fused_hist_buckets.len() >= config.max_groups
-                {
+                if fused_hist_buckets.contains_key(&b) {
+                    budget.release(COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES);
+                } else if fused_hist_buckets.len() >= config.max_groups {
                     budget.release(file_heap_charged);
                     return Ok(ColdGear1Outcome::FallbackToDuckDb {
                         reason: "histogram_buckets_exceeded",
@@ -8207,6 +8243,7 @@ fn execute_bounded_sort_head_federated(
         span_ms: hspec.span_ms,
         buckets: fused_hist_buckets.into_iter().collect(),
         total_count: fused_hist_total,
+        partial: fused_hist_partial,
     });
 
     Ok(ColdGear1Outcome::Completed {
@@ -8608,6 +8645,7 @@ fn execute_plain_scan_federated(
     let mut scan_stats = ScanStats::default();
     let mut fused_hist_buckets: BTreeMap<i64, u64> = BTreeMap::new();
     let mut fused_hist_total: u64 = 0;
+    let mut fused_hist_partial = false;
     let mut hot_truncated = false;
     let budget = Gear1ByteBudget::new(config.max_bytes);
 
@@ -8673,16 +8711,22 @@ fn execute_plain_scan_federated(
         scan_stats.rows_matched += hs.rows_matched;
         if let Some(fh) = hot_res.histogram.take() {
             for (b, c) in fh.buckets {
-                if !fused_hist_buckets.contains_key(&b)
-                    && fused_hist_buckets.len() >= config.max_groups
-                {
-                    return Ok(ColdGear1Outcome::FallbackToDuckDb {
-                        reason: "histogram_buckets_exceeded",
-                    });
+                if !fused_hist_buckets.contains_key(&b) {
+                    if fused_hist_buckets.len() >= config.max_groups {
+                        return Ok(ColdGear1Outcome::FallbackToDuckDb {
+                            reason: "histogram_buckets_exceeded",
+                        });
+                    }
+                    if !budget.charge(COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES) {
+                        return Ok(ColdGear1Outcome::FallbackToDuckDb {
+                            reason: "byte_budget_exceeded",
+                        });
+                    }
                 }
                 *fused_hist_buckets.entry(b).or_insert(0) += c;
             }
             fused_hist_total = fused_hist_total.saturating_add(fh.total_count);
+            fused_hist_partial |= fh.partial;
         } else if histogram_spec.is_some() {
             return Ok(ColdGear1Outcome::FallbackToDuckDb {
                 reason: "hot_histogram_missing",
@@ -9045,17 +9089,26 @@ fn execute_plain_scan_federated(
                     if let Some(hspec) = histogram_spec {
                         let ts = view.event_time_ms(r).unwrap_or(0);
                         let bucket = ts.div_euclid(hspec.span_ms).saturating_mul(hspec.span_ms);
-                        if !file_hist_buckets.contains_key(&bucket)
-                            && !fused_hist_buckets.contains_key(&bucket)
-                            && fused_hist_buckets
-                                .len()
-                                .saturating_add(file_hist_buckets.len())
-                                >= config.max_groups
-                        {
-                            budget.release(file_charged);
-                            return Ok(ColdGear1Outcome::FallbackToDuckDb {
-                                reason: "histogram_buckets_exceeded",
-                            });
+                        if !file_hist_buckets.contains_key(&bucket) {
+                            if !fused_hist_buckets.contains_key(&bucket)
+                                && fused_hist_buckets
+                                    .len()
+                                    .saturating_add(file_hist_buckets.len())
+                                    >= config.max_groups
+                            {
+                                budget.release(file_charged);
+                                return Ok(ColdGear1Outcome::FallbackToDuckDb {
+                                    reason: "histogram_buckets_exceeded",
+                                });
+                            }
+                            if !budget.charge(COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES) {
+                                budget.release(file_charged);
+                                return Ok(ColdGear1Outcome::FallbackToDuckDb {
+                                    reason: "byte_budget_exceeded",
+                                });
+                            }
+                            file_charged =
+                                file_charged.saturating_add(COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES);
                         }
                         *file_hist_buckets.entry(bucket).or_insert(0) += 1;
                         file_hist_total = file_hist_total.saturating_add(1);
@@ -9137,9 +9190,9 @@ fn execute_plain_scan_federated(
             scan_stats.rows_matched += file_matched;
             exceeded_limit |= file_exceeded_limit;
             for (b, c) in file_hist_buckets {
-                if !fused_hist_buckets.contains_key(&b)
-                    && fused_hist_buckets.len() >= config.max_groups
-                {
+                if fused_hist_buckets.contains_key(&b) {
+                    budget.release(COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES);
+                } else if fused_hist_buckets.len() >= config.max_groups {
                     return Ok(ColdGear1Outcome::FallbackToDuckDb {
                         reason: "histogram_buckets_exceeded",
                     });
@@ -9231,6 +9284,7 @@ fn execute_plain_scan_federated(
         span_ms: hspec.span_ms,
         buckets: fused_hist_buckets.into_iter().collect(),
         total_count: fused_hist_total,
+        partial: fused_hist_partial,
     });
 
     Ok(ColdGear1Outcome::Completed {
@@ -9312,6 +9366,7 @@ fn compute_cold_parquet_histogram_and_total(
                 span_ms: hist_spec.span_ms,
                 buckets: Vec::new(),
                 total_count: 0,
+                partial: false,
             },
             telemetry,
         )));
@@ -9504,9 +9559,12 @@ fn compute_cold_parquet_histogram_and_total(
                     let bucket = ts
                         .div_euclid(hist_spec.span_ms)
                         .saturating_mul(hist_spec.span_ms);
+                    let max_hist_buckets = config
+                        .max_groups
+                        .min((config.max_bytes / COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES).max(1));
                     if !file_buckets.contains_key(&bucket)
                         && !buckets.contains_key(&bucket)
-                        && buckets.len().saturating_add(file_buckets.len()) >= config.max_groups
+                        && buckets.len().saturating_add(file_buckets.len()) >= max_hist_buckets
                     {
                         return Ok(None);
                     }
@@ -9519,8 +9577,11 @@ fn compute_cold_parquet_histogram_and_total(
             }
             telemetry.cold_stats.cold_rows_scanned += file_scanned;
             telemetry.cold_stats.cold_rows_matched += file_matched;
+            let max_hist_buckets = config
+                .max_groups
+                .min((config.max_bytes / COLD_GEAR1_FIXED_GROUP_ENTRY_BYTES).max(1));
             for (b, c) in file_buckets {
-                if !buckets.contains_key(&b) && buckets.len() >= config.max_groups {
+                if !buckets.contains_key(&b) && buckets.len() >= max_hist_buckets {
                     return Ok(None);
                 }
                 *buckets.entry(b).or_insert(0) += c;
@@ -9542,6 +9603,7 @@ fn compute_cold_parquet_histogram_and_total(
             span_ms: hist_spec.span_ms,
             buckets: buckets.into_iter().collect(),
             total_count,
+            partial: false,
         },
         telemetry,
     )))
@@ -10884,6 +10946,7 @@ mod tests {
                 start_ms: None,
                 end_ms: None,
                 span_ms: hour_ms,
+                post_cutoff_deadline: None,
             },
             &cfg,
             None,
@@ -11899,6 +11962,7 @@ mod tests {
                 start_ms: None,
                 end_ms: None,
                 span_ms: 3_600_000,
+                post_cutoff_deadline: None,
             }),
             &cap_cfg,
             None,

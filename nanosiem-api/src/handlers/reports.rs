@@ -28,10 +28,11 @@ use nanosiem_core::audit::{
 };
 use nanosiem_core::auth::permissions;
 use nanosiem_core::reports::{
-    report_run_requires_search_sql, required_report_permissions, NewReportDefinition,
-    ReportArtifactMeta, ReportAuthorizationError, ReportAuthorizationIntent, ReportAuthorizer,
-    ReportDefinition, ReportError, ReportRun, ReportService, ReportSourceType,
-    UpdateReportDefinition,
+    npl_query_requires_enrichments_view, report_definition_requires_enrichments_view,
+    report_run_requires_enrichments_view, report_run_requires_search_sql,
+    required_report_permissions, NewReportDefinition, ReportArtifactMeta,
+    ReportAuthorizationError, ReportAuthorizationIntent, ReportAuthorizer, ReportDefinition,
+    ReportError, ReportRun, ReportService, ReportSourceType, UpdateReportDefinition,
 };
 use nanosiem_core::typeid::TypeIdParam;
 
@@ -227,6 +228,25 @@ fn ensure_report_search_sql_permission(
     Ok(())
 }
 
+/// R2-14: enforce `enrichments:view` whenever a report template (search query or
+/// dashboard panels) uses identity enrichment (`| resolve_identity`, `| asset`,
+/// `resolve_identity(...)`, or `entity_directory_*` SQL views) or fails to parse.
+fn ensure_report_enrichments_view_permission(
+    auth: &AuthContext,
+    requires_enrichments_view: bool,
+) -> Result<(), ApiError> {
+    if requires_enrichments_view {
+        ensure_permission(auth, permissions::ENRICHMENTS_VIEW)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ReportDashboardRequirements {
+    requires_search_sql: bool,
+    requires_enrichments_view: bool,
+}
+
 /// Apply the CURRENT requester's dashboard object ACL. This is separate from
 /// the owner execution check because admins may operate a report they do not
 /// own, but must not use it to read a dashboard they cannot access directly.
@@ -234,9 +254,9 @@ async fn ensure_report_dashboard_access(
     state: &AppState,
     auth: &AuthContext,
     definition: &ReportDefinition,
-) -> Result<bool, ApiError> {
+) -> Result<ReportDashboardRequirements, ApiError> {
     if definition.source_type != ReportSourceType::Dashboard {
-        return Ok(false);
+        return Ok(ReportDashboardRequirements::default());
     }
     let dashboard_id = definition.source_dashboard_id.ok_or_else(|| {
         ApiError::Forbidden("the report no longer identifies a dashboard".to_string())
@@ -245,7 +265,10 @@ async fn ensure_report_dashboard_access(
         .authorize_dashboard_access(auth.user_id(), dashboard_id)
         .await
         .map_err(map_report_auth_err)?;
-    Ok(authorization.requires_search_sql())
+    Ok(ReportDashboardRequirements {
+        requires_search_sql: authorization.requires_search_sql(),
+        requires_enrichments_view: authorization.requires_enrichments_view(),
+    })
 }
 
 /// Check whether a report definition belongs to the caller's tenant boundary (fail-closed).
@@ -376,21 +399,32 @@ pub async fn create_report(
 
     // Dashboard reports need access to THAT dashboard. There is no admin
     // bypass: this mirrors direct dashboard reads and the run-time recheck.
-    let requires_search_sql = if source_type == ReportSourceType::Dashboard {
-        let dashboard_id = request.source_dashboard_id.ok_or_else(|| {
-            ApiError::ValidationError(
-                "dashboard report requires source_dashboard_id".to_string(),
+    let (requires_search_sql, requires_enrichments_view) =
+        if source_type == ReportSourceType::Dashboard {
+            let dashboard_id = request.source_dashboard_id.ok_or_else(|| {
+                ApiError::ValidationError(
+                    "dashboard report requires source_dashboard_id".to_string(),
+                )
+            })?;
+            let authorization = ReportAuthorizer::new(state.pool.clone())
+                .authorize_dashboard_access(auth.user_id(), dashboard_id)
+                .await
+                .map_err(map_report_auth_err)?;
+            (
+                authorization.requires_search_sql(),
+                authorization.requires_enrichments_view(),
             )
-        })?;
-        let authorization = ReportAuthorizer::new(state.pool.clone())
-            .authorize_dashboard_access(auth.user_id(), dashboard_id)
-            .await
-            .map_err(map_report_auth_err)?;
-        authorization.requires_search_sql()
-    } else {
-        false
-    };
+        } else {
+            let requires_enr = request
+                .source_query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .is_some_and(npl_query_requires_enrichments_view);
+            (false, requires_enr)
+        };
     ensure_report_search_sql_permission(&auth, requires_search_sql)?;
+    ensure_report_enrichments_view_permission(&auth, requires_enrichments_view)?;
 
     let time_range_seconds = request
         .time_range_seconds
@@ -534,8 +568,18 @@ pub async fn update_report(
         existing.source_type,
         ReportAuthorizationIntent::Execute,
     )?;
-    let requires_search_sql = ensure_report_dashboard_access(&state, &auth, &existing).await?;
-    ensure_report_search_sql_permission(&auth, requires_search_sql)?;
+    let dashboard_reqs = ensure_report_dashboard_access(&state, &auth, &existing).await?;
+    ensure_report_search_sql_permission(&auth, dashboard_reqs.requires_search_sql)?;
+    let requires_enrichments_view = report_definition_requires_enrichments_view(
+        &existing,
+        dashboard_reqs.requires_enrichments_view,
+    ) || request
+        .source_query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .is_some_and(npl_query_requires_enrichments_view);
+    ensure_report_enrichments_view_permission(&auth, requires_enrichments_view)?;
 
     if let Some(ref name) = request.name {
         if name.trim().is_empty() || name.len() > MAX_NAME_LENGTH {
@@ -651,15 +695,22 @@ pub async fn trigger_report(
         def.source_type,
         ReportAuthorizationIntent::Execute,
     )?;
-    let requires_search_sql = ensure_report_dashboard_access(&state, &auth, &def).await?;
-    ensure_report_search_sql_permission(&auth, requires_search_sql)?;
+    let dashboard_reqs = ensure_report_dashboard_access(&state, &auth, &def).await?;
+    ensure_report_search_sql_permission(&auth, dashboard_reqs.requires_search_sql)?;
+    let requires_enrichments_view =
+        report_definition_requires_enrichments_view(&def, dashboard_reqs.requires_enrichments_view);
+    ensure_report_enrichments_view_permission(&auth, requires_enrichments_view)?;
     service
         .authorize_execution(&def)
         .await
         .map_err(map_report_err)?;
 
     let run_id = service
-        .trigger_now(*id, auth.has_permission(permissions::SEARCH_SQL))
+        .trigger_now(
+            *id,
+            auth.has_permission(permissions::SEARCH_SQL),
+            auth.has_permission(permissions::ENRICHMENTS_VIEW),
+        )
         .await
         .map_err(map_report_err)?;
 
@@ -706,7 +757,7 @@ pub async fn list_report_runs(
         definition.source_type,
         ReportAuthorizationIntent::Read,
     )?;
-    ensure_report_dashboard_access(&state, &auth, &definition).await?;
+    let dashboard_reqs = ensure_report_dashboard_access(&state, &auth, &definition).await?;
     let mut runs = service.list_runs(*id, 100).await.map_err(map_report_err)?;
     if runs.iter().any(|run| {
         run.status == "success"
@@ -717,6 +768,19 @@ pub async fn list_report_runs(
             )
     }) {
         ensure_report_search_sql_permission(&auth, true)?;
+    }
+    let live_requires_enrichments_view = report_definition_requires_enrichments_view(
+        &definition,
+        dashboard_reqs.requires_enrichments_view,
+    );
+    if runs.iter().any(|run| {
+        run.status == "success"
+            && report_run_requires_enrichments_view(
+                run.requires_enrichments_view,
+                live_requires_enrichments_view,
+            )
+    }) {
+        ensure_report_enrichments_view_permission(&auth, true)?;
     }
     // F-31: redact (rather than 403) artifact metadata of runs the requester is
     // source-denied, so a restricted viewer cannot obtain the artifact ids to
@@ -769,7 +833,7 @@ pub async fn get_report_run(
         definition.source_type,
         ReportAuthorizationIntent::Read,
     )?;
-    ensure_report_dashboard_access(&state, &auth, &definition).await?;
+    let dashboard_reqs = ensure_report_dashboard_access(&state, &auth, &definition).await?;
     if run_scope.has_artifacts
         && report_run_requires_search_sql(
             definition.source_type,
@@ -778,6 +842,18 @@ pub async fn get_report_run(
         )
     {
         ensure_report_search_sql_permission(&auth, true)?;
+    }
+    let live_requires_enrichments_view = report_definition_requires_enrichments_view(
+        &definition,
+        dashboard_reqs.requires_enrichments_view,
+    );
+    if run_scope.has_artifacts
+        && report_run_requires_enrichments_view(
+            run_scope.requires_enrichments_view,
+            live_requires_enrichments_view,
+        )
+    {
+        ensure_report_enrichments_view_permission(&auth, true)?;
     }
     let run = service.get_run(*run_id).await.map_err(map_report_err)?;
     // F-31: apply the same source-scope predicate as download — ownership is not
@@ -833,7 +909,7 @@ pub async fn download_report_artifact(
         definition.source_type,
         ReportAuthorizationIntent::Read,
     )?;
-    ensure_report_dashboard_access(&state, &auth, &definition).await?;
+    let dashboard_reqs = ensure_report_dashboard_access(&state, &auth, &definition).await?;
     if report_run_requires_search_sql(
         definition.source_type,
         scope.requires_search_sql,
@@ -841,6 +917,15 @@ pub async fn download_report_artifact(
     ) {
         ensure_report_search_sql_permission(&auth, true)?;
     }
+    let live_requires_enrichments_view = report_definition_requires_enrichments_view(
+        &definition,
+        dashboard_reqs.requires_enrichments_view,
+    );
+    let requires_enrichments_view = report_run_requires_enrichments_view(
+        scope.requires_enrichments_view,
+        live_requires_enrichments_view,
+    );
+    ensure_report_enrichments_view_permission(&auth, requires_enrichments_view)?;
 
     // F-31: OWNERSHIP IS NOT AN EXEMPTION. Stored artifacts are frozen bytes
     // with no per-row source attribution, so a source-restricted requester
@@ -1063,8 +1148,10 @@ mod authorization_tests {
         );
         assert!(
             position(create, "ensure_report_search_sql_permission(")
-                < position(create, "create_definition(new)"),
-            "SQL-panel capability must precede report creation"
+                < position(create, "ensure_report_enrichments_view_permission(")
+                && position(create, "ensure_report_enrichments_view_permission(")
+                    < position(create, "create_definition(new)"),
+            "SQL-panel and enrichments:view capabilities must precede report creation"
         );
 
         let update = handler_body(
@@ -1074,8 +1161,10 @@ mod authorization_tests {
         );
         assert!(
             position(update, "ensure_report_search_sql_permission(")
-                < position(update, "update_definition(*id, update, restricted_editor(&auth))"),
-            "SQL-panel capability must precede report update"
+                < position(update, "ensure_report_enrichments_view_permission(")
+                && position(update, "ensure_report_enrichments_view_permission(")
+                    < position(update, "update_definition(*id, update, restricted_editor(&auth))"),
+            "SQL-panel and enrichments:view capabilities must precede report update"
         );
 
         let trigger = handler_body(
@@ -1085,13 +1174,15 @@ mod authorization_tests {
         );
         assert!(
             position(trigger, "ensure_report_search_sql_permission(")
-                < position(trigger, "authorize_execution(&def)")
+                < position(trigger, "ensure_report_enrichments_view_permission(")
+                && position(trigger, "ensure_report_enrichments_view_permission(")
+                    < position(trigger, "authorize_execution(&def)")
                 && position(trigger, "authorize_execution(&def)")
                     < position(
                         trigger,
-                        "trigger_now(*id, auth.has_permission(permissions::SEARCH_SQL))",
+                        "auth.has_permission(permissions::ENRICHMENTS_VIEW)",
                     ),
-            "current caller and owner SQL authorization must happen before spawning"
+            "current caller and owner SQL + enrichments:view authorization must happen before spawning"
         );
 
         let run = handler_body(
@@ -1105,8 +1196,10 @@ mod authorization_tests {
                 && position(run, "ensure_report_permissions(")
                     < position(run, "ensure_report_search_sql_permission(")
                 && position(run, "ensure_report_search_sql_permission(")
+                    < position(run, "ensure_report_enrichments_view_permission(")
+                && position(run, "ensure_report_enrichments_view_permission(")
                     < position(run, "get_run(*run_id)"),
-            "run ownership/capabilities and frozen SQL gate must precede artifact metadata"
+            "run ownership/capabilities, SQL gate, and enrichments:view gate must precede artifact metadata"
         );
 
         let artifact = handler_body(
@@ -1120,9 +1213,198 @@ mod authorization_tests {
                 && position(artifact, "ensure_report_permissions(")
                     < position(artifact, "ensure_report_search_sql_permission(")
                 && position(artifact, "ensure_report_search_sql_permission(")
+                    < position(artifact, "ensure_report_enrichments_view_permission(")
+                && position(artifact, "ensure_report_enrichments_view_permission(")
                     < position(artifact, "get_artifact_content(*artifact_id)"),
-            "artifact authorization facts, capabilities, and frozen SQL gate must precede BYTEA loading"
+            "artifact authorization facts, capabilities, SQL gate, and enrichments:view gate must precede BYTEA loading"
         );
+    }
+
+    #[test]
+    fn r2_14_jwt_and_api_key_share_the_same_enrichments_view_gate() {
+        for context in [jwt(&[]), api_key(&[]), jwt(&[permissions::SEARCH_VIEW]), api_key(&[permissions::SEARCH_VIEW])] {
+            ensure_report_enrichments_view_permission(&context, false)
+                .expect("plain report without identity enrichment does not require enrichments:view");
+            let err = ensure_report_enrichments_view_permission(&context, true)
+                .expect_err("identity-enriched report must reject callers lacking enrichments:view");
+            assert!(
+                matches!(err, ApiError::Forbidden(ref m) if m.contains(permissions::ENRICHMENTS_VIEW)),
+                "expected 403 mentioning enrichments:view, got {err:?}"
+            );
+        }
+        for context in [
+            jwt(&[permissions::ENRICHMENTS_VIEW]),
+            api_key(&[permissions::ENRICHMENTS_VIEW]),
+        ] {
+            ensure_report_enrichments_view_permission(&context, true)
+                .expect("enrichments:view permits identity-enriched report access");
+        }
+    }
+
+    #[test]
+    fn r2_14_artifact_download_gate_denies_identity_enrichment_and_parse_error_templates_without_permission() {
+        let make_search_def = |query: Option<&str>| ReportDefinition {
+            id: Uuid::now_v7(),
+            name: "r2-14-test".to_string(),
+            description: None,
+            source_type: ReportSourceType::Search,
+            source_query: query.map(str::to_string),
+            saved_query_id: None,
+            source_dashboard_id: None,
+            time_range_seconds: 3600,
+            cron_expression: "0 * * * *".to_string(),
+            owner_id: Uuid::now_v7(),
+            owner_name: None,
+            tenant_id: None,
+            enabled: true,
+            retention_runs: 10,
+            last_run_at: None,
+            last_run_status: None,
+            last_run_error: None,
+            next_run_at: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+
+        let unprivileged = [
+            jwt(&[permissions::SEARCH_VIEW, permissions::SEARCH_EXECUTE]),
+            api_key(&[permissions::SEARCH_VIEW, permissions::SEARCH_EXECUTE]),
+        ];
+        let privileged = [
+            jwt(&[
+                permissions::SEARCH_VIEW,
+                permissions::SEARCH_EXECUTE,
+                permissions::ENRICHMENTS_VIEW,
+            ]),
+            api_key(&[
+                permissions::SEARCH_VIEW,
+                permissions::SEARCH_EXECUTE,
+                permissions::ENRICHMENTS_VIEW,
+            ]),
+        ];
+
+        for query in [
+            Some("class_uid=4001 | resolve_identity"),
+            Some("src_endpoint.ip=\"10.1.2.3\" | asset"),
+            Some("class_uid=4001 | where ((( unparseable"),
+            None,
+        ] {
+            let def = make_search_def(query);
+            let req = report_definition_requires_enrichments_view(&def, false);
+            assert!(req, "template {query:?} must require enrichments:view");
+            for auth in &unprivileged {
+                assert!(ensure_report_enrichments_view_permission(auth, req).is_err());
+            }
+            for auth in &privileged {
+                assert!(ensure_report_enrichments_view_permission(auth, req).is_ok());
+            }
+        }
+
+        let plain_def = make_search_def(Some("class_uid=3002 | stats count by user.name"));
+        let plain_req = report_definition_requires_enrichments_view(&plain_def, false);
+        assert!(!plain_req);
+        for auth in &unprivileged {
+            assert!(ensure_report_enrichments_view_permission(auth, plain_req).is_ok());
+        }
+    }
+
+    #[test]
+    fn p2_4_frozen_run_enrichments_flag_blocks_post_run_template_strip_and_fails_closed_on_legacy_null()
+    {
+        let edited_plain_def = ReportDefinition {
+            id: Uuid::now_v7(),
+            name: "p2-4-edited-plain".to_string(),
+            description: None,
+            source_type: ReportSourceType::Search,
+            // Template was edited AFTER the run to remove `| resolve_identity`.
+            source_query: Some("class_uid=4001 | stats count by src_endpoint.ip".to_string()),
+            saved_query_id: None,
+            source_dashboard_id: None,
+            time_range_seconds: 3600,
+            cron_expression: "0 * * * *".to_string(),
+            owner_id: Uuid::now_v7(),
+            owner_name: None,
+            tenant_id: None,
+            enabled: true,
+            retention_runs: 10,
+            last_run_at: None,
+            last_run_status: None,
+            last_run_error: None,
+            next_run_at: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let live_requires = report_definition_requires_enrichments_view(&edited_plain_def, false);
+        assert!(
+            !live_requires,
+            "edited live template no longer uses identity enrichment"
+        );
+
+        let unprivileged = [
+            jwt(&[permissions::SEARCH_VIEW, permissions::SEARCH_EXECUTE]),
+            api_key(&[permissions::SEARCH_VIEW, permissions::SEARCH_EXECUTE]),
+        ];
+        let privileged = [
+            jwt(&[
+                permissions::SEARCH_VIEW,
+                permissions::SEARCH_EXECUTE,
+                permissions::ENRICHMENTS_VIEW,
+            ]),
+            api_key(&[
+                permissions::SEARCH_VIEW,
+                permissions::SEARCH_EXECUTE,
+                permissions::ENRICHMENTS_VIEW,
+            ]),
+        ];
+
+        // 1. Run stamped `Some(true)` before the edit STILL denies download without `enrichments:view`.
+        let frozen_true_requires = report_run_requires_enrichments_view(Some(true), live_requires);
+        assert!(frozen_true_requires);
+        for auth in &unprivileged {
+            let err = ensure_report_enrichments_view_permission(auth, frozen_true_requires)
+                .expect_err("frozen true run must deny download after template edit");
+            assert!(matches!(err, ApiError::Forbidden(ref m) if m.contains(permissions::ENRICHMENTS_VIEW)));
+        }
+        for auth in &privileged {
+            ensure_report_enrichments_view_permission(auth, frozen_true_requires)
+                .expect("caller with enrichments:view may still download frozen true run");
+        }
+
+        // 2. Legacy pre-431 run (`None`) STILL fails closed even when live template is plain.
+        let legacy_null_requires = report_run_requires_enrichments_view(None, live_requires);
+        assert!(legacy_null_requires);
+        for auth in &unprivileged {
+            let err = ensure_report_enrichments_view_permission(auth, legacy_null_requires)
+                .expect_err("legacy NULL run must fail closed without enrichments:view");
+            assert!(matches!(err, ApiError::Forbidden(ref m) if m.contains(permissions::ENRICHMENTS_VIEW)));
+        }
+        for auth in &privileged {
+            ensure_report_enrichments_view_permission(auth, legacy_null_requires)
+                .expect("caller with enrichments:view may download legacy NULL run");
+        }
+
+        // 3. Run explicitly stamped `Some(false)` with plain live template allows unprivileged download.
+        let frozen_false_requires =
+            report_run_requires_enrichments_view(Some(false), live_requires);
+        assert!(!frozen_false_requires);
+        for auth in &unprivileged {
+            ensure_report_enrichments_view_permission(auth, frozen_false_requires)
+                .expect("plain run stamped Some(false) must remain downloadable");
+        }
+
+        // 4. Verify all three read endpoints gate through `report_run_requires_enrichments_view`.
+        let source = include_str!("reports.rs");
+        for (sig, next_marker) in [
+            ("pub async fn list_report_runs(", "\n/// Get a single run with its artifact metadata"),
+            ("pub async fn get_report_run(", "\n/// Download an artifact's bytes"),
+            ("pub async fn download_report_artifact(", "\n// ============================================================================\n// OpenAPI"),
+        ] {
+            let body = handler_body(source, sig, next_marker);
+            assert!(
+                body.contains("report_run_requires_enrichments_view("),
+                "handler {sig} must gate on frozen report_run_requires_enrichments_view"
+            );
+        }
     }
 
     #[test]

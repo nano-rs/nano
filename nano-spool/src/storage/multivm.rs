@@ -32,10 +32,11 @@ use crate::storage::catalog::{
     DEFAULT_MULTI_VM_ORPHAN_GRACE_SECS, DEFAULT_MULTI_VM_PREVALENCE_OBJECT_KEY,
 };
 use crate::storage::entity_directory::{
-    decode_entity_directory_snapshot_bytes, encode_empty_scrubbed_entity_directory_bytes,
+    configured_entity_dir_snapshot_max_bytes, decode_entity_directory_snapshot_bytes,
+    decode_entity_directory_snapshot_bytes_with_cap, encode_empty_scrubbed_entity_directory_bytes,
     encode_entity_directory_snapshot_bytes, encode_identity_sidecar_zstd, entity_dir_delta_key,
     entity_dir_delta_prefix, entity_dir_object_key, scrub_entity_directory_snapshot_with,
-    EntityDirectorySnapshot, SegmentIdentitySidecar, MAX_ENTITY_DIR_SNAPSHOT_BYTES,
+    EntityDirectorySnapshot, SegmentIdentitySidecar,
 };
 use crate::storage::live_store::{
     append_gdpr_erasure_rule, decode_prevalence_snapshot_bytes, event_utc_day_bucket,
@@ -1008,7 +1009,7 @@ const DEFAULT_MAX_BUFFERED_ROWS: usize = 250_000;
 const MAX_AUTO_MAX_BUFFERED_ROWS: usize = 2_500_000;
 pub const FLUSH_CONCURRENCY_ENV: &str = "NANO_OCSF_FLUSH_CONCURRENCY";
 pub const MIN_FLUSH_CONCURRENCY: usize = 1;
-pub const MAX_FLUSH_CONCURRENCY: usize = 16;
+pub const MAX_FLUSH_CONCURRENCY: usize = 32;
 pub const L1_ZSTD_LEVEL_ENV: &str = "NANO_OCSF_L1_ZSTD_LEVEL";
 pub const FAST_L1_FLUSH_ENV: &str = "NANO_OCSF_FAST_L1_FLUSH";
 pub const DEFAULT_L1_ZSTD_LEVEL: i32 = 1;
@@ -1037,8 +1038,9 @@ fn low_water_target(cap: usize) -> usize {
 }
 
 /// Pure resolver for `NANO_OCSF_FLUSH_CONCURRENCY`:
-/// - Explicit positive integer is clamped to `1..=16`.
-/// - When unset, empty, or `"auto"`, scales to `(effective_cpus / 2).clamp(4, 12)`.
+/// - Explicit positive integer is clamped to `1..=32` (`MIN_FLUSH_CONCURRENCY..=MAX_FLUSH_CONCURRENCY`).
+/// - When unset, empty, or `"auto"`, scales to `clamp(effective_cpus * 2, 4, 32)` matching
+///   `nano_budget::RuntimeResourceBudget::ingest_flush_concurrency()`.
 pub fn resolve_flush_concurrency(raw: Option<&str>, effective_cpus: usize) -> usize {
     if let Some(s) = raw
         .map(str::trim)
@@ -1050,14 +1052,25 @@ pub fn resolve_flush_concurrency(raw: Option<&str>, effective_cpus: usize) -> us
             }
         }
     }
-    (effective_cpus / 2).clamp(4, 12)
+    effective_cpus
+        .saturating_mul(2)
+        .clamp(4, MAX_FLUSH_CONCURRENCY)
 }
 
 pub fn configured_flush_concurrency() -> usize {
-    resolve_flush_concurrency(
-        std::env::var(FLUSH_CONCURRENCY_ENV).ok().as_deref(),
-        crate::sizing::effective_container_cpus(),
-    )
+    if let Some(raw) = std::env::var(FLUSH_CONCURRENCY_ENV).ok() {
+        let s = raw.trim();
+        if !crate::sizing::is_auto_or_empty(s) {
+            if let Ok(n) = s.parse::<usize>() {
+                if n > 0 {
+                    return n.clamp(MIN_FLUSH_CONCURRENCY, MAX_FLUSH_CONCURRENCY);
+                }
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect()
+        .ingest_flush_concurrency()
+        .clamp(MIN_FLUSH_CONCURRENCY, MAX_FLUSH_CONCURRENCY)
 }
 
 /// Pure resolver for `NANO_OCSF_L1_ZSTD_LEVEL` (default `1`, clamped `1..=9`).
@@ -12059,6 +12072,10 @@ pub const DEFAULT_ENTITY_DIR_SYNC_INTERVAL_SECS: u64 = 60;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EntityDirectorySyncState {
     pub last_etag: Option<String>,
+    /// P1-11 / P2-8: ETag of a snapshot that failed decode or exceeded `max_snapshot_bytes`,
+    /// remembered so nodes do not re-download the exact same failing object every 60s until a
+    /// newer snapshot is published.
+    pub last_failed_etag: Option<String>,
     pub last_sha256: Option<String>,
     pub last_revision: Option<String>,
     pub last_erasure_generation: u64,
@@ -12066,6 +12083,8 @@ pub struct EntityDirectorySyncState {
     pub last_synced_at_ms: Option<i64>,
     pub syncs_applied: u64,
     pub syncs_skipped_unchanged: u64,
+    pub syncs_skipped_failed: u64,
+    pub syncs_skipped_oversize: u64,
     pub syncs_not_found: u64,
     pub had_snapshot: bool,
 }
@@ -12086,10 +12105,83 @@ pub enum EntityDirectorySyncOutcome {
     NotFound,
 }
 
+/// Upload a normalized CrowdStrike FDR lookup [`SegmentIdentitySidecar`] (`aidmaster`,
+/// `managedassets`, `userinfo`) via the Multi-VM fast-lane entity-directory delta protocol:
+/// 1. Check GDPR erasure generation BEFORE upload (`prevalence_erasure_generation`).
+/// 2. Encode via [`encode_identity_sidecar_zstd`] and conditionally PUT
+///    `entity_dir_delta_key(prefix, gen_before, &format!("fdr_{batch_hash_16}"))`
+///    with `If-None-Match: *` (`CasConflict` treated as idempotent success -> `Ok(false)`).
+/// 3. Re-check GDPR erasure generation AFTER upload; if it advanced during the PUT, delete the
+///    delta fail-closed and return `Ok(false)`.
+/// 4. Call `catalog.bump_prevalence_delta_seq(node_id)` so the compactor folds the delta promptly.
+pub async fn upload_fdr_lookups_sidecar(
+    store: Arc<dyn ObjectStore>,
+    catalog: Arc<dyn SegmentCatalog>,
+    key_prefix: &str,
+    node_id: &str,
+    batch_hash_16: &str,
+    sidecar: SegmentIdentitySidecar,
+) -> Result<bool> {
+    if sidecar.is_empty() {
+        return Ok(false);
+    }
+    let ed_ns =
+        crate::storage::catalog::normalize_prevalence_namespace(&entity_dir_object_key(key_prefix));
+    let gen_before = catalog
+        .prevalence_erasure_generation(&ed_ns)
+        .await
+        .context("read entity-directory GDPR erasure generation before FDR delta upload")?;
+
+    let delta_key = entity_dir_delta_key(key_prefix, gen_before, &format!("fdr_{batch_hash_16}"));
+    let delta_key_put = delta_key.clone();
+    let store_put = Arc::clone(&store);
+    let uploaded_new: bool = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let zst = encode_identity_sidecar_zstd(&sidecar)
+            .context("encode FDR lookups OCSFIDL1 sidecar")?;
+        match store_put.put_if_match(&delta_key_put, &zst, None) {
+            Ok(_) => Ok(true),
+            Err(StorageError::CasConflict { .. }) => Ok(false),
+            Err(err) => Err(anyhow!(
+                "conditional PUT FDR entity-directory delta {delta_key_put}: {err}"
+            )),
+        }
+    })
+    .await
+    .context("join FDR lookups delta upload task")??;
+
+    if !uploaded_new {
+        return Ok(false);
+    }
+
+    let gen_after = catalog
+        .prevalence_erasure_generation(&ed_ns)
+        .await
+        .unwrap_or(gen_before.saturating_add(1));
+    if gen_after != gen_before {
+        let store_del = Arc::clone(&store);
+        let del_key = delta_key.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store_del.delete(&del_key);
+        })
+        .await;
+        return Ok(false);
+    }
+
+    if let Err(err) = catalog.bump_prevalence_delta_seq(node_id).await {
+        tracing::warn!(
+            node_id,
+            key = %delta_key,
+            error = %err,
+            "best-effort bump_prevalence_delta_seq after FDR lookups delta upload failed"
+        );
+    }
+    Ok(true)
+}
+
 /// Poll object storage once for the Compactor's published `entity_directory/entity_dir.snap`.
 ///
 /// - `HEAD` ETag short-circuits unchanged snapshots with zero GET bandwidth.
-/// - Enforces [`MAX_ENTITY_DIR_SNAPSHOT_BYTES`] before downloading.
+/// - Enforces [`configured_entity_dir_snapshot_max_bytes()`] before downloading.
 /// - Handles `StorageError::NotFound` by clearing any previously installed snapshot (`on_snapshot(None)`).
 pub fn sync_entity_directory_snapshot_once<F>(
     object_store: &dyn ObjectStore,
@@ -12101,10 +12193,12 @@ where
     F: FnMut(Option<Arc<EntityDirectorySnapshot>>),
 {
     let object_key = entity_dir_object_key(prefix);
+    let max_snapshot_bytes = configured_entity_dir_snapshot_max_bytes();
     let meta = match object_store.head(&object_key) {
         Ok(m) => m,
         Err(StorageError::NotFound { .. }) => {
             state.syncs_not_found = state.syncs_not_found.saturating_add(1);
+            state.last_failed_etag = None;
             if state.had_snapshot {
                 state.had_snapshot = false;
                 state.last_etag = None;
@@ -12127,10 +12221,26 @@ where
         state.syncs_skipped_unchanged = state.syncs_skipped_unchanged.saturating_add(1);
         return Ok(EntityDirectorySyncOutcome::Unchanged { etag });
     }
+    if !etag.is_empty() && state.last_failed_etag.as_deref() == Some(etag.as_str()) {
+        state.syncs_skipped_failed = state.syncs_skipped_failed.saturating_add(1);
+        return Ok(EntityDirectorySyncOutcome::Unchanged { etag });
+    }
 
-    if meta.size > MAX_ENTITY_DIR_SNAPSHOT_BYTES as u64 {
+    if meta.size > max_snapshot_bytes as u64 {
+        state.syncs_skipped_oversize = state.syncs_skipped_oversize.saturating_add(1);
+        crate::storage::entity_directory::record_entity_dir_snapshot_oversize_skip();
+        if !etag.is_empty() {
+            state.last_failed_etag = Some(etag);
+        }
+        tracing::warn!(
+            object_key = %object_key,
+            remote_bytes = meta.size,
+            max_snapshot_bytes,
+            oversize_skips_total = crate::storage::entity_directory::entity_dir_snapshot_oversize_skips_total(),
+            "skipping remote entity directory snapshot exceeding cap (configure fleet-wide NANO_ENTITY_DIR_MAX_SNAPSHOT_BYTES if intentional)"
+        );
         bail!(
-            "remote entity directory snapshot {object_key} size {} exceeds cap {MAX_ENTITY_DIR_SNAPSHOT_BYTES}",
+            "remote entity directory snapshot {object_key} size {} exceeds cap {max_snapshot_bytes}",
             meta.size
         );
     }
@@ -12139,6 +12249,7 @@ where
         Ok(b) => b,
         Err(StorageError::NotFound { .. }) => {
             state.syncs_not_found = state.syncs_not_found.saturating_add(1);
+            state.last_failed_etag = None;
             if state.had_snapshot {
                 state.had_snapshot = false;
                 state.last_etag = None;
@@ -12156,9 +12267,14 @@ where
         }
     };
 
-    if bytes.len() > MAX_ENTITY_DIR_SNAPSHOT_BYTES {
+    if bytes.len() > max_snapshot_bytes {
+        state.syncs_skipped_oversize = state.syncs_skipped_oversize.saturating_add(1);
+        crate::storage::entity_directory::record_entity_dir_snapshot_oversize_skip();
+        if !etag.is_empty() {
+            state.last_failed_etag = Some(etag);
+        }
         bail!(
-            "downloaded entity directory snapshot {object_key} size {} exceeds cap {MAX_ENTITY_DIR_SNAPSHOT_BYTES}",
+            "downloaded entity directory snapshot {object_key} size {} exceeds cap {max_snapshot_bytes}",
             bytes.len()
         );
     }
@@ -12168,6 +12284,7 @@ where
         if !etag.is_empty() {
             state.last_etag = Some(etag.clone());
         }
+        state.last_failed_etag = None;
         state.syncs_skipped_unchanged = state.syncs_skipped_unchanged.saturating_add(1);
         return Ok(EntityDirectorySyncOutcome::Unchanged {
             etag: if etag.is_empty() {
@@ -12178,8 +12295,18 @@ where
         });
     }
 
-    let snap = decode_entity_directory_snapshot_bytes(&bytes)
-        .with_context(|| format!("decode remote entity directory snapshot {object_key}"))?;
+    let snap = match decode_entity_directory_snapshot_bytes_with_cap(&bytes, max_snapshot_bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            // P1-11: Remember failing ETag so N-1 / incompatible readers do not re-download the
+            // same snapshot on every 60s poll until a newer snapshot is published.
+            if !etag.is_empty() {
+                state.last_failed_etag = Some(etag);
+            }
+            return Err(err)
+                .with_context(|| format!("decode remote entity directory snapshot {object_key}"));
+        }
+    };
     let entry_count = snap.total_entries();
     let revision = snap.revision().to_string();
     let erasure_generation = snap.erasure_generation();
@@ -12192,6 +12319,7 @@ where
     }
 
     state.last_etag = (!etag.is_empty()).then_some(etag.clone());
+    state.last_failed_etag = None;
     state.last_sha256 = Some(content_sha256.clone());
     state.last_revision = Some(revision.clone());
     state.last_erasure_generation = erasure_generation;
@@ -17399,17 +17527,17 @@ mod tests {
             42_000
         );
 
-        // `NANO_OCSF_FLUSH_CONCURRENCY`: `(cpus / 2).clamp(4, 12)`, explicit clamped `1..=16`.
+        // `NANO_OCSF_FLUSH_CONCURRENCY`: `clamp(cpus * 2, 4, 32)` (matching `nano_budget`),
+        // explicit clamped `1..=32`.
         assert_eq!(resolve_flush_concurrency(None, 2), 4);
-        assert_eq!(resolve_flush_concurrency(None, 8), 4);
-        assert_eq!(resolve_flush_concurrency(None, 12), 6);
-        assert_eq!(resolve_flush_concurrency(None, 16), 8);
-        assert_eq!(resolve_flush_concurrency(None, 24), 12);
-        assert_eq!(resolve_flush_concurrency(None, 32), 12);
-        assert_eq!(resolve_flush_concurrency(Some("auto"), 12), 6);
+        assert_eq!(resolve_flush_concurrency(None, 4), 8);
+        assert_eq!(resolve_flush_concurrency(None, 8), 16);
+        assert_eq!(resolve_flush_concurrency(None, 16), 32);
+        assert_eq!(resolve_flush_concurrency(None, 32), 32);
+        assert_eq!(resolve_flush_concurrency(Some("auto"), 6), 12);
         assert_eq!(resolve_flush_concurrency(Some("1"), 12), 1);
         assert_eq!(resolve_flush_concurrency(Some("12"), 12), 12);
-        assert_eq!(resolve_flush_concurrency(Some("64"), 12), 16);
+        assert_eq!(resolve_flush_concurrency(Some("64"), 12), 32);
 
         // `NANO_OCSF_L1_ZSTD_LEVEL` & `NANO_OCSF_FAST_L1_FLUSH` resolvers.
         assert_eq!(resolve_l1_zstd_level(None), 1);
@@ -20293,5 +20421,65 @@ mod tests {
             final_ed.lookup_sid("default", bob_sid).map(|r| r.username),
             Some("bob".into())
         );
+    }
+
+    #[test]
+    fn p1_11_sync_remembers_failed_etag_until_new_snapshot_published() {
+        let store = InMemoryObjectStore::new();
+        let ed_key = entity_dir_object_key("prod");
+        // Upload unreadable garbage snapshot
+        store.put(&ed_key, b"CORRUPT_NOT_ZSTD").unwrap();
+
+        let mut state = EntityDirectorySyncState::default();
+        let mut applied = 0usize;
+
+        // First poll fails decode and remembers `last_failed_etag`.
+        assert!(sync_entity_directory_snapshot_once(&store, "prod", &mut state, |_| {
+            applied += 1;
+        })
+        .is_err());
+        assert!(state.last_failed_etag.is_some());
+        assert_eq!(applied, 0);
+
+        // Second poll with identical ETag short-circuits as Unchanged without re-downloading!
+        let second = sync_entity_directory_snapshot_once(&store, "prod", &mut state, |_| {
+            applied += 1;
+        })
+        .unwrap();
+        assert!(matches!(second, EntityDirectorySyncOutcome::Unchanged { .. }));
+        assert_eq!(state.syncs_skipped_failed, 1);
+
+        // Publishing a new valid snapshot changes the ETag -> clears `last_failed_etag` and applies!
+        let mut b = crate::storage::entity_directory::EntityDirectoryBuilder::new(30);
+        b.fold_sidecar(&crate::storage::entity_directory::SegmentIdentitySidecar {
+            segment_id: "seg-ok".into(),
+            tenant_id: "default".into(),
+            min_event_time_ms: 1_797_200_000_000,
+            max_event_time_ms: 1_797_200_000_000,
+            source_type_names: std::collections::BTreeMap::from([(1u16, "edr".into())]),
+            sid_bindings: vec![],
+            sensor_bindings: vec![
+                crate::storage::entity_directory::IdentitySensorObservation {
+                    sensor_id: "aid-recovered".into(),
+                    hostname: "HOST-RECOVERED".into(),
+                    fqdn: None,
+                    os_name: None,
+                    source_type_id: 1,
+                    observed_at_ms: 1_797_200_000_000,
+                },
+            ],
+            ip_intervals: vec![],
+        });
+        let snap = b.build_snapshot(1_797_200_001_000, 0, "rev-recovered".into());
+        let bytes = encode_entity_directory_snapshot_bytes(&snap).unwrap();
+        store.put(&ed_key, &bytes).unwrap();
+
+        let third = sync_entity_directory_snapshot_once(&store, "prod", &mut state, |_| {
+            applied += 1;
+        })
+        .unwrap();
+        assert!(matches!(third, EntityDirectorySyncOutcome::Updated { .. }));
+        assert!(state.last_failed_etag.is_none());
+        assert_eq!(applied, 1);
     }
 }

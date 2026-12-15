@@ -71,15 +71,19 @@ pub async fn get_asset_dossier(
     // cached dossier).
     let scope = super::search::effective_scope(&auth);
     let caller_tenant = auth.explicit_tenant_id();
+    let allow_identity_enrichment = auth
+        .claims
+        .has_permission(nanosiem_core::auth::permissions::ENRICHMENTS_VIEW);
 
     // NAN-1593: the asset dossier fires on every Asset-view load / shared-link
     // follow and runs 8 parallel aggregates — cache it through the same Valkey
     // layer so reloads return instantly. Keyed on tenant, identifier, resolved
-    // identities, time range, and effective scope.
+    // identities, time range, identity enrichment grant, and effective scope.
     let cache_key = crate::cache::SearchResultCache::companion_key(
         "adossier",
         &[
             caller_tenant.as_deref().unwrap_or("").as_bytes(),
+            if allow_identity_enrichment { b"1" } else { b"0" },
             request.identifier_field.as_bytes(),
             request.identifier_value.as_bytes(),
             serde_json::to_string(&request.identities)
@@ -104,6 +108,7 @@ pub async fn get_asset_dossier(
     let start = Instant::now();
 
     if let Some(ref nano) = state.nano_ocsf {
+        let nano = nano.with_identity_enrichment(allow_identity_enrichment);
         let result = nano
             .asset_dossier_for_tenant(
                 &request.identifier_field,

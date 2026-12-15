@@ -118,7 +118,7 @@ fn insert_agg_reference_alias(agg: &Aggregation, fields: &mut HashSet<String>) {
     }
 }
 
-pub(super) fn collect_command_output_fields(command: &Command, fields: &mut HashSet<String>) {
+pub(crate) fn collect_command_output_fields(command: &Command, fields: &mut HashSet<String>) {
     // NAN-3328 / NAN-3314: the shared created-column registry (also used by
     // the SQL generator) — bin `_end`, anomaly helpers, funnel, lateral, risk,
     // table aliases. The arms below add validator-specific names on top.
@@ -337,8 +337,27 @@ pub(super) fn collect_command_output_fields(command: &Command, fields: &mut Hash
                 "identity_source",
                 "identity_fqdn",
                 "identity_ip",
+                "reassignment_suspected",
+                "identity_gap_secs",
+                "identity_candidates",
             ] {
                 fields.insert(f.to_string());
+            }
+            for pfx in ["src_identity", "dest_identity", "user_identity", "host_identity"] {
+                for suffix in [
+                    "name",
+                    "type",
+                    "criticality",
+                    "source",
+                    "confidence",
+                    "reassignment_suspected",
+                    "gap_secs",
+                    "candidates",
+                    "host",
+                    "ip",
+                ] {
+                    fields.insert(format!("{pfx}_{suffix}"));
+                }
             }
             for (col_suffix, _, _) in
                 crate::query::clickhouse_sql_gen::identity::IDENTITY_COLUMN_FIELDS.iter()
@@ -648,8 +667,21 @@ mod tests {
             "identity_source",
             "identity_fqdn",
             "identity_ip",
+            "reassignment_suspected",
+            "identity_gap_secs",
+            "identity_candidates",
+            "src_identity_source",
+            "src_identity_confidence",
+            "src_identity_reassignment_suspected",
+            "src_identity_gap_secs",
+            "src_identity_candidates",
+            "dest_identity_source",
+            "dest_identity_confidence",
+            "dest_identity_reassignment_suspected",
+            "dest_identity_gap_secs",
+            "dest_identity_candidates",
         ] {
-            assert!(fields.contains(f), "missing always-bare output: {f}");
+            assert!(fields.contains(f), "missing resolve_identity output: {f}");
         }
         for (col_suffix, _, _) in
             crate::query::clickhouse_sql_gen::identity::IDENTITY_COLUMN_FIELDS

@@ -44,11 +44,29 @@ pub const INTERNAL_CONTROL_TOKEN_HEADER: &str = "X-Nano-Internal-Token";
 /// Ingest auth header accepted by `nano-spool` ingest routes.
 pub const NANO_INGEST_TOKEN_HEADER: &str = "X-Nano-Ingest-Token";
 
-/// Safety ceiling for reading a local JSON feed file (128 MiB, matching `nano-spool`).
-const MAX_FEED_JSON_BYTES: u64 = 128 * 1024 * 1024;
+/// Dynamic safety ceiling for reading a local JSON feed file (scaled by `nano-budget`).
+pub fn max_feed_json_bytes() -> u64 {
+    nano_budget::RuntimeResourceBudget::detect().ioc_json_max_file_bytes() as u64
+}
 
-/// Safety ceiling for reading a local MMDB file (512 MiB, matching `nano-spool`).
-const MAX_MMDB_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Dynamic safety ceiling for reading a local MMDB or `NANOIPC1` CIDR `.snap` file
+/// (scaled by `nano-budget`).
+pub fn max_mmdb_file_bytes() -> u64 {
+    nano_budget::RuntimeResourceBudget::detect().mmdb_or_radix_max_file_bytes() as u64
+}
+
+/// Canonical filename for a declarative BulkFeed `ip_geo` slot override snapshot.
+pub const BULK_IP_GEO_SNAP_FILENAME: &str = "ip_geo.snap";
+
+/// Canonical filename for a declarative BulkFeed `ip_context` slot snapshot.
+pub fn bulk_ip_context_snap_filename(slug: &str) -> String {
+    format!("ip_context_{slug}.snap")
+}
+
+/// Canonical filename for a declarative BulkFeed `ioc` slot JSON feed.
+pub fn bulk_ioc_feed_filename(slug: &str) -> String {
+    format!("bulk_ioc_{slug}.json")
+}
 
 fn env_non_empty(name: &str) -> Option<String> {
     std::env::var(name)
@@ -570,7 +588,7 @@ pub fn inspect_json_feed_counts_by_source(path: &Path, now: DateTime<Utc>) -> BT
 }
 
 fn read_feed_doc(path: &Path) -> Option<NanoIocFeedDoc> {
-    let bytes = read_bounded_bytes(path, MAX_FEED_JSON_BYTES).ok()?;
+    let bytes = read_bounded_bytes(path, max_feed_json_bytes()).ok()?;
     let parsed: FlexibleIocDoc = serde_json::from_slice(&bytes).ok()?;
     Some(match parsed {
         FlexibleIocDoc::Array(entries) => NanoIocFeedDoc {
@@ -776,19 +794,20 @@ pub fn rebuild_merged_ioc_json(feeds_dir: &Path, now: DateTime<Utc>) -> std::io:
         ingest_doc(&doc);
     }
 
-    // 3. Custom IOC enrichments (`custom_<id>.json`).
+    // 3. Custom IOC enrichments (`custom_<id>.json`) and declarative BulkFeed IOCs (`bulk_ioc_<slug>.json`).
     if let Ok(read_dir) = std::fs::read_dir(feeds_dir) {
-        let mut custom_paths: Vec<PathBuf> = read_dir
+        let mut extra_paths: Vec<PathBuf> = read_dir
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("custom_") && n.ends_with(".json"))
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    (n.starts_with("custom_") || n.starts_with("bulk_ioc_"))
+                        && n.ends_with(".json")
+                })
             })
             .collect();
-        custom_paths.sort();
-        for path in custom_paths {
+        extra_paths.sort();
+        for path in extra_paths {
             if let Some(doc) = read_feed_doc(&path) {
                 ingest_doc(&doc);
             }
@@ -845,17 +864,18 @@ pub fn lookup_indicators_in_feeds_dir(
         }
     }
     if let Ok(read_dir) = std::fs::read_dir(feeds_dir) {
-        let mut custom_paths: Vec<PathBuf> = read_dir
+        let mut extra_paths: Vec<PathBuf> = read_dir
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("custom_") && n.ends_with(".json"))
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    (n.starts_with("custom_") || n.starts_with("bulk_ioc_"))
+                        && n.ends_with(".json")
+                })
             })
             .collect();
-        custom_paths.sort();
-        files.extend(custom_paths);
+        extra_paths.sort();
+        files.extend(extra_paths);
     }
     let merged_ioc = feeds_dir.join("ioc.json");
     if merged_ioc.is_file() {
@@ -1172,20 +1192,21 @@ fn load_or_get_cached_mmdb(
     let opened_meta = file
         .metadata()
         .map_err(|e| format!("stat opened MMDB {}: {e}", mmdb_path.display()))?;
-    if opened_meta.len() > MAX_MMDB_FILE_BYTES {
+    let max_mmdb = max_mmdb_file_bytes();
+    if opened_meta.len() > max_mmdb {
         return Err(format!(
             "read MMDB {}: file exceeds safety cap ({} > {})",
             mmdb_path.display(),
             opened_meta.len(),
-            MAX_MMDB_FILE_BYTES
+            max_mmdb
         ));
     }
     let actual_stamp = stamp_from_metadata(&opened_meta);
     let mut bytes = Vec::with_capacity(opened_meta.len().min(64 * 1024 * 1024) as usize);
-    file.take(MAX_MMDB_FILE_BYTES.saturating_add(1))
+    file.take(max_mmdb.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("read MMDB {}: {e}", mmdb_path.display()))?;
-    if bytes.len() as u64 > MAX_MMDB_FILE_BYTES {
+    if bytes.len() as u64 > max_mmdb {
         return Err(format!(
             "read MMDB {}: file exceeded safety cap during read",
             mmdb_path.display()
@@ -1535,6 +1556,9 @@ pub const ENRICHMENT_FEEDS_MERGED_PREFIX: &str = "enrichment_feeds/merged/";
 /// Prefix for immutable overlay blobs (`ioc_lists.json`, `custom_<id>.json`).
 pub const ENRICHMENT_FEEDS_OVERLAY_PREFIX: &str = "enrichment_feeds/overlays/";
 
+/// Prefix for immutable declarative BulkFeed blobs (`ip_geo.snap`, `ip_context_<slug>.snap`, `bulk_ioc_<slug>.json`).
+pub const ENRICHMENT_FEEDS_BULK_PREFIX: &str = "enrichment_feeds/bulk/";
+
 /// Number of prior generations whose blobs stay protected during GC.
 pub const ENRICHMENT_FEEDS_RETAINED_GENERATIONS: usize = 2;
 
@@ -1619,6 +1643,16 @@ pub struct EnrichmentFeedPointer {
     pub ioc_lists_json: Option<FeedBlobRef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_ioc_files: BTreeMap<String, FeedBlobRef>,
+    /// Optional declarative BulkFeed `NANOIPC1` override for the `ip_geo` slot (`ip_geo.snap`).
+    /// When present, overrides `ipinfo_mmdb`; when removed, ingest reverts cleanly to `ipinfo_mmdb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_geo_snap: Option<FeedBlobRef>,
+    /// Declarative BulkFeed `NANOIPC1` additive IP context snapshots (`ip_context_<slug>.snap`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ip_context_snaps: BTreeMap<String, FeedBlobRef>,
+    /// Declarative BulkFeed IOC JSON files (`bulk_ioc_<slug>.json`) folded into `merged_ioc_json`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bulk_ioc_files: BTreeMap<String, FeedBlobRef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub feed_hard_expiries: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1636,13 +1670,19 @@ impl EnrichmentFeedPointer {
             self.notice_txt.as_ref(),
             self.bundle_manifest_json.as_ref(),
             self.ioc_lists_json.as_ref(),
+            self.ip_geo_snap.as_ref(),
         ]
         .into_iter()
         .flatten()
         {
             keys.push(blob.key.clone());
         }
-        for blob in self.custom_ioc_files.values() {
+        for blob in self
+            .custom_ioc_files
+            .values()
+            .chain(self.ip_context_snaps.values())
+            .chain(self.bulk_ioc_files.values())
+        {
             keys.push(blob.key.clone());
         }
         keys
@@ -1694,6 +1734,12 @@ struct LocalSyncState {
     ioc_lists_sha256: Option<String>,
     #[serde(default)]
     custom_ioc_shas: BTreeMap<String, String>,
+    #[serde(default)]
+    ip_geo_snap_sha256: Option<String>,
+    #[serde(default)]
+    ip_context_snap_shas: BTreeMap<String, String>,
+    #[serde(default)]
+    bulk_ioc_shas: BTreeMap<String, String>,
 }
 
 fn sha256_hex_bytes(data: &[u8]) -> String {
@@ -1792,6 +1838,37 @@ fn is_safe_custom_ioc_filename(fname: &str) -> bool {
         && !fname.contains('\0')
 }
 
+fn is_safe_bulk_ip_context_filename(fname: &str) -> bool {
+    fname.starts_with("ip_context_")
+        && fname.ends_with(".snap")
+        && !fname.contains('/')
+        && !fname.contains('\\')
+        && !fname.contains("..")
+        && !fname.contains('\0')
+}
+
+fn is_safe_bulk_ioc_filename(fname: &str) -> bool {
+    fname.starts_with("bulk_ioc_")
+        && fname.ends_with(".json")
+        && !fname.contains('/')
+        && !fname.contains('\\')
+        && !fname.contains("..")
+        && !fname.contains('\0')
+}
+
+fn nanoipc1_hard_expiry_rfc3339(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 32 || &bytes[0..8] != b"NANOIPC1" {
+        return None;
+    }
+    let mut full = [0u8; 8];
+    full[..6].copy_from_slice(&bytes[26..32]);
+    let ms = u64::from_le_bytes(full) as i64;
+    if ms <= 0 {
+        return None;
+    }
+    chrono::DateTime::<Utc>::from_timestamp_millis(ms).map(|dt| dt.to_rfc3339())
+}
+
 fn local_file_sha256(path: &Path, max_bytes: u64) -> Option<String> {
     if !path.is_file() {
         return None;
@@ -1852,22 +1929,39 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
 
+    let max_json_bytes = max_feed_json_bytes();
+    let max_mmdb_bytes = max_mmdb_file_bytes();
+
     // Ensure cross-pod consistency in Zero-RWX mode before rebuilding merged `ioc.json` (WS3 P0-2):
-    // 1. Honor explicit overlay removals first.
+    // 1. Honor explicit overlay / BulkFeed removals first.
     // 2. Compare SHA-256 (not just `!is_file()`) against `prev` + `local_state` so:
-    //    - `api` publishing `ioc_lists.json` preserves `platform_ioc.json` + all `prev.custom_ioc_files`.
-    //    - `jobs` publishing `custom_<id>.json` preserves `platform_ioc.json` + `prev.ioc_lists_json`
-    //      + all sibling `prev.custom_ioc_files`.
+    //    - `api` publishing `ioc_lists.json` preserves `platform_ioc.json` + all `prev.custom_ioc_files` + BulkFeeds.
+    //    - `jobs` publishing `custom_<id>.json` or BulkFeeds preserves all sibling overlays.
     //    - A pod holding an older cached sibling file refreshes it from `prev` instead of
     //      overwriting newer data in object storage with stale local bytes.
     let mut restored_overlay = false;
     for rem in explicit_removals {
-        if rem == "ioc_lists.json" || is_safe_custom_ioc_filename(rem) {
-            if remove_file_if_exists(&feeds_dir.join(rem)).unwrap_or(false) {
+        if rem == "ioc_lists.json"
+            || is_safe_custom_ioc_filename(rem)
+            || is_safe_bulk_ioc_filename(rem)
+            || rem == BULK_IP_GEO_SNAP_FILENAME
+            || is_safe_bulk_ip_context_filename(rem)
+        {
+            if remove_file_if_exists(&feeds_dir.join(rem)).unwrap_or(false)
+                && (rem == "ioc_lists.json"
+                    || is_safe_custom_ioc_filename(rem)
+                    || is_safe_bulk_ioc_filename(rem))
+            {
                 restored_overlay = true;
             }
             if rem == "ioc_lists.json" {
                 local_state.ioc_lists_sha256 = None;
+            } else if rem == BULK_IP_GEO_SNAP_FILENAME {
+                local_state.ip_geo_snap_sha256 = None;
+            } else if is_safe_bulk_ip_context_filename(rem) {
+                local_state.ip_context_snap_shas.remove(rem);
+            } else if is_safe_bulk_ioc_filename(rem) {
+                local_state.bulk_ioc_shas.remove(rem);
             } else {
                 local_state.custom_ioc_shas.remove(rem);
             }
@@ -1878,10 +1972,9 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
         let plat_path = feeds_dir.join("platform_ioc.json");
         match prev.platform_ioc_json.as_ref() {
             Some(plat_ref) => {
-                let local_sha = local_file_sha256(&plat_path, MAX_FEED_JSON_BYTES);
+                let local_sha = local_file_sha256(&plat_path, max_json_bytes);
                 if local_sha.as_deref() != Some(plat_ref.sha256.as_str()) {
-                    if let Ok(bytes) = download_verified_blob(store, plat_ref, MAX_FEED_JSON_BYTES)
-                    {
+                    if let Ok(bytes) = download_verified_blob(store, plat_ref, max_json_bytes) {
                         let _ = write_file_atomic(feeds_dir, "platform_ioc.json", &bytes);
                         restored_overlay = true;
                     }
@@ -1899,7 +1992,7 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
     // copy is an unmodified stale copy from an earlier generation.
     if !explicit_removals.contains("ioc_lists.json") {
         let lists_path = feeds_dir.join("ioc_lists.json");
-        let local_sha = local_file_sha256(&lists_path, MAX_FEED_JSON_BYTES);
+        let local_sha = local_file_sha256(&lists_path, max_json_bytes);
         match prev.ioc_lists_json.as_ref() {
             Some(lists_ref) => {
                 let local_is_missing = local_sha.is_none();
@@ -1910,8 +2003,7 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
                     || (local_differs
                         && (local_is_stale_hydrated || !input.preserve_existing_platform_artifacts))
                 {
-                    if let Ok(bytes) = download_verified_blob(store, lists_ref, MAX_FEED_JSON_BYTES)
-                    {
+                    if let Ok(bytes) = download_verified_blob(store, lists_ref, max_json_bytes) {
                         let _ = write_file_atomic(feeds_dir, "ioc_lists.json", &bytes);
                         restored_overlay = true;
                     }
@@ -1934,7 +2026,7 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
             continue;
         }
         let custom_path = feeds_dir.join(fname);
-        let local_sha = local_file_sha256(&custom_path, MAX_FEED_JSON_BYTES);
+        let local_sha = local_file_sha256(&custom_path, max_json_bytes);
         let local_is_missing = local_sha.is_none();
         let local_differs = local_sha.as_deref() != Some(cref.sha256.as_str());
         let local_is_stale_hydrated = local_sha.is_some()
@@ -1943,32 +2035,142 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
             || (local_differs
                 && (local_is_stale_hydrated || !input.preserve_existing_platform_artifacts))
         {
-            if let Ok(bytes) = download_verified_blob(store, cref, MAX_FEED_JSON_BYTES) {
+            if let Ok(bytes) = download_verified_blob(store, cref, max_json_bytes) {
                 let _ = write_file_atomic(feeds_dir, fname, &bytes);
                 restored_overlay = true;
             }
         }
     }
 
-    // Remove local `custom_*.json` files that were previously hydrated from an older generation
-    // and have since been deleted by another pod (not present in `prev.custom_ioc_files`).
+    // Hydrate/refresh sibling `bulk_ioc_*.json` files from `prev` when absent locally OR stale.
+    for (fname, bref) in &prev.bulk_ioc_files {
+        if !is_safe_bulk_ioc_filename(fname) || explicit_removals.contains(fname) {
+            continue;
+        }
+        let bulk_path = feeds_dir.join(fname);
+        let local_sha = local_file_sha256(&bulk_path, max_json_bytes);
+        let local_is_missing = local_sha.is_none();
+        let local_differs = local_sha.as_deref() != Some(bref.sha256.as_str());
+        let local_is_stale_hydrated = local_sha.is_some()
+            && local_state.bulk_ioc_shas.get(fname).map(String::as_str) == local_sha.as_deref();
+        if local_is_missing
+            || (local_differs
+                && (local_is_stale_hydrated || !input.preserve_existing_platform_artifacts))
+        {
+            if let Ok(bytes) = download_verified_blob(store, bref, max_json_bytes) {
+                let _ = write_file_atomic(feeds_dir, fname, &bytes);
+                restored_overlay = true;
+            }
+        }
+    }
+
+    // Hydrate/refresh `ip_geo.snap` from `prev` (or remove stale hydrated local copy deleted by
+    // another pod) so multi-replica pods never re-publish uninstalled snaps (P2-16).
+    if !explicit_removals.contains(BULK_IP_GEO_SNAP_FILENAME) {
+        let geo_path = feeds_dir.join(BULK_IP_GEO_SNAP_FILENAME);
+        let local_sha = local_file_sha256(&geo_path, max_mmdb_bytes);
+        match prev.ip_geo_snap.as_ref() {
+            Some(geo_ref) => {
+                let local_is_missing = local_sha.is_none();
+                let local_differs = local_sha.as_deref() != Some(geo_ref.sha256.as_str());
+                let local_is_stale_hydrated = local_sha.is_some()
+                    && local_state.ip_geo_snap_sha256.as_deref() == local_sha.as_deref();
+                if local_is_missing
+                    || (local_differs
+                        && (local_is_stale_hydrated || !input.preserve_existing_platform_artifacts))
+                {
+                    if let Ok(bytes) = download_verified_blob(store, geo_ref, max_mmdb_bytes) {
+                        let _ = write_file_atomic(feeds_dir, BULK_IP_GEO_SNAP_FILENAME, &bytes);
+                    }
+                }
+            }
+            None => {
+                if local_sha.is_some()
+                    && local_state.ip_geo_snap_sha256.as_deref() == local_sha.as_deref()
+                {
+                    let _ = remove_file_if_exists(&geo_path);
+                }
+            }
+        }
+    }
+
+    // Hydrate/refresh sibling `ip_context_*.snap` files from `prev` when absent locally OR stale (P2-16).
+    for (fname, sref) in &prev.ip_context_snaps {
+        if !is_safe_bulk_ip_context_filename(fname) || explicit_removals.contains(fname) {
+            continue;
+        }
+        let ctx_path = feeds_dir.join(fname);
+        let local_sha = local_file_sha256(&ctx_path, max_mmdb_bytes);
+        let local_is_missing = local_sha.is_none();
+        let local_differs = local_sha.as_deref() != Some(sref.sha256.as_str());
+        let local_is_stale_hydrated = local_sha.is_some()
+            && local_state
+                .ip_context_snap_shas
+                .get(fname)
+                .map(String::as_str)
+                == local_sha.as_deref();
+        if local_is_missing
+            || (local_differs
+                && (local_is_stale_hydrated || !input.preserve_existing_platform_artifacts))
+        {
+            if let Ok(bytes) = download_verified_blob(store, sref, max_mmdb_bytes) {
+                let _ = write_file_atomic(feeds_dir, fname, &bytes);
+            }
+        }
+    }
+
+    // Remove local `custom_*.json`, `bulk_ioc_*.json`, and `ip_context_*.snap` files that were
+    // previously hydrated from an older generation and have since been deleted by another pod.
     if let Ok(rd) = std::fs::read_dir(feeds_dir) {
-        let local_customs: Vec<String> = rd
+        let local_files: Vec<String> = rd
             .filter_map(|e| e.ok())
             .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| is_safe_custom_ioc_filename(n))
+            .filter(|n| {
+                is_safe_custom_ioc_filename(n)
+                    || is_safe_bulk_ioc_filename(n)
+                    || is_safe_bulk_ip_context_filename(n)
+            })
             .collect();
-        for fname in local_customs {
-            if prev.custom_ioc_files.contains_key(&fname) || explicit_removals.contains(&fname) {
+        for fname in local_files {
+            if explicit_removals.contains(&fname) {
                 continue;
             }
-            if let Some(prev_hydrated_sha) = local_state.custom_ioc_shas.get(&fname) {
-                let custom_path = feeds_dir.join(&fname);
-                let local_sha = local_file_sha256(&custom_path, MAX_FEED_JSON_BYTES);
-                if local_sha.as_deref() == Some(prev_hydrated_sha.as_str())
-                    && remove_file_if_exists(&custom_path).unwrap_or(false)
-                {
-                    restored_overlay = true;
+            if is_safe_custom_ioc_filename(&fname) {
+                if prev.custom_ioc_files.contains_key(&fname) {
+                    continue;
+                }
+                if let Some(prev_hydrated_sha) = local_state.custom_ioc_shas.get(&fname) {
+                    let custom_path = feeds_dir.join(&fname);
+                    let local_sha = local_file_sha256(&custom_path, max_json_bytes);
+                    if local_sha.as_deref() == Some(prev_hydrated_sha.as_str())
+                        && remove_file_if_exists(&custom_path).unwrap_or(false)
+                    {
+                        restored_overlay = true;
+                    }
+                }
+            } else if is_safe_bulk_ioc_filename(&fname) {
+                if prev.bulk_ioc_files.contains_key(&fname) {
+                    continue;
+                }
+                if let Some(prev_hydrated_sha) = local_state.bulk_ioc_shas.get(&fname) {
+                    let bulk_path = feeds_dir.join(&fname);
+                    let local_sha = local_file_sha256(&bulk_path, max_json_bytes);
+                    if local_sha.as_deref() == Some(prev_hydrated_sha.as_str())
+                        && remove_file_if_exists(&bulk_path).unwrap_or(false)
+                    {
+                        restored_overlay = true;
+                    }
+                }
+            } else if is_safe_bulk_ip_context_filename(&fname) {
+                if prev.ip_context_snaps.contains_key(&fname) {
+                    continue;
+                }
+                if let Some(prev_hydrated_sha) = local_state.ip_context_snap_shas.get(&fname) {
+                    let ctx_path = feeds_dir.join(&fname);
+                    let local_sha = local_file_sha256(&ctx_path, max_mmdb_bytes);
+                    if local_sha.as_deref() == Some(prev_hydrated_sha.as_str()) {
+                        let _ = remove_file_if_exists(&ctx_path);
+                    }
                 }
             }
         }
@@ -2002,7 +2204,7 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
     } else {
         let mmdb_bytes = if feeds_dir.join("ipinfo.mmdb").is_file() {
             Some(
-                read_bounded_bytes(&feeds_dir.join("ipinfo.mmdb"), MAX_MMDB_FILE_BYTES)
+                read_bounded_bytes(&feeds_dir.join("ipinfo.mmdb"), max_mmdb_bytes)
                     .map_err(|e| format!("read local ipinfo.mmdb for publish: {e}"))?,
             )
         } else {
@@ -2010,7 +2212,7 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
         };
         let plat_bytes = if feeds_dir.join("platform_ioc.json").is_file() {
             Some(
-                read_bounded_bytes(&feeds_dir.join("platform_ioc.json"), MAX_FEED_JSON_BYTES)
+                read_bounded_bytes(&feeds_dir.join("platform_ioc.json"), max_json_bytes)
                     .map_err(|e| format!("read local platform_ioc.json for publish: {e}"))?,
             )
         } else {
@@ -2127,7 +2329,7 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
     let ioc_lists_json = if explicit_removals.contains("ioc_lists.json") {
         None
     } else if feeds_dir.join("ioc_lists.json").is_file() {
-        let bytes = read_bounded_bytes(&feeds_dir.join("ioc_lists.json"), MAX_FEED_JSON_BYTES)
+        let bytes = read_bounded_bytes(&feeds_dir.join("ioc_lists.json"), max_json_bytes)
             .map_err(|e| format!("read local ioc_lists.json for publish: {e}"))?;
         let sha256 = sha256_hex_bytes(&bytes);
         if prev
@@ -2161,7 +2363,7 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
             .collect();
         names.sort();
         for fname in names {
-            let bytes = read_bounded_bytes(&feeds_dir.join(&fname), MAX_FEED_JSON_BYTES)
+            let bytes = read_bounded_bytes(&feeds_dir.join(&fname), max_json_bytes)
                 .map_err(|e| format!("read local {fname} for publish: {e}"))?;
             let sha256 = sha256_hex_bytes(&bytes);
             if let Some(existing) = prev
@@ -2199,9 +2401,132 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
         }
     }
 
+    // Upload declarative BulkFeed `ip_geo.snap` override if present locally (or preserve previous unless removed).
+    let ip_geo_snap = if explicit_removals.contains(BULK_IP_GEO_SNAP_FILENAME) {
+        None
+    } else if feeds_dir.join(BULK_IP_GEO_SNAP_FILENAME).is_file() {
+        let bytes = read_bounded_bytes(&feeds_dir.join(BULK_IP_GEO_SNAP_FILENAME), max_mmdb_bytes)
+            .map_err(|e| format!("read local {BULK_IP_GEO_SNAP_FILENAME} for publish: {e}"))?;
+        let sha256 = sha256_hex_bytes(&bytes);
+        if prev
+            .ip_geo_snap
+            .as_ref()
+            .is_some_and(|r| r.sha256 == sha256)
+        {
+            prev.ip_geo_snap.clone()
+        } else {
+            let key = format!(
+                "{ENRICHMENT_FEEDS_BULK_PREFIX}ip_geo_{next_gen}_{}.snap",
+                &sha256[..12]
+            );
+            let hard_expiry = nanoipc1_hard_expiry_rfc3339(&bytes);
+            store.put(&key, &bytes)?;
+            Some(FeedBlobRef {
+                key,
+                sha256,
+                hard_expiry,
+            })
+        }
+    } else {
+        prev.ip_geo_snap.clone()
+    };
+
+    // Upload declarative BulkFeed `ip_context_<slug>.snap` files.
+    let mut ip_context_snaps = BTreeMap::new();
+    if let Ok(rd) = std::fs::read_dir(feeds_dir) {
+        let mut names: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| is_safe_bulk_ip_context_filename(n) && !explicit_removals.contains(n))
+            .collect();
+        names.sort();
+        for fname in names {
+            let bytes = read_bounded_bytes(&feeds_dir.join(&fname), max_mmdb_bytes)
+                .map_err(|e| format!("read local {fname} for publish: {e}"))?;
+            let sha256 = sha256_hex_bytes(&bytes);
+            if let Some(existing) = prev
+                .ip_context_snaps
+                .get(&fname)
+                .filter(|r| r.sha256 == sha256)
+            {
+                ip_context_snaps.insert(fname, existing.clone());
+            } else {
+                let stem = fname.trim_end_matches(".snap");
+                let key = format!(
+                    "{ENRICHMENT_FEEDS_BULK_PREFIX}{stem}_{next_gen}_{}.snap",
+                    &sha256[..12]
+                );
+                let hard_expiry = nanoipc1_hard_expiry_rfc3339(&bytes);
+                store.put(&key, &bytes)?;
+                ip_context_snaps.insert(
+                    fname,
+                    FeedBlobRef {
+                        key,
+                        sha256,
+                        hard_expiry,
+                    },
+                );
+            }
+        }
+    }
+    for (fname, cref) in &prev.ip_context_snaps {
+        if is_safe_bulk_ip_context_filename(fname)
+            && !explicit_removals.contains(fname)
+            && !ip_context_snaps.contains_key(fname)
+        {
+            ip_context_snaps.insert(fname.clone(), cref.clone());
+        }
+    }
+
+    // Upload declarative BulkFeed `bulk_ioc_<slug>.json` files.
+    let mut bulk_ioc_files = BTreeMap::new();
+    if let Ok(rd) = std::fs::read_dir(feeds_dir) {
+        let mut names: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| is_safe_bulk_ioc_filename(n) && !explicit_removals.contains(n))
+            .collect();
+        names.sort();
+        for fname in names {
+            let bytes = read_bounded_bytes(&feeds_dir.join(&fname), max_json_bytes)
+                .map_err(|e| format!("read local {fname} for publish: {e}"))?;
+            let sha256 = sha256_hex_bytes(&bytes);
+            if let Some(existing) = prev
+                .bulk_ioc_files
+                .get(&fname)
+                .filter(|r| r.sha256 == sha256)
+            {
+                bulk_ioc_files.insert(fname, existing.clone());
+            } else {
+                let stem = fname.trim_end_matches(".json");
+                let key = format!(
+                    "{ENRICHMENT_FEEDS_BULK_PREFIX}{stem}_{next_gen}_{}.json",
+                    &sha256[..12]
+                );
+                store.put(&key, &bytes)?;
+                bulk_ioc_files.insert(
+                    fname,
+                    FeedBlobRef {
+                        key,
+                        sha256,
+                        hard_expiry: None,
+                    },
+                );
+            }
+        }
+    }
+    for (fname, bref) in &prev.bulk_ioc_files {
+        if is_safe_bulk_ioc_filename(fname)
+            && !explicit_removals.contains(fname)
+            && !bulk_ioc_files.contains_key(fname)
+        {
+            bulk_ioc_files.insert(fname.clone(), bref.clone());
+        }
+    }
+
     // Upload immutable merged `ioc.json` if present & non-empty.
     let merged_ioc_json = if feeds_dir.join("ioc.json").is_file() {
-        let bytes = read_bounded_bytes(&feeds_dir.join("ioc.json"), MAX_FEED_JSON_BYTES)
+        let bytes = read_bounded_bytes(&feeds_dir.join("ioc.json"), max_json_bytes)
             .map_err(|e| format!("read local ioc.json for publish: {e}"))?;
         let has_entries = serde_json::from_slice::<LeanIocEnvelope>(&bytes)
             .map(|env| !env.entries.is_empty())
@@ -2244,6 +2569,9 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
         bundle_manifest_json,
         ioc_lists_json,
         custom_ioc_files,
+        ip_geo_snap,
+        ip_context_snaps,
+        bulk_ioc_files,
         feed_hard_expiries,
         previous_generations,
     };
@@ -2269,6 +2597,17 @@ pub fn publish_enrichment_feeds_to_object_store_with_removals(
         ioc_lists_sha256: pointer.ioc_lists_json.as_ref().map(|b| b.sha256.clone()),
         custom_ioc_shas: pointer
             .custom_ioc_files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.sha256.clone()))
+            .collect(),
+        ip_geo_snap_sha256: pointer.ip_geo_snap.as_ref().map(|b| b.sha256.clone()),
+        ip_context_snap_shas: pointer
+            .ip_context_snaps
+            .iter()
+            .map(|(k, v)| (k.clone(), v.sha256.clone()))
+            .collect(),
+        bulk_ioc_shas: pointer
+            .bulk_ioc_files
             .iter()
             .map(|(k, v)| (k.clone(), v.sha256.clone()))
             .collect(),
@@ -2553,6 +2892,217 @@ pub async fn cleanup_custom_enrichment_feed_nanostore(
     }
 }
 
+/// Persist a compiled declarative BulkFeed `NANOIPC1` `.snap` artifact in `nanostore` mode:
+/// - Writes `ip_context_<slug>.snap` when `write_ip_context` is true.
+/// - Writes `ip_geo.snap` when `write_ip_geo` is true (either `slot == ip_geo` or `replaces_slot == ip_geo`).
+/// - Publishes updated pointer/blobs to shared object storage (when configured).
+/// - Notifies `nano-spool` nodes to hot-reload.
+pub async fn publish_bulk_ip_snap_nanostore(
+    pool: &sqlx::PgPool,
+    store: Option<&Arc<dyn FeedObjectStore>>,
+    data_dir_override: Option<&Path>,
+    slug: &str,
+    write_ip_geo: bool,
+    write_ip_context: bool,
+    zstd_bytes: Vec<u8>,
+) -> Result<bool, String> {
+    if data_dir_override.is_none() && !is_nano_ocsf_mode() {
+        return Ok(false);
+    }
+    let Some(feeds_dir) = resolve_enrichment_feeds_dir(data_dir_override) else {
+        return Ok(false);
+    };
+
+    let slug_owned = slug.to_string();
+    let dir_clone = feeds_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if write_ip_geo {
+            write_file_atomic(&dir_clone, BULK_IP_GEO_SNAP_FILENAME, &zstd_bytes)
+                .map_err(|e| format!("write {BULK_IP_GEO_SNAP_FILENAME}: {e}"))?;
+        }
+        if write_ip_context {
+            let fname = bulk_ip_context_snap_filename(&slug_owned);
+            write_file_atomic(&dir_clone, &fname, &zstd_bytes)
+                .map_err(|e| format!("write {fname}: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("bulk ip snap write task failed: {e}"))??;
+
+    let _ = publish_custom_enrichment_feeds_with_store(pool, store, &feeds_dir, Utc::now()).await?;
+    notify_nanostore_enrichment_reload_from_env().await;
+    Ok(true)
+}
+
+/// Persist a compiled declarative BulkFeed IOC document (`bulk_ioc_<slug>.json`), rebuild
+/// merged `ioc.json`, publish to shared object storage (when configured), and notify `nano-spool`.
+pub async fn publish_bulk_ioc_feed_nanostore(
+    pool: &sqlx::PgPool,
+    store: Option<&Arc<dyn FeedObjectStore>>,
+    data_dir_override: Option<&Path>,
+    slug: &str,
+    doc: &NanoIocFeedDoc,
+) -> Result<bool, String> {
+    if data_dir_override.is_none() && !is_nano_ocsf_mode() {
+        return Ok(false);
+    }
+    let Some(feeds_dir) = resolve_enrichment_feeds_dir(data_dir_override) else {
+        return Ok(false);
+    };
+
+    let encoded = serde_json::to_vec(doc)
+        .map_err(|e| format!("serialize bulk IOC feed '{slug}': {e}"))?;
+    let fname = bulk_ioc_feed_filename(slug);
+    let now = Utc::now();
+    let dir_clone = feeds_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        write_file_atomic(&dir_clone, &fname, &encoded)
+            .map_err(|e| format!("write {fname}: {e}"))?;
+        rebuild_merged_ioc_json(&dir_clone, now)
+            .map_err(|e| format!("rebuild merged ioc.json after bulk IOC write: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("bulk IOC write task failed: {e}"))??;
+
+    let _ = publish_custom_enrichment_feeds_with_store(pool, store, &feeds_dir, now).await?;
+    notify_nanostore_enrichment_reload_from_env().await;
+    Ok(true)
+}
+
+/// Remove a declarative BulkFeed's artifacts from `nanostore` (reverting `ip_geo` slot back to
+/// `ipinfo.mmdb` cleanly when `clears_ip_geo_snap` is true), rebuild merged `ioc.json`,
+/// publish removals to shared object storage (when configured), and notify `nano-spool`.
+pub async fn remove_bulk_feed_nanostore(
+    pool: &sqlx::PgPool,
+    store: Option<&Arc<dyn FeedObjectStore>>,
+    data_dir_override: Option<&Path>,
+    slug: &str,
+    clears_ip_geo_snap: bool,
+) -> Result<bool, String> {
+    remove_bulk_feed_artifacts_nanostore(
+        pool,
+        store,
+        data_dir_override,
+        slug,
+        true,
+        true,
+        clears_ip_geo_snap,
+    )
+    .await
+}
+
+/// Remove ONLY the declarative `ip_geo.snap` override from `nanostore` (reverting the `ip_geo`
+/// slot back to `ipinfo.mmdb`), keeping the feed's own `ip_context_<slug>.snap` and
+/// `bulk_ioc_<slug>.json` artifacts intact (P2-17).
+pub async fn remove_bulk_ip_geo_override_nanostore(
+    pool: &sqlx::PgPool,
+    store: Option<&Arc<dyn FeedObjectStore>>,
+    data_dir_override: Option<&Path>,
+    slug: &str,
+) -> Result<bool, String> {
+    remove_bulk_feed_artifacts_nanostore(pool, store, data_dir_override, slug, false, false, true)
+        .await
+}
+
+async fn remove_bulk_feed_artifacts_nanostore(
+    pool: &sqlx::PgPool,
+    store: Option<&Arc<dyn FeedObjectStore>>,
+    data_dir_override: Option<&Path>,
+    slug: &str,
+    remove_context: bool,
+    remove_ioc: bool,
+    remove_ip_geo: bool,
+) -> Result<bool, String> {
+    if data_dir_override.is_none() && !is_nano_ocsf_mode() {
+        return Ok(false);
+    }
+    let Some(feeds_dir) = resolve_enrichment_feeds_dir(data_dir_override) else {
+        return Ok(false);
+    };
+
+    let owned_store;
+    let effective_store = match store {
+        Some(s) => Some(s),
+        None => {
+            owned_store = registered_feed_object_store();
+            owned_store.as_ref()
+        }
+    };
+
+    let now = Utc::now();
+    let ctx_fname = bulk_ip_context_snap_filename(slug);
+    let ioc_fname = bulk_ioc_feed_filename(slug);
+
+    if let Some(store_ref) = effective_store {
+        let mut removals = BTreeSet::new();
+        if remove_context {
+            removals.insert(ctx_fname);
+        }
+        if remove_ioc {
+            removals.insert(ioc_fname);
+        }
+        if remove_ip_geo {
+            removals.insert(BULK_IP_GEO_SNAP_FILENAME.to_string());
+        }
+        if removals.is_empty() {
+            return Ok(false);
+        }
+        publish_enrichment_feeds_locked_with_removals(
+            pool,
+            store_ref,
+            &feeds_dir,
+            PublishEnrichmentFeedsInput {
+                sequence: 0,
+                feed_hard_expiries: BTreeMap::new(),
+                preserve_existing_platform_artifacts: true,
+            },
+            removals,
+            now,
+        )
+        .await?;
+        notify_nanostore_enrichment_reload_from_env().await;
+        return Ok(true);
+    }
+
+    let dir_clone = feeds_dir.clone();
+    let removed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let mut any = false;
+        if remove_context
+            && remove_file_if_exists(&dir_clone.join(&ctx_fname))
+                .map_err(|e| format!("remove {ctx_fname}: {e}"))?
+        {
+            any = true;
+        }
+        if remove_ip_geo
+            && remove_file_if_exists(&dir_clone.join(BULK_IP_GEO_SNAP_FILENAME))
+                .map_err(|e| format!("remove {BULK_IP_GEO_SNAP_FILENAME}: {e}"))?
+        {
+            any = true;
+        }
+        if remove_ioc
+            && remove_file_if_exists(&dir_clone.join(&ioc_fname))
+                .map_err(|e| format!("remove {ioc_fname}: {e}"))?
+        {
+            any = true;
+            let count = rebuild_merged_ioc_json(&dir_clone, now)
+                .map_err(|e| format!("rebuild merged ioc.json after bulk IOC removal: {e}"))?;
+            if count == 0 {
+                let _ = remove_file_if_exists(&dir_clone.join("ioc.json"));
+            }
+        }
+        Ok(any)
+    })
+    .await
+    .map_err(|e| format!("bulk feed cleanup task failed: {e}"))??;
+
+    if removed {
+        notify_nanostore_enrichment_reload_from_env().await;
+    }
+    Ok(removed)
+}
+
 /// Withdraw one or more expired platform feeds from BOTH local `feeds_dir` AND
 /// the shared object store's `enrichment_feeds/pointer.json`.
 ///
@@ -2623,30 +3173,42 @@ pub fn withdraw_expired_feeds_from_object_store(
     let mut next_merged_ioc = prev_ptr.merged_ioc_json.clone();
     let next_gen = prev_ptr.generation.saturating_add(1);
 
+    let max_json_bytes = max_feed_json_bytes();
+
     if !expired_ioc_feeds.is_empty() && (prev_ptr.platform_ioc_json.is_some() || feeds_dir.join("platform_ioc.json").is_file()) {
         // Hydrate local platform_ioc.json and overlays if missing OR stale vs prev SHA-256
         // so we always preserve latest active feeds (WS3 P0-2).
         if let Some(ref plat_ref) = prev_ptr.platform_ioc_json {
-            let local_sha = local_file_sha256(&feeds_dir.join("platform_ioc.json"), MAX_FEED_JSON_BYTES);
+            let local_sha = local_file_sha256(&feeds_dir.join("platform_ioc.json"), max_json_bytes);
             if local_sha.as_deref() != Some(plat_ref.sha256.as_str()) {
-                if let Ok(bytes) = download_verified_blob(store, plat_ref, MAX_FEED_JSON_BYTES) {
+                if let Ok(bytes) = download_verified_blob(store, plat_ref, max_json_bytes) {
                     let _ = write_file_atomic(feeds_dir, "platform_ioc.json", &bytes);
                 }
             }
         }
         if let Some(ref lists_ref) = prev_ptr.ioc_lists_json {
-            let local_sha = local_file_sha256(&feeds_dir.join("ioc_lists.json"), MAX_FEED_JSON_BYTES);
+            let local_sha = local_file_sha256(&feeds_dir.join("ioc_lists.json"), max_json_bytes);
             if local_sha.as_deref() != Some(lists_ref.sha256.as_str()) {
-                if let Ok(bytes) = download_verified_blob(store, lists_ref, MAX_FEED_JSON_BYTES) {
+                if let Ok(bytes) = download_verified_blob(store, lists_ref, max_json_bytes) {
                     let _ = write_file_atomic(feeds_dir, "ioc_lists.json", &bytes);
                 }
             }
         }
         for (fname, cref) in &prev_ptr.custom_ioc_files {
             if is_safe_custom_ioc_filename(fname) {
-                let local_sha = local_file_sha256(&feeds_dir.join(fname), MAX_FEED_JSON_BYTES);
+                let local_sha = local_file_sha256(&feeds_dir.join(fname), max_json_bytes);
                 if local_sha.as_deref() != Some(cref.sha256.as_str()) {
-                    if let Ok(bytes) = download_verified_blob(store, cref, MAX_FEED_JSON_BYTES) {
+                    if let Ok(bytes) = download_verified_blob(store, cref, max_json_bytes) {
+                        let _ = write_file_atomic(feeds_dir, fname, &bytes);
+                    }
+                }
+            }
+        }
+        for (fname, bref) in &prev_ptr.bulk_ioc_files {
+            if is_safe_bulk_ioc_filename(fname) {
+                let local_sha = local_file_sha256(&feeds_dir.join(fname), max_json_bytes);
+                if local_sha.as_deref() != Some(bref.sha256.as_str()) {
+                    if let Ok(bytes) = download_verified_blob(store, bref, max_json_bytes) {
                         let _ = write_file_atomic(feeds_dir, fname, &bytes);
                     }
                 }
@@ -2662,7 +3224,7 @@ pub fn withdraw_expired_feeds_from_object_store(
             } else {
                 let bytes = read_bounded_bytes(
                     &feeds_dir.join("platform_ioc.json"),
-                    MAX_FEED_JSON_BYTES,
+                    max_json_bytes,
                 )
                 .map_err(|e| format!("read filtered platform_ioc.json: {e}"))?;
                 let sha256 = sha256_hex_bytes(&bytes);
@@ -2683,7 +3245,7 @@ pub fn withdraw_expired_feeds_from_object_store(
                 let _ = remove_file_if_exists(&feeds_dir.join("ioc.json"));
                 next_merged_ioc = None;
             } else {
-                let bytes = read_bounded_bytes(&feeds_dir.join("ioc.json"), MAX_FEED_JSON_BYTES)
+                let bytes = read_bounded_bytes(&feeds_dir.join("ioc.json"), max_json_bytes)
                     .map_err(|e| format!("read filtered merged ioc.json: {e}"))?;
                 let sha256 = sha256_hex_bytes(&bytes);
                 let key = format!(
@@ -2716,6 +3278,9 @@ pub fn withdraw_expired_feeds_from_object_store(
         bundle_manifest_json: prev_ptr.bundle_manifest_json,
         ioc_lists_json: prev_ptr.ioc_lists_json,
         custom_ioc_files: prev_ptr.custom_ioc_files,
+        ip_geo_snap: prev_ptr.ip_geo_snap,
+        ip_context_snaps: prev_ptr.ip_context_snaps,
+        bulk_ioc_files: prev_ptr.bulk_ioc_files,
         feed_hard_expiries: prev_ptr.feed_hard_expiries,
         previous_generations,
     };
@@ -2813,29 +3378,38 @@ pub fn sync_enrichment_feeds_from_object_store_to_dir(
         .ipinfo_mmdb
         .as_ref()
         .filter(|b| !is_expired_iso(b.hard_expiry.as_deref(), now));
+    let ip_geo_snap_active = pointer
+        .ip_geo_snap
+        .as_ref()
+        .filter(|b| !is_expired_iso(b.hard_expiry.as_deref(), now));
 
     // Fast path: generation matches AND expected local files are in sync (including expiry check).
     let expected_ipinfo_exists = ipinfo_active.is_some();
     let expected_ioc_exists = pointer.merged_ioc_json.is_some();
+    let expected_ip_geo_snap_exists = ip_geo_snap_active.is_some();
     let ipinfo_file_exists = cache_dir.join("ipinfo.mmdb").is_file();
     let ioc_file_exists = cache_dir.join("ioc.json").is_file();
+    let ip_geo_snap_file_exists = cache_dir.join(BULK_IP_GEO_SNAP_FILENAME).is_file();
     if last_generation == Some(pointer.generation)
         && local_state.generation == pointer.generation
         && ipinfo_file_exists == expected_ipinfo_exists
         && ioc_file_exists == expected_ioc_exists
+        && ip_geo_snap_file_exists == expected_ip_geo_snap_exists
     {
         return Ok(EnrichmentFeedSyncOutcome {
             pointer_found: true,
             changed: false,
             generation: pointer.generation,
             sequence: pointer.sequence,
-            ipinfo_present: ipinfo_file_exists,
+            ipinfo_present: ipinfo_file_exists || ip_geo_snap_file_exists,
             ioc_present: ioc_file_exists,
             blobs_downloaded: 0,
             files_removed: 0,
         });
     }
 
+    let max_json_bytes = max_feed_json_bytes();
+    let max_mmdb_bytes = max_mmdb_file_bytes();
     let mut changed = false;
     let mut blobs_downloaded = 0usize;
     let mut files_removed = 0usize;
@@ -2877,19 +3451,25 @@ pub fn sync_enrichment_feeds_from_object_store_to_dir(
         "ipinfo.mmdb",
         ipinfo_active,
         &mut local_state.ipinfo_sha256,
-        MAX_MMDB_FILE_BYTES,
+        max_mmdb_bytes,
+    )?;
+    sync_one(
+        BULK_IP_GEO_SNAP_FILENAME,
+        ip_geo_snap_active,
+        &mut local_state.ip_geo_snap_sha256,
+        max_mmdb_bytes,
     )?;
     sync_one(
         "ioc.json",
         pointer.merged_ioc_json.as_ref(),
         &mut local_state.merged_ioc_sha256,
-        MAX_FEED_JSON_BYTES,
+        max_json_bytes,
     )?;
     sync_one(
         "platform_ioc.json",
         pointer.platform_ioc_json.as_ref(),
         &mut local_state.platform_ioc_sha256,
-        MAX_FEED_JSON_BYTES,
+        max_json_bytes,
     )?;
     sync_one(
         "NOTICE.txt",
@@ -2907,16 +3487,12 @@ pub fn sync_enrichment_feeds_from_object_store_to_dir(
         "ioc_lists.json",
         pointer.ioc_lists_json.as_ref(),
         &mut local_state.ioc_lists_sha256,
-        MAX_FEED_JSON_BYTES,
+        max_json_bytes,
     )?;
 
     // Sync custom_<id>.json overlays and remove any custom_*.json no longer referenced.
     for (fname, blob) in &pointer.custom_ioc_files {
-        if !(fname.starts_with("custom_")
-            && fname.ends_with(".json")
-            && !fname.contains('/')
-            && !fname.contains('\\'))
-        {
+        if !is_safe_custom_ioc_filename(fname) {
             continue;
         }
         let local_path = cache_dir.join(fname);
@@ -2926,7 +3502,7 @@ pub fn sync_enrichment_feeds_from_object_store_to_dir(
         {
             continue;
         }
-        let bytes = download_verified_blob(store, blob, MAX_FEED_JSON_BYTES)?;
+        let bytes = download_verified_blob(store, blob, max_json_bytes)?;
         write_file_atomic(cache_dir, fname, &bytes)
             .map_err(|e| format!("persist synced {fname}: {e}"))?;
         local_state
@@ -2951,6 +3527,87 @@ pub fn sync_enrichment_feeds_from_object_store_to_dir(
         }
     }
 
+    // Sync ip_context_<slug>.snap declarative BulkFeed snapshots and remove stale/expired ones.
+    let mut active_ip_ctx_names = BTreeSet::new();
+    for (fname, blob) in &pointer.ip_context_snaps {
+        if !is_safe_bulk_ip_context_filename(fname)
+            || is_expired_iso(blob.hard_expiry.as_deref(), now)
+        {
+            continue;
+        }
+        active_ip_ctx_names.insert(fname.clone());
+        let local_path = cache_dir.join(fname);
+        if local_path.is_file()
+            && local_state
+                .ip_context_snap_shas
+                .get(fname)
+                .map(String::as_str)
+                == Some(blob.sha256.as_str())
+        {
+            continue;
+        }
+        let bytes = download_verified_blob(store, blob, max_mmdb_bytes)?;
+        write_file_atomic(cache_dir, fname, &bytes)
+            .map_err(|e| format!("persist synced {fname}: {e}"))?;
+        local_state
+            .ip_context_snap_shas
+            .insert(fname.clone(), blob.sha256.clone());
+        blobs_downloaded += 1;
+        changed = true;
+    }
+    let stale_ip_ctx: Vec<String> = local_state
+        .ip_context_snap_shas
+        .keys()
+        .filter(|k| !active_ip_ctx_names.contains(*k))
+        .cloned()
+        .collect();
+    for stale in stale_ip_ctx {
+        local_state.ip_context_snap_shas.remove(&stale);
+        if remove_file_if_exists(&cache_dir.join(&stale))
+            .map_err(|e| format!("remove stale ip_context snap {stale}: {e}"))?
+        {
+            files_removed += 1;
+            changed = true;
+        }
+    }
+
+    // Sync bulk_ioc_<slug>.json declarative BulkFeed IOC overlays and remove stale ones.
+    for (fname, blob) in &pointer.bulk_ioc_files {
+        if !is_safe_bulk_ioc_filename(fname) {
+            continue;
+        }
+        let local_path = cache_dir.join(fname);
+        if local_path.is_file()
+            && local_state.bulk_ioc_shas.get(fname).map(String::as_str)
+                == Some(blob.sha256.as_str())
+        {
+            continue;
+        }
+        let bytes = download_verified_blob(store, blob, max_json_bytes)?;
+        write_file_atomic(cache_dir, fname, &bytes)
+            .map_err(|e| format!("persist synced {fname}: {e}"))?;
+        local_state
+            .bulk_ioc_shas
+            .insert(fname.clone(), blob.sha256.clone());
+        blobs_downloaded += 1;
+        changed = true;
+    }
+    let stale_bulk_iocs: Vec<String> = local_state
+        .bulk_ioc_shas
+        .keys()
+        .filter(|k| !pointer.bulk_ioc_files.contains_key(*k))
+        .cloned()
+        .collect();
+    for stale in stale_bulk_iocs {
+        local_state.bulk_ioc_shas.remove(&stale);
+        if remove_file_if_exists(&cache_dir.join(&stale))
+            .map_err(|e| format!("remove stale bulk_ioc file {stale}: {e}"))?
+        {
+            files_removed += 1;
+            changed = true;
+        }
+    }
+
     if local_state.generation != pointer.generation || changed {
         local_state.generation = pointer.generation;
         local_state.sequence = pointer.sequence;
@@ -2964,7 +3621,8 @@ pub fn sync_enrichment_feeds_from_object_store_to_dir(
         changed,
         generation: pointer.generation,
         sequence: pointer.sequence,
-        ipinfo_present: cache_dir.join("ipinfo.mmdb").is_file(),
+        ipinfo_present: cache_dir.join("ipinfo.mmdb").is_file()
+            || cache_dir.join(BULK_IP_GEO_SNAP_FILENAME).is_file(),
         ioc_present: cache_dir.join("ioc.json").is_file(),
         blobs_downloaded,
         files_removed,
@@ -2993,6 +3651,7 @@ pub fn gc_old_enrichment_blobs(
         ENRICHMENT_FEEDS_PLATFORM_PREFIX,
         ENRICHMENT_FEEDS_MERGED_PREFIX,
         ENRICHMENT_FEEDS_OVERLAY_PREFIX,
+        ENRICHMENT_FEEDS_BULK_PREFIX,
     ] {
         let objects = match store.list_prefix(prefix) {
             Ok(list) => list,
@@ -3868,7 +4527,7 @@ mod tests {
         }
         impl FeedObjectStore for HeadRejectStore {
             fn head_size_optional(&self, _key: &str) -> Result<Option<u64>, String> {
-                Ok(Some(MAX_MMDB_FILE_BYTES + 1))
+                Ok(Some(max_mmdb_file_bytes() + 1))
             }
             fn get_optional(&self, _key: &str) -> Result<Option<Vec<u8>>, String> {
                 self.get_called
@@ -3893,7 +4552,7 @@ mod tests {
             sha256: "00".repeat(32),
             hard_expiry: None,
         };
-        let err = download_verified_blob(&guard_store, &blob, MAX_MMDB_FILE_BYTES)
+        let err = download_verified_blob(&guard_store, &blob, max_mmdb_file_bytes())
             .expect_err("oversized blob must fail on HEAD check");
         assert!(err.contains("head size exceeds safety cap"));
         assert!(
@@ -4189,5 +4848,125 @@ mod tests {
                 "203.0.113.2"
             ])
         );
+    }
+
+    #[test]
+    fn p2_16_p2_17_multi_replica_stale_snap_is_not_resurrected_and_ip_geo_withdraw_preserves_siblings() {
+        let store = InMemoryFeedObjectStore::default();
+        let pod_a = tempfile::tempdir().unwrap();
+        let pod_b = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+
+        let mk_snap_bytes = |slug: &str, slot: crate::enrichment::bulk_feed::BulkFeedSlot| {
+            let mut b = crate::enrichment::bulk_feed::BulkIpCidrSnapBuilder::new(
+                slug,
+                "spur",
+                slot,
+                (slot == crate::enrichment::bulk_feed::BulkFeedSlot::IpGeo)
+                    .then_some(crate::enrichment::bulk_feed::BulkFeedSlot::IpGeo),
+                vec!["src_endpoint".to_string()],
+                now.timestamp_millis(),
+                (now + chrono::Duration::days(7)).timestamp_millis(),
+            );
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "country".to_string(),
+                crate::enrichment::bulk_feed::IpFeedValue::Str("US".to_string()),
+            );
+            b.add_ip_or_cidr("198.51.100.0/24", fields).unwrap();
+            b.build().encode_zstd().unwrap()
+        };
+
+        let geo_bytes = mk_snap_bytes("spur_ctx", crate::enrichment::bulk_feed::BulkFeedSlot::IpGeo);
+        let ctx_bytes = mk_snap_bytes("spur_ctx", crate::enrichment::bulk_feed::BulkFeedSlot::IpContext);
+        let ctx_name = bulk_ip_context_snap_filename("spur_ctx");
+        let ioc_name = bulk_ioc_feed_filename("spur_ctx");
+        let ioc_bytes = serde_json::to_vec(&NanoIocFeedDoc {
+            revision: "1".to_string(),
+            provider: "spur_ctx".to_string(),
+            is_ioc: Some(true),
+            enrichment_id: None,
+            namespace: Some("spur_ctx".to_string()),
+            key_type: Some("ip".to_string()),
+            fetched_at: Some(now.to_rfc3339()),
+            expires_at: None,
+            sources: vec!["spur_ctx".to_string()],
+            entries: Vec::new(),
+        })
+        .unwrap();
+
+        // 1. Pod A publishes ip_geo.snap + ip_context_spur_ctx.snap + bulk_ioc_spur_ctx.json.
+        write_file_atomic(pod_a.path(), BULK_IP_GEO_SNAP_FILENAME, &geo_bytes).unwrap();
+        write_file_atomic(pod_a.path(), &ctx_name, &ctx_bytes).unwrap();
+        write_file_atomic(pod_a.path(), &ioc_name, &ioc_bytes).unwrap();
+
+        let ptr1 = publish_enrichment_feeds_to_object_store(
+            &store,
+            pod_a.path(),
+            &PublishEnrichmentFeedsInput {
+                sequence: 1,
+                feed_hard_expiries: BTreeMap::new(),
+                preserve_existing_platform_artifacts: true,
+            },
+            now,
+        )
+        .expect("gen 1 publish");
+        assert!(ptr1.ip_geo_snap.is_some());
+        assert!(
+            ptr1.ip_geo_snap.as_ref().unwrap().hard_expiry.is_some(),
+            "hard_expiry must be extracted from NANOIPC1 header"
+        );
+        assert!(ptr1.ip_context_snaps.contains_key(&ctx_name));
+        assert!(ptr1.bulk_ioc_files.contains_key(&ioc_name));
+
+        // 2. P2-17: Pod B withdraws ONLY ip_geo.snap (e.g. replaces_slot toggled off).
+        //    ip_context_spur_ctx.snap and bulk_ioc_spur_ctx.json MUST stay published!
+        let removals = BTreeSet::from([BULK_IP_GEO_SNAP_FILENAME.to_string()]);
+        let ptr2 = publish_enrichment_feeds_to_object_store_with_removals(
+            &store,
+            pod_b.path(),
+            &PublishEnrichmentFeedsInput {
+                sequence: 1,
+                feed_hard_expiries: BTreeMap::new(),
+                preserve_existing_platform_artifacts: true,
+            },
+            &removals,
+            now,
+        )
+        .expect("gen 2 ip_geo-only withdraw");
+        assert!(ptr2.ip_geo_snap.is_none(), "ip_geo.snap must be withdrawn");
+        assert!(
+            ptr2.ip_context_snaps.contains_key(&ctx_name),
+            "P2-17: ip_context snap must remain intact"
+        );
+        assert!(
+            ptr2.bulk_ioc_files.contains_key(&ioc_name),
+            "P2-17: bulk_ioc file must remain intact"
+        );
+
+        // 3. P2-16: Pod A STILL has the old local ip_geo.snap on disk from gen 1!
+        //    When Pod A publishes an unrelated overlay, stale-vs-hydrated pointer check MUST
+        //    remove the stale local ip_geo.snap instead of resurrecting it in object storage!
+        assert!(pod_a.path().join(BULK_IP_GEO_SNAP_FILENAME).is_file());
+        let ptr3 = publish_enrichment_feeds_to_object_store(
+            &store,
+            pod_a.path(),
+            &PublishEnrichmentFeedsInput {
+                sequence: 1,
+                feed_hard_expiries: BTreeMap::new(),
+                preserve_existing_platform_artifacts: true,
+            },
+            now,
+        )
+        .expect("gen 3 pod A publish");
+        assert!(
+            ptr3.ip_geo_snap.is_none(),
+            "P2-16: pod A MUST NOT resurrect Pod B's withdrawn ip_geo.snap"
+        );
+        assert!(
+            !pod_a.path().join(BULK_IP_GEO_SNAP_FILENAME).exists(),
+            "stale local ip_geo.snap must be cleaned up on Pod A"
+        );
+        assert!(ptr3.ip_context_snaps.contains_key(&ctx_name));
     }
 }

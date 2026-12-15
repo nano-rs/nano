@@ -809,6 +809,29 @@ pub struct SegmentFooter {
     pub footer_xxh3: Option<u64>,
 }
 
+impl SegmentFooter {
+    /// Returns `true` when segment-wide promoted non-`unmapped` scalar columns + array paths reach
+    /// the conservative `MAX_PROMOTED_NON_UNMAPPED_COLS - 32` (`480`) spill detection floor,
+    /// meaning any stripe carrying `unmapped_tail` may hold `#513+` non-`unmapped` root fields
+    /// inside `unmapped_tail["__spilled_root__"]` even when that individual stripe has `< 480`
+    /// local columns.
+    #[inline]
+    pub fn may_have_spilled_root_columns(&self) -> bool {
+        let non_unmapped_scalars = self
+            .all_scalar_columns
+            .iter()
+            .filter(|c| {
+                !c.starts_with('_')
+                    && c.as_str() != UNMAPPED_TAIL_COLUMN
+                    && c.as_str() != "unmapped"
+                    && !c.starts_with("unmapped.")
+            })
+            .count();
+        let floor = crate::storage::MAX_PROMOTED_NON_UNMAPPED_COLS.saturating_sub(32);
+        non_unmapped_scalars.saturating_add(self.all_array_paths.len()) >= floor
+    }
+}
+
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }

@@ -779,7 +779,7 @@ export function RuleConditionsCard({
     return (
       <ConditionsShell status="parser unavailable">
         <div className="p-3">
-          <pre className="font-mono text-[11px] text-foreground whitespace-pre-wrap break-all">
+          <pre className="font-mono text-[11px] text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">
             {data.raw_query}
           </pre>
           {data.parse_error && (
@@ -1081,7 +1081,7 @@ export function MatchesDetail({
             </h2>
             {ruleName && (
               <div className="mt-1 text-[10.5px] text-muted-foreground">
-                Rule: <span className="font-mono text-foreground break-all">{ruleName}</span>
+                Rule: <span className="font-mono text-foreground [overflow-wrap:anywhere]">{ruleName}</span>
               </div>
             )}
             <p className="mt-1 text-[12px] text-muted-foreground leading-[1.55]">

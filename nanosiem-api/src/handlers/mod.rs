@@ -55,6 +55,7 @@ pub mod demo;
 pub mod detection_code_targets;
 pub mod detections;
 pub mod enrichment;
+pub mod etch_impact;
 // Entity context handler — lifted to nanosiem-enterprise in NAN-752 (Phase
 // 2 of the open-core split). Re-exported here so route registrations
 // (`handlers::entity_context::get_entity_context`, etc.) continue to resolve.

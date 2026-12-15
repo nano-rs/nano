@@ -239,6 +239,8 @@
              Never grant the retired monolithic trie to Vector. -->
         <query>GRANT dictGet ON nanosiem.ip_geo_trie_dict</query>
         <query>GRANT dictGet ON nanosiem.ip_geo_attrs_dict</query>
+        <query>GRANT dictGet ON nanosiem.ip_context_trie_dict</query>
+        <query>GRANT dictGet ON nanosiem.ip_context_attrs_dict</query>
         <query>GRANT dictGet ON nanosiem.ip_prevalence_dict</query>
         <query>GRANT dictGet ON nanosiem.user_registry_dict</query>
       </grants>
@@ -341,6 +343,8 @@
              a direct writer could otherwise lazy-load its 1.32 GiB trie. -->
         <query>GRANT dictGet ON nanosiem.ip_geo_trie_dict</query>
         <query>GRANT dictGet ON nanosiem.ip_geo_attrs_dict</query>
+        <query>GRANT dictGet ON nanosiem.ip_context_trie_dict</query>
+        <query>GRANT dictGet ON nanosiem.ip_context_attrs_dict</query>
         <query>GRANT dictGet ON nanosiem.ip_prevalence_dict</query>
         <!-- NAN-1787: same chained-MV class as NAN-1400. An ocsf_logs insert fires
              the OCSF prevalence MVs (ocsf_*_prevalence_summary_*_mv) which write

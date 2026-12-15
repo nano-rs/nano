@@ -80,6 +80,7 @@ services:
       NANO_OCSF_DATA_DIR: /var/lib/nanostore
       NANO_INTERNAL_CONTROL_TOKEN: ${NANO_INTERNAL_CONTROL_TOKEN:?set an internal control token}
       NANO_INGEST_TOKEN: ${NANO_INGEST_TOKEN:?set an ingest token}
+      NANO_FDR_LOOKUPS_TOKEN: ${NANO_FDR_LOOKUPS_TOKEN:-}
       # Wave 6B (R3-a3-10): GDPR erasures need this admin-scope token (nano-api / nano-jobs too).
       NANO_INTERNAL_ADMIN_TOKEN: ${NANO_INTERNAL_ADMIN_TOKEN:-}
       # Existing senders authenticate with Vector's static token.
@@ -243,6 +244,7 @@ services:
       CLICKHOUSE_URL: ""
       CONNECTOR_HEC_REQUIRE_ACK: "0"
       NANO_INGEST_TOKEN: ${NANO_INGEST_TOKEN:?set NANO_INGEST_TOKEN for nanostore ingest}
+      NANO_FDR_LOOKUPS_TOKEN: ${NANO_FDR_LOOKUPS_TOKEN:-}
     depends_on: !override
       postgres:
         condition: service_healthy

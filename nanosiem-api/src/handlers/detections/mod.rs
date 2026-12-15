@@ -12,7 +12,7 @@
 
 mod aggregates;
 mod bulk;
-mod crud;
+pub(crate) mod crud;
 mod dispositions;
 mod import_export;
 mod lifecycle;

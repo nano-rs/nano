@@ -1119,7 +1119,7 @@ pub fn compile_parsed_query_for_scope(
     ensure_raw_event_id_column(&mut plan);
     let class_uid_set = combine_class_uid_set(class_uid_hint, plan.class_uid_set.as_ref());
 
-    Ok(CompiledUiQuery {
+    let mut compiled = CompiledUiQuery {
         plan,
         duckdb_stages,
         deferred_base_where: deferred_base_where_saved,
@@ -1134,7 +1134,170 @@ pub fn compile_parsed_query_for_scope(
         raw_query,
         dataset,
         is_risk_rollup_view: meta.is_risk_rollup_view,
-    })
+    };
+    hoist_post_head_limit_into_compiled(&mut compiled);
+    Ok(compiled)
+}
+
+/// Push down a trailing `| head N` past leading strictly 1:1 row-preserving `post_stages`
+/// (e.g., `| resolve_identity src_endpoint.ip | table ... | head 20`) into the native
+/// `nano-spool` prefix when `duckdb_stages` is empty so Gear-1 stops scanning after `N` rows
+/// BEFORE invoking `resolve_identity` or other post-pipeline stages!
+///
+/// Called both at the end of `compile_parsed_query_for_scope` AND after runtime post-stage
+/// splitting in `compile_with_runtime_post_stages` (`backend.rs`).
+pub(crate) fn hoist_post_head_limit_into_compiled(compiled: &mut CompiledUiQuery) {
+    if !compiled.duckdb_stages.is_empty() || compiled.post_stages.is_empty() {
+        return;
+    }
+    let Some(hoisted_head) = find_hoistable_post_head_limit(&compiled.post_stages) else {
+        return;
+    };
+    let mut stages = compiled.plan.stages.clone();
+    // Deduplicate existing `PipeStage::Head` in place whenever a trailing `Head` is followed
+    // only by 1:1 row-preserving stages (e.g. `[Sort, Head(N), Table]` from an earlier hoist
+    // pass), so double-calling `hoist_post_head_limit_into_compiled` is strictly idempotent
+    // and never pushes a duplicate trailing `PipeStage::Head` (`CRE P2-13` / `Fable P3`).
+    if let Some(head_idx) = stages.iter().rposition(|s| matches!(s, PipeStage::Head(_))) {
+        let trailing_is_one_to_one = stages[head_idx + 1..].iter().all(|s| {
+            matches!(
+                s,
+                PipeStage::Table(_) | PipeStage::Rename(_) | PipeStage::Eval { .. }
+            ) || matches!(s, PipeStage::Prevalence { conditions, .. } if conditions.is_empty())
+        });
+        if trailing_is_one_to_one {
+            let mut changed = false;
+            if let PipeStage::Head(existing) = &mut stages[head_idx] {
+                let tightened = (*existing).min(hoisted_head);
+                if tightened != *existing {
+                    *existing = tightened;
+                    changed = true;
+                }
+            }
+            if changed {
+                let mut plan = optimize_plan(NplPlan {
+                    search: compiled.plan.scan_filter.clone(),
+                    stages,
+                });
+                ensure_raw_event_id_column(&mut plan);
+                compiled.plan = plan;
+            }
+            compiled.has_explicit_limit = true;
+            return;
+        }
+    }
+
+    let prefix_has_sort = stages.iter().any(|s| matches!(s, PipeStage::Sort(_)));
+    let prefix_has_head = stages.iter().any(|s| matches!(s, PipeStage::Head(_)));
+    let prefix_has_table = stages.iter().any(|s| matches!(s, PipeStage::Table(_)));
+    // Check native `stages` ONLY (never `compiled.is_aggregation`, which may be true due to
+    // a trailing post-stage `| stats ...` AFTER `| head N`, e.g.
+    // `... | resolve_identity ip | head 20 | stats count`).
+    let prefix_is_agg = stages.iter().any(|s| {
+        matches!(
+            s,
+            PipeStage::Stats { .. }
+                | PipeStage::Timechart { .. }
+                | PipeStage::Top { .. }
+                | PipeStage::Rare { .. }
+        )
+    });
+    let stages_allow_leading_topn = !prefix_is_agg
+        && stages.iter().all(|s| {
+            matches!(s, PipeStage::Table(_) | PipeStage::Rename(_))
+                || matches!(s, PipeStage::Prevalence { conditions, .. } if conditions.is_empty())
+        });
+    if !prefix_has_sort && !prefix_has_head && stages_allow_leading_topn {
+        let mut topn = Vec::with_capacity(stages.len() + 2);
+        topn.push(PipeStage::Sort(vec![
+            SortKey {
+                field: "event_time_ms".to_string(),
+                descending: true,
+            },
+            SortKey {
+                field: "_id".to_string(),
+                descending: true,
+            },
+        ]));
+        topn.push(PipeStage::Head(hoisted_head));
+        topn.extend(stages);
+        stages = topn;
+    } else if !prefix_is_agg && !prefix_has_sort && !prefix_has_head && !prefix_has_table {
+        // Fable R2 P3-A: Preserve rc.2 newest-first ordering even when non-topN-safe
+        // 1:1 native stages (e.g., `| eval x=1`) precede `| resolve_identity | head N`.
+        stages.push(PipeStage::Sort(vec![
+            SortKey {
+                field: "event_time_ms".to_string(),
+                descending: true,
+            },
+            SortKey {
+                field: "_id".to_string(),
+                descending: true,
+            },
+        ]));
+        stages.push(PipeStage::Head(hoisted_head));
+    } else {
+        stages.push(PipeStage::Head(hoisted_head));
+    }
+    let mut plan = optimize_plan(NplPlan {
+        search: compiled.plan.scan_filter.clone(),
+        stages,
+    });
+    ensure_raw_event_id_column(&mut plan);
+    compiled.plan = plan;
+    compiled.has_explicit_limit = true;
+}
+
+/// Returns `true` if `duckdb_stages` is non-empty and every stage completes cleanly before
+/// the outer DuckDB `LIMIT` (`push_limit`) with no row-expanding/sampling mismatch, so a
+/// hoistable trailing `| head N` in `post_stages` can safely cap `push_limit`.
+pub(crate) fn duckdb_stages_safe_for_post_head_cap(duckdb_stages: &[Command]) -> bool {
+    !duckdb_stages.is_empty()
+        && duckdb_stages.iter().all(|cmd| {
+            matches!(
+                cmd,
+                Command::Eval { .. }
+                    | Command::Rename { .. }
+                    | Command::Table { .. }
+                    | Command::Fields { .. }
+                    | Command::Bin { .. }
+                    | Command::Sort { .. }
+                    | Command::Head { .. }
+                    | Command::Tail { .. }
+                    | Command::Reverse
+                    | Command::Where { .. }
+                    | Command::Dedup { .. }
+                    | Command::Stats { .. }
+                    | Command::Chart { .. }
+                    | Command::Timechart { .. }
+                    | Command::EventStats { .. }
+                    | Command::Top { .. }
+                    | Command::Rare { .. }
+                    | Command::Join { .. }
+            )
+        })
+}
+
+/// If `post_stages` begins with zero or more strictly 1:1 row-preserving stages
+/// (`ResolveIdentity`, `Table`, `Rename`, `Fields`, `Eval`, `Fillnull`) followed by `Head { count }`,
+/// return `Some(count)` so the spool prefix scan (or DuckDB `push_limit`) can short-circuit early.
+/// Returns `None` if any filtering, reordering, aggregating, or row-expanding stage precedes `Head`.
+pub(crate) fn find_hoistable_post_head_limit(post_stages: &[PostPipeStage]) -> Option<usize> {
+    for stage in post_stages {
+        match stage {
+            PostPipeStage::Command(Command::Head { count }) => return Some(*count),
+            PostPipeStage::Command(
+                Command::ResolveIdentity { .. }
+                | Command::Table { .. }
+                | Command::Rename { .. }
+                | Command::Fields { .. }
+                | Command::Eval { .. }
+                | Command::Fillnull { .. },
+            ) => continue,
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn combine_class_uid_set(
@@ -8363,6 +8526,7 @@ fn flatten_search_and<'a>(expr: &'a SearchExpr, out: &mut Vec<&'a SearchExpr>) {
 const IOC_OBSERVABLE_COLS: &[&str] = &[
     "src_endpoint.ip",
     "dst_endpoint.ip",
+    "device.ip",
     "src_endpoint.hostname",
     "dst_endpoint.hostname",
     "query.hostname",
@@ -8370,9 +8534,13 @@ const IOC_OBSERVABLE_COLS: &[&str] = &[
     "http_request.url.url_string",
     "file.hashes.value",
     "process.file.hashes.value",
+    "user.email_addr",
+    "actor.user.email_addr",
+    "email.from",
+    "email.to",
 ];
 
-const IOC_IP_COLS: &[&str] = &["src_endpoint.ip", "dst_endpoint.ip"];
+const IOC_IP_COLS: &[&str] = &["src_endpoint.ip", "dst_endpoint.ip", "device.ip"];
 const IOC_HOSTNAME_COLS: &[&str] = &[
     "src_endpoint.hostname",
     "dst_endpoint.hostname",
@@ -8381,6 +8549,12 @@ const IOC_HOSTNAME_COLS: &[&str] = &[
 ];
 const IOC_URL_COLS: &[&str] = &["http_request.url.url_string"];
 const IOC_HASH_COLS: &[&str] = &["file.hashes.value", "process.file.hashes.value"];
+const IOC_EMAIL_COLS: &[&str] = &[
+    "user.email_addr",
+    "actor.user.email_addr",
+    "email.from",
+    "email.to",
+];
 
 fn parse_bare_ip_or_cidr(s: &str) -> bool {
     if s.parse::<std::net::IpAddr>().is_ok() {
@@ -8397,21 +8571,55 @@ fn parse_bare_ip_or_cidr(s: &str) -> bool {
     false
 }
 
-/// Extract bare IP from `ip:port` (e.g. ThreatFox `1.2.3.4:4444` or `[2001:db8::1]:4444`).
-fn extract_ip_from_ip_port(s: &str) -> Option<&str> {
-    let (host, port) = s.rsplit_once(':')?;
-    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+/// Extract `(bare_ip, port)` from `ip:port` (e.g. ThreatFox `1.2.3.4:4444` or `[2001:db8::1]:4444`).
+pub(crate) fn extract_ip_and_port(s: &str) -> Option<(&str, u16)> {
+    if s.contains("://")
+        || s.contains('/')
+        || s.contains('@')
+        || s.bytes().any(|b| b.is_ascii_whitespace())
+    {
         return None;
     }
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    if bare.parse::<std::net::IpAddr>().is_ok() {
-        Some(bare)
+    if s.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let (host, port_str) = s.rsplit_once(':')?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Some((inner, port));
+        }
+        return None;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        Some((host, port))
     } else {
         None
     }
+}
+
+/// Extract bare IP from `ip:port` (e.g. ThreatFox `1.2.3.4:4444` or `[2001:db8::1]:4444`).
+pub(crate) fn extract_ip_from_ip_port(s: &str) -> Option<&str> {
+    extract_ip_and_port(s).map(|(ip, _)| ip)
+}
+
+/// Returns `true` when `s` is a bare email address (`local@domain.tld`) and NOT a URL with userinfo.
+pub(crate) fn is_email_indicator(s: &str) -> bool {
+    if s.contains("://") || s.contains('/') || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
 }
 
 fn is_canonical_hex_hash(s: &str) -> bool {
@@ -8419,13 +8627,14 @@ fn is_canonical_hex_hash(s: &str) -> bool {
 }
 
 /// Lower a resolved IOC indicator list into compact, type-partitioned `FilterExpr::InSet` branches
-/// sharing `Arc<Vec<String>>` buffers (at most 9 AST nodes even for 150k+ ThreatFox indicators,
-/// instead of `150k × 9 = 1.35M` `FilterExpr::Compare` nodes).
+/// sharing `Arc<Vec<String>>` buffers (at most `IOC_OBSERVABLE_COLS.len()` AST nodes even for
+/// 150k+ ThreatFox indicators, instead of `150k × 14 = 2.1M` `FilterExpr::Compare` nodes).
 fn build_ioc_match_filter(resolved_strings: Vec<String>) -> FilterExpr {
     let mut ips: Vec<String> = Vec::new();
     let mut hostnames: Vec<String> = Vec::new();
     let mut urls: Vec<String> = Vec::new();
     let mut hashes: Vec<String> = Vec::new();
+    let mut emails: Vec<String> = Vec::new();
 
     for raw in resolved_strings {
         let s = raw.trim();
@@ -8441,15 +8650,18 @@ fn build_ioc_match_filter(resolved_strings: Vec<String>) -> FilterExpr {
             urls.push(s.to_string());
         } else if s.contains("://") {
             urls.push(s.to_string());
+        } else if is_email_indicator(s) {
+            emails.push(s.to_ascii_lowercase());
         } else if is_canonical_hex_hash(s) {
             hashes.push(s.to_string());
         } else if s.contains('.') && !s.contains('/') && !s.chars().any(char::is_whitespace) {
             hostnames.push(s.to_string());
         } else {
-            // Untyped/custom observable: match across hostname, URL, and hash columns cleanly.
+            // Untyped/custom observable: match across hostname, URL, hash, and email columns cleanly.
             hostnames.push(s.to_string());
             urls.push(s.to_string());
             hashes.push(s.to_string());
+            emails.push(s.to_ascii_lowercase());
         }
     }
 
@@ -8482,6 +8694,7 @@ fn build_ioc_match_filter(resolved_strings: Vec<String>) -> FilterExpr {
     push_bucket(IOC_HOSTNAME_COLS, hostnames);
     push_bucket(IOC_URL_COLS, urls);
     push_bucket(IOC_HASH_COLS, hashes);
+    push_bucket(IOC_EMAIL_COLS, emails);
 
     if ors.is_empty() {
         FilterExpr::Not(Box::new(FilterExpr::True))
@@ -8490,25 +8703,29 @@ fn build_ioc_match_filter(resolved_strings: Vec<String>) -> FilterExpr {
     }
 }
 
-const MAX_IOC_FEED_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CACHED_IOC_FEED_FILES: usize = 16;
-const MAX_CACHED_IOC_FEED_TOTAL_BYTES: usize = 128 * 1024 * 1024;
-const SMALL_CONTAINER_MAX_CACHED_IOC_FEED_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+/// Minimum IOC JSON file size floor (`256 MiB`) so small hosts (<5 GiB RAM)
+/// never reject 128–256 MiB IOC feeds that previously loaded.
+const MIN_IOC_FEED_FILE_BYTES: usize = 256 * 1024 * 1024;
 
 #[inline]
-fn max_cached_ioc_feed_total_bytes_for_mem_mib(mem_mib: u64) -> usize {
-    if mem_mib <= 5_120 {
-        SMALL_CONTAINER_MAX_CACHED_IOC_FEED_TOTAL_BYTES
-    } else {
-        MAX_CACHED_IOC_FEED_TOTAL_BYTES
-    }
+fn configured_max_ioc_feed_file_bytes() -> u64 {
+    nano_budget::RuntimeResourceBudget::detect()
+        .ioc_json_max_file_bytes()
+        .max(MIN_IOC_FEED_FILE_BYTES) as u64
 }
 
 #[inline]
 fn configured_max_cached_ioc_feed_total_bytes() -> usize {
-    max_cached_ioc_feed_total_bytes_for_mem_mib(
-        nano_spool::sizing::effective_container_memory_mib(),
-    )
+    nano_budget::RuntimeResourceBudget::detect()
+        .ioc_json_max_file_bytes()
+        .max(MIN_IOC_FEED_FILE_BYTES)
+}
+
+#[inline]
+fn configured_max_ioc_feed_load_indicators() -> usize {
+    nano_budget::RuntimeResourceBudget::detect().ioc_feed_max_indicators()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8585,16 +8802,35 @@ fn canonicalize_ioc_feed_provider(raw: &str) -> String {
     }
 }
 
-fn stat_ioc_feed_file(path: &std::path::Path) -> Option<IocFeedFileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_IOC_FEED_FILE_BYTES {
+fn stat_ioc_feed_file_detailed(
+    path: &std::path::Path,
+) -> Result<Option<IocFeedFileStamp>, String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "failed to stat IOC feed file"
+            );
+            return Err(format!("failed to stat IOC feed {}: {e}", path.display()));
+        }
+    };
+    let max_ioc_file_bytes = configured_max_ioc_feed_file_bytes();
+    if meta.len() > max_ioc_file_bytes {
         tracing::warn!(
             path = %path.display(),
             bytes = meta.len(),
-            max_bytes = MAX_IOC_FEED_FILE_BYTES,
+            max_bytes = max_ioc_file_bytes,
             "IOC feed file exceeds safety size cap; skipping feed load"
         );
-        return None;
+        return Err(format!(
+            "IOC feed {} exceeds safety size cap ({} > {} bytes)",
+            path.display(),
+            meta.len(),
+            max_ioc_file_bytes
+        ));
     }
     let mtime_nanos = meta
         .modified()
@@ -8609,19 +8845,30 @@ fn stat_ioc_feed_file(path: &std::path::Path) -> Option<IocFeedFileStamp> {
     };
     #[cfg(not(unix))]
     let inode = 0u64;
-    Some(IocFeedFileStamp {
+    Ok(Some(IocFeedFileStamp {
         len: meta.len(),
         mtime_nanos,
         inode,
-    })
+    }))
 }
 
-fn parse_ioc_feed_file(
+fn parse_ioc_feed_file_detailed(
     path: &std::path::Path,
     stamp: IocFeedFileStamp,
     is_shared: bool,
-) -> Option<CachedIocFeedFile> {
-    let raw = std::fs::read_to_string(path).ok()?;
+) -> Result<Option<CachedIocFeedFile>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "failed to read IOC feed file"
+            );
+            return Err(format!("failed to read IOC feed {}: {e}", path.display()));
+        }
+    };
     let now = Utc::now();
     let mut doc_expires_raw: Option<String> = None;
     let mut records: Vec<serde_json::Value> = Vec::new();
@@ -8807,35 +9054,40 @@ fn parse_ioc_feed_file(
         + std::mem::size_of::<CachedIocFeedFile>();
     let seq = IOC_FEED_CACHE_LRU_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    Some(CachedIocFeedFile {
+    Ok(Some(CachedIocFeedFile {
         stamp,
         is_shared,
         by_provider,
         all_rows,
         approx_bytes,
         last_used_seq: std::sync::atomic::AtomicU64::new(seq),
-    })
+    }))
 }
 
-fn load_cached_ioc_feed_file(
+fn load_cached_ioc_feed_file_detailed(
     path: &std::path::Path,
     is_shared: bool,
-) -> Option<Arc<CachedIocFeedFile>> {
+) -> Result<Option<Arc<CachedIocFeedFile>>, String> {
     use std::sync::atomic::Ordering;
     static CACHE: OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<CachedIocFeedFile>>>> =
         OnceLock::new();
-    let stamp = stat_ioc_feed_file(path)?;
+    let Some(stamp) = stat_ioc_feed_file_detailed(path)? else {
+        return Ok(None);
+    };
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some(existing) = guard.get(path) {
             if existing.stamp == stamp && existing.is_shared == is_shared {
                 let seq = IOC_FEED_CACHE_LRU_SEQ.fetch_add(1, Ordering::Relaxed);
                 existing.last_used_seq.store(seq, Ordering::Relaxed);
-                return Some(Arc::clone(existing));
+                return Ok(Some(Arc::clone(existing)));
             }
         }
     }
-    let parsed = Arc::new(parse_ioc_feed_file(path, stamp, is_shared)?);
+    let Some(parsed_raw) = parse_ioc_feed_file_detailed(path, stamp, is_shared)? else {
+        return Ok(None);
+    };
+    let parsed = Arc::new(parsed_raw);
     let max_ioc_cache_bytes = configured_max_cached_ioc_feed_total_bytes();
     if parsed.approx_bytes <= max_ioc_cache_bytes {
         if let Ok(mut guard) = cache.lock() {
@@ -8859,7 +9111,7 @@ fn load_cached_ioc_feed_file(
             guard.insert(path.to_path_buf(), Arc::clone(&parsed));
         }
     }
-    Some(parsed)
+    Ok(Some(parsed))
 }
 
 /// Resolve the pod-local enrichment feeds directory from env (checking explicit override,
@@ -8902,6 +9154,8 @@ pub(crate) fn resolve_enrichment_feeds_dir_from_env() -> Option<std::path::PathB
     None
 }
 
+pub(crate) const MAX_IOC_FEED_LOAD_INDICATORS: usize = 250_000;
+
 /// Load indicator values for `ioc in feed("<name>")` or `ioc in <provider>("<subfilter>")` from
 /// `feeds_dir` (checking `<name>.json`, `custom_<name>.json`, and cached `ioc.json`).
 /// Handles both:
@@ -8913,6 +9167,30 @@ pub fn load_ioc_values_from_feeds_dir(
     feed_name: &str,
     feed_arg: &str,
 ) -> Vec<String> {
+    load_ioc_values_from_feeds_dir_with_truncation(feeds_dir, feed_name, feed_arg).0
+}
+
+/// Same as [`load_ioc_values_from_feeds_dir`], also returning `true` when the underlying feed
+/// contained more than [`MAX_IOC_FEED_LOAD_INDICATORS`] unique active indicators so callers
+/// never silently truncate.
+pub fn load_ioc_values_from_feeds_dir_with_truncation(
+    feeds_dir: &std::path::Path,
+    feed_name: &str,
+    feed_arg: &str,
+) -> (Vec<String>, bool) {
+    let (vals, truncated, _err) =
+        load_ioc_values_from_feeds_dir_detailed(feeds_dir, feed_name, feed_arg);
+    (vals, truncated)
+}
+
+/// Load indicator values for `ioc in feed(...)` from `feeds_dir`, returning
+/// `(values, truncated, source_error)` so callers can surface I/O or size-cap failures
+/// as `RETRO_INDICATOR_SOURCE_UNAVAILABLE` instead of silently presenting a clean `"not_seen"`.
+pub fn load_ioc_values_from_feeds_dir_detailed(
+    feeds_dir: &std::path::Path,
+    feed_name: &str,
+    feed_arg: &str,
+) -> (Vec<String>, bool, Option<String>) {
     // Unwrap `feed("<name>")` (and optional `feed("<name>:<subfilter>")`) produced by `ioc_filter`
     // in `nanosiem-core/src/query/parser/search_expr.rs`!
     let (effective_name, effective_arg): (&str, &str) =
@@ -8930,14 +9208,14 @@ pub fn load_ioc_values_from_feeds_dir(
     // Security (Opus 5.5 HIGH): reject any raw feed name containing path separators or traversal
     // tokens before building file candidates, and derive ALL file names solely from `safe_name`.
     if effective_name.contains('/') || effective_name.contains('\\') || effective_name.contains("..") {
-        return Vec::new();
+        return (Vec::new(), false, None);
     }
     let safe_name: String = effective_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
         .collect();
     if safe_name.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false, None);
     }
     let safe_provider = canonicalize_ioc_feed_provider(effective_name);
     let safe_name_provider = canonicalize_ioc_feed_provider(&safe_name);
@@ -8947,6 +9225,7 @@ pub fn load_ioc_values_from_feeds_dir(
     let mut candidates = vec![
         feeds_dir.join(format!("{safe_name}.json")),
         feeds_dir.join(format!("custom_{safe_name}.json")),
+        feeds_dir.join(format!("bulk_ioc_{safe_name}.json")),
     ];
     if safe_name_provider != safe_name.to_ascii_lowercase() {
         candidates.push(feeds_dir.join(format!("{safe_name_provider}.json")));
@@ -8957,6 +9236,8 @@ pub fn load_ioc_values_from_feeds_dir(
 
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut truncated = false;
+    let mut first_error: Option<String> = None;
 
     for path in candidates {
         // Defense-in-depth containment check: every candidate MUST remain a direct child of `feeds_dir`.
@@ -8971,8 +9252,15 @@ pub fn load_ioc_values_from_feeds_dir(
                     || n.eq_ignore_ascii_case("ioc_lists.json")
                     || n.eq_ignore_ascii_case("platform_ioc.json")
             });
-        let Some(cached) = load_cached_ioc_feed_file(&path, is_shared_ioc_file) else {
-            continue;
+        let cached = match load_cached_ioc_feed_file_detailed(&path, is_shared_ioc_file) {
+            Ok(Some(c)) => c,
+            Ok(None) => continue,
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                continue;
+            }
         };
         let slice: &[CachedIocRow] = if is_shared_ioc_file {
             match cached
@@ -8994,24 +9282,26 @@ pub fn load_ioc_values_from_feeds_dir(
             if !want_arg.is_empty() && !row.tags_lower.iter().any(|t| t == &want_arg) {
                 continue;
             }
+            let max_indicators = configured_max_ioc_feed_load_indicators();
             if seen.insert(row.indicator.to_ascii_lowercase()) {
-                out.push(row.indicator.clone());
-                if out.len() >= 250_000 {
+                if out.len() >= max_indicators {
+                    truncated = true;
                     tracing::warn!(
                         feed = %safe_provider,
                         subfilter = %want_arg,
-                        limit = 250_000,
+                        limit = max_indicators,
                         "IOC feed indicator list reached safety cap; truncating remaining entries"
                     );
                     break;
                 }
+                out.push(row.indicator.clone());
             }
         }
         if !out.is_empty() {
             break;
         }
     }
-    out
+    (out, truncated, first_error)
 }
 
 /// Pre-resolve every `ioc in lookup(...)` and `ioc in feed(...)` term in `query` into concrete
@@ -10654,6 +10944,7 @@ mod tests {
         }
         indicators.push("https://malware.example/drop.bin".to_string());
         indicators.push("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string());
+        indicators.push("attacker@evil-test.invalid".to_string());
 
         let filter = build_ioc_match_filter(indicators);
         let FilterExpr::Or(branches) = filter else {
@@ -10662,7 +10953,7 @@ mod tests {
         assert_eq!(
             branches.len(),
             IOC_OBSERVABLE_COLS.len(),
-            "mixed IP+domain+URL+hash feed must emit exact 9 type-partitioned column branches (2 IP, 4 host, 1 URL, 2 hash)"
+            "mixed IP+domain+URL+hash+email feed must emit exact type-partitioned column branches (3 IP, 4 host, 1 URL, 2 hash, 4 email)"
         );
         let branch_fields: Vec<&str> = branches
             .iter()
@@ -12389,5 +12680,602 @@ mod tests {
         resolve_ioc_sources_in_query_for_tenant(&mut ast_where, "default", Some(&provider), None)
             .unwrap();
         assert!(!query_contains_unresolved_ioc(&ast_where));
+    }
+
+    #[test]
+    fn ioc_email_literal_and_feed_produce_email_column_filters_and_exclude_userinfo_urls() {
+        // 1. Literal `ioc="attacker@evil-test.invalid"` routes strictly to the email columns.
+        let compiled_lit =
+            compile_core_query(r#"ioc="Attacker@Evil-Test.Invalid""#, None, 1_700_000_000_000)
+                .unwrap();
+        let FilterExpr::Or(lit_branches) = compiled_lit.plan.scan_filter else {
+            panic!("expected FilterExpr::Or for email IOC literal");
+        };
+        let lit_fields: Vec<&str> = lit_branches
+            .iter()
+            .map(|b| match b {
+                FilterExpr::Compare { field, op: CmpOp::Eq, value } => {
+                    assert_eq!(value, "attacker@evil-test.invalid");
+                    field.as_str()
+                }
+                other => panic!("expected Compare Eq branch, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(lit_fields, IOC_EMAIL_COLS);
+
+        // 2. `ioc in feed("phish_emails")` resolves email entries into compact InSet branches on
+        //    email columns (and does NOT misclassify them as hostnames).
+        let dir = std::env::temp_dir().join(format!(
+            "nano_email_ioc_feed_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("phish_emails.json"),
+            serde_json::to_vec(&json!({
+                "provider": "phish_emails",
+                "entries": [
+                    { "indicator": "attacker@evil-test.invalid", "ioc_type": "email" },
+                    { "indicator": "dropper@bad-actor.invalid", "ioc_type": "email" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (mut parsed_feed, _, _, _, _) = preprocess_and_parse_query(
+            r#"ioc in feed("phish_emails")"#,
+            None,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        resolve_ioc_sources_in_query(&mut parsed_feed, None, Some(dir.as_path())).unwrap();
+        let compiled_feed = compile_parsed_query(
+            &parsed_feed,
+            None,
+            None,
+            1_700_000_000_000,
+            None,
+            QueryPreprocessMeta::default(),
+            r#"ioc in feed("phish_emails")"#.to_string(),
+        )
+        .unwrap();
+        let FilterExpr::Or(feed_branches) = compiled_feed.plan.scan_filter else {
+            panic!("expected FilterExpr::Or for email IOC feed");
+        };
+        let feed_fields: Vec<&str> = feed_branches
+            .iter()
+            .map(|b| match b {
+                FilterExpr::InSet { field, values } => {
+                    assert_eq!(values.len(), 2);
+                    assert!(values.iter().any(|v| v == "attacker@evil-test.invalid"));
+                    assert!(values.iter().any(|v| v == "dropper@bad-actor.invalid"));
+                    field.as_str()
+                }
+                other => panic!("expected InSet branch, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(feed_fields, IOC_EMAIL_COLS);
+
+        // 3. URL containing userinfo (`https://user@evil-test.invalid/login`) MUST stay in URL
+        //    bucket, never treated as an email indicator.
+        let url_filter = build_ioc_match_filter(vec![
+            "https://user@evil-test.invalid/login".to_string(),
+        ]);
+        assert!(
+            matches!(
+                url_filter,
+                FilterExpr::Compare { ref field, op: CmpOp::Eq, .. }
+                    if field == "http_request.url.url_string"
+            ),
+            "userinfo URL must route solely to http_request.url.url_string, got {url_filter:?}"
+        );
+        assert!(!is_email_indicator("https://user@evil-test.invalid/login"));
+        assert!(!is_email_indicator("user@evil-test.invalid/path"));
+        assert!(is_email_indicator("attacker@evil-test.invalid"));
+
+        // 4. Bare IP indicator includes `device.ip` alongside `src_endpoint.ip` / `dst_endpoint.ip`.
+        let ip_filter = build_ioc_match_filter(vec!["198.51.100.77".to_string()]);
+        let FilterExpr::Or(ip_branches) = ip_filter else {
+            panic!("expected Or branches for bare IP");
+        };
+        assert!(
+            ip_branches
+                .iter()
+                .any(|b| matches!(b, FilterExpr::Compare { field, .. } if field == "device.ip")),
+            "IP IOC filter must include device.ip: {ip_branches:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bulk_feed_simulated_gzipped_spur_e2e_nanoipc1_hotswap_stamping_and_ip_geo_revert() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use nano_spool::ingest::enrich::{
+            BulkIpCidrSnap, CidrTable, EnrichmentFeedReloader, EnrichmentGrant, IngestEnricher,
+            IpinfoSource, BULK_IP_GEO_SNAP_FILENAME,
+        };
+        use nano_spool::types::{EnrichmentProvenanceEntry, OcsfRecord, OcsfVersion};
+        use nanosiem_core::enrichment::bulk_feed::{
+            compile_bulk_feed_reader, BulkFeedSpec, CompiledBulkFeed,
+        };
+        use std::io::Write as _;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        fn gz(data: &[u8]) -> Vec<u8> {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        }
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+        let bulk_dir = repo_root.join("nano-connector/bulk_feeds");
+
+        let spec_res = BulkFeedSpec::from_yaml(
+            &std::fs::read_to_string(bulk_dir.join("spur_anonymous_residential.yaml")).unwrap(),
+        )
+        .unwrap();
+        let spec_dch = BulkFeedSpec::from_yaml(
+            &std::fs::read_to_string(bulk_dir.join("spur_dch.yaml")).unwrap(),
+        )
+        .unwrap();
+        let spec_ipgeo = BulkFeedSpec::from_yaml(
+            &std::fs::read_to_string(bulk_dir.join("spur_ip_context.yaml")).unwrap(),
+        )
+        .unwrap();
+
+        let now = Utc::now();
+
+        // 1. Compile simulated gzipped Spur Anonymous Residential (IPv4 + IPv6).
+        let res_ndjson = concat!(
+            r#"{"ip":"1.1.1.10","organization":"HomeNet","infrastructure":"RESIDENTIAL","as":{"number":64512,"organization":"HomeNet AS"},"location":{"country":"US","state":"TX","city":"Austin"},"client":{"proxies":["LUMINATI_PROXY"],"behaviors":["TOR_PROXY_USER"],"count":5},"tunnels":[{"operator":"NORDVPN","type":"VPN"}],"risks":["CALLBACK_PROXY"],"services":["OPENVPN"]}"#,
+            "\n",
+            r#"{"ip":"2606:4700:4700::/48","organization":"V6Proxy","infrastructure":"RESIDENTIAL","as":{"number":13335,"organization":"Cloudflare"},"location":{"country":"DE","city":"Frankfurt"},"client":{"proxies":["SOCKS_PROXY"],"behaviors":["FILE_SHARING"]},"tunnels":[{"operator":"MULLVAD","type":"VPN"}],"risks":["TUNNEL"],"services":["WIREGUARD"]}"#,
+            "\n"
+        );
+        let CompiledBulkFeed::IpCidr {
+            zstd_bytes: res_snap_bytes,
+            ..
+        } = compile_bulk_feed_reader(&spec_res, std::io::Cursor::new(gz(res_ndjson.as_bytes())), now, None)
+            .expect("compile spur_anonymous_residential")
+        else {
+            panic!("expected IpCidr");
+        };
+
+        // 2. Compile simulated gzipped Spur DCH (IPv4 + IPv6).
+        let dch_ndjson = concat!(
+            r#"{"ip":"8.8.4.0/24","organization":"CloudHost Inc","infrastructure":"DATACENTER","as":{"number":15169,"organization":"Google LLC"},"location":{"country":"US","city":"Mountain View"},"risks":["HOSTING"],"services":["SSH"]}"#,
+            "\n",
+            r#"{"ip":"2001:4860:4860::8844","organization":"CloudHost V6","infrastructure":"DATACENTER","as":{"number":15169,"organization":"Google LLC"},"location":{"country":"NL"},"risks":["HOSTING"]}"#,
+            "\n"
+        );
+        let CompiledBulkFeed::IpCidr {
+            zstd_bytes: dch_snap_bytes,
+            ..
+        } = compile_bulk_feed_reader(&spec_dch, std::io::Cursor::new(gz(dch_ndjson.as_bytes())), now, None)
+            .expect("compile spur_dch")
+        else {
+            panic!("expected IpCidr");
+        };
+
+        // 3. Compile simulated gzipped Spur IP Geo + Context (`replaces_slot: ip_geo`, IPv4 + IPv6).
+        let ipgeo_ndjson = concat!(
+            r#"{"ip":"1.1.1.0/24","organization":"SpurGeoOrg","infrastructure":"RESIDENTIAL","as":{"number":64999,"organization":"Spur Override AS"},"location":{"country":"CA","state":"ON","city":"Toronto"},"risks":["TUNNEL"]}"#,
+            "\n",
+            r#"{"ip":"2606:4700:4700::/48","organization":"SpurV6Geo","infrastructure":"DATACENTER","as":{"number":64998,"organization":"Spur V6 AS"},"location":{"country":"FR","city":"Paris"}}"#,
+            "\n"
+        );
+        let CompiledBulkFeed::IpCidr {
+            zstd_bytes: ipgeo_snap_bytes,
+            ..
+        } = compile_bulk_feed_reader(
+            &spec_ipgeo,
+            std::io::Cursor::new(gz(ipgeo_ndjson.as_bytes())),
+            now,
+            None,
+        )
+        .expect("compile spur_ip_context")
+        else {
+            panic!("expected IpCidr");
+        };
+
+        // 4. Verify direct cross-crate byte-for-byte decode parity in `nano-spool`.
+        let decoded_res = BulkIpCidrSnap::decode_zstd(&res_snap_bytes, 16 * 1024 * 1024).unwrap();
+        assert_eq!(decoded_res.slug, "spur_anonymous_residential");
+        assert_eq!(decoded_res.namespace, "spur");
+        assert_eq!(
+            decoded_res
+                .lookup("1.1.1.10".parse().unwrap())
+                .unwrap()
+                .get_str("infrastructure"),
+            Some("RESIDENTIAL")
+        );
+        assert_eq!(
+            decoded_res
+                .lookup("2606:4700:4700::abcd".parse().unwrap())
+                .unwrap()
+                .get_str("country"),
+            Some("DE")
+        );
+
+        // 5. Write `.snap` artifacts into a temp feeds dir and hot-swap via `EnrichmentFeedReloader`!
+        let dir = std::env::temp_dir().join(format!(
+            "nano_spur_e2e_{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let enricher = Arc::new(IngestEnricher::new_empty());
+        // Seed baseline IPinfo Lite CIDR table first (simulating pre-existing `ipinfo_lite`).
+        enricher.hot_swap_ipinfo(
+            IpinfoSource::CidrTable(CidrTable::builtin_demo()),
+            EnrichmentProvenanceEntry {
+                feed_id: "ipinfo_lite".to_string(),
+                snapshot_sha256: "baseline".to_string(),
+                revision: "baseline".to_string(),
+                enriched_at_ms: now.timestamp_millis(),
+            },
+        );
+        let baseline_geo = enricher.lookup_ip("1.1.1.10").expect("baseline IPinfo hit");
+        assert_eq!(baseline_geo.asn, 13335, "baseline IPinfo Lite owns 1.1.1.0/24");
+
+        let mut reloader = EnrichmentFeedReloader::new(
+            Arc::clone(&enricher),
+            Some(dir.join("ipinfo.mmdb")),
+            Some(dir.join("ioc.json")),
+        );
+
+        std::fs::write(
+            dir.join("ip_context_spur_anonymous_residential.snap"),
+            &res_snap_bytes,
+        )
+        .unwrap();
+        std::fs::write(dir.join("ip_context_spur_dch.snap"), &dch_snap_bytes).unwrap();
+        std::fs::write(dir.join(BULK_IP_GEO_SNAP_FILENAME), &ipgeo_snap_bytes).unwrap();
+
+        let outcome = reloader.poll_once();
+        assert!(outcome.errors.is_empty(), "unexpected reload errors: {:?}", outcome.errors);
+        assert!(outcome.ipinfo_reloaded);
+        assert_eq!(enricher.ip_context_slot_count(), 2);
+
+        // 6. Enrich live OCSF batch with BOTH IPv4 and IPv6 endpoints!
+        let mut records = vec![
+            OcsfRecord {
+                id: [1u8; 16],
+                event_time_ms: now.timestamp_millis(),
+                ingest_time_ms: now.timestamp_millis(),
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "zeek_conn".to_string(),
+                wire_bytes: 128,
+                payload: serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": { "ip": "1.1.1.10" },
+                    "dst_endpoint": { "ip": "8.8.4.4" }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+            OcsfRecord {
+                id: [2u8; 16],
+                event_time_ms: now.timestamp_millis(),
+                ingest_time_ms: now.timestamp_millis(),
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "zeek_conn".to_string(),
+                wire_bytes: 128,
+                payload: serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": { "ip": "2606:4700:4700::1234" },
+                    "dst_endpoint": { "ip": "2001:4860:4860::8844" }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+        ];
+
+        let stats = enricher.enrich_batch(&mut records, &EnrichmentGrant::all_enabled());
+        assert!(stats.geo_stamps_applied >= 2);
+
+        // Verify `replaces_slot: ip_geo` overrode IPinfo Lite (1.1.1.10 now CA / AS64999, IPv6 FR / AS64998)!
+        assert_eq!(records[0].payload["src_endpoint"]["location"]["country"], "CA");
+        assert_eq!(records[0].payload["src_endpoint"]["autonomous_system"]["number"], 64999);
+        assert_eq!(
+            records[0].payload["src_endpoint"]["autonomous_system"]["name"],
+            "Spur Override AS"
+        );
+        assert_eq!(records[1].payload["src_endpoint"]["location"]["country"], "FR");
+        assert_eq!(records[1].payload["src_endpoint"]["autonomous_system"]["number"], 64998);
+
+        // Verify additive `unmapped.spur` stamping on BOTH IPv4 and IPv6 `src_endpoint` & `dst_endpoint`!
+        assert_eq!(
+            records[0].payload["src_endpoint"]["unmapped"]["spur"]["infrastructure"],
+            "RESIDENTIAL"
+        );
+        assert_eq!(
+            records[0].payload["src_endpoint"]["unmapped"]["spur"]["proxies"],
+            serde_json::json!(["LUMINATI_PROXY"])
+        );
+        assert_eq!(
+            records[0].payload["src_endpoint"]["unmapped"]["spur"]["tunnel_operators"],
+            serde_json::json!(["NORDVPN"])
+        );
+        assert_eq!(
+            records[0].payload["dst_endpoint"]["unmapped"]["spur"]["infrastructure"],
+            "DATACENTER"
+        );
+        assert_eq!(
+            records[0].payload["dst_endpoint"]["unmapped"]["spur"]["organization"],
+            "CloudHost Inc"
+        );
+        assert_eq!(
+            records[1].payload["src_endpoint"]["unmapped"]["spur"]["tunnel_operators"],
+            serde_json::json!(["MULLVAD"])
+        );
+        assert_eq!(
+            records[1].payload["dst_endpoint"]["unmapped"]["spur"]["infrastructure"],
+            "DATACENTER"
+        );
+
+        // 7. Remove `ip_geo.snap` and confirm `EnrichmentFeedReloader` cleanly clears the override
+        //    (and when `ipinfo.mmdb` is present, reverts back to `ipinfo.mmdb`).
+        std::fs::remove_file(dir.join(BULK_IP_GEO_SNAP_FILENAME)).unwrap();
+        let revert_outcome = reloader.poll_once();
+        assert!(revert_outcome.ipinfo_reloaded);
+        assert!(revert_outcome.ipinfo_cleared);
+        assert!(!enricher.ipinfo_loaded());
+
+        // Remove ip_context snaps and verify clean clear.
+        std::fs::remove_file(dir.join("ip_context_spur_anonymous_residential.snap")).unwrap();
+        std::fs::remove_file(dir.join("ip_context_spur_dch.snap")).unwrap();
+        let clear_ctx = reloader.poll_once();
+        assert!(clear_ctx.ipinfo_reloaded);
+        assert_eq!(enricher.ip_context_slot_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_10_ioc_feed_file_cap_keeps_256_mib_minimum_floor() {
+        assert!(
+            configured_max_ioc_feed_file_bytes() >= 256 * 1024 * 1024,
+            "IOC feed file cap must keep >= 256 MiB floor for small hosts"
+        );
+        assert!(
+            configured_max_cached_ioc_feed_total_bytes() >= 256 * 1024 * 1024,
+            "IOC cached total cap must keep >= 256 MiB floor"
+        );
+    }
+
+    #[test]
+    fn v262_rc3_resolve_identity_head_pushdown() {
+        let assert_newest_first_topn = |stages: &[PipeStage], expected_head: usize, label: &str| {
+            match stages.first() {
+                Some(PipeStage::Sort(keys)) => {
+                    assert_eq!(
+                        keys.len(),
+                        2,
+                        "{label}: expected 2-key newest-first sort, got {keys:?}"
+                    );
+                    assert_eq!(keys[0].field, "event_time_ms", "{label}");
+                    assert!(keys[0].descending, "{label}");
+                    assert_eq!(keys[1].field, "_id", "{label}");
+                    assert!(keys[1].descending, "{label}");
+                }
+                other => panic!("{label}: expected leading newest-first Sort, got {other:?}"),
+            }
+            assert!(
+                matches!(stages.get(1), Some(PipeStage::Head(n)) if *n == expected_head),
+                "{label}: expected Head({expected_head}) right after Sort, got {stages:?}"
+            );
+        };
+
+        // 1. Direct `| resolve_identity ... | head 20` hoists newest-first
+        //    `Sort(-event_time_ms, -_id)` + `Head(20)` into the native spool prefix (P2-2),
+        //    preserving `rc.2` newest-N ordering while keeping `<= 4`-open ramping lazy waves!
+        let c1 = compile_core_query(
+            "class_uid=4001 | resolve_identity src_endpoint.ip | head 20",
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(c1.duckdb_stages.is_empty());
+        assert_eq!(c1.plan.stages.len(), 2);
+        assert_newest_first_topn(&c1.plan.stages, 20, "c1");
+        assert!(c1.has_explicit_limit);
+        assert!(c1
+            .post_stages
+            .iter()
+            .any(|s| matches!(s, PostPipeStage::Command(Command::ResolveIdentity { .. }))));
+
+        // 2. Chained 1:1 row-preserving stages (`table`, `rename`, `fillnull`, `eval`, `fields`)
+        //    between `resolve_identity` and `head N` STILL hoist newest-first `Sort` + `Head(N)`.
+        let c2 = compile_core_query(
+            "class_uid=4001 | resolve_identity src_endpoint.ip | table src_endpoint.ip, identity_name | head 20",
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(c2.plan.stages.len(), 2);
+        assert_newest_first_topn(&c2.plan.stages, 20, "c2");
+        assert!(c2.has_explicit_limit);
+
+        let c2b = compile_core_query(
+            r#"class_uid=4001 | resolve_identity src_endpoint.ip | rename src_host as h | fillnull value="n/a" h | eval tag="ok" | fields src_endpoint.ip, h, tag | head 15"#,
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(c2b.plan.stages.len(), 2);
+        assert_newest_first_topn(&c2b.plan.stages, 15, "c2b");
+        assert!(c2b.has_explicit_limit);
+
+        // 2c. Leading native `table` before `resolve_identity ... | head 20` satisfies leading-top-N
+        //     safety so newest-first `Sort` + `Head(20)` prepends ahead of `Table`.
+        let c2c = compile_core_query(
+            "class_uid=4001 | table src_endpoint.ip | resolve_identity src_endpoint.ip | head 20",
+            None,
+            0,
+        )
+        .unwrap();
+        assert_newest_first_topn(&c2c.plan.stages, 20, "c2c");
+        assert!(matches!(c2c.plan.stages.get(2), Some(PipeStage::Table(_))));
+
+        // 3. `| head 20 | resolve_identity ...` continues to compile cleanly with bare `Head(20)`.
+        let c3 = compile_core_query(
+            "class_uid=4001 | head 20 | resolve_identity src_endpoint.ip",
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(c3.plan.stages.last(), Some(PipeStage::Head(20))));
+        assert_eq!(c3.plan.early_limit, Some(20));
+        assert!(c3.has_explicit_limit);
+
+        // 4. `| sort -event_time_ms | resolve_identity ... | head 20` hoists `Head(20)` right
+        //    after the explicit `Sort` with NO duplicate `Sort` stage!
+        let c4 = compile_core_query(
+            "class_uid=4001 | sort -event_time_ms | resolve_identity src_endpoint.ip | head 20",
+            None,
+            0,
+        )
+        .unwrap();
+        let c4_sort_count = c4
+            .plan
+            .stages
+            .iter()
+            .filter(|s| matches!(s, PipeStage::Sort(_)))
+            .count();
+        assert_eq!(
+            c4_sort_count, 1,
+            "explicit `| sort` must NOT be duplicated on head pushdown: {:?}",
+            c4.plan.stages
+        );
+        assert!(matches!(c4.plan.stages.last(), Some(PipeStage::Head(20))));
+        assert!(c4.has_explicit_limit);
+
+        // 4b. Non-time explicit `| sort +src_endpoint.ip | resolve_identity ... | head 20` ALSO
+        //     must NOT prepend a duplicate newest-first `Sort`!
+        let c4b = compile_core_query(
+            "class_uid=4001 | sort +src_endpoint.ip | resolve_identity src_endpoint.ip | head 20",
+            None,
+            0,
+        )
+        .unwrap();
+        let c4b_sort_count = c4b
+            .plan
+            .stages
+            .iter()
+            .filter(|s| matches!(s, PipeStage::Sort(_)))
+            .count();
+        assert_eq!(
+            c4b_sort_count, 1,
+            "explicit non-time `| sort` must NOT be duplicated on head pushdown: {:?}",
+            c4b.plan.stages
+        );
+        assert!(matches!(c4b.plan.stages.last(), Some(PipeStage::Head(20))));
+
+        // 5. Filtering, reordering, aggregating, or deduplicating stages BEFORE `| head 20` MUST
+        //    NOT hoist `Head(20)` into the spool prefix!
+        for no_hoist_q in [
+            r#"class_uid=4001 | resolve_identity src_endpoint.ip | where identity_name="foo" | head 20"#,
+            "class_uid=4001 | resolve_identity src_endpoint.ip | sort identity_name | head 20",
+            "class_uid=4001 | resolve_identity src_endpoint.ip | stats count() by identity_name | head 20",
+            "class_uid=4001 | resolve_identity src_endpoint.ip | dedup identity_name | head 20",
+        ] {
+            let compiled = compile_core_query(no_hoist_q, None, 0).unwrap();
+            assert!(
+                !compiled
+                    .plan
+                    .stages
+                    .iter()
+                    .any(|s| matches!(s, PipeStage::Head(_))),
+                "must NOT hoist PipeStage::Head for `{no_hoist_q}`, got stages={:?}",
+                compiled.plan.stages
+            );
+            assert_eq!(
+                compiled.plan.early_limit, None,
+                "must NOT set early_limit for `{no_hoist_q}`"
+            );
+        }
+    }
+
+    #[test]
+    fn hoist_post_head_is_idempotent_and_preserves_newest_first_before_post_stats() {
+        // 1. Double-calling `hoist_post_head_limit_into_compiled` on `[Sort, Head(20), Table]`
+        //    must produce EXACLTY ONE `PipeStage::Head(20)` (no duplicate trailing Head!).
+        let mut compiled = compile_core_query(
+            "class_uid=4001 | table src_endpoint.ip | resolve_identity src_endpoint.ip | head 20",
+            None,
+            0,
+        )
+        .unwrap();
+        hoist_post_head_limit_into_compiled(&mut compiled);
+        hoist_post_head_limit_into_compiled(&mut compiled);
+        let head_stages: Vec<usize> = compiled
+            .plan
+            .stages
+            .iter()
+            .filter_map(|s| match s {
+                PipeStage::Head(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            head_stages,
+            vec![20],
+            "idempotent double-call must keep exactly ONE PipeStage::Head(20), got {:?}",
+            compiled.plan.stages
+        );
+        assert!(matches!(
+            compiled.plan.stages.get(2),
+            Some(PipeStage::Table(_))
+        ));
+
+        // 2. Post-stage `| stats count` after `| resolve_identity ... | head 20` sets
+        //    `compiled.is_aggregation = true`, yet native prefix has NO agg -> MUST still
+        //    prepend `Sort(-event_time_ms, -_id)` + `Head(20)` to preserve newest-20 semantics!
+        let mut post_stats = compile_core_query(
+            "class_uid=4001 | resolve_identity src_endpoint.ip | head 20 | stats count",
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(
+            post_stats.is_aggregation,
+            "trailing post-stage `| stats count` marks compiled.is_aggregation = true"
+        );
+        // Also simulate a second hoist pass (as `compile_with_runtime_post_stages` runs).
+        hoist_post_head_limit_into_compiled(&mut post_stats);
+        match (post_stats.plan.stages.first(), post_stats.plan.stages.get(1)) {
+            (Some(PipeStage::Sort(keys)), Some(PipeStage::Head(20))) => {
+                assert_eq!(keys.len(), 2, "expected (-event_time_ms, -_id): {keys:?}");
+                assert_eq!(keys[0].field, "event_time_ms");
+                assert!(keys[0].descending);
+                assert_eq!(keys[1].field, "_id");
+                assert!(keys[1].descending);
+            }
+            other => panic!(
+                "expected leading Sort(-event_time_ms, -_id) + Head(20) before post-stage `| stats count`, got {other:?} (all={:?})",
+                post_stats.plan.stages
+            ),
+        }
+        let post_stats_heads = post_stats
+            .plan
+            .stages
+            .iter()
+            .filter(|s| matches!(s, PipeStage::Head(_)))
+            .count();
+        assert_eq!(post_stats_heads, 1);
     }
 }

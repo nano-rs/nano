@@ -1,0 +1,47 @@
+# Official declarative BulkFeed specification for Spur Datacenter / Hosting (DCH) Feed (v2).
+# Supports IPv4 and IPv6 records, streaming gzip NDJSON decoding, and automatic
+# Token header stripping on cross-origin redirects to storage.googleapis.com.
+version: 1
+slug: spur_dch
+name: "Spur Datacenter & Hosting (DCH) Feed"
+description: "Datacenter, cloud hosting, and commercial infrastructure IPv4 + IPv6 intelligence from Spur."
+kind: ip_cidr
+slot: ip_context
+schedule: "0 */6 * * *"
+allow:
+  - host: feeds.spur.us
+    path_prefixes:
+      - "/v2/dch/"
+    redirect_hosts:
+      - "storage.googleapis.com"
+auth:
+  type: api_key_header
+  header: Token
+  credential: SPUR_TOKEN
+source:
+  url: "https://feeds.spur.us/v2/dch/latest.json.gz"
+  compression: gzip
+  format: ndjson
+  max_decompressed_bytes: 2147483648
+key:
+  field: ip
+extract:
+  country: location.country
+  state: location.state
+  city: location.city
+  asn: as.number
+  as_name: as.organization
+  organization: organization
+  infrastructure: infrastructure
+  proxies: client.proxies
+  behaviors: client.behaviors
+  client_count: client.count
+  tunnel_operators: "tunnels[*].operator"
+  tunnel_types: "tunnels[*].type"
+  risks: risks
+  services: services
+ocsf_stamp:
+  endpoints:
+    - src_endpoint
+    - dst_endpoint
+  namespace: spur

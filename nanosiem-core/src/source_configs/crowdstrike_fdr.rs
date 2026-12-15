@@ -32,8 +32,97 @@ pub(crate) const FDR_DEFAULT_SOURCE_TYPE: &str = "crowdstrike_falcon";
 
 /// Documented in the generated TOML next to the source.
 pub(crate) const LOOKUPS_POLICY: &str =
-    "fdrv2-* lookup snapshots go to the source's `lookups` output, which is not consumed: \
-     they are dropped (and their messages deleted) by design";
+    "fdrv2-* identity lookup snapshots (aidmaster, managedassets, userinfo) leave on the \
+     source's `lookups` output and flow through a non-blocking remap + HTTP sink into the \
+     Entity Directory; non-identity lookup tables are dropped by design";
+
+/// Marker separating the prep transform from the platform-owned non-blocking lookups HTTP
+/// sink (still recognized by `isolation::isolation_files` if a combined file is validated).
+pub(crate) const FDR_LOOKUPS_SINK_MARKER: &str = "# nano-platform-fdr-lookups-sink: begin";
+
+/// Filename prefix for the separate platform-owned FDR lookups pipeline TOML file written
+/// alongside `<safe>.toml` in `sources/configs/` (NO `[sources.*]` table, so Vector's
+/// `env -i` cold-start guard never validates or quarantines it).
+pub(crate) const FDR_LOOKUPS_FILE_PREFIX: &str = "_fdr_lookups_";
+
+/// Line-1 header identifying platform-owned FDR lookups pipeline files so
+/// `vector-entrypoint.sh` leaves their live `${NANO_FDR_LOOKUPS_TOKEN:-}` / `${NANO_TENANT_ID:-default}`
+/// interpolations intact (mirroring `_pipeline.toml`).
+pub(crate) const FDR_LOOKUPS_PLATFORM_HEADER: &str = "# nano-platform-fdr-lookups: v1";
+
+/// Dot-file sentinel written by `vector-entrypoint.sh` into `sources/configs/` when
+/// Vector starts without a non-blank `NANO_FDR_LOOKUPS_TOKEN` (P2-6 / R3-6).
+/// Vector ignores dot-files without a config extension, while `sync_fdr_lookups_files`
+/// checks this sentinel so dynamic router updates never re-create quarantined
+/// `_fdr_lookups_*.toml` files while Vector has no token.
+pub(crate) const FDR_LOOKUPS_DISABLED_SENTINEL: &str = ".nano-fdr-lookups-disabled";
+
+/// Suffix for the platform-owned FDR lookups identity projection remap transform.
+pub(crate) const FDR_LOOKUPS_PREP_SUFFIX: &str = "_fdr_lookups_prep";
+/// Suffix for the platform-owned non-blocking FDR lookups HTTP sink.
+pub(crate) const FDR_LOOKUPS_SINK_SUFFIX: &str = "_fdr_lookups";
+
+/// Filename in `sources/configs/` for a CrowdStrike FDR source's platform-owned lookups pipeline.
+pub(crate) fn lookups_file_name(safe_name: &str) -> String {
+    format!("{FDR_LOOKUPS_FILE_PREFIX}{safe_name}.toml")
+}
+
+/// Normalize a candidate NanoStore base URL from environment variables, stripping any
+/// known ingest/lookup path suffix and rejecting non-http(s) or malformed URLs.
+fn normalize_lookups_base_url(raw: &str) -> Option<String> {
+    for entry in raw
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+    {
+        let stripped = entry
+            .strip_suffix("/internal/entity-directory/fdr-lookups")
+            .or_else(|| entry.strip_suffix("/services/collector/event/1.0"))
+            .or_else(|| entry.strip_suffix("/services/collector/event"))
+            .or_else(|| entry.strip_suffix("/ingest"))
+            .unwrap_or(entry)
+            .trim_end_matches('/');
+        if stripped.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = url::Url::parse(stripped) else {
+            continue;
+        };
+        if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+            return Some(stripped.to_string());
+        }
+    }
+    None
+}
+
+/// Resolve the explicit NanoStore base URL for the Vector FDR lookups HTTP sink.
+///
+/// Mirrors `nano-connector/src/service/ingest.rs` precedence (`NANO_OCSF_INGEST_URLS`,
+/// `NANO_OCSF_INGEST_URL`, `NANO_OCSF_URL`, plus optional `NANO_FDR_LOOKUPS_URL` override)
+/// and NEVER defaults to a dead port. Returns `None` when no explicit endpoint is configured,
+/// in which case no lookups pipeline file is emitted.
+pub(crate) fn resolve_lookups_base_url_from(
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    for var in [
+        "NANO_FDR_LOOKUPS_URL",
+        "NANO_OCSF_INGEST_URLS",
+        "NANO_OCSF_INGEST_URL",
+        "NANO_OCSF_URL",
+    ] {
+        if let Some(raw) = env(var) {
+            if let Some(base) = normalize_lookups_base_url(&raw) {
+                return Some(base);
+            }
+        }
+    }
+    None
+}
+
+/// Process-environment wrapper around [`resolve_lookups_base_url_from`].
+pub(crate) fn resolve_lookups_base_url() -> Option<String> {
+    resolve_lookups_base_url_from(&|k| std::env::var(k).ok())
+}
 
 /// `start_from` values the fork accepts besides an RFC 3339 timestamp.
 const START_FROM_KEYWORDS: &[&str] = &["beginning", "now", "cursor"];
@@ -217,6 +306,125 @@ pub(crate) fn source_table(
         source.insert("auth".into(), toml::Value::Table(auth));
     }
     Ok(source)
+}
+
+/// Render the separate platform-owned FDR lookups pipeline file (`_fdr_lookups_<safe>.toml`,
+/// containing NO `[sources.*]` table so Vector's `env -i` cold-start guard never validates it):
+/// - `[transforms.<safe>_fdr_lookups_prep]` (`remap`): consumes `<safe>_source.lookups`, keeps
+///   only `aidmaster`, `managedassets`, and `userinfo` records, projects strictly the identity
+///   columns required by `EntityDirectorySnapshot` (excluding public egress `aip`), preserves
+///   record-level `Time`/`FirstSeen`/`LastSeen` timestamps, and drops everything else
+///   (`drop_on_abort`).
+/// - `[sinks.<safe>_fdr_lookups]` (`http`): posts gzipped JSON batches (`2000` events / `1 MiB` /
+///   `5s`) to `{base_url}/internal/entity-directory/fdr-lookups` using the narrow-scope
+///   `${NANO_FDR_LOOKUPS_TOKEN:-}` header, with `buffer.max_events = 100000`,
+///   `buffer.when_full = "drop_newest"`, and `acknowledgements.enabled = false` so lookup
+///   delivery passes `deploy.rs` backpressure audits and can NEVER stall FDR telemetry ingest.
+pub(crate) fn render_lookups_pipeline(safe_name: &str, source_name: &str, base_url: &str) -> String {
+    let prep_name = format!("{safe_name}{FDR_LOOKUPS_PREP_SUFFIX}");
+    let sink_name = format!("{safe_name}{FDR_LOOKUPS_SINK_SUFFIX}");
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    let endpoint = format!("{trimmed_base}/internal/entity-directory/fdr-lookups");
+    let escaped_endpoint = endpoint.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        "{FDR_LOOKUPS_PLATFORM_HEADER}\n\
+         # Platform-owned CrowdStrike FDR identity lookup projection (aidmaster/managedassets/userinfo)\n\
+         # Emitted as a separate file with no [sources.*] table so Vector's env -i cold-start guard\n\
+         # skips it while live Vector interpolates NANO_FDR_LOOKUPS_TOKEN / NANO_TENANT_ID.\n\
+         [transforms.{prep_name}]\n\
+         type = \"remap\"\n\
+         inputs = [\"{source_name}.lookups\"]\n\
+         drop_on_abort = true\n\
+         source = '''\n\
+         raw = if exists(.message) {{ string(.message) ?? \"\" }} else {{ \"\" }}\n\
+         rec = if raw != \"\" {{ parse_json(raw) ?? {{}} }} else {{ . }}\n\
+         if !is_object(rec) {{ abort }}\n\
+         tbl_hint = downcase(string(.fdr_table) ?? string(.table) ?? string(.path_prefix) ?? string(.s3_key) ?? string(rec.table) ?? \"\")\n\
+         table = if contains(tbl_hint, \"managedassets\") {{\n\
+           \"managedassets\"\n\
+         }} else if contains(tbl_hint, \"aidmaster\") {{\n\
+           \"aidmaster\"\n\
+         }} else if contains(tbl_hint, \"userinfo\") {{\n\
+           \"userinfo\"\n\
+         }} else if exists(rec.UserSid_readable) && (exists(rec.UserName) || exists(rec.UserPrincipal)) {{\n\
+           \"userinfo\"\n\
+         }} else if exists(rec.aid) && (exists(rec.ComputerName) || exists(rec.LocalAddressIP4) || exists(rec.LocalAddressIP6)) {{\n\
+           \"aidmaster\"\n\
+         }} else {{\n\
+           abort\n\
+         }}\n\
+         obs_ts = rec.observed_at_ms\n\
+         if obs_ts == null {{ obs_ts = rec.Timestamp }}\n\
+         if obs_ts == null {{ obs_ts = rec.timestamp }}\n\
+         if obs_ts == null {{ obs_ts = rec.Time }}\n\
+         if obs_ts == null {{ obs_ts = rec.time }}\n\
+         if obs_ts == null {{ obs_ts = rec.LastSeen }}\n\
+         if obs_ts == null {{ obs_ts = rec.LastSeenTimestamp }}\n\
+         if obs_ts == null {{ obs_ts = rec.FirstSeen }}\n\
+         if obs_ts == null && exists(.timestamp) {{\n\
+           ts, err = timestamp(.timestamp)\n\
+           if err != null {{\n\
+             ts, err = parse_timestamp(string(.timestamp) ?? \"\", \"%+\")\n\
+           }}\n\
+           if err == null {{\n\
+             obs_ts = to_unix_timestamp(ts, unit: \"milliseconds\")\n\
+           }}\n\
+         }}\n\
+         if table == \"userinfo\" {{\n\
+           . = {{\n\
+             \"table\": \"userinfo\",\n\
+             \"UserSid_readable\": rec.UserSid_readable,\n\
+             \"UserName\": rec.UserName,\n\
+             \"UserPrincipal\": rec.UserPrincipal,\n\
+             \"Email\": rec.Email,\n\
+             \"observed_at_ms\": obs_ts\n\
+           }}\n\
+         }} else {{\n\
+           . = {{\n\
+             \"table\": table,\n\
+             \"aid\": rec.aid,\n\
+             \"ComputerName\": rec.ComputerName,\n\
+             \"MachineDomain\": rec.MachineDomain,\n\
+             \"OU\": rec.OU,\n\
+             \"Version\": rec.Version,\n\
+             \"ProductTypeDesc\": rec.ProductTypeDesc,\n\
+             \"OSVersion\": rec.OSVersion,\n\
+             \"LocalAddressIP4\": rec.LocalAddressIP4,\n\
+             \"LocalAddressIP6\": rec.LocalAddressIP6,\n\
+             \"UserName\": rec.UserName,\n\
+             \"observed_at_ms\": obs_ts\n\
+           }}\n\
+         }}\n\
+         '''\n\
+         \n\
+         {FDR_LOOKUPS_SINK_MARKER}\n\
+         [sinks.{sink_name}]\n\
+         type = \"http\"\n\
+         inputs = [\"{prep_name}\"]\n\
+         uri = \"{escaped_endpoint}\"\n\
+         method = \"post\"\n\
+         compression = \"gzip\"\n\
+         \n\
+         [sinks.{sink_name}.encoding]\n\
+         codec = \"json\"\n\
+         \n\
+         [sinks.{sink_name}.batch]\n\
+         max_events = 2000\n\
+         max_bytes = 1048576\n\
+         timeout_secs = 5\n\
+         \n\
+         [sinks.{sink_name}.request.headers]\n\
+         X-Nano-Internal-Token = \"${{NANO_FDR_LOOKUPS_TOKEN:-}}\"\n\
+         X-Tenant-Id = \"${{NANO_TENANT_ID:-default}}\"\n\
+         \n\
+         [sinks.{sink_name}.buffer]\n\
+         type = \"memory\"\n\
+         max_events = 100000\n\
+         when_full = \"drop_newest\"\n\
+         \n\
+         [sinks.{sink_name}.acknowledgements]\n\
+         enabled = false\n"
+    )
 }
 
 #[cfg(test)]

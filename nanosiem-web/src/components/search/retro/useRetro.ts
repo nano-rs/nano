@@ -72,6 +72,12 @@ interface CachedPage {
 const pageCache = new Map<string, CachedPage>();
 const inflight = new Map<string, Promise<RetroResponse>>();
 
+/** Clear the module-level page-0 cache (used by unit tests for clean isolation). */
+export function clearRetroPageCache(): void {
+  pageCache.clear();
+  inflight.clear();
+}
+
 /** Bound the cache so a long session with many distinct retro queries can't
  * grow it without limit. Entries are evicted on stale-read (TTL) but ones never
  * read again wouldn't be, so cap by count and drop the oldest (Map preserves
@@ -141,7 +147,15 @@ export function fetchRetroPage(
     )
     .then((resp) => {
       const norm = normalize(resp);
-      cacheSet(key, norm);
+      const isDegraded = Boolean(
+        norm.partial ||
+          norm.rows_truncated ||
+          norm.indicators_truncated ||
+          (norm.warnings && norm.warnings.length > 0),
+      );
+      if (!isDegraded) {
+        cacheSet(key, norm);
+      }
       return norm;
     })
     .finally(() => {
@@ -259,10 +273,17 @@ export function useRetro(
         offsetRef.current = offset;
         setData((prev) => {
           if (!append || !prev) return norm;
-          // Merge the new page's rows into the accumulated list.
+          // Merge the new page's rows into the accumulated list while preserving truncation/warnings.
           const prevRows = (prev.rows ?? []) as (RetroListRow | RetroPivotRow)[];
           const nextRows = (norm.rows ?? []) as (RetroListRow | RetroPivotRow)[];
-          return { ...norm, rows: [...prevRows, ...nextRows] as RetroResponse['rows'] };
+          return {
+            ...norm,
+            rows: [...prevRows, ...nextRows] as RetroResponse['rows'],
+            partial: norm.partial || prev.partial || undefined,
+            rows_truncated: norm.rows_truncated || prev.rows_truncated || undefined,
+            indicators_truncated: norm.indicators_truncated || prev.indicators_truncated || undefined,
+            warnings: norm.warnings ?? prev.warnings,
+          };
         });
       } catch (err) {
         if (seq === reqSeq.current) setError(err instanceof Error ? err : new Error(String(err)));

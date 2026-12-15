@@ -190,22 +190,7 @@ impl EnrichmentService {
         // NAN-4957: the same two-step trie -> geo_id -> attribute lookup the
         // ingest columns use (migration 185); never the old single trie,
         // which would load 1.32 GiB back into ClickHouse.
-        let attr = |name: &str| -> String { super::ip_geo::geo_attr_expr(name, "ip") };
-
-        let sql = format!(
-            "SELECT \
-                ip, \
-                {country}, {country_code}, {continent}, {continent_code}, \
-                {asn}, {as_name}, {as_domain} \
-             FROM (SELECT arrayJoin(?) AS ip)",
-            country = attr("country"),
-            country_code = attr("country_code"),
-            continent = attr("continent"),
-            continent_code = attr("continent_code"),
-            asn = attr("asn"),
-            as_name = attr("as_name"),
-            as_domain = attr("as_domain"),
-        );
+        let sql = super::ip_geo::bulk_ip_geo_lookup_sql();
 
         let rows: Vec<(
             String,
@@ -243,6 +228,61 @@ impl EnrichmentService {
                     as_domain: to_opt(as_domain),
                 },
             );
+        }
+
+        Ok(results)
+    }
+
+    /// Lookup additive BulkFeed IP context (e.g. Spur) for a single IP via ClickHouse
+    /// `ip_context_trie_dict` / `ip_context_attrs_dict` (migration 205 / Fable P1-9).
+    #[instrument(skip(self))]
+    pub async fn lookup_ip_context(
+        &self,
+        ip: &str,
+    ) -> Result<Option<IpContextResult>, EnrichmentError> {
+        if ip.is_empty() {
+            return Ok(None);
+        }
+        let mut map = self.lookup_ip_context_bulk(&[ip]).await?;
+        Ok(map.remove(ip))
+    }
+
+    /// Bulk lookup additive BulkFeed IP context for multiple IPs via ClickHouse
+    /// [`super::ip_geo::bulk_ip_context_lookup_sql`] (which uses
+    /// [`super::ip_geo::ip_context_attr_expr`], Fable P1-9).
+    #[instrument(skip(self, ips))]
+    pub async fn lookup_ip_context_bulk(
+        &self,
+        ips: &[&str],
+    ) -> Result<std::collections::HashMap<String, IpContextResult>, EnrichmentError> {
+        use std::collections::{HashMap, HashSet};
+
+        let mut results: HashMap<String, IpContextResult> = HashMap::new();
+
+        let unique_ips: Vec<String> = ips
+            .iter()
+            .filter(|ip| !ip.is_empty())
+            .map(|ip| ip.to_string())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        if unique_ips.is_empty() || super::nano_feeds::is_nano_ocsf_mode() {
+            return Ok(results);
+        }
+
+        let ch = self.ch()?;
+        let sql = super::ip_geo::bulk_ip_context_lookup_sql();
+        let rows: Vec<(String, String, String, String)> = ch
+            .query(&sql)
+            .bind(&unique_ips)
+            .fetch_all()
+            .await?;
+
+        for (ip, namespace, slug, attrs_json) in rows {
+            if let Some(parsed) = parse_ip_context_row(&ip, namespace, slug, &attrs_json) {
+                results.insert(ip, parsed);
+            }
         }
 
         Ok(results)
@@ -314,5 +354,71 @@ impl LogEnrichment {
     /// Check if any enrichment data is present
     pub fn has_data(&self) -> bool {
         self.src.is_some() || self.dest.is_some()
+    }
+}
+
+/// Parse one `(namespace, slug, attrs_json)` row returned by
+/// [`super::ip_geo::bulk_ip_context_lookup_sql`]. Returns `None` on dictionary miss
+/// (all empty) or malformed JSON (logged at WARN, never crashing the batch).
+pub(crate) fn parse_ip_context_row(
+    ip: &str,
+    namespace: String,
+    slug: String,
+    attrs_json: &str,
+) -> Option<IpContextResult> {
+    if namespace.is_empty() && slug.is_empty() && attrs_json.is_empty() {
+        return None;
+    }
+    let trimmed = attrs_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(attrs) => Some(IpContextResult {
+            namespace,
+            slug,
+            attrs,
+        }),
+        Err(err) => {
+            tracing::warn!(
+                ip = %ip,
+                slug = %slug,
+                error = %err,
+                "Failed to parse ip_context_attrs_dict attrs_json payload"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ip_context_row_handles_hit_miss_and_malformed_json() {
+        assert_eq!(
+            parse_ip_context_row("1.1.1.1", String::new(), String::new(), ""),
+            None
+        );
+        assert_eq!(
+            parse_ip_context_row("1.1.1.1", "spur".into(), "spur_res".into(), "   "),
+            None
+        );
+        assert_eq!(
+            parse_ip_context_row("1.1.1.1", "spur".into(), "spur_res".into(), "{not-json"),
+            None
+        );
+        let hit = parse_ip_context_row(
+            "1.1.1.10",
+            "spur".into(),
+            "spur_anonymous_residential".into(),
+            r#"{"infrastructure":"RESIDENTIAL","proxies":["LUMINATI_PROXY"]}"#,
+        )
+        .expect("valid attrs_json must parse");
+        assert_eq!(hit.namespace, "spur");
+        assert_eq!(hit.slug, "spur_anonymous_residential");
+        assert_eq!(hit.attrs["infrastructure"], "RESIDENTIAL");
+        assert_eq!(hit.attrs["proxies"], serde_json::json!(["LUMINATI_PROXY"]));
     }
 }

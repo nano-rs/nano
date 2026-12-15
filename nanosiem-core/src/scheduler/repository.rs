@@ -25,11 +25,54 @@ pub enum SchedulerRepositoryError {
     #[error("Job not found: {0}")]
     NotFound(Uuid),
 
+    #[error("Scheduled job was modified concurrently: {0}")]
+    Conflict(Uuid),
+
     #[error("Invalid job data: {0}")]
     InvalidData(String),
 
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
+}
+
+/// Conditional compare-and-swap UPDATE SQL guarding lookup-ingestion edits against
+/// concurrent `connection_id`, `url`, or inline `auth_headers` mutations across async DNS
+/// validation (Fable R2-8 + R3-7).
+const UPDATE_JOB_CAS_SQL: &str = r#"
+    UPDATE scheduled_jobs SET
+        name = $2,
+        description = $3,
+        cron_expression = $4,
+        url = $5,
+        auth_headers = $6,
+        connection_id = $7,
+        destination_type = $8,
+        destination_config = $9,
+        parser_config = $10,
+        retry_max = $11,
+        retry_delay_secs = $12,
+        enabled = $13,
+        next_run_at = COALESCE($14, next_run_at)
+    WHERE id = $1
+      AND connection_id IS NOT DISTINCT FROM $15
+      AND url = $16
+      AND auth_headers IS NOT DISTINCT FROM $17::jsonb
+    RETURNING *
+"#;
+
+/// Check whether a freshly-loaded `scheduled_jobs` row still matches the caller's
+/// pre-validation snapshot across `(connection_id, url, auth_headers)` (Fable R2-8 + R3-7).
+pub(crate) fn cas_snapshot_matches(
+    existing_connection_id: Option<Uuid>,
+    existing_url: &str,
+    existing_auth_headers: Option<&std::collections::HashMap<String, String>>,
+    expected_connection_id: Option<Uuid>,
+    expected_url: &str,
+    expected_auth_headers: Option<&std::collections::HashMap<String, String>>,
+) -> bool {
+    existing_connection_id == expected_connection_id
+        && existing_url == expected_url
+        && existing_auth_headers == expected_auth_headers
 }
 
 /// Repository for scheduled job database operations
@@ -78,11 +121,11 @@ impl SchedulerRepository {
         let row = sqlx::query_as::<_, ScheduledJobRow>(
             r#"
             INSERT INTO scheduled_jobs (
-                id, name, description, cron_expression, url, auth_headers,
+                id, name, description, cron_expression, url, auth_headers, connection_id,
                 destination_type, destination_config, parser_config,
                 retry_max, retry_delay_secs, enabled, next_run_at, lookup_table_name
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             RETURNING *
             "#,
         )
@@ -92,6 +135,7 @@ impl SchedulerRepository {
         .bind(&job.cron_expression)
         .bind(&job.url)
         .bind(auth_headers_json)
+        .bind(job.connection_id)
         .bind(dest_type)
         .bind(sqlx::types::Json(dest_config))
         .bind(sqlx::types::Json(&job.parser_config))
@@ -206,6 +250,11 @@ impl SchedulerRepository {
             .unwrap_or(&existing.cron_expression);
         let url = update.url.as_ref().unwrap_or(&existing.url);
         let auth_headers = update.auth_headers.clone().unwrap_or(existing.auth_headers);
+        let connection_id = if update.clear_connection_id {
+            None
+        } else {
+            update.connection_id.or(existing.connection_id)
+        };
         let destination = update.destination.clone().unwrap_or(existing.destination);
         let parser_config = update
             .parser_config
@@ -228,13 +277,14 @@ impl SchedulerRepository {
                 cron_expression = $4,
                 url = $5,
                 auth_headers = $6,
-                destination_type = $7,
-                destination_config = $8,
-                parser_config = $9,
-                retry_max = $10,
-                retry_delay_secs = $11,
-                enabled = $12,
-                next_run_at = COALESCE($13, next_run_at)
+                connection_id = $7,
+                destination_type = $8,
+                destination_config = $9,
+                parser_config = $10,
+                retry_max = $11,
+                retry_delay_secs = $12,
+                enabled = $13,
+                next_run_at = COALESCE($14, next_run_at)
             WHERE id = $1
             RETURNING *
             "#,
@@ -245,6 +295,7 @@ impl SchedulerRepository {
         .bind(cron_expression)
         .bind(url)
         .bind(auth_headers_json)
+        .bind(connection_id)
         .bind(dest_type)
         .bind(sqlx::types::Json(dest_config))
         .bind(sqlx::types::Json(&parser_config))
@@ -254,6 +305,117 @@ impl SchedulerRepository {
         .bind(next_run_at)
         .fetch_one(&self.pool)
         .await?;
+
+        row.try_into()
+            .map_err(SchedulerRepositoryError::InvalidData)
+    }
+
+    /// Atomically update a scheduled job ONLY if its stored `(connection_id, url, auth_headers)`
+    /// still matches the caller's snapshot (Fable R2-8 + R3-7).
+    ///
+    /// Eliminates the check-then-write race around async DNS validation where a concurrent admin
+    /// binds a vault `connection_id` OR saves inline `auth_headers` while another editor awaits
+    /// DNS for a modified URL: if any of `(connection_id, url, auth_headers)` drifted, 0 rows
+    /// update and [`SchedulerRepositoryError::Conflict`] is returned (`409 Conflict`).
+    #[instrument(skip(self, update, expected_auth_headers))]
+    pub async fn update_job_if_unchanged_with_auth_headers(
+        &self,
+        id: Uuid,
+        update: &UpdateScheduledJob,
+        next_run_at: Option<DateTime<Utc>>,
+        expected_connection_id: Option<Uuid>,
+        expected_url: &str,
+        expected_auth_headers: Option<&std::collections::HashMap<String, String>>,
+    ) -> Result<ScheduledJob, SchedulerRepositoryError> {
+        let existing = self.get_job(id).await?;
+        self.update_job_cas_inner(
+            id,
+            existing,
+            update,
+            next_run_at,
+            expected_connection_id,
+            expected_url,
+            expected_auth_headers,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn update_job_cas_inner(
+        &self,
+        id: Uuid,
+        existing: ScheduledJob,
+        update: &UpdateScheduledJob,
+        next_run_at: Option<DateTime<Utc>>,
+        expected_connection_id: Option<Uuid>,
+        expected_url: &str,
+        expected_auth_headers: Option<&std::collections::HashMap<String, String>>,
+    ) -> Result<ScheduledJob, SchedulerRepositoryError> {
+        if !cas_snapshot_matches(
+            existing.connection_id,
+            &existing.url,
+            existing.auth_headers.as_ref(),
+            expected_connection_id,
+            expected_url,
+            expected_auth_headers,
+        ) {
+            return Err(SchedulerRepositoryError::Conflict(id));
+        }
+
+        let name = update.name.as_ref().unwrap_or(&existing.name);
+        let description = update.description.clone().unwrap_or(existing.description);
+        let cron_expression = update
+            .cron_expression
+            .as_ref()
+            .unwrap_or(&existing.cron_expression);
+        let url = update.url.as_ref().unwrap_or(&existing.url);
+        let auth_headers = update
+            .auth_headers
+            .clone()
+            .unwrap_or_else(|| expected_auth_headers.cloned());
+        let connection_id = if update.clear_connection_id {
+            None
+        } else {
+            update.connection_id.or(expected_connection_id)
+        };
+        let destination = update.destination.clone().unwrap_or(existing.destination);
+        let parser_config = update
+            .parser_config
+            .clone()
+            .unwrap_or(existing.parser_config);
+        let retry_policy = update.retry_policy.unwrap_or(existing.retry_policy);
+        let enabled = update.enabled.unwrap_or(existing.enabled);
+
+        let (dest_type, dest_config) = serialize_destination(&destination)?;
+        let auth_headers_json = auth_headers
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?;
+        let expected_auth_headers_json = expected_auth_headers
+            .map(serde_json::to_value)
+            .transpose()?;
+
+        let row = sqlx::query_as::<_, ScheduledJobRow>(UPDATE_JOB_CAS_SQL)
+            .bind(id)
+            .bind(name)
+            .bind(&description)
+            .bind(cron_expression)
+            .bind(url)
+            .bind(auth_headers_json)
+            .bind(connection_id)
+            .bind(dest_type)
+            .bind(sqlx::types::Json(dest_config))
+            .bind(sqlx::types::Json(&parser_config))
+            .bind(retry_policy.max_retries as i32)
+            .bind(retry_policy.retry_delay_secs as i32)
+            .bind(enabled)
+            .bind(next_run_at)
+            .bind(expected_connection_id)
+            .bind(expected_url)
+            .bind(expected_auth_headers_json)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(SchedulerRepositoryError::Conflict(id))?;
 
         row.try_into()
             .map_err(SchedulerRepositoryError::InvalidData)
@@ -618,4 +780,99 @@ struct JobStatsRow {
     last_success: Option<i64>,
     last_failed: Option<i64>,
     running: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fable_r2_8_and_r3_7_cas_update_sql_guards_connection_url_and_auth_headers() {
+        assert!(
+            UPDATE_JOB_CAS_SQL.contains("WHERE id = $1")
+                && UPDATE_JOB_CAS_SQL.contains("AND connection_id IS NOT DISTINCT FROM $15")
+                && UPDATE_JOB_CAS_SQL.contains("AND url = $16")
+                && UPDATE_JOB_CAS_SQL.contains("AND auth_headers IS NOT DISTINCT FROM $17::jsonb"),
+            "R2-8 / R3-7 CAS SQL must guard id, connection_id, url, and auth_headers (IS NOT DISTINCT FROM $17::jsonb): {UPDATE_JOB_CAS_SQL}"
+        );
+        let id = Uuid::now_v7();
+        let err = SchedulerRepositoryError::Conflict(id);
+        assert!(err.to_string().contains("concurrently"));
+    }
+
+    #[test]
+    fn fable_r3_7_cas_snapshot_detects_concurrent_auth_headers_mutation() {
+        let conn = Some(Uuid::now_v7());
+        let h_a = std::collections::HashMap::from([(
+            "Authorization".to_string(),
+            "Bearer secret-a".to_string(),
+        )]);
+        let h_b = std::collections::HashMap::from([(
+            "Authorization".to_string(),
+            "Bearer secret-b".to_string(),
+        )]);
+
+        // Unchanged snapshots match (both None and equal Some).
+        assert!(cas_snapshot_matches(
+            conn,
+            "https://feed.example/a.csv",
+            None,
+            conn,
+            "https://feed.example/a.csv",
+            None,
+        ));
+        assert!(cas_snapshot_matches(
+            conn,
+            "https://feed.example/a.csv",
+            Some(&h_a),
+            conn,
+            "https://feed.example/a.csv",
+            Some(&h_a),
+        ));
+
+        // Concurrent inline header save (None -> Some) rejects stale update!
+        assert!(!cas_snapshot_matches(
+            None,
+            "https://feed.example/a.csv",
+            Some(&h_a),
+            None,
+            "https://feed.example/a.csv",
+            None,
+        ));
+        // Concurrent inline header overwrite (Some(A) -> Some(B)) rejects stale update!
+        assert!(!cas_snapshot_matches(
+            None,
+            "https://feed.example/a.csv",
+            Some(&h_b),
+            None,
+            "https://feed.example/a.csv",
+            Some(&h_a),
+        ));
+        // Concurrent inline header clear (Some(A) -> None) rejects stale update!
+        assert!(!cas_snapshot_matches(
+            None,
+            "https://feed.example/a.csv",
+            None,
+            None,
+            "https://feed.example/a.csv",
+            Some(&h_a),
+        ));
+        // Connection or URL drift also rejects.
+        assert!(!cas_snapshot_matches(
+            conn,
+            "https://feed.example/a.csv",
+            Some(&h_a),
+            None,
+            "https://feed.example/a.csv",
+            Some(&h_a),
+        ));
+        assert!(!cas_snapshot_matches(
+            None,
+            "https://feed.example/b.csv",
+            Some(&h_a),
+            None,
+            "https://feed.example/a.csv",
+            Some(&h_a),
+        ));
+    }
 }

@@ -427,6 +427,7 @@ BUNDLE_IMAGE_ROLES: dict[str, frozenset[str]] = {
     "web": frozenset({"app"}),
     "connector-runner": frozenset({"app"}),
     "backup": frozenset({"app"}),
+    "agent-worker": frozenset({"app"}),
     "postgres": frozenset({"postgres"}),
     # NAN-5214: PostgreSQL HA (Patroni member, etcd DCS, HAProxy routers).
     "postgres-ha": frozenset({"postgres"}),

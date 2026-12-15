@@ -44,11 +44,12 @@ use crate::storage::dremel::{
     PRIMITIVE_ELEM_LEAF, UNMAPPED_TAIL_COLUMN, UNMAPPED_TAIL_SPILLED_ROOT_KEY,
 };
 use crate::storage::entity_directory::{
-    decode_entity_directory_snapshot_bytes, encode_entity_directory_snapshot_bytes,
+    decode_entity_directory_snapshot_bytes, decode_identity_sidecar_zstd,
+    encode_entity_directory_snapshot_bytes, encode_identity_sidecar_zstd,
     load_entity_directory_snapshot, save_entity_directory_snapshot,
     scrub_entity_directory_snapshot_with, EntityDirectoryBuilder, EntityDirectorySnapshot,
-    PgAssetIpInput, PgUserRegistryInput, DEFAULT_ENTITY_DIR_RETENTION_DAYS,
-    ENTITY_DIR_DEFAULT_FILE_NAME,
+    PgAssetIpInput, PgUserRegistryInput, SegmentIdentitySidecar,
+    DEFAULT_ENTITY_DIR_RETENTION_DAYS, ENTITY_DIR_DEFAULT_FILE_NAME,
 };
 use crate::storage::object_store::{
     CachedObjectSource, ColdTierConfig, ColdTierFormat, ColdTierProvider, LocalFsObjectStore,
@@ -61,7 +62,7 @@ use crate::storage::writer::{
     StreamingSegmentWriter, WriterConfig,
 };
 use crate::storage::{
-    hex_encode, sha256, zstd_decode_stream_bounded, MAX_DECOMPRESSED_CHUNK_BYTES, SEGMENT_MAGIC,
+    hex_encode, sha256, zstd_decode_stream_bounded, SEGMENT_MAGIC,
 };
 use crate::types::{
     EnrichmentProvenanceEntry, OcsfRecord, OcsfVersion, PrevalenceEntityKind, PrevalenceRecord,
@@ -408,14 +409,14 @@ pub fn configured_l2_merge_max_batches_per_tick() -> Option<usize> {
 }
 
 /// Environment variable configuring concurrent partition compaction workers for multi-TB/day nodes
-/// (`NANO_OCSF_COMPACTION_WORKERS`, default `1`, clamped `1..=8`).
+/// (`NANO_OCSF_COMPACTION_WORKERS`, default auto-sized via `nano_budget`, clamped `1..=32`).
 pub const COMPACTION_WORKERS_ENV: &str = "NANO_OCSF_COMPACTION_WORKERS";
 /// Default compaction worker count (`1` to protect small 2 GiB / 4 GiB containers).
 pub const DEFAULT_COMPACTION_WORKERS: usize = 1;
-/// Maximum permitted concurrent compaction workers (`8` for large-RAM multi-TB/day nodes).
-pub const MAX_COMPACTION_WORKERS: usize = 8;
+/// Maximum permitted concurrent compaction workers (`32` for large-RAM 30 TB/day nodes).
+pub const MAX_COMPACTION_WORKERS: usize = 32;
 
-/// Pure parser for [`COMPACTION_WORKERS_ENV`] (default `1`, clamped `1..=8`).
+/// Pure parser for [`COMPACTION_WORKERS_ENV`] (default `1`, clamped `1..=32`).
 pub fn parse_compaction_workers(raw: Option<&str>) -> usize {
     raw.and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
@@ -424,9 +425,15 @@ pub fn parse_compaction_workers(raw: Option<&str>) -> usize {
 }
 
 /// Resolve configured concurrent compaction workers from `NANO_OCSF_COMPACTION_WORKERS`
-/// (default [`DEFAULT_COMPACTION_WORKERS`] = `1`, clamped `1..=8`).
+/// (unset/empty/`"auto"` scales via [`nano_budget::RuntimeResourceBudget::compactor_workers`],
+/// clamped `1..=32`; explicit positive overrides are respected).
 pub fn configured_compaction_workers() -> usize {
-    parse_compaction_workers(std::env::var(COMPACTION_WORKERS_ENV).ok().as_deref())
+    match std::env::var(COMPACTION_WORKERS_ENV) {
+        Ok(raw) if !nano_budget::is_auto_or_empty(&raw) => parse_compaction_workers(Some(&raw)),
+        _ => nano_budget::RuntimeResourceBudget::detect()
+            .compactor_workers()
+            .clamp(1, MAX_COMPACTION_WORKERS),
+    }
 }
 
 /// RAM budget per concurrent compaction worker (`4 GiB`).
@@ -466,147 +473,38 @@ pub struct CompactionWorkerBudget {
     pub max_batch_rows: usize,
 }
 
-/// Parse `MemTotal:` from Linux `/proc/meminfo` into bytes.
+/// Parse `MemTotal:` from Linux `/proc/meminfo` into bytes (delegated to `nano_budget`).
 pub fn parse_proc_meminfo_total_bytes(raw: &str) -> Option<u64> {
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-            if kb > 0 {
-                return Some(kb.saturating_mul(1024));
-            }
-        }
-    }
-    None
+    nano_budget::parse_proc_meminfo_total_bytes(raw)
 }
 
-/// Read physical host RAM in bytes (cached once per process: Linux `/proc/meminfo`, macOS/BSD
-/// `sysctl -n hw.memsize`). Returns `None` if unavailable.
+/// Read physical host RAM in bytes (cached once per process; delegated to `nano_budget`).
 pub fn read_host_physical_memory_bytes() -> Option<u64> {
-    static HOST_PHYSICAL_MEM: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
-        if let Ok(raw) = fs::read_to_string("/proc/meminfo") {
-            if let Some(bytes) = parse_proc_meminfo_total_bytes(&raw) {
-                return Some(bytes);
-            }
-        }
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd"
-        ))]
-        {
-            if let Ok(out) = std::process::Command::new("sysctl")
-                .args(["-n", "hw.memsize"])
-                .output()
-            {
-                if out.status.success() {
-                    if let Ok(s) = std::str::from_utf8(&out.stdout) {
-                        if let Ok(bytes) = s.trim().parse::<u64>() {
-                            if bytes > 0 {
-                                return Some(bytes);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    });
-    *HOST_PHYSICAL_MEM
+    nano_budget::read_host_physical_memory_bytes()
 }
 
-/// Read the effective memory ceiling in bytes for compaction worker budgeting: the tighter of the
-/// container cgroup memory limit (v2/v1 `/proc/self/cgroup`) and physical host RAM.
+/// Read the effective memory ceiling in bytes for compaction worker budgeting from
+/// [`nano_budget::RuntimeResourceBudget::detect`].
 pub fn read_effective_compaction_memory_limit_bytes() -> Option<u64> {
-    match (
-        read_cgroup_memory_limit_bytes(),
-        read_host_physical_memory_bytes(),
-    ) {
-        (Some(cg), Some(host)) => Some(cg.min(host)),
-        (Some(cg), None) => Some(cg),
-        (None, Some(host)) => Some(host),
-        (None, None) => None,
-    }
+    Some(nano_budget::RuntimeResourceBudget::detect().effective_memory_bytes)
 }
 
-/// Parse a Linux cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`) memory limit string.
-/// Returns `None` for `"max"`, `0`, invalid values, or unlimited sentinel values (`>= 1 << 60`).
+/// Parse a Linux cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`) memory limit string
+/// (delegated to `nano_budget`).
 pub fn parse_cgroup_memory_limit(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
-        return None;
-    }
-    let bytes = trimmed.parse::<u64>().ok()?;
-    if bytes == 0 || bytes >= (1u64 << 60) {
-        return None;
-    }
-    Some(bytes)
+    nano_budget::parse_cgroup_memory_limit(raw)
 }
 
 /// Build ordered candidate cgroup v2 (`memory.max`) and v1 (`memory.limit_in_bytes`) limit file
-/// paths from `/proc/self/cgroup`, walking nested systemd/Kubernetes/Docker `--cgroupns=host`
-/// slices up to the cgroup root so host-namespace containers observe their real memory cap.
+/// paths from `/proc/self/cgroup` (delegated to `nano_budget`).
 pub fn cgroup_memory_limit_candidate_paths(proc_self_cgroup: &str) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if !paths.contains(&p) {
-            paths.push(p);
-        }
-    };
-    let mut push_hierarchy = |base: &str, rel: &str, file: &str| {
-        let trimmed = rel.trim().trim_start_matches('/');
-        if !trimmed.is_empty() && !trimmed.contains("..") {
-            let mut cur = PathBuf::from(base).join(trimmed);
-            let base_path = Path::new(base);
-            while cur != base_path {
-                push_unique(cur.join(file));
-                if !cur.pop() {
-                    break;
-                }
-            }
-        }
-        push_unique(Path::new(base).join(file));
-    };
-
-    for line in proc_self_cgroup.lines() {
-        let mut parts = line.splitn(3, ':');
-        let (Some(hier_id), Some(controllers), Some(rel_path)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if hier_id == "0" && controllers.is_empty() {
-            // Unified cgroup v2 hierarchy (`0::<rel_path>`).
-            push_hierarchy("/sys/fs/cgroup", rel_path, "memory.max");
-        } else if controllers.split(',').any(|c| c == "memory") {
-            // Legacy cgroup v1 memory controller (`<id>:memory:<rel_path>`).
-            push_hierarchy("/sys/fs/cgroup/memory", rel_path, "memory.limit_in_bytes");
-        }
-    }
-
-    push_unique(PathBuf::from("/sys/fs/cgroup/memory.max"));
-    push_unique(PathBuf::from("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
-    paths
+    nano_budget::cgroup_memory_limit_candidate_paths(proc_self_cgroup)
 }
 
-/// Read the effective container cgroup memory limit in bytes across Linux cgroup v2 (`memory.max`,
-/// including non-root `/proc/self/cgroup` slices and ancestor bounds) and cgroup v1
-/// (`memory.limit_in_bytes`). Returns the tightest finite limit, or `None` outside cgroup-capped
-/// containers.
+/// Read the effective container cgroup memory limit in bytes across Linux cgroup v2 and v1
+/// (delegated to `nano_budget`).
 pub fn read_cgroup_memory_limit_bytes() -> Option<u64> {
-    let proc_cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let mut tightest: Option<u64> = None;
-    for path in cgroup_memory_limit_candidate_paths(&proc_cgroup) {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Some(limit) = parse_cgroup_memory_limit(&raw) {
-                tightest = Some(match tightest {
-                    Some(cur) => cur.min(limit),
-                    None => limit,
-                });
-            }
-        }
-    }
-    tightest
+    nano_budget::read_cgroup_memory_limit_bytes()
 }
 
 /// Resolve RAM-aware concurrent compaction workers and per-worker batch RSS limits.
@@ -662,14 +560,36 @@ pub const READER_CACHE_MAX_BYTES_ENV: &str = "NANO_OCSF_READER_CACHE_MAX_BYTES";
 /// [`LiveOcsfStore`] (`2048` — caps metadata RAM at `O(cap)` while lazily reopening cold segments).
 pub const DEFAULT_MAX_CACHED_SEGMENT_READERS: usize = 2_048;
 
+/// Pure resolver for [`configured_max_open_readers`]: explicit positive `NANO_OCSF_MAX_OPEN_READERS`
+/// override (clamped `1..=65_536`), otherwise [`nano_budget::RuntimeResourceBudget::local_max_open_readers`]
+/// (`clamp(ram_gib * 64, 512, 4_096)`, bounded safely against OS `ulimit -n`).
+pub fn resolve_max_open_readers<F>(
+    budget: &nano_budget::RuntimeResourceBudget,
+    lookup_env: F,
+) -> usize
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = lookup_env(MAX_OPEN_READERS_ENV) {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                if n > 0 {
+                    return n.clamp(1, 65_536);
+                }
+            }
+        }
+    }
+    budget.local_max_open_readers()
+}
+
 /// Resolve the configured Single-VM open-FD reader cache capacity from
-/// `NANO_OCSF_MAX_OPEN_READERS` (default [`DEFAULT_MAX_OPEN_READERS`] = `512`, clamped `1..=65_536`).
+/// `NANO_OCSF_MAX_OPEN_READERS` (explicit positive override clamped `1..=65_536`, or `"auto"` /
+/// unset scaling with RAM via [`nano_budget::RuntimeResourceBudget::local_max_open_readers`] in
+/// `512..=4_096`).
 pub fn configured_max_open_readers() -> usize {
-    std::env::var(MAX_OPEN_READERS_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, 65_536))
-        .unwrap_or(DEFAULT_MAX_OPEN_READERS)
+    resolve_max_open_readers(nano_budget::RuntimeResourceBudget::detect(), |k| {
+        std::env::var(k).ok()
+    })
 }
 
 /// Resolve the configured bounded LRU `SegmentReader` metadata cache capacity from
@@ -746,8 +666,32 @@ pub fn live_gc_grace_floor(configured: u64, setting: &str) -> u64 {
 pub const DEFAULT_ORPHAN_MIN_AGE_SECS: u64 = 3_600;
 /// Default periodic orphan sweep cadence in seconds (`3600s` = 1h).
 pub const DEFAULT_ORPHAN_SWEEP_SECS: u64 = 3_600;
-/// Default maximum total WAL bytes on disk before ingest backpressure activates (`2 GiB`).
+/// Fallback maximum total WAL bytes on disk when `statvfs` is unavailable (`2 GiB`).
 pub const DEFAULT_MAX_WAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Environment variable overriding the maximum total WAL bytes on disk (`"auto"` / unset derives
+/// `clamp(25% of WAL filesystem capacity, 2 GiB, 64 GiB)` via [`nano_budget::disk_budget`]).
+pub const MAX_WAL_BYTES_ENV: &str = "NANO_OCSF_MAX_WAL_BYTES";
+
+/// Resolve the maximum WAL byte cap for `wal_dir`:
+/// 1. Explicit `NANO_OCSF_MAX_WAL_BYTES` (when set and not empty / `"auto"`; `"0"` disables).
+/// 2. `nano_budget::disk_budget(wal_dir)` -> [`nano_budget::DiskBudget::wal_cap_bytes`].
+/// 3. Fallback to [`DEFAULT_MAX_WAL_BYTES`] (`2 GiB`) when filesystem capacity is unavailable.
+pub fn configured_max_wal_bytes_for_dir(wal_dir: &Path) -> u64 {
+    if let Ok(raw) = std::env::var(MAX_WAL_BYTES_ENV) {
+        let trimmed = raw.trim();
+        if !nano_budget::is_auto_or_empty(trimmed) {
+            if trimmed == "0" {
+                return 0;
+            }
+            if let Some(bytes) = nano_budget::parse_human_memory_bytes_u64(trimmed) {
+                return bytes;
+            }
+        }
+    }
+    nano_budget::disk_budget(wal_dir)
+        .map(|d| d.wal_cap_bytes())
+        .unwrap_or(DEFAULT_MAX_WAL_BYTES)
+}
 /// Smallest usable WAL cap (R2 D5): two 64 MiB WAL files plus one largest frame (128 MiB). A
 /// smaller nonzero cap can be exceeded by one acknowledged batch and the node would stay
 /// backpressured behind its own WAL.
@@ -891,7 +835,12 @@ const PREVALENCE_SNAP_VERSION_V2: u32 = 2;
 /// build; the checksum is verified before anything is decoded.
 const PREVALENCE_SNAP_VERSION_V3: u32 = 3;
 const PREVALENCE_SNAP_MIN_READER_VERSION: u32 = 3;
-const MAX_PREVALENCE_SNAPSHOT_BYTES: usize = MAX_DECOMPRESSED_CHUNK_BYTES;
+/// Minimum floor for prevalence snapshot decode cap (`64 MiB`).
+///
+/// Decoupled from [`MAX_DECOMPRESSED_CHUNK_BYTES`] (which stays fixed at `64 MiB` for `.seg`
+/// per-chunk anti-bomb protection); runtime prevalence snapshots scale dynamically up to
+/// `768 MiB` via [`configured_prevalence_snapshot_decode_cap_bytes`].
+const MAX_PREVALENCE_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static SEG_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -5769,10 +5718,49 @@ impl PrevalenceSnapshotIndex {
     }
 }
 
-/// Strict uncompressed wire ceiling enforced before serializing any [`PrevalenceSnapshot`] so
-/// written blobs are ALWAYS decodable under [`MAX_PREVALENCE_SNAPSHOT_BYTES`] (`64 MiB`) even as
-/// long-horizon entity cardinality grows (`D30-3`).
+/// Floor uncompressed wire ceiling (`48 MiB`) for [`PrevalenceSnapshot`]; runtime snapshots scale
+/// dynamically up to `512 MiB` via [`configured_prevalence_snapshot_wire_budget_bytes`].
 pub const PREVALENCE_SNAPSHOT_WIRE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+/// Optional env override for the uncompressed prevalence snapshot wire budget (`"auto"` / unset
+/// scales via [`nano_budget::RuntimeResourceBudget::prevalence_snapshot_wire_budget_bytes`]).
+pub const PREVALENCE_SNAPSHOT_WIRE_BUDGET_BYTES_ENV: &str =
+    "NANO_PREVALENCE_SNAPSHOT_WIRE_BUDGET_BYTES";
+/// Optional env override for the prevalence snapshot decode cap (`"auto"` / unset scales via
+/// [`nano_budget::RuntimeResourceBudget::prevalence_snapshot_decode_cap_bytes`]).
+pub const PREVALENCE_SNAPSHOT_DECODE_CAP_BYTES_ENV: &str =
+    "NANO_PREVALENCE_SNAPSHOT_DECODE_CAP_BYTES";
+
+/// Resolve the active uncompressed wire budget for [`PrevalenceSnapshot`] encoding
+/// (`clamp(8% RAM, 48 MiB, 512 MiB)` by default, or explicit non-`"auto"` env override).
+pub fn configured_prevalence_snapshot_wire_budget_bytes() -> usize {
+    if let Ok(raw) = std::env::var(PREVALENCE_SNAPSHOT_WIRE_BUDGET_BYTES_ENV) {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Some(bytes) = nano_budget::parse_human_memory_bytes(&raw) {
+                return bytes.clamp(1024 * 1024, 2 * 1024 * 1024 * 1024);
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect().prevalence_snapshot_wire_budget_bytes()
+}
+
+/// Resolve the active bounded Zstd/bincode decode ceiling for [`PrevalenceSnapshot`]
+/// (`max(wire_budget * 3 / 2, 64 MiB)` by default, up to `768 MiB`, or explicit non-`"auto"` env
+/// override). Always strictly decoupled from `.seg` `MAX_DECOMPRESSED_CHUNK_BYTES = 64 MiB`.
+pub fn configured_prevalence_snapshot_decode_cap_bytes() -> usize {
+    let wire_budget = configured_prevalence_snapshot_wire_budget_bytes();
+    if let Ok(raw) = std::env::var(PREVALENCE_SNAPSHOT_DECODE_CAP_BYTES_ENV) {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Some(bytes) = nano_budget::parse_human_memory_bytes(&raw) {
+                return bytes
+                    .max(wire_budget)
+                    .clamp(MAX_PREVALENCE_SNAPSHOT_BYTES, 4 * 1024 * 1024 * 1024);
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect()
+        .prevalence_snapshot_decode_cap_bytes()
+        .max(wire_budget)
+}
 
 /// RFC 8878 §3.1.2 Zstandard skippable frame magic (user slot 0) carrying v2.6.1 extended-kind
 /// (`3..=7`) prevalence entries & attributions. `v2.6.0`'s `zstd_decode_stream_bounded` skips this
@@ -5985,7 +5973,8 @@ fn encode_prevalence_snapshot_with_budget_bytes(
 
     let effective_snap =
         trim_prevalence_snapshot_to_wire_budget(snapshot, &mut attr_items, max_raw_bytes)?;
-    let bincode_opts = bincode::options().with_limit(MAX_PREVALENCE_SNAPSHOT_BYTES as u64);
+    let decode_cap = configured_prevalence_snapshot_decode_cap_bytes().max(max_raw_bytes);
+    let bincode_opts = bincode::options().with_limit(decode_cap as u64);
 
     if !snapshot_has_extended_v261_kinds(effective_snap.as_ref(), &attr_items) {
         // Fast path: 100% legacy kinds (0..=2) — byte-identical to v2.6.0.
@@ -6002,11 +5991,11 @@ fn encode_prevalence_snapshot_with_budget_bytes(
             )
         };
         let raw = prevalence_snapshot_v3_raw(&snap_payload, attr_payload.as_deref())?;
-        if raw.len() > MAX_PREVALENCE_SNAPSHOT_BYTES {
+        if raw.len() > decode_cap {
             bail!(
                 "PrevalenceSnapshot uncompressed size {} exceeds hard cap {} after eviction",
                 raw.len(),
-                MAX_PREVALENCE_SNAPSHOT_BYTES
+                decode_cap
             );
         }
         return zstd::bulk::compress(&raw, PREVALENCE_ZSTD_LEVEL)
@@ -6078,11 +6067,11 @@ fn encode_prevalence_snapshot_with_budget_bytes(
     let ext_raw = bincode_opts
         .serialize(&ext)
         .context("bincode-serialize PrevalenceSnapshotExtV261")?;
-    if raw.len().saturating_add(ext_raw.len()) > MAX_PREVALENCE_SNAPSHOT_BYTES {
+    if raw.len().saturating_add(ext_raw.len()) > decode_cap {
         bail!(
             "PrevalenceSnapshot combined uncompressed size {} exceeds hard cap {} after eviction",
             raw.len().saturating_add(ext_raw.len()),
-            MAX_PREVALENCE_SNAPSHOT_BYTES
+            decode_cap
         );
     }
 
@@ -6099,11 +6088,11 @@ fn encode_prevalence_snapshot_with_budget_bytes(
     compressed.extend_from_slice(PREVALENCE_SNAP_V261_EXT_MAGIC);
     compressed.extend_from_slice(&ext_cksum.to_le_bytes());
     compressed.extend_from_slice(&ext_zstd);
-    if compressed.len() > MAX_PREVALENCE_SNAPSHOT_BYTES {
+    if compressed.len() > decode_cap {
         bail!(
             "PrevalenceSnapshot compressed size {} exceeds hard cap {}",
             compressed.len(),
-            MAX_PREVALENCE_SNAPSHOT_BYTES
+            decode_cap
         );
     }
     Ok(compressed)
@@ -6157,9 +6146,17 @@ pub fn save_prevalence_builder_state(
 /// bad state only costs the lossless seed, the snapshot fallback still applies).
 fn read_prevalence_builder_state(dir: &Path) -> Option<Vec<u8>> {
     let path = dir.join(prevalence_state_file_name());
+    let max_state_bytes = nano_budget::RuntimeResourceBudget::detect()
+        .prevalence_builder_state_max_bytes()
+        .max(crate::ingest::enrich::MAX_PREVALENCE_BUILDER_STATE_BYTES) as u64;
     match fs::metadata(&path) {
-        Ok(meta) if meta.len() > crate::ingest::enrich::MAX_PREVALENCE_BUILDER_STATE_BYTES as u64 => {
-            tracing::warn!(path = %path.display(), size = meta.len(), "prevalence builder state exceeds cap; ignoring it");
+        Ok(meta) if meta.len() > max_state_bytes => {
+            tracing::warn!(
+                path = %path.display(),
+                size = meta.len(),
+                max_state_bytes,
+                "prevalence builder state exceeds cap; ignoring it"
+            );
             return None;
         }
         Ok(_) => {}
@@ -6179,14 +6176,15 @@ fn read_prevalence_builder_state(dir: &Path) -> Option<Vec<u8>> {
 }
 
 /// Encode a [`PrevalenceSnapshot`] into compressed wire bytes (`OCSFPVS1` magic + version +
-/// bounded `bincode` + Zstd-6), shared across Single-VM local NVMe and Multi-VM `ObjectStore`.
-/// Enforces [`PREVALENCE_SNAPSHOT_WIRE_BUDGET_BYTES`] (`48 MiB`) by evicting the coldest entities
-/// before encoding so written blobs are always decodable under `64 MiB`.
+/// bounded `bincode` + Zstd-3), shared across Single-VM local NVMe and Multi-VM `ObjectStore`.
+/// Enforces [`configured_prevalence_snapshot_wire_budget_bytes`] by evicting the coldest entities
+/// before encoding so written blobs are always decodable under
+/// [`configured_prevalence_snapshot_decode_cap_bytes`].
 pub fn encode_prevalence_snapshot_bytes(snapshot: &PrevalenceSnapshot) -> Result<Vec<u8>> {
     encode_prevalence_snapshot_with_budget_bytes(
         snapshot,
         None,
-        PREVALENCE_SNAPSHOT_WIRE_BUDGET_BYTES,
+        configured_prevalence_snapshot_wire_budget_bytes(),
     )
 }
 
@@ -6219,25 +6217,26 @@ pub fn encode_prevalence_snapshot_with_sources_bytes(
     encode_prevalence_snapshot_with_budget_bytes(
         snapshot,
         Some(source_map),
-        PREVALENCE_SNAPSHOT_WIRE_BUDGET_BYTES,
+        configured_prevalence_snapshot_wire_budget_bytes(),
     )
 }
 
-/// Decode a compressed `PrevalenceSnapshot` blob (`OCSFPVS1`, V1 or V2) directly in memory
+/// Decode a compressed `PrevalenceSnapshot` blob (`OCSFPVS1`, V1, V2, or V3) directly in memory
 /// with bounded Zstd decompression and bounded `bincode` deserialization cap, returning BOTH
 /// the [`PrevalenceSnapshot`] and its finalized [`PrevalenceSnapshotIndex`] (`rare_order`,
 /// `recent_order`, and per-entry `source_type_ids`).
 pub fn decode_prevalence_snapshot_with_index_bytes(
     compressed: &[u8],
 ) -> Result<(PrevalenceSnapshot, PrevalenceSnapshotIndex)> {
-    if compressed.len() > MAX_PREVALENCE_SNAPSHOT_BYTES {
+    let decode_cap = configured_prevalence_snapshot_decode_cap_bytes();
+    if compressed.len() > decode_cap {
         bail!(
             "prevalence snapshot compressed size {} exceeds cap {}",
             compressed.len(),
-            MAX_PREVALENCE_SNAPSHOT_BYTES
+            decode_cap
         );
     }
-    let raw = zstd_decode_stream_bounded(compressed, MAX_PREVALENCE_SNAPSHOT_BYTES)
+    let raw = zstd_decode_stream_bounded(compressed, decode_cap)
         .context("bounded zstd decode of PrevalenceSnapshot")?;
     let legacy_raw_len = raw.len();
     if raw.len() < 12 {
@@ -6279,7 +6278,7 @@ pub fn decode_prevalence_snapshot_with_index_bytes(
         raw.drain(12..24);
         version = PREVALENCE_SNAP_VERSION_V2;
     }
-    let bincode_opts = bincode::options().with_limit(MAX_PREVALENCE_SNAPSHOT_BYTES as u64);
+    let bincode_opts = bincode::options().with_limit(decode_cap as u64);
     match version {
         PREVALENCE_SNAP_VERSION => {
             let mut snap: PrevalenceSnapshot = bincode_opts
@@ -6362,10 +6361,10 @@ pub fn decode_prevalence_snapshot_with_index_bytes(
                             );
                         }
                         let remaining_budget =
-                            MAX_PREVALENCE_SNAPSHOT_BYTES.saturating_sub(total_uncompressed);
+                            decode_cap.saturating_sub(total_uncompressed);
                         if remaining_budget == 0 {
                             bail!(
-                                "PrevalenceSnapshot PVEXT261 frame exceeds total uncompressed cap {MAX_PREVALENCE_SNAPSHOT_BYTES}"
+                                "PrevalenceSnapshot PVEXT261 frame exceeds total uncompressed cap {decode_cap}"
                             );
                         }
                         let ext_raw = zstd_decode_stream_bounded(ext_zstd, remaining_budget)
@@ -6442,12 +6441,13 @@ pub fn load_prevalence_snapshot_with_index(
     let path_ref = path.as_ref();
     let meta = fs::metadata(path_ref)
         .with_context(|| format!("stat prevalence snapshot {}", path_ref.display()))?;
-    if meta.len() > MAX_PREVALENCE_SNAPSHOT_BYTES as u64 {
+    let decode_cap = configured_prevalence_snapshot_decode_cap_bytes();
+    if meta.len() > decode_cap as u64 {
         bail!(
             "prevalence snapshot {} size {} exceeds cap {}",
             path_ref.display(),
             meta.len(),
-            MAX_PREVALENCE_SNAPSHOT_BYTES
+            decode_cap
         );
     }
     let compressed = fs::read(path_ref)
@@ -6908,6 +6908,18 @@ fn decode_sha256_hex_32(hex_str: &str) -> [u8; 32] {
     decode_sha256_hex_32_strict(hex_str).unwrap_or([0u8; 32])
 }
 
+/// Callback-backed lazy remote segment opener for stateless Multi-VM / object-store segments.
+///
+/// The callback accepts `bypass_reader_cache: bool`:
+/// - `false` from [`LiveSegment::open`] (cached + singleflight),
+/// - `true` from [`LiveSegment::open_uncached`] (bypass reader cache insert for scan-resistant
+///   sweeps while still honoring singleflight inside the callback).
+pub(crate) struct RemoteCallbackSegmentOpener {
+    opener: Arc<dyn Fn(bool) -> Result<Arc<SegmentReader>> + Send + Sync>,
+    reader_cache_capacity: Option<usize>,
+    object_key: Option<String>,
+}
+
 enum LiveSegmentSource {
     /// Already open (multi-VM remote readers, tests, callers that built a reader themselves).
     Resident(Arc<SegmentReader>),
@@ -6919,6 +6931,8 @@ enum LiveSegmentSource {
     TempFile(Arc<TempSegmentFile>),
     /// Opened lazily from remote cold object storage via `CachedObjectSource` + `NvmeRangeCache`.
     RemoteCold(Arc<RemoteColdSegmentOpener>),
+    /// Opened lazily via a caller-supplied remote opener callback (Multi-VM stateless search).
+    RemoteOpener(Arc<RemoteCallbackSegmentOpener>),
 }
 
 struct ProcessScopedSegDir {
@@ -7411,6 +7425,42 @@ impl LiveSegment {
         })
     }
 
+    /// Construct a strictly zero-I/O lazy [`LiveSegment`] backed by a remote opener callback.
+    ///
+    /// - Constructing the handle invokes `opener` **0 times** (only stores `meta` and `file_name`).
+    /// - [`Self::open`] calls `opener(false)` (cached + singleflight).
+    /// - [`Self::open_uncached`] calls `opener(true)` (bypass reader cache insert, still
+    ///   singleflight inside the callback).
+    /// - [`Self::cached_schema`] and [`Self::cached_expected_sha256`] return `None` with **0 opens**
+    ///   until hydrated by a real open, so Tier-A header-only stats and pre-open metadata pruning
+    ///   never issue remote opens.
+    /// - [`Self::reader_cache_capacity`] returns `reader_cache_capacity` so wave scans enable LRU
+    ///   scan-resistance automatically when `surviving.len() > capacity`.
+    pub fn from_remote_opener(
+        meta: SegmentMeta,
+        file_name: String,
+        reader_cache_capacity: Option<usize>,
+        opener: Arc<dyn Fn(bool) -> Result<Arc<SegmentReader>> + Send + Sync>,
+    ) -> Arc<Self> {
+        let file_len = meta.segment_file_bytes;
+        let object_key = (!meta.path.is_empty()).then(|| meta.path.clone());
+        Arc::new(Self {
+            meta,
+            schema: Arc::new(LiveSegmentSchema::default()),
+            cold_schema: std::sync::OnceLock::new(),
+            cold_expected_sha256: std::sync::OnceLock::new(),
+            file_name,
+            fingerprint: None,
+            file_len,
+            expected_sha256: [0u8; 32],
+            source: LiveSegmentSource::RemoteOpener(Arc::new(RemoteCallbackSegmentOpener {
+                opener,
+                reader_cache_capacity,
+                object_key,
+            })),
+        })
+    }
+
     /// Exact byte length of the underlying `.seg` file (cached in RAM, 0 file opens).
     #[inline]
     pub fn file_len(&self) -> u64 {
@@ -7418,15 +7468,18 @@ impl LiveSegment {
     }
 
     /// Strictly 0-I/O trailer SHA-256 accessor: returns `Some` for local/resident segments and for
-    /// remote cold `.seg` segments whose `trailer_sha256` was persisted in `manifest.json` or
-    /// already hydrated, or `None` for unhydrated legacy remote cold `.seg` segments without
-    /// issuing any remote object-store read.
+    /// remote cold/opener `.seg` segments whose `trailer_sha256` was persisted in `manifest.json`
+    /// or already hydrated, or `None` for unhydrated remote `.seg` segments without issuing any
+    /// remote object-store read.
     #[inline]
     pub fn cached_expected_sha256(&self) -> Option<[u8; 32]> {
         if let Some(sha) = self.cold_expected_sha256.get() {
             return Some(*sha);
         }
-        if matches!(self.source, LiveSegmentSource::RemoteCold(_)) {
+        if matches!(
+            self.source,
+            LiveSegmentSource::RemoteCold(_) | LiveSegmentSource::RemoteOpener(_)
+        ) {
             None
         } else {
             Some(self.expected_sha256)
@@ -7434,14 +7487,17 @@ impl LiveSegment {
     }
 
     /// Strictly 0-I/O schema accessor: returns `Some` for local/resident segments and already-
-    /// hydrated remote cold `.seg` segments, or `None` for unhydrated remote cold `.seg` segments
-    /// without issuing any remote object-store read.
+    /// hydrated remote `.seg` segments, or `None` for unhydrated remote `.seg` segments without
+    /// issuing any remote object-store read.
     #[inline]
     pub fn cached_schema(&self) -> Option<&LiveSegmentSchema> {
         if let Some(hydrated) = self.cold_schema.get() {
             return Some(hydrated);
         }
-        if matches!(self.source, LiveSegmentSource::RemoteCold(_)) {
+        if matches!(
+            self.source,
+            LiveSegmentSource::RemoteCold(_) | LiveSegmentSource::RemoteOpener(_)
+        ) {
             None
         } else {
             Some(&self.schema)
@@ -7451,7 +7507,7 @@ impl LiveSegment {
     /// Expected SHA-256 trailer digest of the underlying `.seg` file.
     ///
     /// For local hot/resident segments and new cold `.seg`s with `trailer_sha256`, this is cached
-    /// in RAM (0 file opens / 0 remote I/O). For legacy unhydrated remote cold native `.seg`
+    /// in RAM (0 file opens / 0 remote I/O). For legacy unhydrated remote cold/opener native `.seg`
     /// segments, lazily opens uncached once (never evicting warm `reader_cache` entries) to read
     /// the trailer digest (`tr[12..44]`, distinct from whole-blob `cref.sha256`) and caches it in
     /// `cold_expected_sha256`.
@@ -7460,7 +7516,10 @@ impl LiveSegment {
         if let Some(sha) = self.cold_expected_sha256.get() {
             return *sha;
         }
-        if matches!(self.source, LiveSegmentSource::RemoteCold(_)) {
+        if matches!(
+            self.source,
+            LiveSegmentSource::RemoteCold(_) | LiveSegmentSource::RemoteOpener(_)
+        ) {
             if let Ok(reader) = self.open_uncached() {
                 let sha = reader.expected_sha256();
                 let _ = self.cold_expected_sha256.set(sha);
@@ -7478,8 +7537,8 @@ impl LiveSegment {
 
     /// Column layout (interned; shared by every segment with the same layout).
     ///
-    /// For local hot/resident segments this never opens the file. For lazy remote cold native
-    /// `.seg` segments, the first call lazily opens uncached once (never evicting warm
+    /// For local hot/resident segments this never opens the file. For lazy remote cold/opener
+    /// native `.seg` segments, the first call lazily opens uncached once (never evicting warm
     /// `reader_cache` entries), interns its full `LiveSegmentSchema`, and caches it in
     /// `cold_schema` so Gear-2 DuckDB schema inference, Arrow column typing, and field discovery
     /// see the exact OCSF columns and dtype masks. Callers on 0-I/O metadata pruning paths should
@@ -7489,8 +7548,10 @@ impl LiveSegment {
         if let Some(hydrated) = self.cold_schema.get() {
             return hydrated;
         }
-        if matches!(self.source, LiveSegmentSource::RemoteCold(_))
-            && self.schema.scalar_columns.is_empty()
+        if matches!(
+            self.source,
+            LiveSegmentSource::RemoteCold(_) | LiveSegmentSource::RemoteOpener(_)
+        ) && self.schema.scalar_columns.is_empty()
             && self.schema.array_paths.is_empty()
         {
             if let Ok(reader) = self.open_uncached() {
@@ -7520,8 +7581,14 @@ impl LiveSegment {
         matches!(self.source, LiveSegmentSource::RemoteCold(_))
     }
 
+    /// Whether this handle is backed by a lazy remote opener callback (`from_remote_opener`).
+    #[inline]
+    pub fn is_remote_opener(&self) -> bool {
+        matches!(self.source, LiveSegmentSource::RemoteOpener(_))
+    }
+
     /// Underlying [`ColdSegmentRef`] manifest entry when this handle points to a remote cold
-    /// native `.seg` object (`None` for local hot/resident/temp segments).
+    /// native `.seg` object (`None` for local hot/resident/temp/remote-opener segments).
     #[inline]
     pub fn cold_ref(&self) -> Option<&ColdSegmentRef> {
         match &self.source {
@@ -7561,6 +7628,14 @@ impl LiveSegment {
                 let _ = self.cold_expected_sha256.set(reader.expected_sha256());
                 Ok(reader)
             }
+            LiveSegmentSource::RemoteOpener(cb) => {
+                let reader = (cb.opener)(!cache_on_miss)?;
+                let _ = self
+                    .cold_schema
+                    .get_or_init(|| Arc::new(LiveSegmentSchema::from_reader(&reader)));
+                let _ = self.cold_expected_sha256.set(reader.expected_sha256());
+                Ok(reader)
+            }
         }
     }
 
@@ -7587,17 +7662,22 @@ impl LiveSegment {
             LiveSegmentSource::Resident(_) | LiveSegmentSource::TempFile(_) => None,
             LiveSegmentSource::Lazy(opener) => Some(opener.reader_cache.max_entries()),
             LiveSegmentSource::RemoteCold(opener) => Some(opener.reader_cache.max_entries()),
+            LiveSegmentSource::RemoteOpener(cb) => cb.reader_cache_capacity,
         }
     }
 }
 
 impl std::fmt::Debug for LiveSegment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LiveSegment")
-            .field("segment_id", &self.meta.segment_id)
+        let mut ds = f.debug_struct("LiveSegment");
+        ds.field("segment_id", &self.meta.segment_id)
             .field("file_name", &self.file_name)
-            .field("resident", &self.is_resident())
-            .finish()
+            .field("resident", &self.is_resident());
+        if let LiveSegmentSource::RemoteOpener(cb) = &self.source {
+            ds.field("object_key", &cb.object_key)
+                .field("reader_cache_capacity", &cb.reader_cache_capacity);
+        }
+        ds.finish()
     }
 }
 
@@ -7701,6 +7781,15 @@ where
         .collect()
 }
 
+/// Returns `true` when `segments.len()` exceeds the underlying reader cache capacity so
+/// wave-scoped scans should open handles uncached (LRU scan-resistant).
+pub fn live_segments_scan_resistant(segments: &[Arc<LiveSegment>]) -> bool {
+    segments
+        .first()
+        .and_then(|s| s.reader_cache_capacity())
+        .is_some_and(|cap| segments.len() > cap)
+}
+
 /// Open a single batch of surviving [`LiveSegment`] handles with explicit LRU `scan_resistant`
 /// policy (used by bounded-RAM wave-scoped execution and [`open_matching_live_segments_pred`]).
 pub fn open_live_segment_batch(
@@ -7737,9 +7826,16 @@ pub fn open_live_segment_batch_with_cancel(
             seg.open()
         })
     };
+    let has_remote = survivors
+        .iter()
+        .any(|s| s.is_cold() || s.is_remote_opener());
     let opened: Vec<Option<Result<Arc<SegmentReader>>>> =
-        if survivors.len() > PARALLEL_OPEN_THRESHOLD {
-            crate::storage::reader::remote_open_pool_par_map(survivors, open_one)
+        if survivors.len() > PARALLEL_OPEN_THRESHOLD || (has_remote && survivors.len() > 1) {
+            if survivors.len() <= 8 {
+                crate::storage::reader::fast_remote_open_pool_par_map(survivors, open_one)
+            } else {
+                crate::storage::reader::remote_open_pool_par_map(survivors, open_one)
+            }
         } else {
             survivors.iter().map(open_one).collect()
         };
@@ -11916,9 +12012,11 @@ fn scrub_gdpr_entity_directory_snapshot(
         None => None,
     };
     let path = dir.join(ENTITY_DIR_DEFAULT_FILE_NAME);
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    let journal_path = dir.join(ENTITY_DIR_FDR_JOURNAL_FILE_NAME);
+    let has_journal = journal_path.is_file();
+    let bytes_opt = match fs::read(&path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             return Err(e).with_context(|| {
                 format!(
@@ -11928,25 +12026,60 @@ fn scrub_gdpr_entity_directory_snapshot(
             });
         }
     };
-    match decode_entity_directory_snapshot_bytes(&bytes) {
-        Ok(snap) => {
+    if bytes_opt.is_none() && !has_journal {
+        return Ok(());
+    }
+    match bytes_opt.as_deref().map(decode_entity_directory_snapshot_bytes) {
+        Some(Ok(snap)) => {
             let new_gen = snap.erasure_generation().saturating_add(1);
-            let (scrubbed, removed) =
-                scrub_entity_directory_snapshot_with(&snap, new_gen, |t, v| {
-                    compiled.value_matches(t, v)
-                });
-            if removed > 0 {
+            if has_journal {
+                // Fold uncompacted FDR journal frames before scrubbing so erased subjects in
+                // the journal can never resurrect on next boot (R2-17).
+                let mut builder =
+                    EntityDirectoryBuilder::from_snapshot(&snap, DEFAULT_ENTITY_DIR_RETENTION_DAYS);
+                let _ = replay_entity_dir_fdr_journal(dir, &mut builder);
+                let _ = builder.scrub_gdpr_with(|t, v| compiled.value_matches(t, v));
+                let scrubbed = builder.build_snapshot(
+                    now_ms(),
+                    new_gen,
+                    "offline-gdpr-journal".to_string(),
+                );
                 let encoded = encode_entity_directory_snapshot_bytes(&scrubbed)?;
                 atomic_write_bytes(&path, &encoded)?;
+                remove_entity_dir_fdr_journal(dir);
+            } else {
+                let (scrubbed, removed) =
+                    scrub_entity_directory_snapshot_with(&snap, new_gen, |t, v| {
+                        compiled.value_matches(t, v)
+                    });
+                if removed > 0 {
+                    let encoded = encode_entity_directory_snapshot_bytes(&scrubbed)?;
+                    atomic_write_bytes(&path, &encoded)?;
+                }
             }
             Ok(())
         }
-        Err(err) => {
+        None => {
+            // Only an uncompacted `entity_dir_fdr.journal` exists on disk: replay, scrub,
+            // publish a scrubbed snapshot, and remove the journal so erased entries cannot return.
+            let mut builder = EntityDirectoryBuilder::new(DEFAULT_ENTITY_DIR_RETENTION_DAYS);
+            let replayed = replay_entity_dir_fdr_journal(dir, &mut builder);
+            if replayed > 0 {
+                let _ = builder.scrub_gdpr_with(|t, v| compiled.value_matches(t, v));
+                let scrubbed = builder.build_snapshot(now_ms(), 1, "offline-gdpr-journal".to_string());
+                let encoded = encode_entity_directory_snapshot_bytes(&scrubbed)?;
+                atomic_write_bytes(&path, &encoded)?;
+            }
+            remove_entity_dir_fdr_journal(dir);
+            Ok(())
+        }
+        Some(Err(err)) => {
             tracing::warn!(
                 path = %path.display(),
                 error = %err,
                 "undecodable entity_dir.snap during GDPR erasure; unlinking fail-closed"
             );
+            remove_entity_dir_fdr_journal(dir);
             match fs::remove_file(&path) {
                 Ok(()) => {
                     sync_dir(dir);
@@ -12899,6 +13032,18 @@ impl Default for DiskPressureConfig {
     }
 }
 
+impl DiskPressureConfig {
+    /// Build a [`DiskPressureConfig`] whose `max_wal_bytes` is auto-sized from `wal_dir` via
+    /// [`configured_max_wal_bytes_for_dir`] (`clamp(25% of WAL FS capacity, 2 GiB, 64 GiB)` when
+    /// `NANO_OCSF_MAX_WAL_BYTES` is unset / `"auto"`, falling back to `2 GiB`).
+    pub fn for_wal_dir(wal_dir: &Path) -> Self {
+        Self {
+            max_wal_bytes: configured_max_wal_bytes_for_dir(wal_dir),
+            ..Self::default()
+        }
+    }
+}
+
 /// Point-in-time snapshot of [`DiskPressureStatus`] for telemetry, health endpoints, and UI banners.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiskPressureSnapshot {
@@ -13238,34 +13383,42 @@ pub const COMPACTION_MAX_BATCH_ROWS_ENV: &str = "NANO_OCSF_COMPACTION_MAX_BATCH_
 pub const DEFAULT_COMPACTION_MAX_BATCH_ROWS: usize = 32_768;
 
 fn configured_compaction_max_batch_wire_bytes_override() -> Option<u64> {
-    std::env::var(COMPACTION_MAX_BATCH_RAW_BYTES_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .or_else(|| {
-            std::env::var(COMPACTION_MAX_BATCH_WIRE_BYTES_ENV)
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-        })
+    let parse_override = |key: &str| -> Option<u64> {
+        let raw = std::env::var(key).ok()?;
+        let trimmed = raw.trim();
+        if nano_budget::is_auto_or_empty(trimmed) {
+            return None;
+        }
+        if trimmed == "0" {
+            return Some(0);
+        }
+        nano_budget::parse_human_memory_bytes_u64(trimmed)
+    };
+    parse_override(COMPACTION_MAX_BATCH_RAW_BYTES_ENV)
+        .or_else(|| parse_override(COMPACTION_MAX_BATCH_WIRE_BYTES_ENV))
 }
 
 fn configured_compaction_max_batch_file_bytes_override() -> Option<u64> {
     std::env::var(COMPACTION_MAX_BATCH_FILE_BYTES_ENV)
         .ok()
+        .filter(|s| !nano_budget::is_auto_or_empty(s))
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 fn configured_compaction_max_batch_rows_override() -> Option<usize> {
     std::env::var(COMPACTION_MAX_BATCH_ROWS_ENV)
         .ok()
+        .filter(|s| !nano_budget::is_auto_or_empty(s))
         .and_then(|s| s.trim().parse::<usize>().ok())
 }
 
 /// Resolve uncompressed raw wire byte cap from `NANO_OCSF_COMPACTION_MAX_BATCH_RAW_BYTES`,
 /// falling back to [`COMPACTION_MAX_BATCH_WIRE_BYTES_ENV`] and then
-/// [`DEFAULT_COMPACTION_MAX_BATCH_WIRE_BYTES`] (`64 MiB`).
+/// [`nano_budget::RuntimeResourceBudget::compactor_max_batch_raw_bytes`] (`clamp(ram/64, 32 MiB, 512 MiB)`).
 pub fn configured_compaction_max_batch_wire_bytes() -> u64 {
-    configured_compaction_max_batch_wire_bytes_override()
-        .unwrap_or(DEFAULT_COMPACTION_MAX_BATCH_WIRE_BYTES)
+    configured_compaction_max_batch_wire_bytes_override().unwrap_or_else(|| {
+        nano_budget::RuntimeResourceBudget::detect().compactor_max_batch_raw_bytes()
+    })
 }
 
 /// Resolve compressed `.seg` byte cap per compaction batch from
@@ -18835,8 +18988,10 @@ pub struct LiveIngestConfig {
 
 impl LiveIngestConfig {
     pub fn new(data_dir: impl AsRef<Path>) -> Self {
+        let data_dir_buf = data_dir.as_ref().to_path_buf();
+        let wal_dir = data_dir_buf.join("wal");
         Self {
-            data_dir: data_dir.as_ref().to_path_buf(),
+            data_dir: data_dir_buf,
             tenant_id: DEFAULT_TENANT_ID.to_string(),
             flush_rows: 65_536,
             flush_secs: DEFAULT_FLUSH_SECS,
@@ -18848,7 +19003,7 @@ impl LiveIngestConfig {
             retention_check_secs: DEFAULT_RETENTION_CHECK_SECS,
             gc_grace_secs: DEFAULT_GC_GRACE_SECS,
             orphan_min_age_secs: DEFAULT_ORPHAN_MIN_AGE_SECS,
-            disk_pressure: DiskPressureConfig::default(),
+            disk_pressure: DiskPressureConfig::for_wal_dir(&wal_dir),
             cold_tier: ColdTierConfig::disabled(),
             cold_tier_retention_days: None,
             prevalence_window_days: 30,
@@ -19266,6 +19421,8 @@ pub struct LiveIngestHandle {
     l2_compact_threshold: usize,
     entity_dir_builder: Arc<Mutex<EntityDirectoryBuilder>>,
     entity_dir_publish_io_lock: Arc<Mutex<()>>,
+    entity_dir_fdr_journal_lock: Arc<Mutex<()>>,
+    entity_dir_fdr_journal_seq: Arc<AtomicU64>,
     entity_dir_publish_state: Arc<Mutex<EntityDirPublishState>>,
     entity_dir_rev_seq: Arc<AtomicU64>,
     entity_dir_erasure_gen: Arc<AtomicU64>,
@@ -19282,10 +19439,186 @@ pub struct LiveEntityDirectorySyncHandle {
     data_dir: PathBuf,
     builder: Arc<Mutex<EntityDirectoryBuilder>>,
     publish_io_lock: Arc<Mutex<()>>,
+    fdr_journal_lock: Arc<Mutex<()>>,
+    fdr_journal_seq: Arc<AtomicU64>,
     publish_state: Arc<Mutex<EntityDirPublishState>>,
     rev_seq: Arc<AtomicU64>,
     erasure_gen: Arc<AtomicU64>,
     enricher: Option<Arc<IngestEnricher>>,
+}
+
+/// Local durability journal file stored beside `entity_dir.snap` for Single-VM bulk FDR identity
+/// lookup sidecars accepted via [`LiveEntityDirectorySyncHandle::apply_identity_sidecar`] before
+/// the next debounced `entity_dir.snap` publish (R2-17).
+pub const ENTITY_DIR_FDR_JOURNAL_FILE_NAME: &str = "entity_dir_fdr.journal";
+const ENTITY_DIR_FDR_JOURNAL_MAGIC: [u8; 4] = *b"EDJ1";
+const ENTITY_DIR_FDR_JOURNAL_HEADER_LEN: usize = 12;
+const ENTITY_DIR_FDR_JOURNAL_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+fn encode_entity_dir_fdr_journal_frame(sidecar: &SegmentIdentitySidecar) -> Result<Vec<u8>> {
+    let payload = encode_identity_sidecar_zstd(sidecar)?;
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| anyhow!("entity_dir_fdr.journal frame exceeds u32 length"))?;
+    let crc = crc32fast::hash(&payload);
+    let mut frame = Vec::with_capacity(ENTITY_DIR_FDR_JOURNAL_HEADER_LEN + payload.len());
+    frame.extend_from_slice(&ENTITY_DIR_FDR_JOURNAL_MAGIC);
+    frame.extend_from_slice(&payload_len.to_le_bytes());
+    frame.extend_from_slice(&crc.to_le_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+fn append_entity_dir_fdr_journal_frame(data_dir: &Path, frame: &[u8]) -> Result<()> {
+    let path = data_dir.join(ENTITY_DIR_FDR_JOURNAL_FILE_NAME);
+    let existed = path.exists();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let prev_len = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    if let Err(err) = file
+        .write_all(frame)
+        .and_then(|()| file.sync_data())
+    {
+        // R3-4: Roll back partial frame so subsequent acknowledged batches stay replayable.
+        let _ = file.set_len(prev_len);
+        let _ = file.sync_data();
+        return Err(err).with_context(|| format!("write/sync {}", path.display()));
+    }
+    if !existed {
+        sync_dir(data_dir);
+    }
+    Ok(())
+}
+
+fn replay_entity_dir_fdr_journal(data_dir: &Path, builder: &mut EntityDirectoryBuilder) -> usize {
+    let path = data_dir.join(ENTITY_DIR_FDR_JOURNAL_FILE_NAME);
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to read entity_dir_fdr.journal on boot; continuing without journal replay"
+            );
+            return 0;
+        }
+    };
+    let mut pos = 0usize;
+    let mut replayed = 0usize;
+    while pos < bytes.len() {
+        if bytes.len() - pos < ENTITY_DIR_FDR_JOURNAL_HEADER_LEN {
+            tracing::warn!(
+                path = %path.display(),
+                offset = pos,
+                trailing_bytes = bytes.len() - pos,
+                replayed,
+                "ignoring torn trailing header in entity_dir_fdr.journal"
+            );
+            break;
+        }
+        if bytes[pos..pos + 4] != ENTITY_DIR_FDR_JOURNAL_MAGIC {
+            tracing::warn!(
+                path = %path.display(),
+                offset = pos,
+                replayed,
+                "ignoring corrupt trailing magic in entity_dir_fdr.journal"
+            );
+            break;
+        }
+        let payload_len =
+            u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap());
+        let body_start = pos + ENTITY_DIR_FDR_JOURNAL_HEADER_LEN;
+        if payload_len == 0
+            || payload_len > ENTITY_DIR_FDR_JOURNAL_MAX_FRAME_BYTES
+            || bytes.len() - body_start < payload_len
+        {
+            tracing::warn!(
+                path = %path.display(),
+                offset = pos,
+                payload_len,
+                remaining = bytes.len() - body_start,
+                replayed,
+                "ignoring torn trailing frame body in entity_dir_fdr.journal"
+            );
+            break;
+        }
+        let payload = &bytes[body_start..body_start + payload_len];
+        let actual_crc = crc32fast::hash(payload);
+        if actual_crc != expected_crc {
+            tracing::warn!(
+                path = %path.display(),
+                offset = pos,
+                expected_crc,
+                actual_crc,
+                replayed,
+                "ignoring CRC32-mismatched trailing frame in entity_dir_fdr.journal"
+            );
+            break;
+        }
+        match decode_identity_sidecar_zstd(payload) {
+            Ok(sidecar) => {
+                builder.fold_sidecar(&sidecar);
+                replayed += 1;
+                pos = body_start + payload_len;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    offset = pos,
+                    error = %err,
+                    replayed,
+                    "ignoring undecodable trailing sidecar frame in entity_dir_fdr.journal"
+                );
+                break;
+            }
+        }
+    }
+    // R3-4: If replay stopped before EOF on a torn/corrupt tail, truncate the journal to the
+    // last valid frame offset (or remove if empty) so subsequent appends remain replayable.
+    if pos < bytes.len() {
+        if pos == 0 {
+            remove_entity_dir_fdr_journal(data_dir);
+        } else if let Ok(file) = OpenOptions::new().write(true).open(&path) {
+            let _ = file.set_len(pos as u64);
+            let _ = file.sync_data();
+        }
+    }
+    replayed
+}
+
+fn remove_entity_dir_fdr_journal(data_dir: &Path) {
+    let path = data_dir.join(ENTITY_DIR_FDR_JOURNAL_FILE_NAME);
+    match fs::remove_file(&path) {
+        Ok(()) => sync_dir(data_dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to remove compacted entity_dir_fdr.journal"
+            );
+        }
+    }
+}
+
+fn compact_entity_dir_fdr_journal_if_unchanged(
+    data_dir: &Path,
+    journal_lock: &Mutex<()>,
+    journal_seq: &AtomicU64,
+    snap_journal_seq: u64,
+) {
+    if let Ok(_jguard) = journal_lock.lock() {
+        if journal_seq.load(Ordering::Acquire) == snap_journal_seq {
+            remove_entity_dir_fdr_journal(data_dir);
+        }
+    }
 }
 
 impl LiveEntityDirectorySyncHandle {
@@ -19325,18 +19658,25 @@ impl LiveEntityDirectorySyncHandle {
             if !b.is_dirty() {
                 None
             } else {
+                let snap_journal_seq = self.fdr_journal_seq.load(Ordering::Acquire);
                 b.prune_expired(now_ms_val);
                 let rev = self.rev_seq.fetch_add(1, Ordering::Relaxed);
                 let gen = self.erasure_gen.load(Ordering::Acquire);
                 let snap = b.build_snapshot(now_ms_val, gen, format!("live-pg-r{rev}"));
                 b.clear_dirty();
-                Some(Arc::new(snap))
+                Some((Arc::new(snap), snap_journal_seq))
             }
         };
-        let Some(snap) = snap_opt else {
+        let Some((snap, snap_journal_seq)) = snap_opt else {
             return Ok(false);
         };
         save_entity_directory_snapshot(&self.data_dir, &snap)?;
+        compact_entity_dir_fdr_journal_if_unchanged(
+            &self.data_dir,
+            &self.fdr_journal_lock,
+            &self.fdr_journal_seq,
+            snap_journal_seq,
+        );
         if let Some(ref enr) = self.enricher {
             if snap.is_empty() {
                 enr.clear_entity_directory();
@@ -19350,6 +19690,47 @@ impl LiveEntityDirectorySyncHandle {
             st.retry_disk_save = false;
         }
         Ok(true)
+    }
+
+    /// Durably journal and fold a [`SegmentIdentitySidecar`] (e.g. from bulk CrowdStrike FDR
+    /// lookup ingestion in Single-VM mode) into the live [`EntityDirectoryBuilder`] before
+    /// returning `200 OK` (R2-17).
+    ///
+    /// Appends a length-prefixed, CRC32-verified Zstd `OCSFIDL1` frame to
+    /// `<data_dir>/entity_dir_fdr.journal` with `sync_data()` so accepted lookup batches survive
+    /// a hard stop before the next debounced `entity_dir.snap` publish, while preserving P1-10's
+    /// O(1) fast path (zero per-batch full snapshot rebuild/recompression). Once `entity_dir.snap`
+    /// is atomically published, the journal is removed.
+    ///
+    /// Lock order: `fdr_journal_lock` (2) -> `builder` (3).
+    ///
+    /// Returns the total count of identity observations carried in `sidecar`.
+    pub fn apply_identity_sidecar(
+        &self,
+        sidecar: &SegmentIdentitySidecar,
+        _now_ms: i64,
+    ) -> anyhow::Result<usize> {
+        let observation_count = sidecar
+            .sid_bindings
+            .len()
+            .saturating_add(sidecar.sensor_bindings.len())
+            .saturating_add(sidecar.ip_intervals.len());
+        if observation_count == 0 && sidecar.source_type_names.is_empty() {
+            return Ok(0);
+        }
+        let frame = encode_entity_dir_fdr_journal_frame(sidecar)?;
+        let _jguard = self
+            .fdr_journal_lock
+            .lock()
+            .map_err(|_| anyhow!("entity_dir_fdr.journal mutex poisoned"))?;
+        append_entity_dir_fdr_journal_frame(&self.data_dir, &frame)?;
+        let mut b = self
+            .builder
+            .lock()
+            .map_err(|_| anyhow!("EntityDirectoryBuilder mutex poisoned"))?;
+        b.fold_sidecar(sidecar);
+        self.fdr_journal_seq.fetch_add(1, Ordering::Release);
+        Ok(observation_count)
     }
 }
 
@@ -19449,6 +19830,8 @@ impl LiveIngestHandle {
             data_dir: self.data_dir.clone(),
             builder: Arc::clone(&self.entity_dir_builder),
             publish_io_lock: Arc::clone(&self.entity_dir_publish_io_lock),
+            fdr_journal_lock: Arc::clone(&self.entity_dir_fdr_journal_lock),
+            fdr_journal_seq: Arc::clone(&self.entity_dir_fdr_journal_seq),
             publish_state: Arc::clone(&self.entity_dir_publish_state),
             rev_seq: Arc::clone(&self.entity_dir_rev_seq),
             erasure_gen: Arc::clone(&self.entity_dir_erasure_gen),
@@ -20256,7 +20639,7 @@ fn is_entity_dir_publish_due(
 /// elapsed.
 ///
 /// Strict lock order (disjoint from prevalence locks):
-/// `pub_io_lock` (1) -> `ed_builder` (2) -> `pub_state` (3, leaf).
+/// `pub_io_lock` (1) -> `fdr_journal_lock` (2) -> `ed_builder` (3) -> `pub_state` (4, leaf).
 #[allow(clippy::too_many_arguments)]
 fn try_publish_entity_directory_snapshot(
     force: bool,
@@ -20265,6 +20648,8 @@ fn try_publish_entity_directory_snapshot(
     ed_builder: &Arc<Mutex<EntityDirectoryBuilder>>,
     pub_state: &Arc<Mutex<EntityDirPublishState>>,
     pub_io_lock: &Arc<Mutex<()>>,
+    fdr_journal_lock: &Arc<Mutex<()>>,
+    fdr_journal_seq: &Arc<AtomicU64>,
     ed_rev_c: &Arc<AtomicU64>,
     ed_gen_c: &Arc<AtomicU64>,
     dir: &Path,
@@ -20307,7 +20692,7 @@ fn try_publish_entity_directory_snapshot(
         return false;
     }
 
-    let snap = {
+    let (snap, snap_journal_seq) = {
         let mut b = match ed_builder.lock() {
             Ok(g) => g,
             Err(_) => {
@@ -20315,17 +20700,26 @@ fn try_publish_entity_directory_snapshot(
                 return false;
             }
         };
+        let snap_journal_seq = fdr_journal_seq.load(Ordering::Acquire);
         let ts = now_ms();
         b.prune_expired(ts);
         let rev = ed_rev_c.fetch_add(1, Ordering::Relaxed);
         let gen = ed_gen_c.load(Ordering::Acquire);
         let snap = Arc::new(b.build_snapshot(ts, gen, format!("live-r{rev}")));
         b.clear_dirty();
-        snap
+        (snap, snap_journal_seq)
     };
 
     let saved_ok = match save_entity_directory_snapshot(dir, &snap) {
-        Ok(_) => true,
+        Ok(_) => {
+            compact_entity_dir_fdr_journal_if_unchanged(
+                dir,
+                fdr_journal_lock,
+                fdr_journal_seq,
+                snap_journal_seq,
+            );
+            true
+        }
         Err(err) => {
             tracing::warn!("failed to save entity directory snapshot: {err}");
             false
@@ -20355,23 +20749,19 @@ fn try_publish_entity_directory_snapshot(
 }
 
 /// Environment variable overriding the rolling segment flusher aggregate buffered byte ceiling
-/// (`NANO_OCSF_FLUSHER_MAX_BUFFERED_BYTES`, clamped `4 MiB..=2 GiB`).
+/// (`NANO_OCSF_FLUSHER_MAX_BUFFERED_BYTES`, clamped `4 MiB..=16 GiB`; unset/`"auto"` scales via
+/// [`nano_budget::RuntimeResourceBudget::ingest_flusher_buffer_bytes`]).
 pub const FLUSHER_MAX_BUFFERED_BYTES_ENV: &str = "NANO_OCSF_FLUSHER_MAX_BUFFERED_BYTES";
 
 fn configured_flusher_max_buffered_bytes() -> usize {
     if let Ok(raw) = std::env::var(FLUSHER_MAX_BUFFERED_BYTES_ENV) {
-        if let Ok(n) = raw.trim().parse::<usize>() {
-            return n.clamp(4 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Some(n) = nano_budget::parse_human_memory_bytes(&raw) {
+                return n.clamp(4 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
+            }
         }
     }
-    let mem_mib = crate::sizing::effective_container_memory_mib();
-    if mem_mib <= 5_120 {
-        64 * 1024 * 1024
-    } else if mem_mib <= 10_240 {
-        128 * 1024 * 1024
-    } else {
-        256 * 1024 * 1024
-    }
+    nano_budget::RuntimeResourceBudget::detect().ingest_flusher_buffer_bytes()
 }
 
 /// Complete live NVMe ingest persistence pipeline (WAL + periodic/size rolling L0 flush + atomic
@@ -20647,7 +21037,7 @@ impl LiveIngestPipeline {
             .unwrap_or(DEFAULT_ENTITY_DIR_RETENTION_DAYS)
             .max(1);
         let mut initial_ed_erasure_gen: u64 = 0;
-        let entity_dir_builder = match load_entity_directory_snapshot(&config.data_dir) {
+        let mut entity_dir_builder = match load_entity_directory_snapshot(&config.data_dir) {
             Ok(Some(loaded_ed)) => {
                 initial_ed_erasure_gen = loaded_ed.erasure_generation();
                 let builder = EntityDirectoryBuilder::from_snapshot(&loaded_ed, ed_retention_days);
@@ -20660,16 +21050,84 @@ impl LiveIngestPipeline {
             }
             Ok(None) => EntityDirectoryBuilder::new(ed_retention_days),
             Err(err) => {
-                tracing::warn!(
-                    data_dir = %config.data_dir.display(),
-                    error = %err,
-                    "failed to load persisted entity_dir.snap on boot; starting with empty EntityDirectoryBuilder"
+                // P1-11: Preserve an unreadable/newer-format `entity_dir.snap` instead of letting
+                // the next empty publish silently overwrite up to 90 days of learned identity!
+                let snap_path = config.data_dir.join(
+                    crate::storage::entity_directory::ENTITY_DIR_DEFAULT_FILE_NAME,
                 );
+                let unreadable_path = config.data_dir.join(format!(
+                    "{}.unreadable",
+                    crate::storage::entity_directory::ENTITY_DIR_DEFAULT_FILE_NAME
+                ));
+                if snap_path.exists() {
+                    match fs::rename(&snap_path, &unreadable_path) {
+                        Ok(()) => tracing::warn!(
+                            data_dir = %config.data_dir.display(),
+                            preserved_path = %unreadable_path.display(),
+                            error = %err,
+                            "failed to load persisted entity_dir.snap on boot; renamed to entity_dir.snap.unreadable and starting with empty EntityDirectoryBuilder"
+                        ),
+                        Err(rename_err) => tracing::warn!(
+                            data_dir = %config.data_dir.display(),
+                            error = %err,
+                            rename_error = %rename_err,
+                            "failed to load persisted entity_dir.snap on boot and could not preserve backup; starting with empty EntityDirectoryBuilder"
+                        ),
+                    }
+                } else {
+                    tracing::warn!(
+                        data_dir = %config.data_dir.display(),
+                        error = %err,
+                        "failed to load persisted entity_dir.snap on boot; starting with empty EntityDirectoryBuilder"
+                    );
+                }
                 EntityDirectoryBuilder::new(ed_retention_days)
             }
         };
+        // R2-17: Replay any uncompacted Single-VM FDR lookup journal entries written before a
+        // crash prior to snapshot publish (tolerating torn trailing frames), then atomically
+        // publish `entity_dir.snap` and remove the journal so readers see recovered identities
+        // immediately on boot.
+        let replayed_fdr_frames =
+            replay_entity_dir_fdr_journal(&config.data_dir, &mut entity_dir_builder);
+        if replayed_fdr_frames > 0 {
+            let boot_ts = now_ms();
+            entity_dir_builder.prune_expired(boot_ts);
+            let boot_snap = Arc::new(entity_dir_builder.build_snapshot(
+                boot_ts,
+                initial_ed_erasure_gen,
+                "boot-fdr-journal".to_string(),
+            ));
+            match save_entity_directory_snapshot(&config.data_dir, &boot_snap) {
+                Ok(_) => {
+                    entity_dir_builder.clear_dirty();
+                    remove_entity_dir_fdr_journal(&config.data_dir);
+                    tracing::info!(
+                        data_dir = %config.data_dir.display(),
+                        replayed_frames = replayed_fdr_frames,
+                        entries = boot_snap.total_entries(),
+                        "replayed entity_dir_fdr.journal on boot and published compacted entity_dir.snap"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        data_dir = %config.data_dir.display(),
+                        replayed_frames = replayed_fdr_frames,
+                        error = %err,
+                        "replayed entity_dir_fdr.journal on boot but failed saving entity_dir.snap; keeping journal for next publish"
+                    );
+                }
+            }
+            if let Some(ref enr) = enricher {
+                if !boot_snap.is_empty() {
+                    enr.hot_swap_entity_directory(Arc::clone(&boot_snap));
+                }
+            }
+        }
         let entity_dir_builder_arc = Arc::new(Mutex::new(entity_dir_builder));
         let entity_dir_publish_io_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+        let entity_dir_fdr_journal_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+        let entity_dir_fdr_journal_seq = Arc::new(AtomicU64::new(0));
         let entity_dir_publish_state: Arc<Mutex<EntityDirPublishState>> =
             Arc::new(Mutex::new(EntityDirPublishState::default()));
         let entity_dir_rev_seq = Arc::new(AtomicU64::new(1));
@@ -21278,6 +21736,7 @@ impl LiveIngestPipeline {
             let weak_spill_dir = shared_spill_dir.as_ref().map(Arc::downgrade);
             let weak_ed_builder = Arc::downgrade(&entity_dir_builder_arc);
             let weak_ed_io_lock = Arc::downgrade(&entity_dir_publish_io_lock);
+            let weak_ed_journal_lock = Arc::downgrade(&entity_dir_fdr_journal_lock);
             let weak_ed_pub_state = Arc::downgrade(&entity_dir_publish_state);
             let weak_ed_rev_seq = Arc::downgrade(&entity_dir_rev_seq);
             let weak_ed_erasure_gen = Arc::downgrade(&entity_dir_erasure_gen);
@@ -21455,6 +21914,13 @@ impl LiveIngestPipeline {
                     })?),
                     None => None,
                 };
+                let ed_journal_arc = weak_ed_journal_lock.upgrade();
+                let _ed_journal_guard = match ed_journal_arc.as_ref() {
+                    Some(mu) => Some(mu.lock().map_err(|_| {
+                        anyhow!("entity_dir_fdr.journal mutex poisoned during GDPR scrub")
+                    })?),
+                    None => None,
+                };
                 if let Some(edb) = weak_ed_builder.upgrade() {
                     let (removed_ed, scrubbed_ed_snap) = {
                         let mut b = edb.lock().map_err(|_| {
@@ -21475,13 +21941,15 @@ impl LiveIngestPipeline {
                         (removed, snap)
                     };
                     let ed_path = gdpr_data_dir.join(ENTITY_DIR_DEFAULT_FILE_NAME);
+                    let journal_path = gdpr_data_dir.join(ENTITY_DIR_FDR_JOURNAL_FILE_NAME);
                     let enricher_had_ed = weak_enricher
                         .as_ref()
                         .and_then(std::sync::Weak::upgrade)
                         .and_then(|e| e.entity_directory_snapshot())
                         .is_some();
-                    if removed_ed > 0 || ed_path.is_file() || enricher_had_ed {
+                    if removed_ed > 0 || ed_path.is_file() || journal_path.is_file() || enricher_had_ed {
                         save_entity_directory_snapshot(&gdpr_data_dir, &scrubbed_ed_snap)?;
+                        remove_entity_dir_fdr_journal(&gdpr_data_dir);
                         if let Some(enr) =
                             weak_enricher.as_ref().and_then(std::sync::Weak::upgrade)
                         {
@@ -21518,6 +21986,8 @@ impl LiveIngestPipeline {
         let flusher_spill_dir = shared_spill_dir;
         let flusher_ed_builder = Arc::clone(&entity_dir_builder_arc);
         let flusher_ed_io_lock = Arc::clone(&entity_dir_publish_io_lock);
+        let flusher_ed_journal_lock = Arc::clone(&entity_dir_fdr_journal_lock);
+        let flusher_ed_journal_seq = Arc::clone(&entity_dir_fdr_journal_seq);
         let flusher_ed_pub_state = Arc::clone(&entity_dir_publish_state);
         let flusher_ed_rev_seq = Arc::clone(&entity_dir_rev_seq);
         let flusher_ed_erasure_gen = Arc::clone(&entity_dir_erasure_gen);
@@ -21550,10 +22020,15 @@ impl LiveIngestPipeline {
                     first_event_at: Instant,
                 }
 
-                struct InflightDropGuard(Arc<AtomicUsize>);
+                struct InflightDropGuard {
+                    count: Arc<AtomicUsize>,
+                    bytes: Arc<AtomicUsize>,
+                    charged: usize,
+                }
                 impl Drop for InflightDropGuard {
                     fn drop(&mut self) {
-                        self.0.fetch_sub(1, Ordering::AcqRel);
+                        self.bytes.fetch_sub(self.charged, Ordering::AcqRel);
+                        self.count.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
 
@@ -21585,7 +22060,12 @@ impl LiveIngestPipeline {
                         6
                     }
                 };
-                let max_retry_bytes = max_buffered_bytes;
+                // P1-17: Cap retry queue to half of `max_buffered_bytes` (clamped <= max_buffered_bytes)
+                // and charge retry + in-flight flush bytes against the same combined buffer budget so
+                // low-RAM containers cannot double/triple-allocate during transient storage stalls.
+                let max_retry_bytes = (max_buffered_bytes / 2)
+                    .max(16 * 1024 * 1024)
+                    .min(max_buffered_bytes);
                 let flush_thresh = flusher_cfg.flush_rows.max(1);
                 let flush_interval =
                     Duration::from_secs(flusher_cfg.flush_secs).max(Duration::from_millis(100));
@@ -21603,6 +22083,7 @@ impl LiveIngestPipeline {
                 let retry_queued_bytes = Arc::new(AtomicUsize::new(0));
                 let mut last_retry_at = Instant::now();
                 let inflight = Arc::new(AtomicUsize::new(0));
+                let inflight_bytes = Arc::new(AtomicUsize::new(0));
                 let prev_publish_inflight = Arc::new(AtomicBool::new(false));
                 let ed_publish_inflight = Arc::new(AtomicBool::new(false));
                 let prev_rev_seq = Arc::new(AtomicU64::new(1));
@@ -21615,11 +22096,27 @@ impl LiveIngestPipeline {
                                    utc_day: i64,
                                    is_live: bool,
                                    compact_tx_ref: &mpsc::SyncSender<()>| {
-                    while inflight.load(Ordering::Acquire) >= max_inflight_flushes {
+                    let flush_bytes: usize = recs
+                        .iter()
+                        .map(|r| r.wire_bytes.max(128))
+                        .fold(0usize, usize::saturating_add);
+                    while inflight.load(Ordering::Acquire) >= max_inflight_flushes
+                        || (inflight.load(Ordering::Acquire) > 0
+                            && inflight_bytes
+                                .load(Ordering::Acquire)
+                                .saturating_add(retry_queued_bytes.load(Ordering::Acquire))
+                                .saturating_add(flush_bytes)
+                                > max_buffered_bytes)
+                    {
                         std::thread::sleep(Duration::from_millis(2));
                     }
                     inflight.fetch_add(1, Ordering::AcqRel);
-                    let inflight_guard = InflightDropGuard(Arc::clone(&inflight));
+                    inflight_bytes.fetch_add(flush_bytes, Ordering::AcqRel);
+                    let inflight_guard = InflightDropGuard {
+                        count: Arc::clone(&inflight),
+                        bytes: Arc::clone(&inflight_bytes),
+                        charged: flush_bytes,
+                    };
                     let seq = SEG_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
                     let dynamic_prov: Vec<EnrichmentProvenanceEntry> = flusher_enricher
                         .as_ref()
@@ -21638,6 +22135,8 @@ impl LiveIngestPipeline {
                     let ed_builder_c = Arc::clone(&flusher_ed_builder);
                     let ed_pub_state_c = Arc::clone(&flusher_ed_pub_state);
                     let ed_pub_io_lock_c = Arc::clone(&flusher_ed_io_lock);
+                    let ed_journal_lock_c = Arc::clone(&flusher_ed_journal_lock);
+                    let ed_journal_seq_c = Arc::clone(&flusher_ed_journal_seq);
                     let ed_rev_c = Arc::clone(&flusher_ed_rev_seq);
                     let ed_gen_c = Arc::clone(&flusher_ed_erasure_gen);
                     let spill_dir_c = flusher_spill_dir.clone();
@@ -21913,6 +22412,8 @@ impl LiveIngestPipeline {
                                 &ed_builder_c,
                                 &ed_pub_state_c,
                                 &ed_pub_io_lock_c,
+                                &ed_journal_lock_c,
+                                &ed_journal_seq_c,
                                 &ed_rev_c,
                                 &ed_gen_c,
                                 &dir,
@@ -22257,10 +22758,14 @@ impl LiveIngestPipeline {
                             }
                         }
 
-                        // Enforce aggregate buffered byte ceiling across ALL open buckets by
-                        // flushing the largest bucket(s) immediately once the batch's WAL tokens
-                        // are finalized.
-                        while *total_buffered_bytes >= max_buffered_bytes {
+                        // Enforce aggregate buffered byte ceiling across ALL open buckets plus
+                        // queued retry bytes by flushing the largest bucket(s) immediately once
+                        // the batch's WAL tokens are finalized (P1-17).
+                        while *total_buffered_bytes > 0
+                            && total_buffered_bytes
+                                .saturating_add(retry_queued_bytes.load(Ordering::Acquire))
+                                >= max_buffered_bytes
+                        {
                             let largest_key = buckets
                                 .iter()
                                 .filter(|(_, b)| !b.records.is_empty())
@@ -22460,6 +22965,8 @@ impl LiveIngestPipeline {
                                     &flusher_ed_builder,
                                     &flusher_ed_pub_state,
                                     &flusher_ed_io_lock,
+                                    &flusher_ed_journal_lock,
+                                    &flusher_ed_journal_seq,
                                     &flusher_ed_rev_seq,
                                     &flusher_ed_erasure_gen,
                                     &flusher_cfg.data_dir,
@@ -22599,6 +23106,8 @@ impl LiveIngestPipeline {
                         let ed_builder_c = Arc::clone(&flusher_ed_builder);
                         let ed_pub_state_c = Arc::clone(&flusher_ed_pub_state);
                         let ed_pub_io_lock_c = Arc::clone(&flusher_ed_io_lock);
+                        let ed_journal_lock_c = Arc::clone(&flusher_ed_journal_lock);
+                        let ed_journal_seq_c = Arc::clone(&flusher_ed_journal_seq);
                         let ed_rev_c = Arc::clone(&flusher_ed_rev_seq);
                         let ed_gen_c = Arc::clone(&flusher_ed_erasure_gen);
                         let dir_c = flusher_cfg.data_dir.clone();
@@ -22612,6 +23121,8 @@ impl LiveIngestPipeline {
                                 &ed_builder_c,
                                 &ed_pub_state_c,
                                 &ed_pub_io_lock_c,
+                                &ed_journal_lock_c,
+                                &ed_journal_seq_c,
                                 &ed_rev_c,
                                 &ed_gen_c,
                                 &dir_c,
@@ -22689,6 +23200,8 @@ impl LiveIngestPipeline {
                     &flusher_ed_builder,
                     &flusher_ed_pub_state,
                     &flusher_ed_io_lock,
+                    &flusher_ed_journal_lock,
+                    &flusher_ed_journal_seq,
                     &flusher_ed_rev_seq,
                     &flusher_ed_erasure_gen,
                     &flusher_cfg.data_dir,
@@ -22794,6 +23307,8 @@ impl LiveIngestPipeline {
             l2_compact_threshold,
             entity_dir_builder: entity_dir_builder_arc,
             entity_dir_publish_io_lock,
+            entity_dir_fdr_journal_lock,
+            entity_dir_fdr_journal_seq,
             entity_dir_publish_state,
             entity_dir_rev_seq,
             entity_dir_erasure_gen,
@@ -35538,5 +36053,464 @@ mod rc17_ws1_compaction_tests {
                 .host_count,
             2
         );
+    }
+
+    #[test]
+    fn r2_17_single_vm_fdr_lookup_journal_survives_crash_tolerates_torn_tail_and_compacts_on_publish() {
+        use crate::storage::entity_directory::{
+            IdentityIpIntervalObservation, IdentitySensorObservation, IdentitySidObservation,
+            ENTITY_DIR_PRIORITY_EDR_DEVICE, FDR_AIDMASTER_SOURCE_NAME, FDR_USERINFO_SOURCE_NAME,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let live_dir = tempfile::tempdir().unwrap();
+        let crash_dir = tempfile::tempdir().unwrap();
+        let enricher = Arc::new(IngestEnricher::new_empty());
+        let mut cfg = LiveIngestConfig::new(live_dir.path());
+        cfg.flush_secs = 3600;
+        cfg.flush_rows = 100_000;
+        cfg.prevalence_publish_secs = Some(3600);
+
+        let (sink, handle) = LiveIngestPipeline::start(
+            cfg.clone(),
+            Some(Arc::clone(&enricher)),
+            EnrichmentGrant::all_enabled(),
+        )
+        .unwrap();
+        let ed_handle = handle.entity_directory_sync_handle();
+
+        let ts_now = now_ms();
+        let sidecar = SegmentIdentitySidecar {
+            segment_id: "fdr_aidmaster_batch1".to_string(),
+            tenant_id: "default".to_string(),
+            min_event_time_ms: ts_now,
+            max_event_time_ms: ts_now,
+            source_type_names: BTreeMap::from([
+                (101u16, FDR_AIDMASTER_SOURCE_NAME.to_string()),
+                (102u16, FDR_USERINFO_SOURCE_NAME.to_string()),
+            ]),
+            sid_bindings: vec![IdentitySidObservation {
+                sid: "S-1-5-21-999-1001".to_string(),
+                username: "jdoe".to_string(),
+                upn: Some("jdoe@corp.local".to_string()),
+                email: Some("jdoe@corp.local".to_string()),
+                observed_at_ms: ts_now,
+                source_type_id: 102,
+            }],
+            sensor_bindings: vec![IdentitySensorObservation {
+                sensor_id: "aid-crash-durable-01".to_string(),
+                hostname: "ws-crash-test-01".to_string(),
+                fqdn: Some("ws-crash-test-01.corp.local".to_string()),
+                os_name: Some("Windows 11".to_string()),
+                observed_at_ms: ts_now,
+                source_type_id: 101,
+            }],
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: IpAddr::V4(Ipv4Addr::new(10, 91, 2, 33)),
+                hostname: Some("ws-crash-test-01".to_string()),
+                user: Some("jdoe".to_string()),
+                priority: ENTITY_DIR_PRIORITY_EDR_DEVICE,
+                source_type_id: 101,
+                valid_from_ms: ts_now - 60_000,
+                valid_to_ms: ts_now,
+            }],
+        };
+
+        // 1. Seed a baseline `entity_dir.snap` on `live_dir` (empty/initial publish) so the
+        //    3600s debounce window is active and `apply_identity_sidecar` will NOT trigger an
+        //    immediate background snapshot publish!
+        let seed_ok = ed_handle
+            .apply_pg_entity_directory_sync(
+                "default",
+                None,
+                Some(vec![PgAssetIpInput {
+                    ip: "10.91.2.1".to_string(),
+                    hostname: "baseline-asset".to_string(),
+                }]),
+                ts_now,
+            )
+            .unwrap();
+        assert!(seed_ok);
+        assert!(live_dir.path().join(ENTITY_DIR_DEFAULT_FILE_NAME).is_file());
+        assert!(
+            !live_dir.path().join(ENTITY_DIR_FDR_JOURNAL_FILE_NAME).exists(),
+            "baseline publish must leave no FDR journal"
+        );
+
+        // 2. Accept FDR lookup sidecar via `apply_identity_sidecar` (the Single-VM 200 OK path).
+        let obs = ed_handle.apply_identity_sidecar(&sidecar, ts_now).unwrap();
+        assert_eq!(obs, 3);
+        let live_journal = live_dir.path().join(ENTITY_DIR_FDR_JOURNAL_FILE_NAME);
+        assert!(
+            live_journal.is_file(),
+            "R2-17: apply_identity_sidecar must durably write entity_dir_fdr.journal before returning Ok"
+        );
+
+        // Confirm on-disk `entity_dir.snap` does NOT yet contain `aid-crash-durable-01`
+        // (debounced for 3600s — proving the ONLY durable copy right now is `entity_dir_fdr.journal`!).
+        let pre_crash_snap = load_entity_directory_snapshot(live_dir.path())
+            .unwrap()
+            .expect("baseline entity_dir.snap exists");
+        assert!(
+            pre_crash_snap
+                .lookup_sensor("default", "aid-crash-durable-01")
+                .is_none(),
+            "debounced entity_dir.snap must not yet contain the newly accepted FDR sidecar"
+        );
+
+        // 3. Simulate an instantaneous hard crash right after 200 OK by snapshotting
+        //    `entity_dir.snap` + `entity_dir_fdr.journal` (plus appending a torn trailing frame!)
+        //    into `crash_dir` and booting a fresh `LiveIngestPipeline` on `crash_dir`.
+        fs::copy(
+            live_dir.path().join(ENTITY_DIR_DEFAULT_FILE_NAME),
+            crash_dir.path().join(ENTITY_DIR_DEFAULT_FILE_NAME),
+        )
+        .unwrap();
+        let mut journal_with_torn_tail = fs::read(&live_journal).unwrap();
+        // Append a torn trailing frame header + partial body (simulating mid-write power loss).
+        journal_with_torn_tail.extend_from_slice(b"EDJ1");
+        journal_with_torn_tail.extend_from_slice(&512u32.to_le_bytes());
+        journal_with_torn_tail.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        journal_with_torn_tail.extend_from_slice(b"partial-torn-bytes");
+        fs::write(
+            crash_dir.path().join(ENTITY_DIR_FDR_JOURNAL_FILE_NAME),
+            &journal_with_torn_tail,
+        )
+        .unwrap();
+
+        let crash_enricher = Arc::new(IngestEnricher::new_empty());
+        let mut crash_cfg = LiveIngestConfig::new(crash_dir.path());
+        crash_cfg.flush_secs = 3600;
+        crash_cfg.prevalence_publish_secs = Some(3600);
+        let (crash_sink, crash_handle) = LiveIngestPipeline::start(
+            crash_cfg,
+            Some(Arc::clone(&crash_enricher)),
+            EnrichmentGrant::all_enabled(),
+        )
+        .unwrap();
+
+        // Recovered FDR identities MUST immediately survive restart in BOTH on-disk `entity_dir.snap`
+        // AND live `IngestEnricher`, and the compacted journal MUST be removed!
+        let recovered_snap = load_entity_directory_snapshot(crash_dir.path())
+            .unwrap()
+            .expect("boot replay must publish compacted entity_dir.snap");
+        assert_eq!(
+            recovered_snap
+                .lookup_sensor("default", "aid-crash-durable-01")
+                .map(|r| r.hostname),
+            Some("ws-crash-test-01".to_string()),
+            "R2-17: FDR sensor binding accepted before snapshot publish must survive crash!"
+        );
+        assert_eq!(
+            recovered_snap
+                .lookup_sid("default", "S-1-5-21-999-1001")
+                .map(|r| r.username),
+            Some("jdoe".to_string()),
+            "R2-17: FDR SID binding accepted before snapshot publish must survive crash!"
+        );
+        assert!(
+            matches!(
+                recovered_snap.lookup_ip_at("default", "10.91.2.33", ts_now, 86_400_000, None),
+                crate::storage::entity_directory::EntityIpLookupResult::Hit(ref l)
+                    if l.hostname.as_deref() == Some("ws-crash-test-01")
+            ),
+            "R2-17: FDR IP interval accepted before snapshot publish must survive crash!"
+        );
+        assert!(
+            recovered_snap
+                .lookup_host_latest("default", "baseline-asset", None)
+                .is_some(),
+            "baseline pre-crash snapshot entries must also be preserved across journal replay"
+        );
+        assert!(
+            crash_enricher
+                .entity_directory_snapshot()
+                .and_then(|s| s.lookup_sensor("default", "aid-crash-durable-01"))
+                .is_some(),
+            "IngestEnricher must immediately see replayed FDR identities on boot"
+        );
+        assert!(
+            !crash_dir
+                .path()
+                .join(ENTITY_DIR_FDR_JOURNAL_FILE_NAME)
+                .exists(),
+            "R2-17: entity_dir_fdr.journal must be removed once compacted entity_dir.snap is published"
+        );
+
+        drop(crash_sink);
+        crash_handle.shutdown().unwrap();
+
+        // 4. On the original live pipeline, forcing publish via `flush_now()` MUST publish the
+        //    FDR sidecar into `entity_dir.snap` and compact/remove `entity_dir_fdr.journal`.
+        handle.flush_now().unwrap();
+        assert!(
+            !live_journal.exists(),
+            "R2-17: entity_dir_fdr.journal must be removed after entity_dir.snap is atomically published"
+        );
+        let published_snap = load_entity_directory_snapshot(live_dir.path())
+            .unwrap()
+            .expect("published entity_dir.snap");
+        assert_eq!(
+            published_snap
+                .lookup_sensor("default", "aid-crash-durable-01")
+                .map(|r| r.hostname),
+            Some("ws-crash-test-01".to_string())
+        );
+
+        drop(sink);
+        handle.shutdown().unwrap();
+    }
+
+    #[test]
+    fn v262_rc3_resolve_max_open_readers_uses_nano_budget_and_honors_env_override() {
+        let empty = |_: &str| None;
+        for (ram_gib, expected) in [
+            (2u64, 512usize),
+            (4, 512),
+            (16, 1_024),
+            (32, 2_048),
+            (64, 4_096),
+            (128, 4_096),
+        ] {
+            let budget = nano_budget::RuntimeResourceBudget::for_testing(
+                ram_gib * nano_budget::GIB,
+                8,
+            );
+            assert_eq!(
+                resolve_max_open_readers(&budget, empty),
+                expected,
+                "{ram_gib} GiB local max_open_readers mismatch"
+            );
+        }
+
+        // Explicit env var override wins (clamped 1..=65_536); "auto", "", "0" fall back to budget.
+        let b32 = nano_budget::RuntimeResourceBudget::for_testing(32 * nano_budget::GIB, 8);
+        assert_eq!(
+            resolve_max_open_readers(&b32, |k| (k == MAX_OPEN_READERS_ENV).then(|| "777".into())),
+            777
+        );
+        assert_eq!(
+            resolve_max_open_readers(&b32, |k| (k == MAX_OPEN_READERS_ENV)
+                .then(|| "100000".into())),
+            65_536
+        );
+        assert_eq!(
+            resolve_max_open_readers(&b32, |k| (k == MAX_OPEN_READERS_ENV)
+                .then(|| "auto".into())),
+            2_048
+        );
+        assert_eq!(
+            resolve_max_open_readers(&b32, |k| (k == MAX_OPEN_READERS_ENV).then(|| "0".into())),
+            2_048
+        );
+    }
+
+    #[test]
+    fn v262_rc3_remote_opener_zero_io_tier_a_and_ramping_head_1() {
+        use crate::query::{
+            filter_may_match_live_segment, parse_and_optimize, CiCompiledFilter,
+            LivePlanExecutionOutcome, QueryEngine,
+        };
+        use crate::storage::reader::MemoryByteReader;
+        use crate::types::mint_uuidv8;
+
+        let base_ts = 1_770_000_000_000i64;
+        let opens = Arc::new(AtomicUsize::new(0));
+        let bypass_flags: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let mut live_segments: Vec<Arc<LiveSegment>> = Vec::with_capacity(100);
+        let mut expected_4001 = 0u64;
+        let mut expected_3002 = 0u64;
+
+        for i in 0..100usize {
+            let class_uid = if i % 2 == 0 { 4001u32 } else { 3002u32 };
+            let rows_in_seg = 3usize;
+            if class_uid == 4001 {
+                expected_4001 += rows_in_seg as u64;
+            } else {
+                expected_3002 += rows_in_seg as u64;
+            }
+            let recs: Vec<OcsfRecord> = (0..rows_in_seg)
+                .map(|r| {
+                    let ts = base_ts + (i as i64) * 10_000 + (r as i64) * 100;
+                    OcsfRecord {
+                        id: mint_uuidv8(ts, class_uid, 0, (i * 10 + r + 1) as u64),
+                        event_time_ms: ts,
+                        ingest_time_ms: ts + 50,
+                        class_uid,
+                        ocsf_version: OcsfVersion::V1_8,
+                        source_type: if class_uid == 4001 {
+                            "zeek_conn".to_string()
+                        } else {
+                            "okta_auth".to_string()
+                        },
+                        source_type_id: if class_uid == 4001 { 1 } else { 2 },
+                        wire_bytes: 128,
+                        payload: serde_json::json!({
+                            "class_uid": class_uid,
+                            "activity_id": 1,
+                            "src_endpoint": { "ip": format!("10.0.{}.{}", i / 10, i % 10), "port": 10000 + i },
+                            "device": { "hostname": format!("host-{i:03}") },
+                        }),
+                        matched_rule_ids: Vec::new(),
+                    }
+                })
+                .collect();
+            let (raw_bytes, mut meta) =
+                SegmentWriter::write_to_vec(recs, WriterConfig::default()).unwrap();
+            let seg_id = meta.segment_id.clone();
+            meta.path = format!("s3://bucket/segments/{seg_id}.seg");
+            meta.segment_file_bytes = raw_bytes.len() as u64;
+
+            let raw_arc = Arc::new(raw_bytes);
+            let opens_clone = Arc::clone(&opens);
+            let flags_clone = Arc::clone(&bypass_flags);
+            let opener: Arc<dyn Fn(bool) -> Result<Arc<SegmentReader>> + Send + Sync> =
+                Arc::new(move |bypass_cache: bool| {
+                    opens_clone.fetch_add(1, Ordering::SeqCst);
+                    flags_clone.lock().unwrap().push(bypass_cache);
+                    let br = Arc::new(MemoryByteReader::new(raw_arc.as_ref().clone()));
+                    let reader = SegmentReader::open_header(br)?;
+                    Ok(Arc::new(reader))
+                });
+            let handle = LiveSegment::from_remote_opener(
+                meta,
+                format!("{seg_id}.seg"),
+                Some(2_048),
+                opener,
+            );
+            assert!(!handle.is_resident());
+            assert!(!handle.is_cold());
+            assert!(handle.is_remote_opener());
+            assert!(handle.cold_ref().is_none());
+            assert_eq!(handle.reader_cache_capacity(), Some(2_048));
+            assert!(handle.cached_schema().is_none());
+            assert!(handle.cached_expected_sha256().is_none());
+            live_segments.push(handle);
+        }
+
+        // 1. Constructing 100 LiveSegment::from_remote_opener calls opener 0 times.
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            0,
+            "constructing 100 RemoteOpener handles must call opener 0 times"
+        );
+
+        // 2. filter_may_match_live_segment conservatively returns true when schema is None
+        //    (0 remote opens), while still pruning non-matching class_uid with 0 opens!
+        let compiled_field = CiCompiledFilter::compile(
+            &parse_and_optimize(r#"device.hostname="host-001""#)
+                .unwrap()
+                .scan_filter,
+        )
+        .unwrap();
+        let compiled_class =
+            CiCompiledFilter::compile(&parse_and_optimize("class_uid=4001").unwrap().scan_filter)
+                .unwrap();
+        for seg in &live_segments {
+            assert!(
+                filter_may_match_live_segment(seg, &compiled_field),
+                "unhydrated RemoteOpener must conservatively return true for field filters"
+            );
+            assert_eq!(
+                filter_may_match_live_segment(seg, &compiled_class),
+                seg.meta().class_uid == 4001,
+                "constant class_uid filter must still prune with 0 remote opens"
+            );
+        }
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            0,
+            "filter_may_match_live_segment must issue 0 remote opens"
+        );
+
+        // 3. Tier-A Header-Only `* | stats count() by class_uid` calls opener 0 times and returns
+        //    exact counts across all 100 RemoteOpener segments!
+        let engine = QueryEngine::default();
+        let rbac = RbacScope::unrestricted();
+        let plan_tier_a = parse_and_optimize("* | stats count() by class_uid").unwrap();
+        let res_tier_a = match engine
+            .execute_plan_over_live_segments_with_cancel(
+                &plan_tier_a,
+                &live_segments,
+                &rbac,
+                None,
+                None,
+            )
+            .unwrap()
+        {
+            LivePlanExecutionOutcome::Completed { result, .. } => result,
+            LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("Tier-A header-only stats should complete in Gear-1")
+            }
+        };
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            0,
+            "Tier-A `* | stats count() by class_uid` must call opener 0 times"
+        );
+        let mut counts: HashMap<u64, u64> = HashMap::new();
+        for row in &res_tier_a.rows {
+            let cls = row
+                .get("class_uid")
+                .and_then(|v| v.as_u64())
+                .expect("class_uid column");
+            let cnt = row
+                .get("count")
+                .or_else(|| row.get("count()"))
+                .and_then(|v| v.as_u64())
+                .expect("count column");
+            counts.insert(cls, cnt);
+        }
+        assert_eq!(counts.get(&4001), Some(&expected_4001));
+        assert_eq!(counts.get(&3002), Some(&expected_3002));
+
+        // 4. `class_uid=4001 | head 1` over 100 RemoteOpener segments calls opener <= 4 times
+        //    (NOT 100, NOT 48!) and returns 1 row!
+        let plan_head1 = parse_and_optimize("class_uid=4001 | head 1").unwrap();
+        let res_head1 = match engine
+            .execute_plan_over_live_segments_with_cancel(
+                &plan_head1,
+                &live_segments,
+                &rbac,
+                None,
+                None,
+            )
+            .unwrap()
+        {
+            LivePlanExecutionOutcome::Completed { result, .. } => result,
+            LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("class_uid=4001 | head 1 should complete in Gear-1")
+            }
+        };
+        assert_eq!(res_head1.rows.len(), 1);
+        let head1_opens = opens.load(Ordering::SeqCst);
+        assert!(
+            head1_opens > 0 && head1_opens <= 4,
+            "class_uid=4001 | head 1 over 100 RemoteOpener segments must open <= 4 segments (got {head1_opens})"
+        );
+        // Because cache capacity (2048) >= surviving (50), open() passed bypass_cache = false!
+        assert!(
+            bypass_flags.lock().unwrap().iter().all(|&b| !b),
+            "cached open() calls must pass bypass_reader_cache = false"
+        );
+
+        // 5. Explicit open() vs open_uncached() cache-bypass polarity check + schema hydration.
+        let seg99 = &live_segments[99];
+        assert!(seg99.cached_schema().is_none());
+        bypass_flags.lock().unwrap().clear();
+        let r_uncached = seg99.open_uncached().unwrap();
+        assert_eq!(*bypass_flags.lock().unwrap(), vec![true]);
+        assert!(
+            seg99.cached_schema().is_some(),
+            "open_uncached must hydrate cached_schema"
+        );
+        assert_eq!(
+            seg99.cached_expected_sha256(),
+            Some(r_uncached.expected_sha256()),
+            "open_uncached must hydrate cached_expected_sha256"
+        );
+        let _ = seg99.open().unwrap();
+        assert_eq!(*bypass_flags.lock().unwrap(), vec![true, false]);
     }
 }

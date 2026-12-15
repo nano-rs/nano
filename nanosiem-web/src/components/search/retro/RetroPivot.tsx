@@ -23,6 +23,8 @@ function ReTh({ children, right, w }: { children?: React.ReactNode; left?: boole
 export function RetroPivot({
   axis,
   rows,
+  partial,
+  rowsTruncated,
   hasMore,
   loadingMore,
   onLoadMore,
@@ -30,6 +32,8 @@ export function RetroPivot({
 }: {
   axis: RetroAxis;
   rows: RetroPivotRow[];
+  partial?: boolean;
+  rowsTruncated?: boolean;
   hasMore: boolean;
   loadingMore: boolean;
   onLoadMore: () => void;
@@ -47,6 +51,7 @@ export function RetroPivot({
         <span className="flex-1" />
         <span className="font-mono text-[10.5px] flex items-center gap-1.5" style={{ color: 'oklch(64% 0.19 25)' }}>
           <ArrowUpRight className="w-[11px] h-[11px] rotate-180" /> oldest first-seen first — triage order
+          {rowsTruncated && <span className="text-warn">· lower bound</span>}
         </span>
       </div>
 
@@ -127,6 +132,13 @@ export function RetroPivot({
               </tr>
             );
           })}
+          {rows.length === 0 && partial && (
+            <tr className="border-b border-border/50">
+              <td colSpan={7} className="px-3 py-6 text-center font-mono text-[11.5px] text-fg-3">
+                No matched {isUser ? 'accounts' : 'assets'} in this partial scan — coverage is incomplete, so absence of rows does not confirm clean.
+              </td>
+            </tr>
+          )}
         </tbody>
       </table>
 

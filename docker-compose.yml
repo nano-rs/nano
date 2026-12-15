@@ -117,9 +117,13 @@ services:
     volumes:
       # Vector config directory for dynamic parser deployment (API writes, Vector reads)
       - ./config/vector:/etc/vector
+      # R2-12: disk-backed scratch volume for large bulk feed decompression & compilation (avoids 100m /tmp tmpfs ENOSPC)
+      - nanosiem-api-scratch:/var/tmp/nanostore-scratch:rw
     environment:
       # Vector config directory (must match volume mount)
       VECTOR_CONFIG_DIR: /etc/vector
+      NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
+      NANO_SCRATCH_DIR: /var/tmp/nanostore-scratch
       # NAN-5635: the search memory guard's budget (see nanosiem-search).
       SEARCH_COST_GUARD_BUDGET_BYTES: ${SEARCH_COST_GUARD_BUDGET_BYTES:-}
       # NAN-5860: planned GB/day from the resource sizer (install.sh records it
@@ -328,7 +332,12 @@ services:
     tmpfs:
       - /tmp:noexec,nosuid,size=100m
     user: "${DOCKER_UID:-1000}:${DOCKER_GID:-1000}"
+    volumes:
+      # R2-12: disk-backed scratch volume for scheduled bulk feed decompression & compilation (avoids 100m /tmp tmpfs ENOSPC)
+      - nanosiem-jobs-scratch:/var/tmp/nanostore-scratch:rw
     environment:
+      NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
+      NANO_SCRATCH_DIR: /var/tmp/nanostore-scratch
       DATABASE_URL: postgres://nanosiem:nanosiem@postgres:5432/nanosiem
       # NAN-5635: the search memory guard's budget (see nanosiem-search).
       SEARCH_COST_GUARD_BUDGET_BYTES: ${SEARCH_COST_GUARD_BUDGET_BYTES:-}
@@ -420,6 +429,7 @@ services:
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-nanosiem}
       # NAN-4907 platform multiplex credential, never the install token.
       NANO_PLATFORM_INGEST_TOKEN: ${NANO_PLATFORM_INGEST_TOKEN:-}
+      NANO_FDR_LOOKUPS_TOKEN: ${NANO_FDR_LOOKUPS_TOKEN:-}
       CONNECTOR_POLL_INTERVAL_SECS: ${CONNECTOR_POLL_INTERVAL_SECS:-30}
       CONNECTOR_MAX_CONCURRENT: "2"
       CONNECTOR_VRL_MAX_WORKERS: "4"
@@ -512,6 +522,7 @@ services:
       VECTOR_NO_GRACEFUL_SHUTDOWN_LIMIT: "true"
       # Authentication token for HTTP ingestion endpoint
       VECTOR_AUTH_TOKEN: ${VECTOR_AUTH_TOKEN:-}
+      NANO_FDR_LOOKUPS_TOKEN: ${NANO_FDR_LOOKUPS_TOKEN:-}
       # NAN-4907: OTLP edge assertion key; explicit static-fallback state
       # (a missing tokens file fails closed unless "true").
       NANO_OTLP_EDGE_KEY: ${NANO_OTLP_EDGE_KEY:-}
@@ -788,6 +799,8 @@ services:
 
 volumes:
   nanosiem-data:
+  nanosiem-api-scratch:
+  nanosiem-jobs-scratch:
   vector-data:
   clickhouse-data:
   clickhouse-logs:

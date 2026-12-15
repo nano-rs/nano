@@ -375,6 +375,13 @@ export interface RetroPivotRow {
   worst_verdict: RetroVerdict;
 }
 
+/**
+ * Retro warning item. The backend emits structured `QueryWarning` objects
+ * (`RETRO_INDICATOR_SOURCE_UNAVAILABLE`, `RETRO_INDICATORS_TRUNCATED`,
+ * `RETRO_SCAN_TRUNCATED`); string warnings are also accepted defensively.
+ */
+export type RetroWarning = QueryWarning | string;
+
 export interface RetroResponse {
   submode: RetroSubmode;
   axis: RetroAxis;
@@ -386,6 +393,8 @@ export interface RetroResponse {
   total_indicators?: number;
   rows?: RetroListRow[] | RetroPivotRow[];
   no_hits?: string[];
+  /** Exact count of scanned indicators with zero hits even when `no_hits` is display-capped. */
+  no_hits_total?: number;
   // pivot submode — backend serializes pivot rows under a distinct field
   // (a single struct can't carry two typed `rows`); useRetro normalizes
   // these into `rows` so the views read one field. (NAN-1580)
@@ -393,6 +402,11 @@ export interface RetroResponse {
   offset?: number;
   limit?: number;
   has_more?: boolean;
+  // truncation & degraded-source status
+  indicators_truncated?: boolean;
+  rows_truncated?: boolean;
+  partial?: boolean;
+  warnings?: RetroWarning[];
 }
 
 // ============================================================================
@@ -3715,6 +3729,7 @@ export interface ScheduledJob {
   cron_expression: string;
   url: string;
   auth_headers?: Record<string, string>;
+  connection_id?: string | null;
   destination: UploadDestination;
   parser_config: ParserConfig;
   retry_policy: RetryPolicy;
@@ -3734,6 +3749,7 @@ export interface NewScheduledJob {
   cron_expression: string;
   url: string;
   auth_headers?: Record<string, string>;
+  connection_id?: string;
   destination: UploadDestination;
   parser_config: ParserConfig;
   retry_policy?: RetryPolicy;
@@ -3746,6 +3762,7 @@ export interface UpdateScheduledJob {
   cron_expression?: string;
   url?: string;
   auth_headers?: Record<string, string> | null;
+  connection_id?: string | null;
   destination?: UploadDestination;
   parser_config?: ParserConfig;
   retry_policy?: RetryPolicy;
@@ -3794,6 +3811,8 @@ export interface UpsertLookupIngestionRequest {
   url: string;
   cron_expression: string;
   auth_headers?: Record<string, string>;
+  connection_id?: string | null;
+  clear_connection_id?: boolean;
   parser_config: ParserConfig;
   retry_policy?: RetryPolicy;
   enabled?: boolean;
@@ -7326,18 +7345,65 @@ export interface IdentityProviderStatsSummary {
 // Identity Resolve Types
 // ============================================================================
 
+export type IdentityConfidenceLevel = 'high' | 'medium' | 'low' | 'ambiguous' | 'stale' | 'none';
+
+export type IdentitySourceProvenance =
+  | 'dhcp'
+  | 'fdr_aidmaster'
+  | 'edr_observed'
+  | 'auth_observed'
+  | 'network_observed'
+  | 'static_asset'
+  | (string & {});
+
+export interface IdentityCandidateDto {
+  hostname?: string;
+  user?: string;
+  source?: string;
+  identity_source: IdentitySourceProvenance;
+  priority: number;
+  valid_from_ms: number;
+  valid_to_ms: number;
+  gap_secs: number;
+}
+
 export interface IdentityResolveMatch {
   hostname?: string;
   user?: string;
   department?: string;
   title?: string;
-  confidence: 'high' | 'medium' | 'low' | 'stale' | 'none';
+  email?: string;
+  display_name?: string;
+  fqdn?: string;
+  confidence: IdentityConfidenceLevel;
   source?: string;
   last_seen?: string;
+  observed_at?: string;
+  identity_source?: IdentitySourceProvenance;
+  identity_confidence?: IdentityConfidenceLevel;
+  reassignment_suspected?: boolean;
+  identity_gap_secs?: number;
+  identity_candidates?: IdentityCandidateDto[];
 }
 
 export interface IdentityResolveResponse {
   ip: string;
+  hostname?: string;
+  user?: string;
+  confidence?: IdentityConfidenceLevel;
+  observed_at?: string;
+  source?: string;
+  identity_source?: IdentitySourceProvenance;
+  identity_confidence?: IdentityConfidenceLevel;
+  reassignment_suspected?: boolean;
+  identity_gap_secs?: number;
+  identity_candidates?: IdentityCandidateDto[];
+  fqdn?: string;
+  display_name?: string;
+  department?: string;
+  email?: string;
+  title?: string;
+  /** Legacy nested match payload returned by older /api/identity/resolve handlers. */
   match?: IdentityResolveMatch;
 }
 
@@ -7624,6 +7690,11 @@ export interface AssetDossierIdentity {
   last_seen_in_range: string | null;
   log_sources: AssetLogSource[];
   domain: string | null;
+  identity_source?: IdentitySourceProvenance | null;
+  identity_confidence?: IdentityConfidenceLevel | null;
+  reassignment_suspected?: boolean;
+  identity_gap_secs?: number | null;
+  identity_candidates?: IdentityCandidateDto[];
 }
 
 export interface AssetDossierTimeline {

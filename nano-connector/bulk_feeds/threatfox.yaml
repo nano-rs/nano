@@ -1,0 +1,30 @@
+# Official declarative BulkFeed specification for abuse.ch ThreatFox recent IOCs.
+# Compiles into NanoIocFeedDoc folded into NanoStore's BinaryFuse8 IocMatcher and ClickHouse.
+version: 1
+slug: threatfox
+name: "abuse.ch ThreatFox IOCs"
+description: "Recent malware command-and-control IPs, domains, URLs, and hashes from abuse.ch ThreatFox."
+kind: ioc
+slot: ioc
+schedule: "0 */2 * * *"
+allow:
+  - host: threatfox.abuse.ch
+    path_prefixes:
+      - "/export/csv/"
+auth:
+  type: none
+source:
+  url: "https://threatfox.abuse.ch/export/csv/recent/"
+  compression: none
+  format: csv
+  max_decompressed_bytes: 134217728
+  delimiter: ","
+  comment_prefix: "#"
+  has_header: false
+key:
+  indicator_field: "2"
+  ioc_type_field: "3"
+  threat_type_field: "4"
+  malware_field: "5"
+  confidence_field: "8"
+  tags_field: "10"

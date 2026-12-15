@@ -54,10 +54,17 @@ pub use super::state::{
 };
 /// The feed whose payload is the MMDB section.
 pub const IPINFO_FEED: &str = "ipinfo_lite";
+/// Ownership marker in `ip_enrichments.platform_feed` for declarative BulkFeed
+/// `ip_geo` overrides (distinct from legacy `0` and signed `.nanfeed` `1` so
+/// signed-bundle `reclaim()` can never delete active bulk-feed rows).
+pub const BULK_FEED_MARKER: u8 = 2;
 
 const IP_TABLE: &str = "ip_enrichments";
+const IP_CONTEXT_TABLE: &str = "ip_context_enrichments";
+const ENRICHMENT_SLOT_COMMITS_TABLE: &str = "enrichment_slot_commits";
 const IOC_TABLE: &str = "custom_enrichment_results";
 const IP_DICT_REFRESH: &str = "nanosiem.ip_enrichment_dict_refresh";
+const IP_CONTEXT_DICT_REFRESH: &str = "nanosiem.ip_context_dict_refresh";
 const IOC_DICT: &str = "nanosiem.ioc_enrichment_dict";
 const IOC_DICT_REFRESH: &str = "nanosiem.ioc_enrichment_dict_refresh";
 /// Server-side insert block bound for feed loads (NAN-4957).
@@ -405,6 +412,35 @@ pub fn walk_mmdb(
     Ok(count)
 }
 
+/// One `enrichment_slot_commits` row (`clickhouse/205_bulk_feed_slots.sql`).
+#[derive(Debug, Clone, PartialEq, Row, Serialize)]
+pub struct SlotCommitRow {
+    pub slot: String,
+    pub slug: String,
+    pub generation: u64,
+    pub storage_key: String,
+    pub replaces_slot: String,
+    pub committed_at: i64,
+}
+
+/// One `ip_context_enrichments` row (`clickhouse/205_bulk_feed_slots.sql`).
+#[derive(Debug, Clone, PartialEq, Row, Serialize)]
+pub struct IpContextRow {
+    pub network: String,
+    pub slot: String,
+    pub slug: String,
+    pub namespace: String,
+    pub source_id: String,
+    pub attrs_json: String,
+    pub updated_at: i64,
+    pub deleted: u8,
+}
+
+/// Canonical ClickHouse generation storage key for a declarative BulkFeed.
+pub fn bulk_feed_storage_key(slug: &str, generation: u64) -> String {
+    format!("bulk_feed/{slug}/{generation}")
+}
+
 /// One `platform_feed_commits` row.
 #[derive(Debug, Clone, PartialEq, Row, Serialize)]
 pub struct CommitRow {
@@ -497,6 +533,14 @@ impl ClickHouseLoader {
 
     fn commits_read(&self) -> String {
         let read = self.names.read(PLATFORM_FEED_COMMITS_TABLE);
+        match read.strip_prefix("nanosiem.") {
+            Some(bare) => self.table(bare),
+            None => read,
+        }
+    }
+
+    fn slot_commits_read(&self) -> String {
+        let read = self.names.read(ENRICHMENT_SLOT_COMMITS_TABLE);
         match read.strip_prefix("nanosiem.") {
             Some(bare) => self.table(bare),
             None => read,
@@ -814,6 +858,604 @@ impl ClickHouseLoader {
         }
         crate::enrichment::ip_geo::reload_if_stale(&self.ch_admin, &self.ch, &self.on_cluster).await
     }
+
+    /// Strict variant of [`Self::activate`] used by BulkFeed sync/withdraw paths so
+    /// dictionary reload or refresh failures (e.g. `ACCESS_DENIED`) surface as errors
+    /// instead of silently reporting sync success (P1-9).
+    async fn activate_strict(&self, ip: bool, ioc: bool) -> Result<()> {
+        if self.database != "nanosiem" {
+            return Ok(());
+        }
+        for (wanted, view, is_ip) in [(ip, IP_DICT_REFRESH, true), (ioc, IOC_DICT_REFRESH, false)] {
+            if !wanted {
+                continue;
+            }
+            match tokio::time::timeout(ACTIVATION_TIMEOUT, self.activate_one(view, is_ip)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    bail!("ClickHouse dictionary activation failed for {view}: {error:#}");
+                }
+                Err(_) => {
+                    bail!("ClickHouse dictionary activation timed out for {view}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Acquire the shared platform-feed install lease (`INSTALL_LOCK_ID`) so bulk feed
+    /// ClickHouse writes/commits/activations never race with signed `.nanfeed` installs
+    /// or `reclaim()` (P1-6). Uses `nested_pinned_slot` so callers already holding a
+    /// per-slug sync lease never stall on a 1-slot background pool.
+    async fn acquire_platform_install_lease(
+        pool: &sqlx::PgPool,
+    ) -> Result<BulkInstallLease> {
+        let slot = crate::db::pinned_session::nested_pinned_slot(pool).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let mut conn = pool
+                .acquire()
+                .await
+                .context("acquire PostgreSQL connection for platform install lease")?;
+            let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                .bind(super::consumer::INSTALL_LOCK_ID)
+                .fetch_one(&mut *conn)
+                .await
+                .context("pg_try_advisory_lock for platform install lease")?;
+            if got {
+                return Ok(BulkInstallLease {
+                    conn: Some(conn),
+                    lock_id: super::consumer::INSTALL_LOCK_ID,
+                    _slot: slot,
+                });
+            }
+            drop(conn);
+            if tokio::time::Instant::now() >= deadline {
+                bail!("platform feed install lease busy after 30s for bulk feed ClickHouse operation");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Best-effort deletion of superseded declarative BulkFeed generations in
+    /// `ip_enrichments` (`platform_feed = 2`) and `ip_context_enrichments` (P1-9).
+    pub async fn reclaim_bulk_feed_slots(&self) {
+        #[derive(Debug, Row, Deserialize)]
+        struct SlotKeyRow {
+            storage_key: String,
+        }
+
+        let ip_geo_keys: Vec<String> = match self
+            .ch
+            .query(&format!(
+                "SELECT storage_key FROM ( \
+                     SELECT argMax(storage_key, (generation, committed_at)) AS storage_key \
+                     FROM {} WHERE slot = 'ip_geo' GROUP BY slot \
+                 ) WHERE storage_key != ''",
+                self.slot_commits_read()
+            ))
+            .fetch_all::<SlotKeyRow>()
+            .await
+        {
+            Ok(rows) => rows.into_iter().map(|r| r.storage_key).collect(),
+            Err(error) => {
+                tracing::warn!(%error, "bulk ip_geo reclaim skipped: active slot unreadable");
+                return;
+            }
+        };
+
+        let ip_geo_keep = if ip_geo_keys.is_empty() {
+            "''".to_string()
+        } else {
+            ip_geo_keys
+                .iter()
+                .map(|k| crate::sql_hygiene::string_literal(k))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let ip_table = self.table(IP_TABLE);
+        let ip_sql = format!(
+            "ALTER TABLE {ip_table}{} DELETE WHERE {PLATFORM_FEED_MARKER} = {BULK_FEED_MARKER} \
+             AND source_id NOT IN ({ip_geo_keep})",
+            self.on_cluster
+        );
+        if let Err(error) = self.ch.query(&ip_sql).execute().await {
+            tracing::warn!(table = %ip_table, %error, "could not reclaim superseded bulk ip_geo rows");
+        }
+
+        let ctx_keys: Vec<String> = match self
+            .ch
+            .query(&format!(
+                "SELECT storage_key FROM ( \
+                     SELECT argMax(storage_key, (generation, committed_at)) AS storage_key \
+                     FROM {} WHERE slot = 'ip_context' GROUP BY slot, slug \
+                 ) WHERE storage_key != ''",
+                self.slot_commits_read()
+            ))
+            .fetch_all::<SlotKeyRow>()
+            .await
+        {
+            Ok(rows) => rows.into_iter().map(|r| r.storage_key).collect(),
+            Err(error) => {
+                tracing::warn!(%error, "bulk ip_context reclaim skipped: active slot unreadable");
+                return;
+            }
+        };
+
+        let ctx_keep = if ctx_keys.is_empty() {
+            "''".to_string()
+        } else {
+            ctx_keys
+                .iter()
+                .map(|k| crate::sql_hygiene::string_literal(k))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let ctx_table = self.table(IP_CONTEXT_TABLE);
+        let ctx_sql = format!(
+            "ALTER TABLE {ctx_table}{} DELETE WHERE source_id NOT IN ({ctx_keep})",
+            self.on_cluster
+        );
+        if let Err(error) = self.ch.query(&ctx_sql).execute().await {
+            tracing::warn!(table = %ctx_table, %error, "could not reclaim superseded bulk ip_context rows");
+        }
+    }
+
+    /// Commit one or more declarative BulkFeed slot generations into
+    /// `nanosiem.enrichment_slot_commits`.
+    pub async fn commit_slots(&self, rows: &[SlotCommitRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut insert = crate::db::clickhouse_insert::insert::<SlotCommitRow>(
+            &self.writer(),
+            &self.table(ENRICHMENT_SLOT_COMMITS_TABLE),
+        )
+        .await?;
+        for row in rows {
+            insert.write(row).await?;
+        }
+        insert.end().await?;
+        Ok(())
+    }
+
+    /// Load a compiled declarative BulkFeed `NANOIPC1` snapshot into the `ip_geo` slot
+    /// (`ip_enrichments` with `platform_feed = 2` + `enrichment_slot_commits`).
+    ///
+    /// P1-6: NEVER writes into `platform_feed_commits` under `feed_id = 'ipinfo_lite'`, so
+    /// signed `.nanfeed` bundles' `high_water()` rollback fence is never poisoned.
+    /// `ip_enrichment_dict_refresh` (migration 205) gives an active `enrichment_slot_commits`
+    /// `slot = 'ip_geo'` entry priority over `platform_feed_commits` and cleanly restores
+    /// signed `ipinfo_lite` when withdrawn.
+    pub async fn load_bulk_ip_geo_snap(
+        &self,
+        pool: &sqlx::PgPool,
+        snap: &crate::enrichment::bulk_feed::BulkIpCidrSnap,
+        slug: &str,
+        generation: u64,
+        replaces_slot: Option<&str>,
+    ) -> Result<u64> {
+        let lease = Self::acquire_platform_install_lease(pool).await?;
+        let result = async {
+            let now_ms = Utc::now().timestamp_millis();
+            let key = bulk_feed_storage_key(slug, generation);
+            let mut insert = crate::db::clickhouse_insert::insert::<IpRow>(
+                &self.writer(),
+                &self.table(IP_TABLE),
+            )
+            .await?;
+            let mut written = 0u64;
+            for (network, view) in snap.iter_cidrs() {
+                let row = build_bulk_ip_geo_row(network, &view, &key, now_ms);
+                insert.write(&row).await?;
+                written += 1;
+            }
+            insert.end().await?;
+
+            self.commit_slots(&[build_bulk_ip_geo_commit_row(
+                slug,
+                generation,
+                &key,
+                replaces_slot,
+                now_ms,
+            )])
+            .await?;
+
+            self.activate_strict(true, false).await?;
+            self.reclaim_bulk_feed_slots().await;
+            Ok(written)
+        }
+        .await;
+        lease.release().await;
+        result
+    }
+
+    /// Load a compiled declarative BulkFeed `NANOIPC1` snapshot into the additive `ip_context`
+    /// ClickHouse slot (`ip_context_enrichments` + `enrichment_slot_commits` + split dictionary pair).
+    pub async fn load_bulk_ip_context_snap(
+        &self,
+        pool: &sqlx::PgPool,
+        snap: &crate::enrichment::bulk_feed::BulkIpCidrSnap,
+        slug: &str,
+        generation: u64,
+        replaces_slot: Option<&str>,
+    ) -> Result<u64> {
+        let lease = Self::acquire_platform_install_lease(pool).await?;
+        let result = async {
+            let now_ms = Utc::now().timestamp_millis();
+            let key = bulk_feed_storage_key(slug, generation);
+            let mut insert = crate::db::clickhouse_insert::insert::<IpContextRow>(
+                &self.writer(),
+                &self.table(IP_CONTEXT_TABLE),
+            )
+            .await?;
+            let mut written = 0u64;
+            for (network, view) in snap.iter_cidrs() {
+                let attrs_json = serde_json::Value::Object(view.to_json_map()).to_string();
+                let row = IpContextRow {
+                    network,
+                    slot: "ip_context".to_string(),
+                    slug: slug.to_string(),
+                    namespace: snap.namespace.clone(),
+                    source_id: key.clone(),
+                    attrs_json,
+                    updated_at: now_ms,
+                    deleted: 0,
+                };
+                insert.write(&row).await?;
+                written += 1;
+            }
+            insert.end().await?;
+
+            self.commit_slots(&[SlotCommitRow {
+                slot: "ip_context".to_string(),
+                slug: slug.to_string(),
+                generation,
+                storage_key: key,
+                replaces_slot: replaces_slot.unwrap_or_default().to_string(),
+                committed_at: now_ms,
+            }])
+            .await?;
+
+            self.activate_ip_context().await?;
+            self.reclaim_bulk_feed_slots().await;
+            Ok(written)
+        }
+        .await;
+        lease.release().await;
+        result
+    }
+
+    /// Load a compiled declarative BulkFeed IOC document into `custom_enrichment_results`
+    /// (`platform_feed = 1`, `is_marketplace = 1`) and activate `ioc_enrichment_dict`.
+    pub async fn load_bulk_ioc_doc(
+        &self,
+        pool: &sqlx::PgPool,
+        doc: &crate::enrichment::nano_feeds::NanoIocFeedDoc,
+        slug: &str,
+        generation: u64,
+        hard_expiry: Option<DateTime<Utc>>,
+    ) -> Result<u64> {
+        let lease = Self::acquire_platform_install_lease(pool).await?;
+        let result = async {
+            let now = Utc::now();
+            let now_ms = now.timestamp_millis();
+            let default_exp_ms = hard_expiry
+                .unwrap_or_else(|| now + chrono::Duration::days(30))
+                .timestamp_millis();
+            let key = bulk_feed_storage_key(slug, generation);
+            let enrichment_id = feed_enrichment_id(&format!("bulk_ioc:{slug}"));
+
+            let mut written = 0u64;
+            for chunk in doc.entries.chunks(IOC_CHUNK) {
+                let mut insert = crate::db::clickhouse_insert::insert::<IocRow>(
+                    &self.writer(),
+                    &self.table(IOC_TABLE),
+                )
+                .await?;
+                for entry in chunk {
+                    let Some((key_type, key_value)) = ioc_key(&entry.ioc_type, &entry.indicator)
+                    else {
+                        continue;
+                    };
+                    let expires_at = entry
+                        .expires_at
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.timestamp_millis())
+                        .unwrap_or(default_exp_ms);
+                    if expires_at <= now_ms {
+                        continue;
+                    }
+                    let data_str = entry
+                        .data
+                        .as_ref()
+                        .map(serde_json::Value::to_string)
+                        .unwrap_or_else(|| {
+                            serde_json::json!({
+                                "bulk_feed": slug,
+                                "ioc_type": entry.ioc_type,
+                                "ioc_value": entry.indicator,
+                            })
+                            .to_string()
+                        });
+                    let row = IocRow {
+                        namespace: key.clone(),
+                        enrichment_id,
+                        enrichment_name: slug.to_string(),
+                        key_type: key_type.to_string(),
+                        key_value,
+                        risk_score: entry.risk_score,
+                        tags: entry.tags.clone(),
+                        data: data_str,
+                        fetched_at: now_ms,
+                        expires_at,
+                        version: (generation.clamp(1, u32::MAX as u64)) as u32,
+                        is_ioc: 1,
+                        threat_type: entry.threat_type.clone(),
+                        malware: entry.malware.clone().unwrap_or_default(),
+                        confidence: entry.confidence.min(100),
+                        is_marketplace: 1,
+                        platform_feed: 1,
+                    };
+                    insert.write(&row).await?;
+                    written += 1;
+                }
+                insert.end().await?;
+            }
+
+            let commit_seq = self.next_platform_commit_sequence().await?;
+            // Commit under distinct `bulk_ioc:{slug}` feed_id with `revision: 0` so signed
+            // platform feeds (`ipinfo_lite`, `threatfox`, `tor_exit_nodes`) are untouched.
+            self.commit(&[CommitRow {
+                sequence: commit_seq,
+                feed_id: format!("bulk_ioc:{slug}"),
+                storage_key: key.clone(),
+                revision: 0,
+                hard_expiry: default_exp_ms,
+                committed_at: now_ms,
+                receipt: String::new(),
+            }])
+            .await?;
+            self.commit_slots(&[SlotCommitRow {
+                slot: "ioc".to_string(),
+                slug: slug.to_string(),
+                generation,
+                storage_key: key,
+                replaces_slot: String::new(),
+                committed_at: now_ms,
+            }])
+            .await?;
+
+            self.activate_strict(false, true).await?;
+            self.reclaim().await;
+            Ok(written)
+        }
+        .await;
+        lease.release().await;
+        result
+    }
+
+    /// Withdraw ONLY the `ip_geo` slot override for a declarative BulkFeed in ClickHouse
+    /// (P1-6 + P2-17), keeping the feed's own `ip_context` / `ioc` rows intact and immediately
+    /// restoring signed `ipinfo_lite` from `platform_feed_commits` without modifying
+    /// `platform_feed_commits`.
+    pub async fn withdraw_bulk_ip_geo_override(
+        &self,
+        pool: &sqlx::PgPool,
+        slug: &str,
+        generation: u64,
+    ) -> Result<()> {
+        let lease = Self::acquire_platform_install_lease(pool).await?;
+        let result = async {
+            let now_ms = Utc::now().timestamp_millis();
+            self.commit_slots(&[build_bulk_ip_geo_withdraw_row(slug, generation, now_ms)])
+                .await?;
+            self.activate_strict(true, false).await?;
+            self.reclaim_bulk_feed_slots().await;
+            Ok(())
+        }
+        .await;
+        lease.release().await;
+        result
+    }
+
+    /// Withdraw a declarative BulkFeed slot in ClickHouse. If the feed was replacing `ip_geo`,
+    /// withdraws the `enrichment_slot_commits` `ip_geo` override so `ip_enrichment_dict_refresh`
+    /// cleanly restores the latest signed `ipinfo_lite` generation from `platform_feed_commits`
+    /// WITHOUT writing to `platform_feed_commits` under `ipinfo_lite` (P1-6).
+    pub async fn withdraw_bulk_feed_slot(
+        &self,
+        pool: &sqlx::PgPool,
+        slug: &str,
+        slot: &str,
+        replaces_slot: Option<&str>,
+        generation: u64,
+    ) -> Result<()> {
+        let lease = Self::acquire_platform_install_lease(pool).await?;
+        let result = async {
+            let now_ms = Utc::now().timestamp_millis();
+            let mut slot_rows = vec![SlotCommitRow {
+                slot: slot.to_string(),
+                slug: slug.to_string(),
+                generation,
+                storage_key: String::new(),
+                replaces_slot: replaces_slot.unwrap_or_default().to_string(),
+                committed_at: now_ms,
+            }];
+            if replaces_slot == Some("ip_geo") && slot != "ip_geo" {
+                slot_rows.push(build_bulk_ip_geo_withdraw_row(slug, generation, now_ms));
+            }
+            self.commit_slots(&slot_rows).await?;
+
+            if slot == "ip_context" {
+                self.activate_ip_context().await?;
+            }
+            if slot == "ip_geo" || replaces_slot == Some("ip_geo") {
+                self.activate_strict(true, false).await?;
+            }
+            if slot == "ioc" {
+                let commit_seq = self.next_platform_commit_sequence().await?;
+                self.commit(&[CommitRow {
+                    sequence: commit_seq,
+                    feed_id: format!("bulk_ioc:{slug}"),
+                    storage_key: String::new(),
+                    revision: 0,
+                    hard_expiry: now_ms,
+                    committed_at: now_ms,
+                    receipt: String::new(),
+                }])
+                .await?;
+                self.activate_strict(false, true).await?;
+                self.reclaim().await;
+            }
+            self.reclaim_bulk_feed_slots().await;
+            Ok(())
+        }
+        .await;
+        lease.release().await;
+        result
+    }
+
+    /// Query the current `platform_feed_commits` high-water sequence and return `max + 1`.
+    /// Propagates ClickHouse read errors instead of falling back to `0` (R2-31), which
+    /// would write `sequence = 1`, lose `argMax`, and let reclaim purge the fresh generation.
+    pub(crate) async fn next_platform_commit_sequence(&self) -> Result<u64> {
+        let max_seq: u64 = self
+            .ch
+            .query(&format!(
+                "SELECT ifNull(max(sequence), 0) FROM {}",
+                self.commits_read()
+            ))
+            .fetch_one()
+            .await
+            .context("query current platform_feed_commits max sequence")?;
+        Ok(max_seq.saturating_add(1))
+    }
+
+    async fn activate_ip_context(&self) -> Result<()> {
+        if self.database != "nanosiem" {
+            return Ok(());
+        }
+        let res = tokio::time::timeout(ACTIVATION_TIMEOUT, async {
+            crate::enrichment::ip_geo::refresh_view_and_wait(
+                &self.ch_admin,
+                IP_CONTEXT_DICT_REFRESH,
+                &self.on_cluster,
+            )
+            .await?;
+            crate::enrichment::ip_geo::reload_ip_context_pair(
+                &self.ch_admin,
+                &self.ch,
+                &self.on_cluster,
+            )
+            .await?;
+            anyhow::Ok(())
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                bail!("ip_context dictionary activation failed: {error:#}")
+            }
+            Err(_) => {
+                bail!("ip_context dictionary activation timed out")
+            }
+        }
+    }
+}
+
+/// Build an `ip_enrichments` row for a declarative BulkFeed `ip_geo` override with
+/// `platform_feed = BULK_FEED_MARKER` (`2`), isolated from signed `.nanfeed` rows (`1`).
+pub(crate) fn build_bulk_ip_geo_row(
+    network: String,
+    view: &crate::enrichment::bulk_feed::IpFeedRecordView<'_>,
+    storage_key: &str,
+    now_ms: i64,
+) -> IpRow {
+    let country_code = view
+        .get_str("country_code")
+        .or_else(|| view.get_str("country"))
+        .unwrap_or_default()
+        .to_string();
+    let country = view
+        .get_str("country")
+        .or_else(|| view.get_str("country_code"))
+        .unwrap_or_default()
+        .to_string();
+    let continent_code = view
+        .get_str("continent_code")
+        .or_else(|| view.get_str("continent"))
+        .unwrap_or_default()
+        .to_string();
+    let continent = view
+        .get_str("continent")
+        .or_else(|| view.get_str("continent_code"))
+        .unwrap_or_default()
+        .to_string();
+    let asn = view
+        .get_str("asn")
+        .map(str::to_string)
+        .or_else(|| {
+            view.get_i64("asn")
+                .filter(|&n| n > 0)
+                .map(|n| format!("AS{n}"))
+        })
+        .unwrap_or_default();
+    let as_name = view
+        .get_str("as_name")
+        .or_else(|| view.get_str("organization"))
+        .unwrap_or_default()
+        .to_string();
+    let as_domain = view.get_str("as_domain").unwrap_or_default().to_string();
+    IpRow {
+        network,
+        country,
+        country_code,
+        continent,
+        continent_code,
+        asn,
+        as_name,
+        as_domain,
+        source_id: storage_key.to_string(),
+        updated_at: now_ms,
+        deleted: 0,
+        platform_feed: BULK_FEED_MARKER,
+    }
+}
+
+/// Build the `enrichment_slot_commits` commit row for a BulkFeed `ip_geo` load.
+pub(crate) fn build_bulk_ip_geo_commit_row(
+    slug: &str,
+    generation: u64,
+    storage_key: &str,
+    replaces_slot: Option<&str>,
+    committed_at: i64,
+) -> SlotCommitRow {
+    SlotCommitRow {
+        slot: "ip_geo".to_string(),
+        slug: slug.to_string(),
+        generation,
+        storage_key: storage_key.to_string(),
+        replaces_slot: replaces_slot.unwrap_or("ip_geo").to_string(),
+        committed_at,
+    }
+}
+
+/// Build the `enrichment_slot_commits` withdrawal row (empty `storage_key`) for `ip_geo`.
+pub(crate) fn build_bulk_ip_geo_withdraw_row(
+    slug: &str,
+    generation: u64,
+    committed_at: i64,
+) -> SlotCommitRow {
+    SlotCommitRow {
+        slot: "ip_geo".to_string(),
+        slug: slug.to_string(),
+        generation,
+        storage_key: String::new(),
+        replaces_slot: String::new(),
+        committed_at,
+    }
 }
 
 /// Where refresh state is read: every replica on a cluster, else the node.
@@ -835,6 +1477,45 @@ pub fn refresh_probe_sql(source: &str, db: &str, view: &str) -> String {
                 any(exception) AS error \
          FROM {source} WHERE database = '{db}' AND view = '{view}'"
     )
+}
+
+/// Session-scoped PostgreSQL advisory lock guard for BulkFeed ClickHouse operations.
+/// Declared with `_slot` after `conn` so the pinned-session semaphore permit is
+/// released strictly after the pooled connection returns to the pool (or is detached).
+struct BulkInstallLease {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    lock_id: i64,
+    _slot: crate::db::pinned_session::PinnedSlot,
+}
+
+impl BulkInstallLease {
+    /// Release the lease (dropping it without calling `release` also closes the
+    /// underlying session so the advisory lock is immediately freed).
+    async fn release(mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            if sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(self.lock_id)
+                .execute(&mut *conn)
+                .await
+                .is_err()
+            {
+                // Never return a connection that may still hold the lock.
+                let _ = conn.detach();
+            }
+        }
+    }
+}
+
+impl Drop for BulkInstallLease {
+    fn drop(&mut self) {
+        // R2-10: a cancelled/aborted holder (e.g. scheduler leadership loss) never
+        // ran `release()`: detach and close the connection so PostgreSQL ends the
+        // session and releases `INSTALL_LOCK_ID` immediately instead of leaking it
+        // onto a pooled connection until idle recycle.
+        if let Some(conn) = self.conn.take() {
+            drop(conn.detach());
+        }
+    }
 }
 
 #[cfg(test)]

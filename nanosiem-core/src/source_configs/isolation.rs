@@ -432,18 +432,50 @@ fn strip_ansi(s: &str) -> String {
 }
 
 /// The standalone config for one rendered pull source: its own file plus a
-/// blackhole consuming its routing transform, so every component in the file
-/// is reachable and gets built.
+/// blackhole consuming its routing transform (and any platform-owned FDR
+/// lookups prep transform, replacing the platform env-interpolated HTTP sink
+/// so `--no-environment` isolation validation succeeds cleanly).
 pub(crate) fn isolation_files(rendered_source_toml: &str, route_name: &str) -> Vec<(String, String)> {
+    let mut inputs = vec![route_name.to_string()];
+    let source_for_isolation = if let Some((head, tail)) =
+        rendered_source_toml.split_once(super::crowdstrike_fdr::FDR_LOOKUPS_SINK_MARKER)
+    {
+        // Collect any `[transforms.<name>_fdr_lookups_prep]` referenced by the stripped sink so
+        // `nano_isolation_sink` still consumes it and `vector validate` compiles its VRL!
+        if let Ok(sink_doc) = toml::from_str::<toml::Table>(tail) {
+            if let Some(sinks) = sink_doc.get("sinks").and_then(|v| v.as_table()) {
+                for def in sinks.values() {
+                    if let Some(arr) = def.get("inputs").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(inp) = item.as_str() {
+                                if !inputs.iter().any(|existing| existing == inp) {
+                                    inputs.push(inp.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        head.to_string()
+    } else {
+        rendered_source_toml.to_string()
+    };
+
+    let inputs_toml: Vec<String> = inputs
+        .iter()
+        .map(|i| format!("\"{}\"", i.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
     let sink = format!(
         "# NAN-4936 isolation stub: consumes the source under test.\n\
          [sinks.{ISOLATION_SINK}]\n\
          type = \"blackhole\"\n\
-         inputs = [\"{route_name}\"]\n\
-         print_interval_secs = 0\n"
+         inputs = [{}]\n\
+         print_interval_secs = 0\n",
+        inputs_toml.join(", ")
     );
     vec![
-        ("source.toml".to_string(), rendered_source_toml.to_string()),
+        ("source.toml".to_string(), source_for_isolation),
         ("zz_isolation_sink.toml".to_string(), sink),
     ]
 }

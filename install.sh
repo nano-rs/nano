@@ -1295,11 +1295,11 @@ configure_automatic_backups() {
 }
 
 # Pure-nanostore secrets (NAN-6099): ensure NANO_STORAGE_ENGINE=nanostore plus
-# strong random NANO_INTERNAL_CONTROL_TOKEN and NANO_INGEST_TOKEN in .env.
+# strong random NANO_INTERNAL_CONTROL_TOKEN, NANO_INGEST_TOKEN, and NANO_FDR_LOOKUPS_TOKEN in .env.
 # Pass "tokens-only" as the second argument to leave NANO_STORAGE_ENGINE alone (the cutover
 # records the engine last, only after the switch succeeded; R2 E1-3).
 ensure_nanostore_secrets() {
-    local target="${1:-.env}" mode="${2:-}" ctrl_tok ingest_tok
+    local target="${1:-.env}" mode="${2:-}" ctrl_tok ingest_tok fdr_tok
     local -a updates=()
     if [[ "$mode" != "tokens-only" && "$(env_value NANO_STORAGE_ENGINE)" != "nanostore" ]]; then
         updates+=("NANO_STORAGE_ENGINE=nanostore")
@@ -1318,7 +1318,14 @@ ensure_nanostore_secrets() {
     if [[ -z "$(env_value NANO_INTERNAL_ADMIN_TOKEN)" ]]; then
         updates+=("NANO_INTERNAL_ADMIN_TOKEN=$(gen_secret)")
     fi
-    unset ctrl_tok ingest_tok
+    # Narrow-scope CrowdStrike FDR lookups token (R2-3): authenticates only
+    # POST /internal/entity-directory/fdr-lookups from connector-runner / Vector.
+    fdr_tok=$(env_value NANO_FDR_LOOKUPS_TOKEN)
+    if [[ -z "$fdr_tok" ]]; then
+        fdr_tok=$(gen_secret)
+        updates+=("NANO_FDR_LOOKUPS_TOKEN=$fdr_tok")
+    fi
+    unset ctrl_tok ingest_tok fdr_tok
     if (( ${#updates[@]} > 0 )); then
         nano_env_atomic_rewrite_locked "$target" "$PWD/.env" nano_env_set_keys_writer "${updates[@]}" \
             || fail "Could not record nanostore tokens in $target."
@@ -5177,41 +5184,62 @@ write_auto_sizing_block() {
 }
 
 # Pure single-node nano/spool VM container memory auto-sizing (no ClickHouse / Vector).
-# Emits container cgroup limits scaled to host RAM (85% total budget after fixed sidecars),
-# leaving embedded DuckDB concurrency, memory limits, threads, and reader caches to auto-size
-# dynamically inside each container from its real cgroup memory & CPU envelope.
+# Delegates to scripts/lib/resource-sizing.sh (--nanostore-role single) so bare-metal
+# 64-512+ GiB hosts allocate RAM proportionally with no 32 GiB hard ceiling, emit
+# per-service NANO_*_ROLE_MEMORY_SHARE_PCT and tuned PostgreSQL settings, and leave
+# embedded DuckDB / cache / WAL caps to nano-budget auto-sizing from container limits.
 compute_nanostore_single_host_sizing_env() {
     local cpu_cores="$1" mem_mib="$2" monitoring="${3:-0}"
-    local fixed_mib=2048 # Valkey (512M) + web (256M) + nginx (256M) + connector (1024M)
+    if [[ -n "${RESOURCE_SIZING:-}" && -r "$RESOURCE_SIZING" ]]; then
+        local args=(--nanostore-role single --cpu "$cpu_cores" --memory-mib "$mem_mib")
+        [[ "$monitoring" == "1" ]] && args+=(--monitoring)
+        bash "$RESOURCE_SIZING" "${args[@]}"
+        return $?
+    fi
+    local os_reserve_mib=$(( mem_mib * 15 / 100 ))
+    (( os_reserve_mib < 512 )) && os_reserve_mib=512
+    (( os_reserve_mib > 32768 )) && os_reserve_mib=32768
+    local budget_mib=$(( mem_mib - os_reserve_mib ))
+    local fixed_mib=2048 # Valkey/Redis (512M) + web (256M) + nginx (256M) + connector (1024M)
     [[ "$monitoring" == "1" ]] && fixed_mib=$(( fixed_mib + 512 ))
-    local budget_mib=$(( mem_mib * 85 / 100 ))
     local usable_mib=$(( budget_mib - fixed_mib ))
     local pg_mib api_mib jobs_mib spool_mib search_mib rem_mib
 
     if (( usable_mib < 3072 )); then
-        pg_mib=384; api_mib=1024; jobs_mib=1024; spool_mib=1024; search_mib=1024
+        pg_mib=512; api_mib=1024; jobs_mib=1024; spool_mib=1024; search_mib=1024
     else
-        pg_mib=$(( usable_mib * 7 / 100 ))
-        (( pg_mib < 512 )) && pg_mib=512
-        (( pg_mib > 8192 )) && pg_mib=8192
+        pg_mib=$(( usable_mib * 10 / 100 ))
+        if (( usable_mib >= 4864 && pg_mib < 768 )); then
+            pg_mib=768
+        elif (( pg_mib < 512 )); then
+            pg_mib=512
+        fi
+        (( pg_mib > 32768 )) && pg_mib=32768
 
         api_mib=$(( usable_mib * 10 / 100 ))
         (( api_mib < 1024 )) && api_mib=1024
-        (( api_mib > 8192 )) && api_mib=8192
+        (( api_mib > 32768 )) && api_mib=32768
 
-        jobs_mib=$(( usable_mib * 18 / 100 ))
+        jobs_mib=$(( usable_mib * 15 / 100 ))
         (( jobs_mib < 1024 )) && jobs_mib=1024
-        (( jobs_mib > 16384 )) && jobs_mib=16384
+        (( jobs_mib > 65536 )) && jobs_mib=65536
 
         rem_mib=$(( usable_mib - pg_mib - api_mib - jobs_mib ))
         spool_mib=$(( rem_mib / 2 ))
         (( spool_mib < 1024 )) && spool_mib=1024
-        (( spool_mib > 32768 )) && spool_mib=32768
 
         search_mib=$(( rem_mib - spool_mib ))
         (( search_mib < 1024 )) && search_mib=1024
-        (( search_mib > 32768 )) && search_mib=32768
     fi
+
+    local spool_pct=$(( spool_mib * 100 / mem_mib ))
+    local search_pct=$(( search_mib * 100 / mem_mib ))
+    local api_pct=$(( api_mib * 100 / mem_mib ))
+    local jobs_pct=$(( jobs_mib * 100 / mem_mib ))
+    (( spool_pct < 10 )) && spool_pct=10; (( spool_pct > 85 )) && spool_pct=85
+    (( search_pct < 10 )) && search_pct=10; (( search_pct > 85 )) && search_pct=85
+    (( api_pct < 10 )) && api_pct=10; (( api_pct > 85 )) && api_pct=85
+    (( jobs_pct < 10 )) && jobs_pct=10; (( jobs_pct > 85 )) && jobs_pct=85
 
     cat <<EOF
 POSTGRES_MEM_LIMIT=${pg_mib}M
@@ -5219,6 +5247,12 @@ NANO_API_MEM_LIMIT=${api_mib}M
 NANO_JOBS_MEM_LIMIT=${jobs_mib}M
 NANO_OCSF_MEM_LIMIT=${spool_mib}M
 NANO_SEARCH_MEM_LIMIT=${search_mib}M
+NANO_MEMORY_BUDGET_BYTES=auto
+NANO_CPU_BUDGET=auto
+NANO_OCSF_ROLE_MEMORY_SHARE_PCT=${spool_pct}
+NANO_SEARCH_ROLE_MEMORY_SHARE_PCT=${search_pct}
+NANO_API_ROLE_MEMORY_SHARE_PCT=${api_pct}
+NANO_JOBS_ROLE_MEMORY_SHARE_PCT=${jobs_pct}
 NANO_DETECTED_CPU_CORES=${cpu_cores}
 NANO_DETECTED_MEMORY_MIB=${mem_mib}
 EOF
@@ -5915,6 +5949,29 @@ agentlane_ensure_gate_token() {
     NANO_BACKFILLED_SECRET_KEYS="${NANO_BACKFILLED_SECRET_KEYS:+$NANO_BACKFILLED_SECRET_KEYS, }NANO_AGENTLANE_GATE_TOKEN"
     ok "Generated NANO_AGENTLANE_GATE_TOKEN in .env (the Agent Lane gate's key to nano-api)"
 }
+
+# Narrow-scope token authenticating POST /internal/entity-directory/fdr-lookups
+# from connector-runner / Vector (R2-3). Generated once, preserved across upgrades;
+# .env stays mode 600. Role split: only the canonical app host generates it.
+ensure_fdr_lookups_token() {
+    local target="${1:-.env}" token
+    token=$(env_value NANO_FDR_LOOKUPS_TOKEN)
+    if [[ -n "$token" ]]; then
+        token=""
+        return 0
+    fi
+    if [[ "$MULTI_NODE" == "1" && "${APP_SECRET_OWNER:-0}" != "1" ]]; then
+        token=""
+        return 0
+    fi
+    token=$(gen_secret) || fail "Could not generate NANO_FDR_LOOKUPS_TOKEN."
+    [[ ${#token} -ge 32 ]] || fail "Could not generate NANO_FDR_LOOKUPS_TOKEN."
+    nano_env_atomic_rewrite_locked "$target" "$PWD/.env" nano_env_set_keys_writer "NANO_FDR_LOOKUPS_TOKEN=$token" \
+        || { token=""; fail "Could not record NANO_FDR_LOOKUPS_TOKEN in $target."; }
+    token=""
+    chmod 600 "$target" 2>/dev/null || true
+    NANO_BACKFILLED_SECRET_KEYS="${NANO_BACKFILLED_SECRET_KEYS:+$NANO_BACKFILLED_SECRET_KEYS, }NANO_FDR_LOOKUPS_TOKEN"
+}
 # >>> second copy of the event data (NAN-5929) >>>
 # ----------------------------------------------------------------------------
 # "Keep a second copy of your event data?" A copy only protects events when it
@@ -6275,6 +6332,7 @@ if [[ -f .env ]]; then
     # NAN-5880: before the role-split prepare-only stop below, so the shared
     # .env copied to the ClickHouse hosts carries it.
     agentlane_ensure_gate_token
+    ensure_fdr_lookups_token .env
     # Security review 2026-11-08: values nano once shipped as defaults or
     # examples are public. They are replaced here, before any service starts.
     if [[ ",${NANO_ROTATED_SECRET_KEYS// /}," == *,JWT_SECRET,* ]]; then
@@ -6537,6 +6595,7 @@ EOF
     mv "$ENV_TEMP_FILE" .env
     ENV_TEMP_FILE=""
 
+    ensure_fdr_lookups_token .env
     if [[ "$STORAGE_ENGINE" == "nanostore" ]]; then
         ensure_nanostore_secrets .env
     fi

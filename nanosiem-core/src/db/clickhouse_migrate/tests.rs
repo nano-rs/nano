@@ -1786,37 +1786,57 @@ mod tests {
         );
     }
 
-    /// NAN-4948 (migration 184): the IP and marketplace-IOC refresh MVs read the
-    /// platform_feed_commits GLOBAL IN subquery too, so both bases of each are
-    /// registered and rewritten on clusters.
+    /// NAN-4948 (migration 184) + migration 205 (P1-9): the IP, IP-context, and
+    /// marketplace-IOC refresh MVs read commit-marker GLOBAL IN subqueries too,
+    /// so every base of each is registered and rewritten to `_distributed` on clusters.
     #[test]
     fn platform_feed_refreshes_repoint_both_bases() {
         use crate::db::clickhouse_migrate::distributed::repoint_from_table;
-        let mig = include_str!("../../../../clickhouse/184_platform_feed_commits.sql");
-        for (mv, data_base) in [
-            ("ip_enrichment_dict_refresh", "ip_enrichments"),
-            ("ioc_enrichment_dict_refresh", "custom_enrichment_results"),
+        let mig184 = include_str!("../../../../clickhouse/184_platform_feed_commits.sql");
+        let mig205 = include_str!("../../../../clickhouse/205_bulk_feed_slots.sql");
+
+        for (mv, expected_bases, sql) in [
+            (
+                "ip_enrichment_dict_refresh",
+                vec!["ip_enrichments", "platform_feed_commits", "enrichment_slot_commits"],
+                mig205,
+            ),
+            (
+                "ip_context_dict_refresh",
+                vec!["ip_context_enrichments", "enrichment_slot_commits"],
+                mig205,
+            ),
+            (
+                "ioc_enrichment_dict_refresh",
+                vec!["custom_enrichment_results", "platform_feed_commits"],
+                mig184,
+            ),
         ] {
             let bases: Vec<&str> = ClickHouseMigrator::DICT_REFRESH_MV_BASES
                 .iter()
                 .filter(|(m, _)| *m == mv)
                 .map(|(_, base)| *base)
                 .collect();
-            assert_eq!(bases, vec![data_base, "platform_feed_commits"], "{mv}");
+            assert_eq!(bases, expected_bases, "{mv}");
             for base in &bases {
-                assert!(ClickHouseMigrator::DISTRIBUTED_TABLES.contains(base), "{base} needs a wrapper");
+                assert!(
+                    ClickHouseMigrator::DISTRIBUTED_TABLES.contains(base),
+                    "{base} needs a wrapper"
+                );
             }
             let head = format!("ALTER TABLE nanosiem.{mv}\nMODIFY QUERY ");
-            let start = mig.find(&head).unwrap_or_else(|| panic!("{mv} not modified")) + head.len();
-            let mut body = mig[start..].split(';').next().unwrap().to_string();
+            let start = sql.find(&head).unwrap_or_else(|| panic!("{mv} not modified")) + head.len();
+            let mut body = sql[start..].split(';').next().unwrap().to_string();
             for base in &bases {
-                body = repoint_from_table(&body, "nanosiem", base).expect("base referenced");
+                body = repoint_from_table(&body, "nanosiem", base)
+                    .unwrap_or_else(|| panic!("{mv} did not reference bare nanosiem.{base}"));
             }
-            assert!(body.contains(&format!("FROM nanosiem.{data_base}_distributed")), "{body}");
-            assert!(
-                body.contains("GLOBAL IN (SELECT argMax(storage_key, (sequence, committed_at)) FROM nanosiem.platform_feed_commits_distributed GROUP BY feed_id)"),
-                "{body}"
-            );
+            for base in &bases {
+                assert!(
+                    body.contains(&format!("nanosiem.{base}_distributed")),
+                    "{mv} missing repointed {base}_distributed: {body}"
+                );
+            }
         }
     }
 

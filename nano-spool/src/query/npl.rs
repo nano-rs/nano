@@ -242,9 +242,52 @@ pub(crate) fn bounded_rex_sed_replace(
     Some(out)
 }
 
-/// Maximum distinct groups processed in Gear-1 Pure Rust before transparent escalation to Gear-2
+/// Floor for distinct groups processed in Gear-1 Pure Rust before transparent escalation to Gear-2
 /// DuckDB (ensures high-NDV queries spill cleanly to NVMe `temp_directory`!).
 pub const GEAR1_MAX_GROUPS: usize = 65_536;
+
+/// Upper bound for explicit `NANO_GEAR1_MAX_GROUPS` overrides (`4,000,000` groups).
+pub const GEAR1_MAX_GROUPS_CEILING: usize = 4_000_000;
+
+#[cfg(test)]
+thread_local! {
+    static GEAR1_MAX_GROUPS_TEST_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_gear1_max_groups_for_test<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GEAR1_MAX_GROUPS_TEST_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = GEAR1_MAX_GROUPS_TEST_OVERRIDE.with(|c| c.replace(Some(limit)));
+    let _guard = Reset(prev);
+    f()
+}
+
+pub(crate) fn parse_gear1_max_groups(raw: Option<&str>, budget_default: usize) -> usize {
+    raw.filter(|s| !nano_budget::is_auto_or_empty(s))
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(GEAR1_MAX_GROUPS, GEAR1_MAX_GROUPS_CEILING))
+        .unwrap_or_else(|| budget_default.clamp(GEAR1_MAX_GROUPS, GEAR1_MAX_GROUPS_CEILING))
+}
+
+/// Resolve the active Gear-1 group cap from `NANO_GEAR1_MAX_GROUPS` (explicit non-`"auto"`
+/// override clamped to `65_536..=4_000_000`) or
+/// [`nano_budget::RuntimeResourceBudget::gear1_max_groups`] when unset / `"auto"`.
+pub fn configured_gear1_max_groups() -> usize {
+    #[cfg(test)]
+    if let Some(override_val) = GEAR1_MAX_GROUPS_TEST_OVERRIDE.with(std::cell::Cell::get) {
+        return override_val.clamp(GEAR1_MAX_GROUPS, GEAR1_MAX_GROUPS_CEILING);
+    }
+    parse_gear1_max_groups(
+        std::env::var("NANO_GEAR1_MAX_GROUPS").ok().as_deref(),
+        nano_budget::RuntimeResourceBudget::detect().gear1_max_groups(),
+    )
+}
 
 /// Maximum `head N` bound eligible for Gear-1 Pure Rust top-K `sort | head N` on arbitrary columns.
 pub const GEAR1_MAX_TOPK_HEAD: usize = 10_000;
@@ -3834,6 +3877,9 @@ impl CiCompiledFilter {
     /// field-targeted predicates via raw-token/trigram filters unless `s_dir` proves the field is
     /// a plain scalar string leaf (never a nested JSON object whose keys are absent from value
     /// postings). Always prefer this over the schema-blind [`Self::may_match_stripe_full`].
+    ///
+    /// Conservatively assumes `segment_may_have_spilled_root = true`; prefer
+    /// [`Self::may_match_stripe_with_schema_for_segment`] when a `SegmentReader` is available.
     #[inline]
     pub fn may_match_stripe_with_schema(
         &self,
@@ -3846,6 +3892,24 @@ impl CiCompiledFilter {
             self.pruning_compiled(),
             filters,
             trigram_index_version,
+        )
+    }
+
+    /// Segment-aware counterpart to [`Self::may_match_stripe_with_schema`] (Fable P1-1 / CRE P0-3).
+    #[inline]
+    pub fn may_match_stripe_with_schema_for_segment(
+        &self,
+        s_dir: &crate::storage::StripeDirectory,
+        filters: &crate::storage::filter::StripeFilters,
+        trigram_index_version: u8,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
+        crate::query::filter_eval::eval_stripe_pruning_with_schema_for_segment(
+            s_dir,
+            self.pruning_compiled(),
+            filters,
+            trigram_index_version,
+            segment_may_have_spilled_root,
         )
     }
 
@@ -13213,5 +13277,25 @@ mod tests {
             analyze_pure_meta_filter(&f_contra).is_none(),
             "contradictory class_uid filter must not produce a PureMetaFilter"
         );
+    }
+
+    #[test]
+    fn configured_gear1_max_groups_respects_budget_and_explicit_overrides() {
+        assert_eq!(parse_gear1_max_groups(None, 524_288), 524_288);
+        assert_eq!(parse_gear1_max_groups(Some(""), 524_288), 524_288);
+        assert_eq!(parse_gear1_max_groups(Some("auto"), 524_288), 524_288);
+        assert_eq!(parse_gear1_max_groups(Some(" AUTO "), 131_072), 131_072);
+        assert_eq!(parse_gear1_max_groups(Some("bad"), 131_072), 131_072);
+        assert_eq!(
+            parse_gear1_max_groups(Some("1024"), 524_288),
+            GEAR1_MAX_GROUPS
+        );
+        assert_eq!(parse_gear1_max_groups(Some("250000"), 524_288), 250_000);
+        assert_eq!(
+            parse_gear1_max_groups(Some("99999999"), 524_288),
+            GEAR1_MAX_GROUPS_CEILING
+        );
+        let live = configured_gear1_max_groups();
+        assert!((GEAR1_MAX_GROUPS..=GEAR1_MAX_GROUPS_CEILING).contains(&live));
     }
 }

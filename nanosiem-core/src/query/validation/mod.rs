@@ -37,6 +37,7 @@ mod field_validation;
 mod query_checks;
 
 pub use cost_analysis::{analyze_query_cost, QueryCostAnalysis, QueryWarning, WarningSeverity};
+pub(crate) use derived_fields::collect_command_output_fields;
 pub use derived_fields::collect_derived_fields;
 pub use field_validation::{
     suggest_similar_fields, suggest_similar_fields_in, validate_field_name, validate_field_name_format,

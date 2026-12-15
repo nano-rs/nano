@@ -344,15 +344,26 @@ export function flattenEventFields(
     } else if (prefix === '') {
       const displayKey = ocsfDisplayKey(key, isOcsf);
       if (displayKey !== key && topLevelKeys.has(displayKey)) continue;
-      if (isOcsf && isObjectArray(value)) {
-        const unpacked = unpackObjectArrayLeaves(value, displayKey, 0);
-        if (unpacked.length > 0) {
-          for (const [leafPath, leafVal] of unpacked) {
-            if (!topLevelKeys.has(leafPath)) {
-              result.push([leafPath, leafVal]);
-            }
+      if (isOcsf) {
+        let arrVal: unknown = value;
+        if (typeof value === 'string') {
+          const trimmed = value.trim();
+          if (trimmed.startsWith('[{') && trimmed.endsWith(']')) {
+            try {
+              arrVal = JSON.parse(trimmed);
+            } catch { /* keep raw string */ }
           }
-          continue;
+        }
+        if (isObjectArray(arrVal)) {
+          const unpacked = unpackObjectArrayLeaves(arrVal, displayKey, 0);
+          if (unpacked.length > 0) {
+            for (const [leafPath, leafVal] of unpacked) {
+              if (!topLevelKeys.has(leafPath)) {
+                result.push([leafPath, leafVal]);
+              }
+            }
+            continue;
+          }
         }
       }
       result.push([displayKey, value]);

@@ -822,7 +822,7 @@ pub async fn delete_detection(
 
 /// Classify whether a detection query is eligible for native `nanostore` Tier-0
 /// real-time in-flight evaluation (`< 50 ms`, zero ClickHouse MV).
-pub(super) fn classify_realtime_for_nano(query: &str) -> Result<(), String> {
+pub(crate) fn classify_realtime_for_nano(query: &str) -> Result<(), String> {
     use nanosiem_search::nano_ocsf::signals::{classify_npl_tier, DetectionTier};
 
     match classify_npl_tier(query, 1) {
@@ -871,7 +871,7 @@ async fn archive_rule_for_nano(pool: &sqlx::PgPool, id: uuid::Uuid) -> Result<()
 /// If the rule currently has zero version rows, atomically snapshots `baseline`
 /// as inactive `v1` (`initial_creation`) first so the first edit lands as `v2`
 /// and remains revertible.
-async fn record_nano_rule_version(
+pub(crate) async fn record_nano_rule_version(
     pool: &sqlx::PgPool,
     baseline: Option<&DetectionRule>,
     rule: &DetectionRule,

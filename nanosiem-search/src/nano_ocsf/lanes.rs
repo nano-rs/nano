@@ -77,6 +77,10 @@ pub const PRIORITY0_DUCKDB_MAX_CONCURRENT_ENV: &str =
     "NANO_SEARCH_PRIORITY0_DUCKDB_MAX_CONCURRENT";
 /// Env var overriding interactive console search concurrency capacity.
 pub const INTERACTIVE_MAX_CONCURRENT_ENV: &str = "NANO_SEARCH_INTERACTIVE_MAX_CONCURRENT";
+/// Env var overriding reserved Interactive Tier-A (zero-I/O metadata) admission concurrency capacity.
+pub const TIER_A_ADMISSION_ENV: &str = "NANO_OCSF_TIER_A_ADMISSION";
+/// Env var overriding reserved Interactive Fast-Wave admission concurrency capacity.
+pub const FAST_WAVE_ADMISSION_ENV: &str = "NANO_OCSF_FAST_WAVE_ADMISSION";
 /// Env var overriding background / analytics search concurrency capacity.
 pub const BACKGROUND_MAX_CONCURRENT_ENV: &str = "NANO_SEARCH_BACKGROUND_MAX_CONCURRENT";
 /// Env var overriding bounded lane admission wait timeout (milliseconds).
@@ -89,6 +93,8 @@ pub const DEFAULT_PRIORITY0_DUCKDB_MAX_CONCURRENT: usize = 4;
 pub const DEFAULT_PRIORITY0_MAX_CONCURRENT: usize = 8;
 /// Default concurrent slots for Interactive analyst console searches.
 pub const DEFAULT_INTERACTIVE_MAX_CONCURRENT: usize = 8;
+/// Default concurrent slots for Interactive Tier-A zero-I/O header-only metadata searches.
+pub const DEFAULT_TIER_A_MAX_CONCURRENT: usize = 32;
 /// Default concurrent slots for Background / durable job queries.
 pub const DEFAULT_BACKGROUND_MAX_CONCURRENT: usize = 4;
 /// Default bounded lane wait timeout (30 seconds).
@@ -104,6 +110,12 @@ pub enum QueryLane {
     /// and authenticated internal/service callers. Interactive searches can never
     /// acquire permits from this lane.
     Priority0,
+    /// Dedicated isolated interactive lane for zero-I/O Tier-A header-only metadata queries
+    /// (e.g., `* | stats count() by class_uid`), preventing HoL starvation behind heavy scans.
+    InteractiveTierA,
+    /// Dedicated isolated interactive lane for bounded Gear-1 fast-wave queries
+    /// (e.g., `| head K`), preventing HoL starvation behind heavy scans.
+    InteractiveFastWave,
     /// Interactive console / analyst searches (default for user/API callers).
     #[default]
     Interactive,
@@ -117,6 +129,8 @@ impl QueryLane {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Priority0 => "priority0",
+            Self::InteractiveTierA => "interactive_tier_a",
+            Self::InteractiveFastWave => "interactive_fast_wave",
             Self::Interactive => "interactive",
             Self::Background => "background",
         }
@@ -137,12 +151,16 @@ impl QueryLane {
     /// Note: `Background` synchronous ad-hoc queries stay on `SearchLane::Interactive`
     /// (512MB RAM cap) unless explicitly launched through `NanoBackgroundJobs` on
     /// `SearchLane::HeavyLongHaul` so ad-hoc analytics queries cannot amplify per-query
-    /// DuckDB memory.
+    /// DuckDB memory. Both `InteractiveTierA` and `InteractiveFastWave` execute on the
+    /// interactive query engine (`SearchLane::Interactive`).
     #[inline]
     pub const fn default_search_lane(self) -> SearchLane {
         match self {
             Self::Priority0 => SearchLane::Priority0,
-            Self::Interactive | Self::Background => SearchLane::Interactive,
+            Self::InteractiveTierA
+            | Self::InteractiveFastWave
+            | Self::Interactive
+            | Self::Background => SearchLane::Interactive,
         }
     }
 }
@@ -207,28 +225,123 @@ pub fn default_background_admission_for(mem_mib: u64, cpus: usize) -> usize {
     cpu_target.min(ram_cap).max(2)
 }
 
-/// Default Priority 0 admission concurrency sized to effective container RAM & CPUs.
+/// Default Priority 0 admission concurrency sized to effective container/host RAM & CPUs via
+/// [`nano_budget::RuntimeResourceBudget::detect`].
 pub fn default_priority0_admission_concurrent() -> usize {
-    default_priority0_admission_for(
-        nano_spool::sizing::effective_container_memory_mib(),
-        nano_spool::sizing::effective_container_cpus(),
-    )
+    let budget = nano_budget::RuntimeResourceBudget::detect();
+    default_priority0_admission_for(budget.memory_mib(), budget.effective_cpus)
 }
 
-/// Default Interactive admission concurrency sized to effective container RAM & CPUs.
+/// Default Interactive admission concurrency sized to effective container/host RAM & CPUs via
+/// [`nano_budget::RuntimeResourceBudget::detect`].
 pub fn default_interactive_admission_concurrent() -> usize {
-    default_interactive_admission_for(
-        nano_spool::sizing::effective_container_memory_mib(),
-        nano_spool::sizing::effective_container_cpus(),
-    )
+    let budget = nano_budget::RuntimeResourceBudget::detect();
+    default_interactive_admission_for(budget.memory_mib(), budget.effective_cpus)
 }
 
-/// Default Background admission concurrency sized to effective container RAM & CPUs.
+/// Default Background admission concurrency sized to effective container/host RAM & CPUs via
+/// [`nano_budget::RuntimeResourceBudget::detect`].
 pub fn default_background_admission_concurrent() -> usize {
-    default_background_admission_for(
-        nano_spool::sizing::effective_container_memory_mib(),
-        nano_spool::sizing::effective_container_cpus(),
-    )
+    let budget = nano_budget::RuntimeResourceBudget::detect();
+    default_background_admission_for(budget.memory_mib(), budget.effective_cpus)
+}
+
+/// Pure RAM- and CPU-bounded default Interactive Fast-Wave admission concurrency (`12..=24`),
+/// giving bounded fast-wave searches a dedicated slot pool completely isolated from heavy
+/// `QueryLane::Interactive` scans.
+pub fn default_fast_wave_admission_for(mem_mib: u64, cpus: usize) -> usize {
+    default_interactive_admission_for(mem_mib, cpus).clamp(12, 24)
+}
+
+/// Resolve Interactive Tier-A (zero-I/O metadata) admission concurrency from lookup
+/// (`NANO_OCSF_TIER_A_ADMISSION`, default `32`, clamped `4..=128`).
+pub fn resolve_tier_a_admission_concurrent<F>(lookup: F) -> usize
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(TIER_A_ADMISSION_ENV)
+        .filter(|v| !nano_spool::sizing::is_auto_or_empty(v))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_TIER_A_MAX_CONCURRENT)
+        .clamp(4, 128)
+}
+
+/// Default Interactive Tier-A (zero-I/O metadata) admission concurrency from process env.
+pub fn default_tier_a_admission_concurrent() -> usize {
+    resolve_tier_a_admission_concurrent(|k| std::env::var(k).ok())
+}
+
+/// Default Interactive Fast-Wave admission concurrency from host budget (pure, zero env I/O).
+pub fn default_fast_wave_admission_from_budget() -> usize {
+    let budget = nano_budget::RuntimeResourceBudget::detect();
+    default_fast_wave_admission_for(budget.memory_mib(), budget.effective_cpus)
+}
+
+/// Resolve Interactive Fast-Wave admission concurrency from lookup
+/// (`NANO_OCSF_FAST_WAVE_ADMISSION`, default RAM/CPU-scaled `12..=24`, clamped `2..=64`).
+pub fn resolve_fast_wave_admission_concurrent<F>(lookup: F) -> usize
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let default_cap = default_fast_wave_admission_from_budget();
+    lookup(FAST_WAVE_ADMISSION_ENV)
+        .filter(|v| !nano_spool::sizing::is_auto_or_empty(v))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_cap)
+        .clamp(2, 64)
+}
+
+/// Default Interactive Fast-Wave admission concurrency from process env and host budget.
+pub fn default_fast_wave_admission_concurrent() -> usize {
+    resolve_fast_wave_admission_concurrent(|k| std::env::var(k).ok())
+}
+
+/// Pure configuration for the isolated interactive fast lanes (`InteractiveTierA` and
+/// `InteractiveFastWave`), keeping `QueryLaneConfig`'s 4 public fields backwards-compatible
+/// while decoupling `QueryLaneController::new` from `std::env::var`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastLaneConfig {
+    /// Dedicated concurrency cap for `QueryLane::InteractiveTierA` (default `32`, clamped `4..=128`).
+    pub tier_a_admission: usize,
+    /// Dedicated concurrency cap for `QueryLane::InteractiveFastWave` (default RAM/CPU-scaled `12..=24`, clamped `2..=64`).
+    pub fast_wave_admission: usize,
+}
+
+impl Default for FastLaneConfig {
+    fn default() -> Self {
+        Self {
+            tier_a_admission: DEFAULT_TIER_A_MAX_CONCURRENT,
+            fast_wave_admission: default_fast_wave_admission_from_budget(),
+        }
+    }
+}
+
+impl FastLaneConfig {
+    /// Load fast-lane capacities from process environment variables.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Pure env-lookup constructor (used by unit tests and `QueryLaneController::from_lookup`).
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self {
+            tier_a_admission: resolve_tier_a_admission_concurrent(&lookup),
+            fast_wave_admission: resolve_fast_wave_admission_concurrent(&lookup),
+        }
+    }
+}
+
+/// Resolve the DuckDB temporary scratch spill cap for `scratch_dir` via [`nano_budget::disk_budget`]
+/// (`clamp(70% of filesystem capacity, 2 GiB, 512 GiB)`), falling back to `fallback_bytes`.
+pub fn default_scratch_cap_bytes_for_dir(scratch_dir: &std::path::Path, fallback_bytes: u64) -> u64 {
+    nano_budget::disk_budget(scratch_dir)
+        .map(|d| d.duckdb_scratch_cap_bytes())
+        .unwrap_or(fallback_bytes)
 }
 
 /// Configuration for `nano/spool` query admission lanes.
@@ -1023,10 +1136,14 @@ impl Drop for QueryLanePermit {
 }
 
 /// Dedicated bounded fair-FIFO admission controller isolating `Priority0`,
-/// `Interactive`, and `Background` query lanes in `nanosiem-search`.
+/// `InteractiveTierA`, `InteractiveFastWave`, `Interactive`, and `Background` query lanes
+/// in `nanosiem-search`.
 pub struct QueryLaneController {
     config: QueryLaneConfig,
+    fast_lane_config: FastLaneConfig,
     priority0: Arc<LaneSlot>,
+    interactive_tier_a: Arc<LaneSlot>,
+    interactive_fast_wave: Arc<LaneSlot>,
     interactive: Arc<LaneSlot>,
     background: Arc<LaneSlot>,
     priority0_duckdb_gate: Arc<DuckDbConcurrencyGate>,
@@ -1034,18 +1151,45 @@ pub struct QueryLaneController {
 }
 
 impl QueryLaneController {
-    /// Construct a lane controller from environment variables (`QueryLaneConfig::from_env()`).
+    /// Construct a lane controller from environment variables (`QueryLaneConfig::from_env()` +
+    /// `FastLaneConfig::from_env()`).
     pub fn from_env() -> Self {
-        Self::new(QueryLaneConfig::from_env())
+        Self::from_lookup(|k| std::env::var(k).ok())
     }
 
-    /// Construct a lane controller with explicit capacities and wait timeout, wired to
-    /// the unified process-wide `priority0_duckdb_concurrency_gate()`.
+    /// Pure env-lookup constructor parsing all 5 lane capacities and wait timeout without
+    /// touching process env (used by unit tests and [`Self::from_env`]).
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let config = QueryLaneConfig::from_lookup(&lookup);
+        let fast = FastLaneConfig::from_lookup(&lookup);
+        Self::new_with_fast_lanes(config, fast)
+    }
+
+    /// Construct a lane controller with explicit core capacities and pure non-env defaults for
+    /// `InteractiveTierA` and `InteractiveFastWave`, wired to the unified process-wide
+    /// `priority0_duckdb_concurrency_gate()`.
     pub fn new(config: QueryLaneConfig) -> Self {
+        Self::new_with_fast_lanes(config, FastLaneConfig::default())
+    }
+
+    /// Construct a lane controller with explicit core AND fast-lane capacities (`tier_a_admission`,
+    /// `fast_wave_admission`), zero process-env reads.
+    pub fn new_with_fast_lanes(config: QueryLaneConfig, fast_lane_config: FastLaneConfig) -> Self {
         Self {
             priority0: Arc::new(LaneSlot::new(
                 QueryLane::Priority0,
                 config.priority0_max_concurrent,
+            )),
+            interactive_tier_a: Arc::new(LaneSlot::new(
+                QueryLane::InteractiveTierA,
+                fast_lane_config.tier_a_admission,
+            )),
+            interactive_fast_wave: Arc::new(LaneSlot::new(
+                QueryLane::InteractiveFastWave,
+                fast_lane_config.fast_wave_admission,
             )),
             interactive: Arc::new(LaneSlot::new(
                 QueryLane::Interactive,
@@ -1056,9 +1200,29 @@ impl QueryLaneController {
                 config.background_max_concurrent,
             )),
             config,
+            fast_lane_config,
             priority0_duckdb_gate: Arc::clone(priority0_duckdb_concurrency_gate()),
             elevation_denied_total: AtomicU64::new(0),
         }
+    }
+
+    /// Override isolated `InteractiveTierA` and `InteractiveFastWave` slot capacities
+    /// (useful for deterministic unit tests and custom tuning).
+    pub fn with_fast_lane_capacities(mut self, tier_a: usize, fast_wave: usize) -> Self {
+        self.fast_lane_config = FastLaneConfig {
+            tier_a_admission: tier_a.max(1),
+            fast_wave_admission: fast_wave.max(1),
+        };
+        self.interactive_tier_a = Arc::new(LaneSlot::new(QueryLane::InteractiveTierA, tier_a));
+        self.interactive_fast_wave =
+            Arc::new(LaneSlot::new(QueryLane::InteractiveFastWave, fast_wave));
+        self
+    }
+
+    /// Active fast-lane configuration (`InteractiveTierA` + `InteractiveFastWave`) for this controller.
+    #[inline]
+    pub fn fast_lane_config(&self) -> FastLaneConfig {
+        self.fast_lane_config
     }
 
     /// Bind an explicit Priority 0 [`DuckDbConcurrencyGate`] onto this controller so
@@ -1084,9 +1248,17 @@ impl QueryLaneController {
     fn slot(&self, lane: QueryLane) -> &Arc<LaneSlot> {
         match lane {
             QueryLane::Priority0 => &self.priority0,
+            QueryLane::InteractiveTierA => &self.interactive_tier_a,
+            QueryLane::InteractiveFastWave => &self.interactive_fast_wave,
             QueryLane::Interactive => &self.interactive,
             QueryLane::Background => &self.background,
         }
+    }
+
+    /// Point-in-time status snapshot for any individual [`QueryLane`] (including
+    /// `InteractiveTierA` and `InteractiveFastWave`).
+    pub fn lane_status_snapshot(&self, lane: QueryLane) -> LaneStatusSnapshot {
+        self.slot(lane).snapshot()
     }
 
     /// Record an untrusted attempt to self-elevate into `Priority0` that was clamped to
@@ -2297,5 +2469,105 @@ mod tests {
         );
 
         drop(held_duck);
+    }
+
+    #[tokio::test]
+    async fn interactive_tier_a_and_fast_wave_admit_immediately_when_interactive_is_100pct_saturated() {
+        assert_eq!(resolve_tier_a_admission_concurrent(|_| None), 32);
+        assert_eq!(
+            resolve_tier_a_admission_concurrent(|k| (k == TIER_A_ADMISSION_ENV).then(|| "48".into())),
+            48
+        );
+        let from_lookup_ctrl = QueryLaneController::from_lookup(|k| match k {
+            TIER_A_ADMISSION_ENV => Some("40".into()),
+            FAST_WAVE_ADMISSION_ENV => Some("18".into()),
+            _ => None,
+        });
+        assert_eq!(from_lookup_ctrl.fast_lane_config().tier_a_admission, 40);
+        assert_eq!(from_lookup_ctrl.fast_lane_config().fast_wave_admission, 18);
+        assert_eq!(
+            from_lookup_ctrl
+                .lane_status_snapshot(QueryLane::InteractiveTierA)
+                .capacity,
+            40
+        );
+        assert_eq!(
+            from_lookup_ctrl
+                .lane_status_snapshot(QueryLane::InteractiveFastWave)
+                .capacity,
+            18
+        );
+        assert_eq!(default_fast_wave_admission_for(4 * 1024, 8), 12);
+        assert_eq!(default_fast_wave_admission_for(32 * 1024, 60), 20);
+        assert_eq!(default_fast_wave_admission_for(64 * 1024, 60), 24);
+        assert_eq!(
+            QueryLane::InteractiveTierA.default_search_lane(),
+            SearchLane::Interactive
+        );
+        assert_eq!(
+            QueryLane::InteractiveFastWave.default_search_lane(),
+            SearchLane::Interactive
+        );
+
+        let ctrl = Arc::new(
+            QueryLaneController::new(QueryLaneConfig {
+                priority0_max_concurrent: 2,
+                interactive_max_concurrent: 2,
+                background_max_concurrent: 1,
+                wait_timeout: Duration::from_millis(80),
+            })
+            .with_fast_lane_capacities(4, 3),
+        );
+
+        // Saturate 100% of Interactive lane (2/2 permits held).
+        let _i1 = ctrl.acquire(QueryLane::Interactive, None).await.unwrap();
+        let _i2 = ctrl.acquire(QueryLane::Interactive, None).await.unwrap();
+        let rejected = ctrl.acquire(QueryLane::Interactive, None).await;
+        assert!(matches!(rejected, Err(SearchError::AdmissionDenied(_))));
+
+        // Simultaneously, both `InteractiveTierA` and `InteractiveFastWave` MUST admit immediately!
+        let t0 = Instant::now();
+        let ta1 = ctrl
+            .acquire(QueryLane::InteractiveTierA, None)
+            .await
+            .expect("InteractiveTierA must admit immediately under Interactive saturation");
+        let ta2 = ctrl
+            .try_acquire(QueryLane::InteractiveTierA)
+            .expect("InteractiveTierA try_acquire must succeed");
+        let fw1 = ctrl
+            .acquire(QueryLane::InteractiveFastWave, None)
+            .await
+            .expect("InteractiveFastWave must admit immediately under Interactive saturation");
+        let fw2 = ctrl
+            .acquire_blocking(QueryLane::InteractiveFastWave, None)
+            .expect("InteractiveFastWave blocking acquire must also admit immediately");
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "Fast interactive lanes waited unexpectedly: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(ta1.lane(), QueryLane::InteractiveTierA);
+        assert_eq!(fw1.lane(), QueryLane::InteractiveFastWave);
+
+        let ta_snap = ctrl.lane_status_snapshot(QueryLane::InteractiveTierA);
+        assert_eq!(ta_snap.lane, "interactive_tier_a");
+        assert_eq!(ta_snap.inflight, 2);
+        assert_eq!(ta_snap.capacity, 4);
+
+        let fw_snap = ctrl.lane_status_snapshot(QueryLane::InteractiveFastWave);
+        assert_eq!(fw_snap.lane, "interactive_fast_wave");
+        assert_eq!(fw_snap.inflight, 2);
+        assert_eq!(fw_snap.capacity, 3);
+
+        drop((ta1, ta2, fw1, fw2));
+        assert_eq!(
+            ctrl.lane_status_snapshot(QueryLane::InteractiveTierA).inflight,
+            0
+        );
+        assert_eq!(
+            ctrl.lane_status_snapshot(QueryLane::InteractiveFastWave)
+                .inflight,
+            0
+        );
     }
 }

@@ -88,8 +88,28 @@ pub const VECTOR_NATIVE_UI_CLIENT_CA_FILE: &str = "vector_native_ui_client_ca.cr
 pub const MAX_UI_CLIENT_CA_BUNDLE_BYTES: usize = 1024 * 1024;
 /// Hard cap on individual certificates inside the UI-managed client CA overlay bundle.
 pub const MAX_UI_CLIENT_CA_CERTS: usize = 4096;
-/// Default maximum concurrent mTLS TCP/HTTP2 connections accepted on `:6000`.
+/// Floor default for maximum concurrent mTLS TCP/HTTP2 connections accepted on `:6000`.
 pub const DEFAULT_MAX_VECTOR_NATIVE_CONNS: usize = 512;
+/// Environment variable overriding maximum concurrent Vector v2 mTLS connections (`"auto"` / unset
+/// scales via [`nano_budget::RuntimeResourceBudget::ingest_max_vector_native_conns`], `512..=8_192`).
+pub const VECTOR_NATIVE_MAX_CONNS_ENV: &str = "NANO_VECTOR_NATIVE_MAX_CONNS";
+
+/// Resolve maximum concurrent Vector native v2 gRPC connections (`NANO_VECTOR_NATIVE_MAX_CONNS`,
+/// unset/`"auto"` scales via [`nano_budget::RuntimeResourceBudget::ingest_max_vector_native_conns`]).
+pub fn configured_max_vector_native_conns() -> usize {
+    if let Ok(raw) = std::env::var(VECTOR_NATIVE_MAX_CONNS_ENV) {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                if n > 0 {
+                    return n.clamp(1, 65_536);
+                }
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect()
+        .ingest_max_vector_native_conns()
+        .max(DEFAULT_MAX_VECTOR_NATIVE_CONNS)
+}
 /// Default TLS handshake timeout before closing a stalled client connection.
 pub const DEFAULT_VECTOR_NATIVE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default polling cadence for hot-reloading rotated `client-ca.crt` / `server.crt` / `server.key`.
@@ -714,7 +734,7 @@ impl VectorV2Config {
             trust_source_type: false,
             tenant_id: resolve_vector_native_tenant_id(),
             shard_id: 0,
-            max_connections: DEFAULT_MAX_VECTOR_NATIVE_CONNS,
+            max_connections: configured_max_vector_native_conns(),
             handshake_timeout: DEFAULT_VECTOR_NATIVE_HANDSHAKE_TIMEOUT,
             max_frame_bytes: MAX_VECTOR_V2_FRAME_BYTES,
             max_decompressed_bytes: MAX_VECTOR_V2_DECOMPRESSED_BYTES,

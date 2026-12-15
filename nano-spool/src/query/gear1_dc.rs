@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use xxhash_rust::xxh3::xxh3_64;
 
 /// Number of independent `RwLock` shards in [`ShardedStringInterner`] (power of 2).
@@ -43,12 +43,235 @@ pub(crate) const COMPACT_U32_PROMOTE_THRESHOLD: usize = 512;
 /// Standard Roaring container promotion threshold (`4,096 * 2 B = 8,192 B == [u64; 1024]`).
 const ROARING_ARRAY_TO_BITMAP_THRESHOLD: usize = 4096;
 
+/// Default chunk size (`256 KiB`) for reserving bytes from [`Gear1GlobalHeapPool`] so
+/// high-frequency per-group `Gear1ByteBudget::charge` calls across Rayon threads avoid global
+/// atomic cache-line contention while keeping global reservation tight (R3-11).
+pub(crate) const GEAR1_GLOBAL_HEAP_RESERVE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Process-wide Gear-1 aggregation heap-byte pool bounding simultaneous resident aggregation heap
+/// across all concurrent Gear-1 queries (`clamp(ram / 4, 256 MiB, 8 GiB)` or
+/// `NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES`, R3-11).
+pub(crate) struct Gear1GlobalHeapPool {
+    reserved: AtomicUsize,
+    limit: usize,
+}
+
+impl Gear1GlobalHeapPool {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            reserved: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// Atomically reserve `bytes` from the shared pool. Returns `false` (without modifying
+    /// `reserved`) if the reservation would exceed `self.limit`.
+    #[inline]
+    pub(crate) fn try_reserve(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut cur = self.reserved.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.limit {
+                return false;
+            }
+            match self.reserved.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Release `bytes` previously reserved by a [`Gear1GlobalHeapGuard`].
+    #[inline]
+    pub(crate) fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.reserved.load(Ordering::Relaxed);
+        loop {
+            debug_assert!(
+                cur >= bytes,
+                "Gear1GlobalHeapPool release underflow: reserved={cur} < release={bytes}"
+            );
+            let next = cur.saturating_sub(bytes);
+            match self.reserved.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn reserved(&self) -> usize {
+        self.reserved.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+}
+
+/// RAII reservation guard charging chunked increments from a shared [`Gear1GlobalHeapPool`] for
+/// one query's [`Gear1ByteBudget`] and releasing the exact reserved total on [`Drop`] (including
+/// early escalation, error returns, and stack unwinds; R3-11).
+///
+/// `reserved` is monotonically non-decreasing during the guard's lifetime (only zeroed on `Drop`
+/// when `&mut self` proves no concurrent `charge` calls exist), so the `Gear1ByteBudget` fast path
+/// (`next <= guard.reserved.load(Acquire)`) is strictly lock-free and race-free.
+pub(crate) struct Gear1GlobalHeapGuard {
+    pool: Arc<Gear1GlobalHeapPool>,
+    reserved: AtomicUsize,
+    reserve_lock: Mutex<()>,
+    chunk_bytes: usize,
+}
+
+impl Gear1GlobalHeapGuard {
+    pub(crate) fn new(pool: Arc<Gear1GlobalHeapPool>, chunk_bytes: usize) -> Self {
+        Self {
+            pool,
+            reserved: AtomicUsize::new(0),
+            reserve_lock: Mutex::new(()),
+            chunk_bytes: chunk_bytes.max(1),
+        }
+    }
+
+    #[inline]
+    fn ensure_reserved(&self, needed: usize, query_limit: usize, query_used: &AtomicUsize) -> bool {
+        let _guard = self
+            .reserve_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cur_reserved = self.reserved.load(Ordering::Acquire);
+        let target_min = needed.max(query_used.load(Ordering::Acquire)).min(query_limit);
+        if cur_reserved >= target_min {
+            return true;
+        }
+        let deficit = target_min - cur_reserved;
+        let max_for_query = query_limit.saturating_sub(cur_reserved);
+        let chunk = self.chunk_bytes;
+        let rounded = deficit
+            .div_ceil(chunk)
+            .saturating_mul(chunk)
+            .min(max_for_query)
+            .max(deficit);
+        // Reserve a full chunk to amortize global CAS traffic, falling back to the exact `deficit`
+        // when the shared pool is nearly saturated so chunk rounding never causes false escalation.
+        let granted = if self.pool.try_reserve(rounded) {
+            rounded
+        } else if rounded > deficit && self.pool.try_reserve(deficit) {
+            deficit
+        } else {
+            return false;
+        };
+        self.reserved.fetch_add(granted, Ordering::Release);
+        true
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn reserved(&self) -> usize {
+        self.reserved.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Gear1GlobalHeapGuard {
+    fn drop(&mut self) {
+        let held = self.reserved.swap(0, Ordering::AcqRel);
+        if held > 0 {
+            self.pool.release(held);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GEAR1_GLOBAL_HEAP_POOL_OVERRIDE: std::cell::RefCell<Option<Arc<Gear1GlobalHeapPool>>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_GEAR1_PER_QUERY_HEAP_LIMIT_OVERRIDE: std::cell::RefCell<Option<usize>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ScopedGear1AggHeapPoolOverride {
+    prev_pool: Option<Arc<Gear1GlobalHeapPool>>,
+    prev_per_query: Option<usize>,
+}
+
+#[cfg(test)]
+impl Drop for ScopedGear1AggHeapPoolOverride {
+    fn drop(&mut self) {
+        TEST_GEAR1_GLOBAL_HEAP_POOL_OVERRIDE.with(|c| {
+            *c.borrow_mut() = self.prev_pool.take();
+        });
+        TEST_GEAR1_PER_QUERY_HEAP_LIMIT_OVERRIDE.with(|c| {
+            *c.borrow_mut() = self.prev_per_query.take();
+        });
+    }
+}
+
+/// Thread-local test override for the Gear-1 aggregation per-query and global heap pool caps so
+/// unit tests can exercise concurrent multi-query escalation without mutating process globals.
+#[cfg(test)]
+pub(crate) fn set_test_gear1_agg_heap_override(
+    per_query_limit: Option<usize>,
+    pool: Option<Arc<Gear1GlobalHeapPool>>,
+) -> ScopedGear1AggHeapPoolOverride {
+    let prev_pool = TEST_GEAR1_GLOBAL_HEAP_POOL_OVERRIDE.with(|c| {
+        std::mem::replace(&mut *c.borrow_mut(), pool)
+    });
+    let prev_per_query = TEST_GEAR1_PER_QUERY_HEAP_LIMIT_OVERRIDE.with(|c| {
+        std::mem::replace(&mut *c.borrow_mut(), per_query_limit)
+    });
+    ScopedGear1AggHeapPoolOverride {
+        prev_pool,
+        prev_per_query,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_gear1_per_query_heap_limit_override() -> Option<usize> {
+    TEST_GEAR1_PER_QUERY_HEAP_LIMIT_OVERRIDE.with(|c| *c.borrow())
+}
+
+/// Process-wide Gear-1 aggregation heap pool shared across concurrent queries (`R3-11`).
+pub(crate) fn process_gear1_agg_global_heap_pool() -> Arc<Gear1GlobalHeapPool> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_GEAR1_GLOBAL_HEAP_POOL_OVERRIDE.with(|c| c.borrow().clone()) {
+        return ov;
+    }
+    static GLOBAL_POOL: OnceLock<Arc<Gear1GlobalHeapPool>> = OnceLock::new();
+    Arc::clone(GLOBAL_POOL.get_or_init(|| {
+        Arc::new(Gear1GlobalHeapPool::new(
+            crate::sizing::resolved_gear1_agg_global_max_heap_bytes(),
+        ))
+    }))
+}
+
 /// Lock-free shared heap-byte budget used by Gear-1 pure-Rust scans, grouped aggregations,
 /// string interners, and single-pass field stats to enforce strict resident-memory ceilings.
 pub(crate) struct Gear1ByteBudget {
     used: AtomicUsize,
     limit: usize,
     exceeded: AtomicBool,
+    global_guard: Option<Gear1GlobalHeapGuard>,
 }
 
 impl Gear1ByteBudget {
@@ -57,10 +280,34 @@ impl Gear1ByteBudget {
             used: AtomicUsize::new(0),
             limit,
             exceeded: AtomicBool::new(false),
+            global_guard: None,
         }
     }
 
-    /// Charge `bytes` and return `true` if within budget, or mark exceeded and return `false`.
+    /// Create a query-scoped budget enforcing BOTH `limit` (per-query cap) AND the shared
+    /// process-wide [`Gear1GlobalHeapPool`] (batched in `256 KiB` chunks), releasing every
+    /// reserved byte back to `pool` automatically on [`Drop`] (R3-11).
+    pub(crate) fn with_global_pool(limit: usize, pool: Arc<Gear1GlobalHeapPool>) -> Self {
+        Self::with_global_pool_chunked(limit, pool, GEAR1_GLOBAL_HEAP_RESERVE_CHUNK_BYTES)
+    }
+
+    /// Like [`Self::with_global_pool`] with an explicit global reservation chunk size.
+    pub(crate) fn with_global_pool_chunked(
+        limit: usize,
+        pool: Arc<Gear1GlobalHeapPool>,
+        chunk_bytes: usize,
+    ) -> Self {
+        let eff_chunk = chunk_bytes.clamp(1, limit.max(1));
+        Self {
+            used: AtomicUsize::new(0),
+            limit,
+            exceeded: AtomicBool::new(false),
+            global_guard: Some(Gear1GlobalHeapGuard::new(pool, eff_chunk)),
+        }
+    }
+
+    /// Charge `bytes` and return `true` if within both per-query and global budgets, or mark
+    /// exceeded and return `false`.
     #[inline]
     pub(crate) fn charge(&self, bytes: usize) -> bool {
         if self.exceeded.load(Ordering::Relaxed) {
@@ -69,17 +316,31 @@ impl Gear1ByteBudget {
         if bytes == 0 {
             return true;
         }
-        let prev = self.used.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) > self.limit {
-            self.exceeded.store(true, Ordering::Relaxed);
-            false
-        } else {
-            true
+        if bytes > self.limit {
+            self.exceeded.store(true, Ordering::Release);
+            return false;
         }
+        let prev = self.used.fetch_add(bytes, Ordering::Relaxed);
+        let next = prev.saturating_add(bytes);
+        if next > self.limit {
+            self.release(bytes);
+            self.exceeded.store(true, Ordering::Release);
+            return false;
+        }
+        if let Some(ref guard) = self.global_guard {
+            if next > guard.reserved.load(Ordering::Acquire)
+                && !guard.ensure_reserved(next, self.limit, &self.used)
+            {
+                self.release(bytes);
+                self.exceeded.store(true, Ordering::Release);
+                return false;
+            }
+        }
+        true
     }
 
-    /// Try to charge `bytes` without poisoning `exceeded` if it would cross `limit` (used by
-    /// non-escalating bounded summaries like `compute_field_stats_single_pass`).
+    /// Try to charge `bytes` without mutating `used` if it would cross `limit` or the shared
+    /// global pool (marks `exceeded` on failure).
     #[inline]
     pub(crate) fn try_charge(&self, bytes: usize) -> bool {
         if bytes == 0 {
@@ -96,7 +357,18 @@ impl Gear1ByteBudget {
                 .used
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
             {
-                Ok(_) => return true,
+                Ok(_) => {
+                    if let Some(ref guard) = self.global_guard {
+                        if next > guard.reserved.load(Ordering::Acquire)
+                            && !guard.ensure_reserved(next, self.limit, &self.used)
+                        {
+                            self.release(bytes);
+                            self.exceeded.store(true, Ordering::Release);
+                            return false;
+                        }
+                    }
+                    return true;
+                }
                 Err(actual) => cur = actual,
             }
         }
@@ -132,6 +404,14 @@ impl Gear1ByteBudget {
     #[inline]
     pub(crate) fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn global_reserved(&self) -> usize {
+        self.global_guard
+            .as_ref()
+            .map_or(0, Gear1GlobalHeapGuard::reserved)
     }
 }
 
@@ -1499,6 +1779,133 @@ mod tests {
         assert!(
             rel_err < 0.05,
             "HLL merged u32 estimate at 50k: est={est}, rel_err={rel_err:.4}"
+        );
+    }
+
+    #[test]
+    fn r3_11_single_query_full_cap_chunked_reserve_and_unwind_drop_releases_pool() {
+        let pool = Arc::new(Gear1GlobalHeapPool::new(4 * 1024 * 1024));
+        let per_query_cap = 1024 * 1024; // 1 MiB
+
+        // 1. Single query gets its full per-query cap with 256 KiB chunked reservations and
+        //    releases 100% on normal Drop.
+        {
+            let budget = Gear1ByteBudget::with_global_pool(per_query_cap, Arc::clone(&pool));
+            // Small charge reserves a 256 KiB chunk from the global pool (avoids atomic thrash).
+            assert!(budget.charge(48));
+            assert_eq!(budget.used(), 48);
+            assert_eq!(budget.global_reserved(), GEAR1_GLOBAL_HEAP_RESERVE_CHUNK_BYTES);
+            assert_eq!(pool.reserved(), GEAR1_GLOBAL_HEAP_RESERVE_CHUNK_BYTES);
+
+            // Subsequent charges inside the 256 KiB chunk do not touch the global pool.
+            assert!(budget.charge(200_000));
+            assert_eq!(pool.reserved(), GEAR1_GLOBAL_HEAP_RESERVE_CHUNK_BYTES);
+
+            // Charging up to exact per-query cap succeeds; crossing per-query cap fails cleanly
+            // without leaking `used`.
+            let remaining = per_query_cap - budget.used();
+            assert!(budget.charge(remaining));
+            assert_eq!(budget.used(), per_query_cap);
+            assert_eq!(pool.reserved(), per_query_cap);
+            assert!(!budget.charge(1));
+            assert!(budget.is_exceeded());
+            assert_eq!(budget.used(), per_query_cap);
+        }
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "dropping Gear1ByteBudget must release 100% of global pool reservations"
+        );
+
+        // 2. Stack unwind (panic) releases exact reserved bytes via RAII Drop!
+        let pool_unwind = Arc::clone(&pool);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let budget = Gear1ByteBudget::with_global_pool(per_query_cap, pool_unwind);
+            assert!(budget.charge(600 * 1024));
+            assert!(budget.global_reserved() >= 600 * 1024);
+            panic!("simulated query panic during Gear-1 aggregation");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "panic/unwind while holding Gear1ByteBudget must release 100% of global pool bytes"
+        );
+    }
+
+    #[test]
+    fn r3_11_concurrent_budgets_respect_global_pool_ceiling_and_release_cleanly() {
+        use std::sync::Barrier;
+
+        // Global pool = 2 MiB, per-query cap = 1 MiB, 8 concurrent queries each trying to claim
+        // 768 KiB (total demand = 6 MiB >> 2 MiB global pool).
+        let pool_limit = 2 * 1024 * 1024;
+        let per_query_cap = 1024 * 1024;
+        let query_demand = 768 * 1024;
+        let num_queries = 8usize;
+
+        let pool = Arc::new(Gear1GlobalHeapPool::new(pool_limit));
+        let start_barrier = Arc::new(Barrier::new(num_queries));
+        let hold_barrier = Arc::new(Barrier::new(num_queries));
+        let peak_observed = Arc::new(AtomicUsize::new(0));
+        let succeeded = Arc::new(AtomicUsize::new(0));
+        let tripped = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(num_queries);
+        for _ in 0..num_queries {
+            let pool = Arc::clone(&pool);
+            let start_barrier = Arc::clone(&start_barrier);
+            let hold_barrier = Arc::clone(&hold_barrier);
+            let peak_observed = Arc::clone(&peak_observed);
+            let succeeded = Arc::clone(&succeeded);
+            let tripped = Arc::clone(&tripped);
+            handles.push(std::thread::spawn(move || {
+                let budget = Gear1ByteBudget::with_global_pool(per_query_cap, Arc::clone(&pool));
+                start_barrier.wait();
+                let mut ok = true;
+                for _ in 0..(query_demand / 4096) {
+                    if !budget.try_charge(4096) {
+                        ok = false;
+                        break;
+                    }
+                    let cur = pool.reserved();
+                    peak_observed.fetch_max(cur, Ordering::Relaxed);
+                    assert!(
+                        cur <= pool_limit,
+                        "global pool reserved {cur} exceeded ceiling {pool_limit}"
+                    );
+                }
+                if ok {
+                    succeeded.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    assert!(budget.is_exceeded());
+                    tripped.fetch_add(1, Ordering::Relaxed);
+                }
+                // Hold reservations until all threads have attempted so contention is real.
+                hold_barrier.wait();
+                drop(budget);
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread must not panic");
+        }
+
+        assert!(
+            succeeded.load(Ordering::Relaxed) >= 2,
+            "at least 2 queries (2 * 768 KiB = 1.5 MiB <= 2 MiB) should fit in global pool"
+        );
+        assert!(
+            tripped.load(Ordering::Relaxed) >= 5,
+            "excess concurrent queries must cleanly trip the global pool cap instead of stacking"
+        );
+        assert!(
+            peak_observed.load(Ordering::Relaxed) <= pool_limit,
+            "peak global reservation must never exceed pool_limit"
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "all concurrent query budgets dropped -> global pool must return to 0"
         );
     }
 }

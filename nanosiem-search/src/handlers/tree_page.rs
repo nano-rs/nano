@@ -295,7 +295,11 @@ pub async fn get_tree_page(
         dataset: Some("logs".into()),
     };
     let scope = super::search::effective_scope(&auth);
+    let allow_identity_enrichment = auth
+        .claims
+        .has_permission(nanosiem_core::auth::permissions::ENRICHMENTS_VIEW);
     let response = if let Some(ref nano) = state.nano_ocsf {
+        let nano = nano.with_identity_enrichment(allow_identity_enrichment);
         let caller_tenant = auth.explicit_tenant_id();
         let admission_user = super::admission_user(&auth)?;
         let _permit = if let Some(controller) = state.search.admission_controller() {

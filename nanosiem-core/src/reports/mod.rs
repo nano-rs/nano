@@ -20,12 +20,17 @@ pub use render::PanelOutput;
 pub use repository::{ReportRepository, ReportRepositoryError};
 pub use service::{report_artifact_download_allowed, ReportError, ReportService};
 pub use types::{
-    report_run_requires_search_sql, ArtifactScope, ClaimedReportDefinition, NewReportDefinition,
-    RenderedArtifact, ReportArtifactContent, ReportArtifactMeta, ReportDefinition, ReportRun,
-    ReportRunAuthorizationScope, ReportRunStatus, ReportSourceType, UpdateReportDefinition,
+    report_run_requires_enrichments_view, report_run_requires_search_sql, ArtifactScope,
+    ClaimedReportDefinition, NewReportDefinition, RenderedArtifact, ReportArtifactContent,
+    ReportArtifactMeta, ReportDefinition, ReportRun, ReportRunAuthorizationScope, ReportRunStatus,
+    ReportSourceType, UpdateReportDefinition,
 };
 pub use authz::{
     dashboard_executes_search_sql, dashboard_panel_executes_search_sql,
-    required_report_permissions, ReportAuthorizationError, ReportAuthorizationIntent,
-    ReportAuthorizer, ReportDashboardAuthorization, ReportExecutionAuthorization,
+    dashboard_panel_requires_enrichments_view, dashboard_requires_enrichments_view,
+    npl_query_requires_enrichments_view, parsed_query_uses_identity_enrichment,
+    report_definition_requires_enrichments_view, report_search_query_requires_enrichments_view,
+    required_report_permissions, sql_query_requires_enrichments_view, ReportAuthorizationError,
+    ReportAuthorizationIntent, ReportAuthorizer, ReportDashboardAuthorization,
+    ReportExecutionAuthorization,
 };

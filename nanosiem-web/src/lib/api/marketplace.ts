@@ -26,7 +26,7 @@ export interface MarketplaceCatalogEntry {
   repository_id?: string;
   repository_file_path?: string;
   manifest_version: number;
-  execution_backend: 'deno' | 'native' | 'identity' | 'collector' | 'lookup';
+  execution_backend: 'deno' | 'native' | 'identity' | 'collector' | 'lookup' | 'bulk_feed';
   custom_enrichment_id?: string;
   native_source_id?: string;
   identity_provider_id?: string;
@@ -58,9 +58,24 @@ export interface MarketplaceCatalogEntry {
   /** Signed platform-feed bundle ownership. Direct catalog install is not
    * available when this is present. */
   platform_feed_id?: string;
+  /** Runtime installation state for declarative `bulk_feed` entries (`bulk_feed_installs`),
+   * exposing the bound vault credential, active `replaces_slot`, and sync status. */
+  bulk_feed_install?: BulkFeedInstallState | null;
   changelog?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface BulkFeedInstallState {
+  slug: string;
+  connection_id?: string | null;
+  slot: string;
+  replaces_slot?: string | null;
+  enabled: boolean;
+  last_sync_at?: string | null;
+  last_sync_status?: string | null;
+  last_sync_error?: string | null;
+  last_record_count: number;
 }
 
 /**
@@ -76,10 +91,65 @@ export interface MarketplaceCatalogEntry {
  * category.
  */
 export function isDataFeed(entry: MarketplaceCatalogEntry): boolean {
+  if (entry.execution_backend === 'bulk_feed') return true;
   const config = entry.config ?? {};
   if ('artifact_types' in config) return false;
   if ('key_field' in config) return true;
   return entry.category === 'data';
+}
+
+export interface BulkFeedSpecMeta {
+  slug?: string;
+  kind?: 'ip_cidr' | 'ioc' | string;
+  slot?: 'ip_geo' | 'ip_context' | 'ioc' | string;
+  replaces_slot?: string | null;
+  schedule?: string;
+}
+
+/**
+ * Extract declarative BulkFeed metadata (`slot`, `replaces_slot`, `kind`, `schedule`)
+ * from a `bulk_feed` catalog entry's `config.bulk_feed_spec` (or adjacent YAML fallback).
+ */
+export function getBulkFeedSpec(entry: MarketplaceCatalogEntry): BulkFeedSpecMeta | null {
+  if (entry.execution_backend !== 'bulk_feed') return null;
+  const raw = entry.config?.bulk_feed_spec;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as BulkFeedSpecMeta;
+  }
+  const yaml = typeof entry.config?.bulk_feed_yaml === 'string' ? entry.config.bulk_feed_yaml : '';
+  const matchField = (key: string): string | undefined => {
+    const m = yaml.match(new RegExp(`^${key}:\\s*["']?([^\\s"'#]+)["']?`, 'm'));
+    return m?.[1];
+  };
+  const slot = typeof entry.config?.slot === 'string' ? entry.config.slot : matchField('slot');
+  const replaces =
+    typeof entry.config?.replaces_slot === 'string'
+      ? entry.config.replaces_slot
+      : matchField('replaces_slot');
+  const kind = typeof entry.config?.kind === 'string' ? entry.config.kind : matchField('kind');
+  const schedule =
+    typeof entry.config?.schedule === 'string' ? entry.config.schedule : matchField('schedule');
+  return {
+    slug: entry.slug,
+    slot,
+    replaces_slot: replaces ?? null,
+    kind,
+    schedule,
+  };
+}
+
+/**
+ * True when a declarative `bulk_feed` pack declares or supports replacing the default
+ * `ip_geo` slot (IPinfo Lite), such as Spur IP Context & Geo (`spur_ip_context`).
+ */
+export function bulkFeedSupportsIpGeoReplacement(entry: MarketplaceCatalogEntry): boolean {
+  if (entry.execution_backend !== 'bulk_feed') return false;
+  const spec = getBulkFeedSpec(entry);
+  if (spec?.replaces_slot === 'ip_geo') return true;
+  if (entry.config?.replaces_slot === 'ip_geo') return true;
+  if (entry.config?.supports_replaces_slot === 'ip_geo') return true;
+  const slug = entry.slug.toLowerCase();
+  return slug === 'spur_ip_context' || slug === 'spur-ip-context';
 }
 
 export interface CredentialFieldDef {
@@ -136,12 +206,17 @@ export interface CatalogFilter {
 export interface InstallRequest {
   credentials?: Record<string, string>;
   config?: Record<string, unknown>;
+  connection_id?: string;
+  replaces_slot?: string;
 }
 
 export interface ConfigureRequest {
   credentials?: Record<string, string>;
   config?: Record<string, unknown>;
   enabled?: boolean;
+  connection_id?: string;
+  clear_connection_id?: boolean;
+  replaces_slot?: string | null;
 }
 
 export interface EnrichmentStatus {

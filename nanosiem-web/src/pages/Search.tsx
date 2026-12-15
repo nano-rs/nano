@@ -416,6 +416,9 @@ export function Search() {
   useEffect(() => { searchResultsRef.current = searchResults; }, [searchResults]);
   const [searchError, setSearchError] = useState<ApiError | null>(null);
   const [isCorrectingQuery, setIsCorrectingQuery] = useState(false);
+  // Monotonic token to drop stale api.correctQuery() responses after a newer
+  // search starts or the user dismisses/applies an error suggestion.
+  const queryCorrectionSeqRef = useRef(0);
   // NAN-5877: the server answered AI_NOT_CONFIGURED. Stop asking for AI
   // fixes / reviews this session and say why, instead of logging an error.
   const [aiNotConfigured, setAiNotConfigured] = useState(false);
@@ -795,18 +798,33 @@ export function Search() {
     } else {
       setQuery(replacement);
     }
+    queryCorrectionSeqRef.current += 1;
+    setIsCorrectingQuery(false);
     setSearchError(null);
   }, [query]);
 
   // Request AI-assisted query correction when a search fails
   const requestQueryCorrection = useCallback((errorCode: string, errorMsg: string, failedQuery: string, fieldSuggestions?: string[]) => {
-    if (!capabilities.melod || !hasPermission('melod:query')) return;
+    const seq = ++queryCorrectionSeqRef.current;
+    if (!capabilities.melod || !hasPermission('melod:query')) {
+      setIsCorrectingQuery(false);
+      return;
+    }
     // Only attempt correction for correctable error types
     const correctableCodes = ['PARSE_ERROR', 'FIELD_NOT_FOUND', 'DATABASE_ERROR', 'QUERY_ERROR', 'INTERNAL_ERROR', 'JOB_FAILED'];
-    if (!correctableCodes.includes(errorCode)) return;
+    if (!correctableCodes.includes(errorCode)) {
+      setIsCorrectingQuery(false);
+      return;
+    }
     // Don't correct empty queries or permission errors
-    if (!failedQuery?.trim()) return;
-    if (aiNotConfiguredRef.current) return;
+    if (!failedQuery?.trim()) {
+      setIsCorrectingQuery(false);
+      return;
+    }
+    if (aiNotConfiguredRef.current) {
+      setIsCorrectingQuery(false);
+      return;
+    }
 
     setIsCorrectingQuery(true);
     api.correctQuery({
@@ -815,6 +833,7 @@ export function Search() {
       error_code: errorCode,
       field_suggestions: fieldSuggestions || [],
     }).then(result => {
+      if (queryCorrectionSeqRef.current !== seq) return;
       if (result.corrected_query) {
         // Merge AI suggestion into the existing error's suggestions
         setSearchError(prev => {
@@ -837,10 +856,13 @@ export function Search() {
         });
       }
     }).catch((err) => {
+      if (queryCorrectionSeqRef.current !== seq) return;
       if (noteAiNotConfigured(err)) return;
       console.error('[QueryCorrection] Failed:', err);
     }).finally(() => {
-      setIsCorrectingQuery(false);
+      if (queryCorrectionSeqRef.current === seq) {
+        setIsCorrectingQuery(false);
+      }
     });
   }, [capabilities.melod, hasPermission, noteAiNotConfigured]);
 
@@ -1969,6 +1991,8 @@ export function Search() {
     // safeRandomUUID() works over plain HTTP, where crypto.randomUUID is undefined (NAN-1235).
     const requestId = safeRandomUUID();
     currentRequestIdRef.current = requestId;
+    queryCorrectionSeqRef.current += 1;
+    setIsCorrectingQuery(false);
     setSearchError(null);
     setQueryReviewSuggestions([]);
     setLimitWarningDismissed(false);

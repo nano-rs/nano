@@ -114,6 +114,37 @@ fn remote_open_thread_pool() -> &'static rayon::ThreadPool {
     })
 }
 
+/// Compute the bounded thread count for [`fast_remote_open_thread_pool`]: a dedicated small-batch
+/// fast lane (`<= 8` segment opens, e.g. wave-1 ramping opens) so interactive point/head queries
+/// never queue behind 48-segment heavy sweeps on `OPEN_POOL`.
+/// Scales safely with cgroup RAM: `<= 2.5 GiB -> 4`, `<= 5 GiB -> 8`, `> 5 GiB -> 16`.
+pub(crate) fn fast_remote_open_pool_thread_count(mem_mib: u64) -> usize {
+    if mem_mib <= 2_560 {
+        4
+    } else if mem_mib <= 5_120 {
+        8
+    } else {
+        16
+    }
+}
+
+/// Dedicated bounded thread pool for small (`<= 8`) wave-1 segment opens so interactive head /
+/// point queries never queue behind 48-segment heavy sweeps saturating `OPEN_POOL`.
+fn fast_remote_open_thread_pool() -> &'static rayon::ThreadPool {
+    static FAST_OPEN_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    FAST_OPEN_POOL.get_or_init(|| {
+        let threads = fast_remote_open_pool_thread_count(
+            crate::sizing::effective_container_memory_mib(),
+        );
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(512 * 1024)
+            .thread_name(|i| format!("ocsf-fast-open-{i}"))
+            .build()
+            .expect("build bounded fast remote segment open pool")
+    })
+}
+
 /// Compute the bounded thread count for [`column_prefetch_thread_pool`] on `> 5 GiB` containers:
 /// `2x` `NANO_OCSF_IO_THREADS`, capped by cgroup RAM (`<= 10 GiB -> 32`, `<= 20 GiB -> 64`,
 /// `> 20 GiB -> 128`) so cold multi-segment column range-GETs scale alongside `OPEN_POOL`.
@@ -523,9 +554,24 @@ struct CachedRawTokenFilterEntry {
     seq: u64,
 }
 
+/// Immutable content key for [`RawTokenFilterCache`] so cached segment-level `BinaryFuse16`
+/// filters survive `SegmentReader` wave drops (e.g. `scan_resistant` cold scans) and are shared
+/// across readers opening the exact same immutable `.seg` object without cross-tenant or
+/// cross-version collisions (CRE P1-6 / Fable P3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RawTokenFilterCacheKey {
+    pub tenant_id: String,
+    pub segment_id: String,
+    pub file_len: u64,
+    pub offset: u64,
+    pub len: u32,
+    pub xxh3_64: Option<u64>,
+    pub expected_sha256: Option<[u8; 32]>,
+}
+
 struct RawTokenFilterCacheState {
-    entries: HashMap<u64, CachedRawTokenFilterEntry>,
-    lru_order: BTreeMap<u64, u64>,
+    entries: HashMap<RawTokenFilterCacheKey, CachedRawTokenFilterEntry>,
+    lru_order: BTreeMap<u64, RawTokenFilterCacheKey>,
     current_bytes: usize,
     next_seq: u64,
 }
@@ -542,8 +588,9 @@ impl RawTokenFilterCacheState {
 }
 
 /// Process-wide byte-bounded LRU cache for decoded segment-level raw-token `BinaryFuse16`
-/// filters, keyed by `reader_instance_id`. Replaces unbounded per-`SegmentReader` `OnceLock`
-/// retention so hundreds of cached readers never pin unbounded filter memory.
+/// filters, keyed by immutable `(tenant_id, segment_id, file_len, offset, len, xxh3_64, expected_sha256)`.
+/// Replaces unbounded per-`SegmentReader` `OnceLock` retention while allowing warm/scan-resistant
+/// queries to reuse cached filters across reader drops.
 pub struct RawTokenFilterCache {
     max_bytes: usize,
     lru: Mutex<RawTokenFilterCacheState>,
@@ -591,59 +638,134 @@ impl RawTokenFilterCache {
     }
 
     #[inline]
-    pub fn peek(&self, reader_id: u64) -> Option<Arc<FuseFilter>> {
+    pub fn contains_key(&self, key: &RawTokenFilterCacheKey) -> bool {
         self.lru
             .lock()
             .ok()
-            .and_then(|g| g.entries.get(&reader_id).map(|e| Arc::clone(&e.filter)))
+            .is_some_and(|g| g.entries.contains_key(key))
     }
 
-    fn get_and_touch(&self, reader_id: u64) -> Option<Arc<FuseFilter>> {
+    /// Estimate total resident heap bytes for one [`RawTokenFilterCache`] entry, charging the
+    /// decoded `FuseFilter` payload PLUS duplicated key storage (`entries` + `lru_order`) and
+    /// `HashMap`/`BTreeMap` node overhead (CRE P2-11).
+    #[inline]
+    pub(crate) fn entry_est_bytes(key: &RawTokenFilterCacheKey, filter_bytes: usize) -> usize {
+        let key_overhead = std::mem::size_of::<RawTokenFilterCacheKey>()
+            .saturating_add(key.segment_id.len())
+            .saturating_add(key.tenant_id.len())
+            .saturating_add(32);
+        filter_bytes
+            .saturating_add(key_overhead.saturating_mul(2))
+            .max(1)
+    }
+
+    /// Lock-free approximate capacity check used by speculative tail piggybacking so wide
+    /// structured opens skip `FuseFilter::from_bytes` deserialization when the cache is already
+    /// full instead of wasting CPU or evicting active hunt filters (Fable P2-6).
+    #[inline]
+    pub fn has_room_for(&self, est_bytes: usize) -> bool {
+        est_bytes <= self.max_bytes
+            && self.current_bytes().saturating_add(est_bytes) <= self.max_bytes
+    }
+
+    #[inline]
+    pub fn peek(&self, key: &RawTokenFilterCacheKey) -> Option<Arc<FuseFilter>> {
+        self.lru
+            .lock()
+            .ok()
+            .and_then(|g| g.entries.get(key).map(|e| Arc::clone(&e.filter)))
+    }
+
+    fn get_and_touch(&self, key: &RawTokenFilterCacheKey) -> Option<Arc<FuseFilter>> {
         let mut g = self.lru.lock().ok()?;
-        let old_seq = g.entries.get(&reader_id)?.seq;
+        let old_seq = g.entries.get(key)?.seq;
         let new_seq = g.next_seq;
         g.next_seq = g.next_seq.saturating_add(1);
         g.lru_order.remove(&old_seq);
         let filter = {
-            let entry = g.entries.get_mut(&reader_id)?;
+            let entry = g.entries.get_mut(key)?;
             entry.seq = new_seq;
             Arc::clone(&entry.filter)
         };
-        g.lru_order.insert(new_seq, reader_id);
+        g.lru_order.insert(new_seq, key.clone());
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(filter)
     }
 
+    /// Speculative tail-piggyback insert (Fable P2-6): inserts ONLY if `key` is absent AND the
+    /// entry fits within remaining free capacity without evicting any existing LRU entry or
+    /// perturbing LRU recency of resident hunt filters.
+    fn insert_if_absent_no_evict(
+        &self,
+        key: RawTokenFilterCacheKey,
+        filter: Arc<FuseFilter>,
+        filter_bytes: usize,
+    ) -> bool {
+        let bytes = Self::entry_est_bytes(&key, filter_bytes);
+        if bytes > self.max_bytes {
+            return false;
+        }
+        let mut dropped: Option<Arc<FuseFilter>> = None;
+        let inserted = if let Ok(mut g) = self.lru.lock() {
+            if g.entries.contains_key(&key)
+                || g.current_bytes.saturating_add(bytes) > self.max_bytes
+            {
+                dropped = Some(filter);
+                false
+            } else {
+                let seq = g.next_seq;
+                g.next_seq = g.next_seq.saturating_add(1);
+                g.current_bytes = g.current_bytes.saturating_add(bytes);
+                self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+                g.entries.insert(
+                    key.clone(),
+                    CachedRawTokenFilterEntry {
+                        filter,
+                        bytes,
+                        seq,
+                    },
+                );
+                g.lru_order.insert(seq, key);
+                true
+            }
+        } else {
+            false
+        };
+        drop(dropped);
+        inserted
+    }
+
     fn get_or_insert(
         &self,
-        reader_id: u64,
+        key: RawTokenFilterCacheKey,
         filter: Arc<FuseFilter>,
-        bytes: usize,
+        filter_bytes: usize,
     ) -> (Arc<FuseFilter>, bool) {
         self.misses.fetch_add(1, Ordering::Relaxed);
+        let bytes = Self::entry_est_bytes(&key, filter_bytes);
         if bytes > self.max_bytes {
             return (filter, false);
         }
         let mut evicted: Vec<Arc<FuseFilter>> = Vec::new();
         let result = if let Ok(mut g) = self.lru.lock() {
-            if let Some(old_seq) = g.entries.get(&reader_id).map(|e| e.seq) {
+            if let Some(old_seq) = g.entries.get(&key).map(|e| e.seq) {
                 let new_seq = g.next_seq;
                 g.next_seq = g.next_seq.saturating_add(1);
                 g.lru_order.remove(&old_seq);
                 let existing = {
-                    let entry = g.entries.get_mut(&reader_id).expect("entry present");
+                    let entry = g.entries.get_mut(&key).expect("entry present");
                     entry.seq = new_seq;
                     Arc::clone(&entry.filter)
                 };
-                g.lru_order.insert(new_seq, reader_id);
+                g.lru_order.insert(new_seq, key);
                 evicted.push(filter);
                 (existing, true)
             } else {
                 while g.current_bytes.saturating_add(bytes) > self.max_bytes {
-                    let Some((_oldest_seq, victim_id)) = g.lru_order.pop_first() else {
+                    let Some((_oldest_seq, victim_key)) = g.lru_order.pop_first() else {
                         break;
                     };
-                    if let Some(old) = g.entries.remove(&victim_id) {
+                    if let Some(old) = g.entries.remove(&victim_key) {
                         g.current_bytes = g.current_bytes.saturating_sub(old.bytes);
                         self.total_bytes.fetch_sub(old.bytes, Ordering::Relaxed);
                         self.evictions.fetch_add(1, Ordering::Relaxed);
@@ -655,14 +777,14 @@ impl RawTokenFilterCache {
                 g.current_bytes = g.current_bytes.saturating_add(bytes);
                 self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
                 g.entries.insert(
-                    reader_id,
+                    key.clone(),
                     CachedRawTokenFilterEntry {
                         filter: Arc::clone(&filter),
                         bytes,
                         seq,
                     },
                 );
-                g.lru_order.insert(seq, reader_id);
+                g.lru_order.insert(seq, key);
                 (filter, true)
             }
         } else {
@@ -672,10 +794,10 @@ impl RawTokenFilterCache {
         result
     }
 
-    pub fn evict_reader(&self, reader_id: u64) {
+    pub fn evict_key(&self, key: &RawTokenFilterCacheKey) {
         let mut evicted: Option<Arc<FuseFilter>> = None;
         if let Ok(mut g) = self.lru.lock() {
-            if let Some(old) = g.entries.remove(&reader_id) {
+            if let Some(old) = g.entries.remove(key) {
                 g.lru_order.remove(&old.seq);
                 g.current_bytes = g.current_bytes.saturating_sub(old.bytes);
                 self.total_bytes.fetch_sub(old.bytes, Ordering::Relaxed);
@@ -686,14 +808,22 @@ impl RawTokenFilterCache {
     }
 }
 
+/// Compute the byte capacity for [`global_raw_token_filter_cache()`] scaled with
+/// [`crate::sizing::resolved_stripe_filter_cache_bytes()`]: `(stripe_filter_cache_bytes / 2)`
+/// clamped to `1 MiB..=128 MiB` (`48 MiB` on 4 GiB, `96 MiB` on 8 GiB, `128 MiB` on `>= 16 GiB`),
+/// explicitly accounted inside [`crate::sizing::AutoSizedOcsfConfig::worst_case_total_budgeted_mib()`].
+pub(crate) fn raw_token_filter_cache_cap_bytes(stripe_filter_cache_bytes: usize) -> usize {
+    crate::sizing::auto_raw_token_filter_cache_bytes(stripe_filter_cache_bytes)
+}
+
 /// Process-wide byte-bounded LRU cache for segment-level raw-token `BinaryFuse16` filters
-/// (capped at `min(32 MiB, stripe_filter_cache_bytes / 2)`).
+/// (RAM-scaled via [`crate::sizing::auto_raw_token_filter_cache_bytes`], capped at `128 MiB`).
 pub fn global_raw_token_filter_cache() -> &'static RawTokenFilterCache {
     static CACHE: OnceLock<RawTokenFilterCache> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let cap = (crate::sizing::resolved_stripe_filter_cache_bytes() / 2)
-            .min(32 * 1024 * 1024)
-            .max(1024 * 1024);
+        let cap = raw_token_filter_cache_cap_bytes(
+            crate::sizing::resolved_stripe_filter_cache_bytes(),
+        );
         RawTokenFilterCache::new(cap)
     })
 }
@@ -924,6 +1054,22 @@ where
     }
     use rayon::prelude::*;
     remote_open_thread_pool().install(|| items.par_iter().map(f).collect())
+}
+
+/// Run a parallel map over a small batch (`<= 8` segments) on the dedicated fast-lane remote
+/// segment open pool (`FAST_OPEN_POOL`) so wave-1 interactive opens never queue behind 48-segment
+/// sweeps on `OPEN_POOL`.
+pub fn fast_remote_open_pool_par_map<T, R, F>(items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync + Send,
+{
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    use rayon::prelude::*;
+    fast_remote_open_thread_pool().install(|| items.par_iter().map(f).collect())
 }
 
 /// Run a parallel map over `items` on the shared bounded storage I/O pool (`IO_POOL`), avoiding
@@ -1480,9 +1626,11 @@ pub struct SegmentReader {
     mb_id_filters: Vec<Vec<Option<FuseFilter>>>,
     expected_sha256: [u8; 32],
     has_cached_stripe_filters: AtomicBool,
-    has_cached_raw_token_filter: AtomicBool,
+    raw_token_filter_key: Option<RawTokenFilterCacheKey>,
+    raw_token_filter_tail_corrupt: bool,
     has_cached_zstd_dicts: AtomicBool,
     estimated_heap_bytes: usize,
+    may_have_spilled_root_columns: bool,
     col_dtype_masks: HashMap<String, u8>,
     array_leaf_dtype_masks: HashMap<String, HashMap<String, u8>>,
 }
@@ -1491,9 +1639,6 @@ impl Drop for SegmentReader {
     fn drop(&mut self) {
         if *self.has_cached_stripe_filters.get_mut() {
             global_stripe_filter_cache().evict_reader(self.reader_instance_id);
-        }
-        if *self.has_cached_raw_token_filter.get_mut() {
-            global_raw_token_filter_cache().evict_reader(self.reader_instance_id);
         }
         if *self.has_cached_zstd_dicts.get_mut() {
             global_zstd_dict_cache().evict_reader(self.reader_instance_id);
@@ -2006,6 +2151,72 @@ impl SegmentReader {
             );
         }
 
+        // Piggyback `seg_raw_filter` directly from the already-fetched `tail` buffer into
+        // `global_raw_token_filter_cache()` with 0 extra object-store RPCs whenever the entire
+        // `seg_raw_filter` slice falls within `[tail_start .. tail_start + tail.len()]` AND the
+        // cache has free room (zero-eviction speculative piggyback — Fable P2-6).
+        //
+        // CRE P1-6 / Fable P3: Key includes `(tenant_id, segment_id, file_len, offset, len,
+        // xxh3_64, expected_sha256)`. Legacy segments carrying NEITHER `seg_raw_filter_xxh3_64`
+        // NOR a non-zero trailer SHA-256 skip the shared cross-reader cache completely so an
+        // unverified legacy filter can never be served across readers or tenants.
+        let trailer_sha256 = (expected_sha256 != [0u8; 32]).then_some(expected_sha256);
+        let raw_token_filter_key = (footer.seg_raw_filter_len > 0
+            && (footer.seg_raw_filter_xxh3_64.is_some() || trailer_sha256.is_some()))
+        .then(|| RawTokenFilterCacheKey {
+            tenant_id: footer.meta.tenant_id.clone(),
+            segment_id: footer.meta.segment_id.clone(),
+            file_len,
+            offset: footer.seg_raw_filter_offset,
+            len: footer.seg_raw_filter_len,
+            xxh3_64: footer.seg_raw_filter_xxh3_64,
+            expected_sha256: trailer_sha256,
+        });
+        let mut raw_token_filter_tail_corrupt = false;
+        if let Some(ref key) = raw_token_filter_key {
+            let rf_off = footer.seg_raw_filter_offset;
+            let rf_len = footer.seg_raw_filter_len as usize;
+            if rf_len <= MAX_DECOMPRESSED_CHUNK_BYTES && rf_off >= tail_start {
+                if let Some(rf_end) = rf_off.checked_add(rf_len as u64) {
+                    let tail_end = tail_start.saturating_add(tail.len() as u64);
+                    if rf_end <= tail_end {
+                        let rel = (rf_off - tail_start) as usize;
+                        let slice = &tail[rel..rel + rf_len];
+                        if verify_xxh3_checksum(
+                            "SegmentRawFilter",
+                            footer.seg_raw_filter_xxh3_64,
+                            slice,
+                        )
+                        .is_err()
+                        {
+                            raw_token_filter_tail_corrupt = true;
+                        } else {
+                            let cache = global_raw_token_filter_cache();
+                            let est_raw_bytes =
+                                RawTokenFilterCache::entry_est_bytes(key, rf_len);
+                            if !cache.contains_key(key) && cache.has_room_for(est_raw_bytes) {
+                                match FuseFilter::from_bytes(slice) {
+                                    Ok(parsed) => {
+                                        let parsed = Arc::new(parsed);
+                                        let filter_bytes = parsed.estimated_heap_bytes();
+                                        cache.insert_if_absent_no_evict(
+                                            key.clone(),
+                                            parsed,
+                                            filter_bytes,
+                                        );
+                                    }
+                                    Err(_) => {
+                                        raw_token_filter_tail_corrupt = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(tail);
+
         let mut col_dtype_masks: HashMap<String, u8> =
             HashMap::with_capacity(footer.all_scalar_columns.len());
         let mut array_leaf_dtype_masks: HashMap<String, HashMap<String, u8>> =
@@ -2046,6 +2257,7 @@ impl SegmentReader {
             &col_dtype_masks,
             &array_leaf_dtype_masks,
         );
+        let may_have_spilled_root_columns = footer.may_have_spilled_root_columns();
         let reader_instance_id = NEXT_SEGMENT_READER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Self {
@@ -2058,9 +2270,11 @@ impl SegmentReader {
             mb_id_filters,
             expected_sha256,
             has_cached_stripe_filters: AtomicBool::new(false),
-            has_cached_raw_token_filter: AtomicBool::new(false),
+            raw_token_filter_key,
+            raw_token_filter_tail_corrupt,
             has_cached_zstd_dicts: AtomicBool::new(false),
             estimated_heap_bytes,
+            may_have_spilled_root_columns,
             col_dtype_masks,
             array_leaf_dtype_masks,
         })
@@ -2154,6 +2368,16 @@ impl SegmentReader {
         &self.footer.all_array_paths
     }
 
+    /// Returns `true` when segment-wide promoted non-`unmapped` scalar columns + array paths reach
+    /// the conservative `MAX_PROMOTED_NON_UNMAPPED_COLS - 32` (`480`) spill detection floor,
+    /// meaning any stripe carrying `unmapped_tail` may hold `#513+` non-`unmapped` root fields
+    /// inside `unmapped_tail["__spilled_root__"]` even when that individual stripe has `< 480`
+    /// local columns (Fable P1-1 / CRE P0-3).
+    #[inline]
+    pub fn may_have_spilled_root_columns(&self) -> bool {
+        self.may_have_spilled_root_columns
+    }
+
     #[inline]
     pub fn has_column(&self, stripe_idx: u32, col_path: &str) -> bool {
         self.footer
@@ -2240,10 +2464,24 @@ impl SegmentReader {
     /// process-wide byte-bounded LRU cache, without I/O.
     #[inline]
     pub fn cached_segment_raw_token_filter(&self) -> Option<Arc<FuseFilter>> {
-        if !self.has_cached_raw_token_filter.load(Ordering::Acquire) {
+        if self.raw_token_filter_tail_corrupt {
             return None;
         }
-        global_raw_token_filter_cache().peek(self.reader_instance_id)
+        self.raw_token_filter_key
+            .as_ref()
+            .and_then(|k| global_raw_token_filter_cache().peek(k))
+    }
+
+    /// Returns `true` if this segment's raw-token `BinaryFuse16` is already resident in the
+    /// process-wide LRU cache (zero I/O needed).
+    #[inline]
+    pub fn is_segment_raw_token_filter_cached(&self) -> bool {
+        if self.raw_token_filter_tail_corrupt {
+            return false;
+        }
+        self.raw_token_filter_key
+            .as_ref()
+            .is_some_and(|k| global_raw_token_filter_cache().contains_key(k))
     }
 
     /// Return the memoized pre-parsed stripe Zstd [`zstd::dict::DecoderDictionary`] if currently
@@ -4363,27 +4601,29 @@ impl SegmentReader {
         if self.footer.seg_raw_filter_len == 0 {
             return Ok(None);
         }
-        if self.has_cached_raw_token_filter.load(Ordering::Acquire) {
-            if let Some(cached) =
-                global_raw_token_filter_cache().get_and_touch(self.reader_instance_id)
-            {
-                return Ok(Some(cached));
+        if let Some(ref key) = self.raw_token_filter_key {
+            if !self.raw_token_filter_tail_corrupt {
+                if let Some(cached) = global_raw_token_filter_cache().get_and_touch(key) {
+                    return Ok(Some(cached));
+                }
             }
         }
         match self.read_segment_raw_token_filter_raw()? {
             Some(bytes) => {
                 let parsed = Arc::new(FuseFilter::from_bytes(&bytes)?);
-                let est_bytes = parsed.estimated_heap_bytes().max(1);
-                let (stored, inserted) = global_raw_token_filter_cache().get_or_insert(
-                    self.reader_instance_id,
-                    parsed,
-                    est_bytes,
-                );
-                if inserted {
-                    self.has_cached_raw_token_filter
-                        .store(true, Ordering::Release);
+                if let Some(ref key) = self.raw_token_filter_key {
+                    let filter_bytes = parsed.estimated_heap_bytes();
+                    let (stored, _inserted) = global_raw_token_filter_cache().get_or_insert(
+                        key.clone(),
+                        parsed,
+                        filter_bytes,
+                    );
+                    Ok(Some(stored))
+                } else {
+                    // Legacy segment without either `seg_raw_filter_xxh3_64` or trailer SHA-256:
+                    // decode for this reader without inserting into the shared cross-reader cache.
+                    Ok(Some(parsed))
                 }
-                Ok(Some(stored))
             }
             None => Ok(None),
         }
@@ -6751,21 +6991,49 @@ mod tests {
         buf.extend_from_slice(&SEGMENT_MAGIC);
 
         let telemetry = IoTelemetry::new();
-        let mem = Arc::new(MemoryByteReader::with_telemetry(buf, Arc::clone(&telemetry)));
+        let mem = Arc::new(MemoryByteReader::with_telemetry(buf.clone(), Arc::clone(&telemetry)));
         let reader = SegmentReader::open_header(mem).unwrap();
         reader.verify_checksum().unwrap();
 
-        // 1. Segment-level raw_token_filter memoization: 1 GET first time, 0 GETs on repeat.
+        // 1a. Tail-piggybacked segment-level raw_token_filter: already populated during
+        //     `open_header` with 0 extra GETs, and repeat returns the exact same `Arc`.
         telemetry.reset();
         let seg_f1 = reader.read_segment_raw_token_filter().unwrap().unwrap();
-        assert_eq!(telemetry.get_count(), 1);
-        assert_eq!(telemetry.bytes_read(), seg_raw_filter_bytes.len() as u64);
+        assert_eq!(telemetry.get_count(), 0);
+        assert_eq!(telemetry.bytes_read(), 0);
         assert!(seg_f1.may_contain_token("powershell"));
         telemetry.reset();
         let seg_f2 = reader.read_segment_raw_token_filter().unwrap().unwrap();
         assert_eq!(telemetry.get_count(), 0);
         assert_eq!(telemetry.bytes_read(), 0);
         assert!(Arc::ptr_eq(&seg_f1, &seg_f2));
+
+        // 1b. Cold (non-tail) raw_token_filter fetch: evict & open with trailer-only window so
+        //     first read issues 1 GET of exact `seg_raw_filter_bytes.len()`, and a fresh reader
+        //     after drop hits the immutable-key cache with 0 GETs!
+        let rf_key = reader.raw_token_filter_key.clone().unwrap();
+        global_raw_token_filter_cache().evict_key(&rf_key);
+        let cold_tel = IoTelemetry::new();
+        let cold_reader = SegmentReader::open_header_with_tail_window(
+            Arc::new(MemoryByteReader::with_telemetry(buf.clone(), Arc::clone(&cold_tel))),
+            SEGMENT_TRAILER_LEN as u64,
+        )
+        .unwrap();
+        cold_tel.reset();
+        let cold_f1 = cold_reader.read_segment_raw_token_filter().unwrap().unwrap();
+        assert_eq!(cold_tel.get_count(), 1);
+        assert_eq!(cold_tel.bytes_read(), seg_raw_filter_bytes.len() as u64);
+        drop(cold_reader);
+        let warm_tel = IoTelemetry::new();
+        let warm_reader = SegmentReader::open_header_with_tail_window(
+            Arc::new(MemoryByteReader::with_telemetry(buf, Arc::clone(&warm_tel))),
+            SEGMENT_TRAILER_LEN as u64,
+        )
+        .unwrap();
+        warm_tel.reset();
+        let warm_f = warm_reader.read_segment_raw_token_filter().unwrap().unwrap();
+        assert_eq!(warm_tel.get_count(), 0, "filter must survive SegmentReader::drop");
+        assert!(Arc::ptr_eq(&cold_f1, &warm_f));
 
         // 2. Stripe-level Zstd DecoderDictionary memoization:
         //    First read fetches chunk + stripe dict; second read fetches ONLY chunk (0 dict bytes!).
@@ -7475,10 +7743,13 @@ mod tests {
         );
 
         let telemetry = IoTelemetry::new();
-        let reader = SegmentReader::open_header(Arc::new(MemoryByteReader::with_telemetry(
-            seg_bytes.clone(),
-            Arc::clone(&telemetry),
-        )))
+        let reader = SegmentReader::open_header_with_tail_window(
+            Arc::new(MemoryByteReader::with_telemetry(
+                seg_bytes.clone(),
+                Arc::clone(&telemetry),
+            )),
+            SEGMENT_TRAILER_LEN as u64,
+        )
         .unwrap();
         reader.verify_checksum().unwrap();
         assert!(reader.footer().seg_raw_filter_len > 0);
@@ -7498,7 +7769,8 @@ mod tests {
         assert_eq!(telemetry.get_count(), 0, "non-token filter must do 0 I/O");
         assert_eq!(reader.estimated_heap_bytes(), heap_before);
 
-        // 2. Absent needle skips segment in 1 GET and caches on reader (0 GETs on repeat).
+        // 2. Absent needle skips segment in 1 GET when filter wasn't inside tail, and caches in
+        //    global LRU (0 GETs on repeat).
         let absent_ip = CompiledFilter::compile(&FilterExpr::Compare {
             field: "src_endpoint.ip".into(),
             op: CmpOp::Eq,
@@ -7520,7 +7792,25 @@ mod tests {
 
         telemetry.reset();
         assert!(!reader.segment_raw_filter_may_match(&absent_ip));
-        assert_eq!(telemetry.get_count(), 0, "repeat probe must hit OnceLock cache");
+        assert_eq!(telemetry.get_count(), 0, "repeat probe must hit global LRU cache");
+
+        // 2b. Full tail read (`open_header`) piggybacks `seg_raw_filter` into global cache in 0 extra GETs.
+        let rf_key = reader.raw_token_filter_key.clone().unwrap();
+        global_raw_token_filter_cache().evict_key(&rf_key);
+        let piggy_tel = IoTelemetry::new();
+        let piggy_reader = SegmentReader::open_header(Arc::new(MemoryByteReader::with_telemetry(
+            seg_bytes.clone(),
+            Arc::clone(&piggy_tel),
+        )))
+        .unwrap();
+        assert!(piggy_reader.is_segment_raw_token_filter_cached());
+        piggy_tel.reset();
+        assert!(!piggy_reader.segment_raw_filter_may_match(&absent_ip));
+        assert_eq!(
+            piggy_tel.get_count(),
+            0,
+            "tail-piggybacked seg_raw_filter must require 0 extra GETs"
+        );
 
         // 3. Present needles across stripe 0, stripe 1, SHA-256, and unmapped all match (0% FN).
         for (field, val) in [
@@ -9106,5 +9396,207 @@ mod tests {
         assert_eq!(remote_open_pool_thread_count(256, 32_768), 128);
         assert_eq!(column_prefetch_pool_thread_count(64, 32_768), 128);
         assert_eq!(column_prefetch_pool_thread_count(256, 32_768), 128);
+    }
+
+    #[test]
+    fn rc4_fast_open_pool_and_ram_scaled_raw_token_filter_cache() {
+        // Fast open pool sizing stays safely bounded on small boxes and gives 16 lanes on >5 GiB.
+        assert_eq!(fast_remote_open_pool_thread_count(2_048), 4);
+        assert_eq!(fast_remote_open_pool_thread_count(4_096), 8);
+        assert_eq!(fast_remote_open_pool_thread_count(8_192), 16);
+        assert_eq!(fast_remote_open_pool_thread_count(16_384), 16);
+
+        let doubled = fast_remote_open_pool_par_map(&[1usize, 2, 3, 4], |x| x * 2);
+        assert_eq!(doubled, vec![2, 4, 6, 8]);
+
+        // RawTokenFilterCache cap scales safely with stripe_filter_cache_bytes:
+        // (stripe_filter_cache_bytes / 2).clamp(1 MiB, 128 MiB) ->
+        // 1 MiB floor, 48 MiB @ 4 GiB, 96 MiB @ 8 GiB, 128 MiB @ >=16 GiB.
+        assert_eq!(raw_token_filter_cache_cap_bytes(512 * 1024), 1024 * 1024);
+        assert_eq!(
+            raw_token_filter_cache_cap_bytes(16 * 1024 * 1024),
+            8 * 1024 * 1024
+        );
+        assert_eq!(
+            raw_token_filter_cache_cap_bytes(96 * 1024 * 1024),
+            48 * 1024 * 1024
+        );
+        assert_eq!(
+            raw_token_filter_cache_cap_bytes(192 * 1024 * 1024),
+            96 * 1024 * 1024
+        );
+        assert_eq!(
+            raw_token_filter_cache_cap_bytes(256 * 1024 * 1024),
+            128 * 1024 * 1024
+        );
+        assert_eq!(
+            raw_token_filter_cache_cap_bytes(512 * 1024 * 1024),
+            128 * 1024 * 1024
+        );
+
+        // Key + map overhead accounting (CRE P2-11), zero-eviction tail piggyback (Fable P2-6),
+        // on-demand LRU eviction, and hardened key isolation (CRE P1-6 / Fable P3).
+        let f1 = Arc::new(FuseFilter::build_16(vec![1u64, 2, 3]));
+        let f2 = Arc::new(FuseFilter::build_16(vec![4u64, 5, 6]));
+        let k1 = RawTokenFilterCacheKey {
+            tenant_id: "tenant-a".into(),
+            segment_id: "seg-1".into(),
+            file_len: 4096,
+            offset: 100,
+            len: 60,
+            xxh3_64: Some(111),
+            expected_sha256: Some([1u8; 32]),
+        };
+        let k2 = RawTokenFilterCacheKey {
+            tenant_id: "tenant-a".into(),
+            segment_id: "seg-2".into(),
+            file_len: 4096,
+            offset: 100,
+            len: 60,
+            xxh3_64: Some(222),
+            expected_sha256: Some([2u8; 32]),
+        };
+        let k1_other_tenant = RawTokenFilterCacheKey {
+            tenant_id: "tenant-b".into(),
+            ..k1.clone()
+        };
+        let k1_other_sha = RawTokenFilterCacheKey {
+            expected_sha256: Some([9u8; 32]),
+            ..k1.clone()
+        };
+        let k1_other_len = RawTokenFilterCacheKey {
+            file_len: 8192,
+            ..k1.clone()
+        };
+        assert_ne!(k1, k1_other_tenant);
+        assert_ne!(k1, k1_other_sha);
+        assert_ne!(k1, k1_other_len);
+
+        let e1 = RawTokenFilterCache::entry_est_bytes(&k1, 60);
+        let e2 = RawTokenFilterCache::entry_est_bytes(&k2, 60);
+        assert!(
+            e1 > 60 + std::mem::size_of::<RawTokenFilterCacheKey>() * 2,
+            "entry_est_bytes ({e1}) must charge key + map overhead on top of filter bytes"
+        );
+        // Cap fits 1 entry (`e1`) but NOT 2 entries (`e1 + e2`).
+        let cap = e1 + e2 / 2;
+        let cache = RawTokenFilterCache::new(cap);
+        assert!(cache.has_room_for(e1));
+        assert!(cache.insert_if_absent_no_evict(k1.clone(), Arc::clone(&f1), 60));
+        assert!(cache.contains_key(&k1));
+        assert!(!cache.contains_key(&k1_other_tenant));
+        assert!(!cache.contains_key(&k1_other_sha));
+        assert!(!cache.contains_key(&k1_other_len));
+        assert_eq!(cache.current_bytes(), e1);
+
+        // Speculative tail piggyback MUST NOT evict existing hunt filter `k1` when full!
+        assert!(!cache.has_room_for(e2));
+        assert!(!cache.insert_if_absent_no_evict(k2.clone(), Arc::clone(&f2), 60));
+        assert!(cache.contains_key(&k1), "tail piggyback must never evict active hunt filter");
+        assert!(!cache.contains_key(&k2));
+        assert_eq!(cache.evictions(), 0);
+        assert_eq!(cache.current_bytes(), e1);
+
+        // On-demand `get_or_insert` DOES evict `k1` via LRU when a query needs `k2`.
+        let (stored, inserted) = cache.get_or_insert(k2.clone(), Arc::clone(&f2), 60);
+        assert!(inserted);
+        assert!(Arc::ptr_eq(&stored, &f2));
+        assert!(!cache.contains_key(&k1));
+        assert!(cache.contains_key(&k2));
+        assert_eq!(cache.evictions(), 1);
+        assert_eq!(cache.current_bytes(), e2);
+    }
+
+    #[test]
+    fn rc4_unverified_legacy_raw_token_filter_skips_shared_cache() {
+        use crate::storage::writer::{SegmentWriter, WriterConfig};
+        use crate::types::{OcsfRecord, OcsfVersion};
+        use serde_json::json;
+
+        let ts: i64 = 1_750_000_000_000;
+        let rec = OcsfRecord {
+            id: crate::types::mint_uuidv8(ts, 1007, 1, 1),
+            event_time_ms: ts,
+            ingest_time_ms: ts,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "sysmon".into(),
+            payload: json!({
+                "class_uid": 1007,
+                "process": { "name": "legacy_needle_proc.exe" }
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        let (seg_bytes, _) = SegmentWriter::write_to_vec(
+            vec![rec],
+            WriterConfig {
+                segment_id: "rc4_legacy_unverified_raw_tok".into(),
+                tenant_id: "tenant-legacy".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let orig = SegmentReader::open_header(Arc::new(MemoryByteReader::new(seg_bytes.clone())))
+            .unwrap();
+        assert!(orig.footer().seg_raw_filter_len > 0);
+        assert!(orig.raw_token_filter_key.is_some());
+        let raw_filter_bytes = orig
+            .read_raw_range(
+                orig.footer().seg_raw_filter_offset,
+                orig.footer().seg_raw_filter_len as usize,
+            )
+            .unwrap();
+
+        // Build a synthetic legacy v2 segment carrying `seg_raw_filter` with NEITHER
+        // `seg_raw_filter_xxh3_64` NOR a non-zero trailer SHA-256 (`[0u8; 32]`).
+        let mut legacy_footer = orig.footer().clone();
+        legacy_footer.format_version = SEGMENT_FORMAT_VERSION;
+        legacy_footer.seg_raw_filter_offset = 12;
+        legacy_footer.seg_raw_filter_len = raw_filter_bytes.len() as u32;
+        legacy_footer.seg_raw_filter_xxh3_64 = None;
+        legacy_footer.footer_xxh3 = None;
+        let legacy_json = serde_json::to_vec(&legacy_footer).unwrap();
+        let legacy_zstd = zstd::bulk::compress(&legacy_json, 1).unwrap();
+
+        let mut legacy_file = Vec::new();
+        legacy_file.extend_from_slice(&SEGMENT_MAGIC);
+        legacy_file.extend_from_slice(&SEGMENT_FORMAT_VERSION.to_le_bytes());
+        legacy_file.extend_from_slice(&raw_filter_bytes);
+        let footer_off = legacy_file.len() as u64;
+        legacy_file.extend_from_slice(&legacy_zstd);
+        legacy_file.extend_from_slice(&footer_off.to_le_bytes());
+        legacy_file.extend_from_slice(&(legacy_zstd.len() as u32).to_le_bytes());
+        legacy_file.extend_from_slice(&[0u8; 32]); // missing/zero legacy trailer SHA-256
+        legacy_file.extend_from_slice(&SEGMENT_MAGIC);
+
+        let tel = IoTelemetry::new();
+        let legacy_reader = SegmentReader::open_header(Arc::new(MemoryByteReader::with_telemetry(
+            legacy_file,
+            Arc::clone(&tel),
+        )))
+        .unwrap();
+        assert!(
+            legacy_reader.raw_token_filter_key.is_none(),
+            "legacy segment with neither xxh3_64 nor trailer sha256 must skip shared cache key"
+        );
+        assert!(!legacy_reader.is_segment_raw_token_filter_cached());
+        assert!(legacy_reader.cached_segment_raw_token_filter().is_none());
+
+        // Reading still works directly for this reader, without populating the shared cache.
+        tel.reset();
+        let f1 = legacy_reader
+            .read_segment_raw_token_filter()
+            .unwrap()
+            .expect("legacy filter should still decode directly for this reader");
+        assert!(f1.may_contain_value("legacy_needle_proc.exe"));
+        assert!(f1.may_contain_token("needle"));
+        assert_eq!(tel.get_count(), 1);
+        assert!(
+            !legacy_reader.is_segment_raw_token_filter_cached(),
+            "unverified legacy filter must NEVER enter global_raw_token_filter_cache"
+        );
     }
 }

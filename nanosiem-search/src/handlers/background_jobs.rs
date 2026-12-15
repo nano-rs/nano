@@ -133,11 +133,13 @@ pub(crate) async fn submit_job(
     {
         sanitized_request.priority = None;
     }
+    let allow_identity_enrichment = auth.claims.has_permission(permissions::ENRICHMENTS_VIEW);
     if let Some(ref nano) = state.nano_ocsf {
-        return nano
+        let scoped_nano = nano.with_identity_enrichment(allow_identity_enrichment);
+        return scoped_nano
             .background_jobs()
             .submit(
-                std::sync::Arc::clone(nano),
+                std::sync::Arc::clone(&scoped_nano),
                 &sanitized_request,
                 auth.claims.sub,
                 auth.explicit_tenant_id(),
@@ -167,6 +169,7 @@ pub(crate) async fn load_readable_job(
     if let Some(ref nano) = state.nano_ocsf {
         let id = decode_job_id(public_id).ok_or_else(|| not_found(public_id))?;
         let is_admin = auth.claims.has_permission(permissions::SETTINGS_SYSTEM);
+        let allow_identity_enrichment = auth.claims.has_permission(permissions::ENRICHMENTS_VIEW);
         let expected_tenant = auth
             .explicit_tenant_id()
             .map(|s| s.trim().to_string())
@@ -182,16 +185,22 @@ pub(crate) async fn load_readable_job(
         }
         let owner_or_admin = is_admin || job.owner_user_id == auth.claims.sub;
         let team_settled_ok = !owner_or_admin
-            && nano.background_jobs().is_team_readable_settled(
-                job.id,
-                expected_tenant.as_deref(),
-                &scope,
-            );
+            && nano
+                .background_jobs()
+                .is_team_readable_settled_with_enrichment(
+                    job.id,
+                    expected_tenant.as_deref(),
+                    &scope,
+                    allow_identity_enrichment,
+                );
         if !owner_or_admin && !team_settled_ok {
             return Err(not_found(public_id));
         }
         let visible = job.result_visible_under(scope.deny_set())
-            && nano.background_jobs().is_visible_under(job.id, &scope);
+            && nano.background_jobs().is_visible_under(job.id, &scope)
+            && nano
+                .background_jobs()
+                .is_identity_enrichment_visible(job.id, allow_identity_enrichment);
         if !visible {
             tracing::warn!(
                 job_id = %public_id,
@@ -349,6 +358,7 @@ pub struct JobResultsQuery {
         (status = 403, description = "Missing search:execute permission", body = ErrorResponse),
         (status = 404, description = "Job not found", body = ErrorResponse),
         (status = 409, description = "Job not completed (running, failed or cancelled), or its rows are still replicating (retry)", body = ErrorResponse),
+        (status = 410, description = "Stored identity-enriched job results were invalidated by a subsequent GDPR erasure; re-run the query", body = ErrorResponse),
     )
 )]
 pub async fn get_search_job_results(
@@ -379,15 +389,38 @@ pub async fn get_search_job_results(
         }
     }
     let caller_tenant = auth.explicit_tenant_id();
+    let uses_identity =
+        crate::nano_ocsf::backend::query_uses_identity_enrichment(&job.request.query);
+    if uses_identity {
+        crate::check_identity_job_gdpr_invalidation(
+            &state,
+            caller_tenant.as_deref(),
+            job.started_at,
+            job.finished_at,
+        )
+        .await?;
+    }
     if let Some(ref nano) = state.nano_ocsf {
         let mut page = nano.background_jobs().results_page(
             &job,
             page.offset.unwrap_or(0),
             page.limit.unwrap_or(500),
         )?;
-        // A6.1: re-redact stored job result pages on read so pre-erasure jobs cannot
-        // leak PII erased after the job completed.
-        crate::redact_gdpr_values_for_tenant(&mut page.rows, caller_tenant.as_deref()).await;
+        // A6.1 + Fable R3-13: For identity-enrichment jobs, drop matching erased rows completely
+        // instead of field-by-field redaction so pre-erasure IP-to-hostname bindings are never
+        // served after GDPR Art. 17 erasure; ordinary jobs re-redact field-by-field.
+        if uses_identity {
+            let dropped = crate::drop_gdpr_matching_rows_for_tenant(
+                &mut page.rows,
+                caller_tenant.as_deref(),
+            )
+            .await;
+            if dropped > 0 {
+                page.row_count = page.row_count.saturating_sub(dropped as u64);
+            }
+        } else {
+            crate::redact_gdpr_values_for_tenant(&mut page.rows, caller_tenant.as_deref()).await;
+        }
         return Ok(Json(page));
     }
     let mut page = state
@@ -395,10 +428,703 @@ pub async fn get_search_job_results(
         .results_page(&job, page.offset.unwrap_or(0), page.limit.unwrap_or(500))
         .await
         .map_err(SearchError::from)?;
-    crate::redact_gdpr_values_for_tenant(&mut page.rows, caller_tenant.as_deref()).await;
+    if uses_identity {
+        let dropped = crate::drop_gdpr_matching_rows_for_tenant(
+            &mut page.rows,
+            caller_tenant.as_deref(),
+        )
+        .await;
+        if dropped > 0 {
+            page.row_count = page.row_count.saturating_sub(dropped as u64);
+        }
+    } else {
+        crate::redact_gdpr_values_for_tenant(&mut page.rows, caller_tenant.as_deref()).await;
+    }
     Ok(Json(page))
 }
 
 #[cfg(test)]
 #[path = "background_jobs_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod r2_2_identity_enrichment_tests {
+    use super::*;
+    use chrono::{DateTime, Duration, Utc};
+    use nano_spool::ingest::deterministic_source_type_id;
+    use nano_spool::storage::entity_directory::{
+        save_entity_directory_snapshot, EntityDirectoryBuilder, IdentityIpIntervalObservation,
+        SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_DHCP,
+    };
+    use nano_spool::storage::{
+        write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry, WriterConfig,
+    };
+    use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+    use nanosiem_core::{auth::types::TokenClaims, DualPool, TimeRangeInput};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    fn mk_auth(sub: uuid::Uuid, with_enrichments_view: bool, is_admin: bool) -> crate::AuthContext {
+        let mut perms = vec![permissions::SEARCH_EXECUTE.to_string()];
+        if with_enrichments_view {
+            perms.push(permissions::ENRICHMENTS_VIEW.to_string());
+        }
+        if is_admin {
+            perms.push(permissions::SETTINGS_SYSTEM.to_string());
+        }
+        crate::AuthContext::from_jwt(TokenClaims {
+            sid: None,
+            iss: "nanosiem".to_string(),
+            aud: "nanosiem-search".to_string(),
+            sub,
+            roles: Vec::new(),
+            permissions: perms,
+            exp: i64::MAX,
+            iat: 0,
+            jti: uuid::Uuid::now_v7(),
+            purpose: "access".to_string(),
+        })
+    }
+
+    async fn setup_fixture() -> (std::path::PathBuf, SearchState, Arc<crate::nano_ocsf::NanoOcsfBackend>, i64) {
+        let dir = std::env::temp_dir().join(format!("fable_r2_2_bg_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let dhcp_id = deterministic_source_type_id("dhcp");
+        let mut builder = EntityDirectoryBuilder::new(90);
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: "default".to_string(),
+            source_type_names: BTreeMap::from([(dhcp_id, "dhcp".to_string())]),
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: "10.88.0.15".parse().unwrap(),
+                hostname: Some("bg-exec-laptop".to_string()),
+                user: Some("bg.alice".to_string()),
+                source_type_id: dhcp_id,
+                priority: ENTITY_DIR_PRIORITY_DHCP,
+                valid_from_ms: now_ms - 60_000,
+                valid_to_ms: now_ms,
+            }],
+            ..Default::default()
+        });
+        let snap = builder.build_snapshot(now_ms, 0, "rev-bg".to_string());
+        save_entity_directory_snapshot(&dir, &snap).unwrap();
+
+        let seg_path = dir.join("ev.seg");
+        let fw_id = deterministic_source_type_id("firewall");
+        let payload = serde_json::json!({
+            "class_uid": 4001,
+            "src_endpoint": { "ip": "10.88.0.15" }
+        });
+        let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &seg_path,
+            vec![OcsfRecord {
+                id: mint_uuidv8(now_ms - 10_000, 4001, 1, 1),
+                event_time_ms: now_ms - 10_000,
+                ingest_time_ms: now_ms,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: fw_id,
+                source_type: "firewall".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }],
+            WriterConfig {
+                segment_id: "ev".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ManifestCoordinator::open(&dir)
+            .unwrap()
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "ev.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(crate::nano_ocsf::NanoOcsfBackend::open(&dir).unwrap());
+        let pool = DualPool::new_lazy_standalone("postgres://unused@127.0.0.1:1/nanosiem").unwrap();
+        let state =
+            SearchState::new_standalone(pool, crate::AuthState::disabled(), Arc::clone(&backend))
+                .await;
+        (dir, state, backend, now_ms)
+    }
+
+    async fn wait_job_complete(
+        backend: &crate::nano_ocsf::NanoOcsfBackend,
+        id: uuid::Uuid,
+    ) -> DurableSearchJob {
+        for _ in 0..200 {
+            if let Some(job) = backend.background_jobs().get(id) {
+                if job.state == SearchJobStatus::Completed {
+                    return job;
+                }
+                assert_ne!(
+                    job.state,
+                    SearchJobStatus::Failed,
+                    "job failed unexpectedly: {:?}",
+                    job.error_message
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("background job {id} did not finish in time");
+    }
+
+    #[tokio::test]
+    async fn r2_2_background_job_propagates_identity_enrichment_and_blocks_cross_priv_reuse() {
+        let (dir, state, backend, now_ms) = setup_fixture().await;
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(now_ms - 3_600_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(now_ms + 60_000).unwrap(),
+        );
+        let req = SearchRequest {
+            query: "class_uid=4001 | resolve_identity src_endpoint.ip".to_string(),
+            time_range: tr,
+            limit: Some(10),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: true,
+            priority: None,
+            dataset: None,
+        };
+
+        let priv_user = uuid::Uuid::now_v7();
+        let unpriv_user = uuid::Uuid::now_v7();
+        let auth_priv = mk_auth(priv_user, true, false);
+        let auth_unpriv = mk_auth(unpriv_user, false, false);
+        let auth_priv_revoked = mk_auth(priv_user, false, false);
+        let scope = super::super::search::effective_scope(&auth_priv);
+
+        // 1. Authorized background job (`enrichments:view`) MUST enrich identity fields.
+        let priv_outcome = submit_job(&state, &auth_priv, &req, &scope, JobOrigin::Submitted)
+            .await
+            .unwrap();
+        let priv_done = wait_job_complete(&backend, priv_outcome.job.id).await;
+        let priv_page = backend
+            .background_jobs()
+            .results_page(&priv_done, 0, 10)
+            .unwrap();
+        assert!(
+            !priv_page.rows.is_empty(),
+            "expected >=1 row in priv_page, got {:?}",
+            priv_page.rows
+        );
+        for row in &priv_page.rows {
+            assert_eq!(
+                row.get("src_host").and_then(|v| v.as_str()),
+                Some("bg-exec-laptop"),
+                "authorized background job must populate resolved src_host: {row:?}"
+            );
+            assert_eq!(
+                row.get("user").and_then(|v| v.as_str()),
+                Some("bg.alice"),
+                "authorized background job must populate resolved user: {row:?}"
+            );
+        }
+
+        // 2. Unauthorized background job (no `enrichments:view`) MUST fail closed.
+        let unpriv_outcome = submit_job(&state, &auth_unpriv, &req, &scope, JobOrigin::Submitted)
+            .await
+            .unwrap();
+        assert_ne!(unpriv_outcome.job.id, priv_outcome.job.id);
+        let unpriv_done = wait_job_complete(&backend, unpriv_outcome.job.id).await;
+        let unpriv_page = backend
+            .background_jobs()
+            .results_page(&unpriv_done, 0, 10)
+            .unwrap();
+        assert!(
+            !unpriv_page.rows.is_empty(),
+            "expected >=1 row in unpriv_page, got {:?}",
+            unpriv_page.rows
+        );
+        for row in &unpriv_page.rows {
+            assert!(
+                row.get("src_host").is_none(),
+                "unauthorized background job must NOT populate resolved src_host: {row:?}"
+            );
+            assert!(
+                row.get("user").is_none(),
+                "unauthorized background job must NOT populate resolved user: {row:?}"
+            );
+        }
+
+        // 3. Owner whose `enrichments:view` was revoked cannot read their prior enriched job.
+        let revoked_read = load_readable_job(&state, &auth_priv_revoked, &priv_done.public_id()).await;
+        assert!(
+            revoked_read.is_err(),
+            "caller without enrichments:view must not read an identity-enriched job"
+        );
+        let priv_read = load_readable_job(&state, &auth_priv, &priv_done.public_id()).await;
+        assert!(priv_read.is_ok());
+
+        // 4. Settled reuse: identity-pipe queries AND mismatched `allow_identity_enrichment`
+        //    bits MUST NEVER reuse across callers!
+        let settled_now = Utc::now();
+        let settled_start = settled_now - Duration::hours(2);
+        let settled_end = settled_now - Duration::minutes(30);
+        let mk_settled_req = |query: &str| SearchRequest {
+            query: query.to_string(),
+            time_range: TimeRangeInput::new(settled_start, settled_end),
+            limit: Some(10),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: true,
+            table_view: false,
+            request_id: None,
+            async_mode: true,
+            priority: None,
+            dataset: None,
+        };
+
+        // Plain settled job submitted with `allow_identity_enrichment = true` must NOT be reused
+        // by a caller with `allow_identity_enrichment = false` (keyed by bit!).
+        let plain_req = mk_settled_req("class_uid=4001 | stats count");
+        let plain_outcome = submit_job(&state, &auth_priv, &plain_req, &scope, JobOrigin::Submitted)
+            .await
+            .unwrap();
+        let plain_done = wait_job_complete(&backend, plain_outcome.job.id).await;
+        let _ = plain_done;
+        // Manually check settled_reuse_with_enrichment across both bits:
+        assert!(
+            backend
+                .background_jobs()
+                .settled_reuse_with_enrichment(
+                    &plain_req,
+                    unpriv_user,
+                    None,
+                    &scope,
+                    false,
+                    settled_now,
+                )
+                .is_none(),
+            "caller with allow_identity_enrichment=false must not reuse a job run with true"
+        );
+
+        // Identity-enriched queries (`| resolve_identity`, `| asset`, nested subsearch) are
+        // ALWAYS excluded from settled_reuse even when both callers have `enrichments:view`.
+        for identity_q in [
+            "class_uid=4001 | resolve_identity src_endpoint.ip",
+            "class_uid=4001 | asset src_endpoint.ip",
+            "class_uid=4001 | where src_endpoint.ip IN [search class_uid=4001 | resolve_identity src_endpoint.ip | fields src_endpoint.ip]",
+        ] {
+            let id_req = mk_settled_req(identity_q);
+            assert!(
+                crate::nano_ocsf::backend::query_uses_identity_enrichment(identity_q),
+                "walker must detect identity enrichment in: {identity_q}"
+            );
+            assert!(
+                backend
+                    .background_jobs()
+                    .settled_reuse_with_enrichment(
+                        &id_req,
+                        priv_user,
+                        None,
+                        &scope,
+                        true,
+                        settled_now,
+                    )
+                    .is_none(),
+                "identity-enriched query must never hit settled_reuse: {identity_q}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn r3_13_gdpr_erasure_drops_matching_identity_job_rows_instead_of_field_redaction() {
+        use axum::extract::{Extension, Path, Query, State};
+        use nanosiem_core::search::external_executor::{
+            record_active_gdpr_tombstone, GdprTombstone, GDPR_REDACTED_PLACEHOLDER,
+        };
+
+        let tenant = format!("r313_tenant_{}", uuid::Uuid::now_v7().simple());
+        let dir = std::env::temp_dir().join(format!("fable_r3_13_bg_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let dhcp_id = deterministic_source_type_id("dhcp");
+        let mut builder = EntityDirectoryBuilder::new(90);
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: tenant.clone(),
+            source_type_names: BTreeMap::from([(dhcp_id, "dhcp".to_string())]),
+            ip_intervals: vec![
+                IdentityIpIntervalObservation {
+                    ip: "10.88.1.15".parse().unwrap(),
+                    hostname: Some("r313-erased-laptop".to_string()),
+                    user: Some("r313.alice".to_string()),
+                    source_type_id: dhcp_id,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    valid_from_ms: now_ms - 60_000,
+                    valid_to_ms: now_ms,
+                },
+                IdentityIpIntervalObservation {
+                    ip: "10.88.1.25".parse().unwrap(),
+                    hostname: Some("r313-kept-laptop".to_string()),
+                    user: Some("r313.bob".to_string()),
+                    source_type_id: dhcp_id,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    valid_from_ms: now_ms - 60_000,
+                    valid_to_ms: now_ms,
+                },
+            ],
+            ..Default::default()
+        });
+        let snap = builder.build_snapshot(now_ms, 0, "rev-r313".to_string());
+        save_entity_directory_snapshot(&dir, &snap).unwrap();
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let seg_path = dir.join("ev-r313.seg");
+        let fw_id = deterministic_source_type_id("firewall");
+        let p_alice = serde_json::json!({
+            "class_uid": 4001,
+            "src_endpoint": { "ip": "10.88.1.15" },
+            "actor": { "user": { "name": "r313.alice" } },
+            "metadata": { "tenant_uid": tenant }
+        });
+        let p_bob = serde_json::json!({
+            "class_uid": 4001,
+            "src_endpoint": { "ip": "10.88.1.25" },
+            "actor": { "user": { "name": "r313.bob" } },
+            "metadata": { "tenant_uid": tenant }
+        });
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &seg_path,
+            vec![
+                OcsfRecord {
+                    id: mint_uuidv8(now_ms - 10_000, 4001, 1, 1),
+                    event_time_ms: now_ms - 10_000,
+                    ingest_time_ms: now_ms,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_9,
+                    source_type_id: fw_id,
+                    source_type: "firewall".to_string(),
+                    wire_bytes: serde_json::to_vec(&p_alice).unwrap().len(),
+                    payload: p_alice,
+                    matched_rule_ids: Vec::new(),
+                },
+                OcsfRecord {
+                    id: mint_uuidv8(now_ms - 9_000, 4001, 1, 2),
+                    event_time_ms: now_ms - 9_000,
+                    ingest_time_ms: now_ms,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_9,
+                    source_type_id: fw_id,
+                    source_type: "firewall".to_string(),
+                    wire_bytes: serde_json::to_vec(&p_bob).unwrap().len(),
+                    payload: p_bob,
+                    matched_rule_ids: Vec::new(),
+                },
+            ],
+            WriterConfig {
+                segment_id: "ev-r313".to_string(),
+                tenant_id: tenant.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "ev-r313.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(crate::nano_ocsf::NanoOcsfBackend::open(&dir).unwrap());
+        let pool = DualPool::new_lazy_standalone("postgres://unused@127.0.0.1:1/nanosiem").unwrap();
+        let state =
+            SearchState::new_standalone(pool, crate::AuthState::disabled(), Arc::clone(&backend))
+                .await;
+
+        let user_id = uuid::Uuid::now_v7();
+        let auth = crate::AuthContext::from_jwt(TokenClaims {
+            sid: None,
+            iss: "nanosiem".to_string(),
+            aud: "nanosiem-search".to_string(),
+            sub: user_id,
+            roles: vec![format!("tenant:{tenant}")],
+            permissions: vec![
+                permissions::SEARCH_EXECUTE.to_string(),
+                permissions::ENRICHMENTS_VIEW.to_string(),
+            ],
+            exp: i64::MAX,
+            iat: 0,
+            jti: uuid::Uuid::now_v7(),
+            purpose: "access".to_string(),
+        });
+        let scope = super::super::search::effective_scope(&auth);
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(now_ms - 3_600_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(now_ms + 60_000).unwrap(),
+        );
+
+        // 1. Submit & complete:
+        //    - an unprojected identity-enrichment job (`| resolve_identity src_endpoint.ip`)
+        //    - a projected identity-enrichment job (`| resolve_identity src_endpoint.ip | table src_endpoint.ip, identity_name`)
+        //      where `actor.user.name` is projected away completely (Fable P2-3!)
+        //    - a plain non-identity job (`class_uid=4001`)
+        //    ALL BEFORE erasure!
+        let id_req = SearchRequest {
+            query: "class_uid=4001 | resolve_identity src_endpoint.ip".to_string(),
+            time_range: tr.clone(),
+            limit: Some(10),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: false,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: true,
+            priority: None,
+            dataset: None,
+        };
+        let projected_id_req = SearchRequest {
+            query: "class_uid=4001 | resolve_identity src_endpoint.ip | table src_endpoint.ip, identity_name"
+                .to_string(),
+            ..id_req.clone()
+        };
+        let plain_req = SearchRequest {
+            query: "class_uid=4001".to_string(),
+            ..id_req.clone()
+        };
+
+        let id_outcome = submit_job(&state, &auth, &id_req, &scope, JobOrigin::Submitted)
+            .await
+            .unwrap();
+        let id_done = wait_job_complete(&backend, id_outcome.job.id).await;
+        let proj_outcome =
+            submit_job(&state, &auth, &projected_id_req, &scope, JobOrigin::Submitted)
+                .await
+                .unwrap();
+        let proj_done = wait_job_complete(&backend, proj_outcome.job.id).await;
+        let plain_outcome = submit_job(&state, &auth, &plain_req, &scope, JobOrigin::Submitted)
+            .await
+            .unwrap();
+        let plain_done = wait_job_complete(&backend, plain_outcome.job.id).await;
+
+        // Sanity: before erasure, both subjects appear in BOTH stored identity jobs.
+        let Json(page_before) = get_search_job_results(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Path(id_done.public_id()),
+            Query(JobResultsQuery {
+                offset: Some(0),
+                limit: Some(10),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            page_before.rows.len(),
+            2,
+            "unexpected pre-erasure rows: {:?}",
+            page_before.rows
+        );
+        let Json(proj_before) = get_search_job_results(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Path(proj_done.public_id()),
+            Query(JobResultsQuery {
+                offset: Some(0),
+                limit: Some(10),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proj_before.rows.len(), 2);
+        let proj_before_json = serde_json::to_string(&proj_before).unwrap();
+        assert!(
+            proj_before_json.contains("10.88.1.15")
+                && proj_before_json.contains("r313-erased-laptop")
+                && !proj_before_json.contains("r313.alice"),
+            "projected job should retain IP<->hostname binding while projecting out actor.user.name: {proj_before_json}"
+        );
+
+        // 2. Activate GDPR Art. 17 tombstone for `r313.alice` ONLY (username, NOT IP or hostname!).
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        record_active_gdpr_tombstone(GdprTombstone {
+            tenant_id: tenant.clone(),
+            subject_identifier: "r313.alice".to_string(),
+            subject_hash: None,
+            subject_type: "username".to_string(),
+            request_id: uuid::Uuid::now_v7(),
+        });
+
+        // 3. Fable P2-3: BOTH pre-erasure identity jobs — INCLUDING the projected job where
+        //    `actor.user.name` was projected away — MUST be refused with `410 Gone` on BOTH
+        //    `GET /api/search/jobs/{id}/results` AND `GET /api/search/jobs/{id}`!
+        for (label, stale_job) in [("unprojected", &id_done), ("projected", &proj_done)] {
+            let res_err = get_search_job_results(
+                State(state.clone()),
+                Extension(auth.clone()),
+                Path(stale_job.public_id()),
+                Query(JobResultsQuery {
+                    offset: Some(0),
+                    limit: Some(10),
+                }),
+            )
+            .await
+            .expect_err(&format!(
+                "P2-3: pre-erasure {label} identity job /results must fail with 410 Gone"
+            ));
+            assert_eq!(
+                res_err.status_code(),
+                axum::http::StatusCode::GONE,
+                "{label} /results expected 410 Gone, got: {res_err:?}"
+            );
+            assert!(
+                res_err.to_string().to_ascii_lowercase().contains("re-run"),
+                "{label} /results 410 message should direct caller to re-run: {res_err}"
+            );
+
+            let status_err = super::super::search_jobs::get_search_job(
+                State(state.clone()),
+                Extension(auth.clone()),
+                Path(stale_job.public_id()),
+                Query(super::super::search_jobs::JobStatusQuery { limit: Some(10) }),
+            )
+            .await
+            .expect_err(&format!(
+                "P2-3: pre-erasure {label} identity job GET /jobs/{{id}} must fail with 410 Gone"
+            ));
+            assert_eq!(
+                status_err.status_code(),
+                axum::http::StatusCode::GONE,
+                "{label} GET /jobs/{{id}} expected 410 Gone, got: {status_err:?}"
+            );
+        }
+
+        // 4. Post-erasure identity job (re-run strictly AFTER the GDPR erasure) MUST succeed with
+        //    200 OK; `scrub_resolved_identity_for_gdpr` drops the erased user's IP-to-hostname
+        //    binding at execution time while keeping both network events (`r313.alice` redacted,
+        //    `r313-erased-laptop` NEVER attached, `r313.bob` + `r313-kept-laptop` intact!).
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let post_id_outcome = submit_job(&state, &auth, &id_req, &scope, JobOrigin::Submitted)
+            .await
+            .unwrap();
+        let post_id_done = wait_job_complete(&backend, post_id_outcome.job.id).await;
+
+        let Json(page_after) = get_search_job_results(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Path(post_id_done.public_id()),
+            Query(JobResultsQuery {
+                offset: Some(0),
+                limit: Some(10),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page_after.rows.len(), 2);
+        let page_after_json = serde_json::to_string(&page_after).unwrap();
+        assert!(
+            !page_after_json.contains("r313.alice")
+                && !page_after_json.contains("r313-erased-laptop"),
+            "post-erasure re-run must NEVER leak erased username or its IP-to-host binding: {page_after_json}"
+        );
+        assert!(page_after_json.contains("r313-kept-laptop"));
+        assert!(page_after_json.contains("r313.bob"));
+
+        let Json(status_after) = super::super::search_jobs::get_search_job(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Path(post_id_done.public_id()),
+            Query(super::super::search_jobs::JobStatusQuery { limit: Some(10) }),
+        )
+        .await
+        .unwrap();
+        let inline = status_after.result.expect("inline result must be present");
+        assert_eq!(inline.results.len(), 2);
+        let inline_json = serde_json::to_string(&inline).unwrap();
+        assert!(
+            !inline_json.contains("r313.alice") && !inline_json.contains("r313-erased-laptop"),
+            "post-erasure inline job response must NEVER leak erased username or hostname: {inline_json}"
+        );
+        assert!(inline_json.contains("r313-kept-laptop"));
+
+        // 4b. Verify defense-in-depth `drop_gdpr_matching_rows_for_tenant` still drops any raw row
+        //     carrying an active tombstone leaf completely (zero IP-to-hostname residue).
+        let mut synthetic_rows = vec![
+            serde_json::json!({
+                "src_endpoint.ip": "10.88.1.15",
+                "identity_name": "r313-erased-laptop",
+                "actor.user.name": "r313.alice"
+            }),
+            serde_json::json!({
+                "src_endpoint.ip": "10.88.1.25",
+                "identity_name": "r313-kept-laptop",
+                "actor.user.name": "r313.bob"
+            }),
+        ];
+        let dropped =
+            crate::drop_gdpr_matching_rows_for_tenant(&mut synthetic_rows, Some(&tenant)).await;
+        assert_eq!(dropped, 1);
+        assert_eq!(synthetic_rows.len(), 1);
+        assert!(!serde_json::to_string(&synthetic_rows)
+            .unwrap()
+            .contains("r313-erased-laptop"));
+
+        // 5. Fail-closed checks: missing job timestamp when active erasure exists -> 410 Gone.
+        let missing_ts_err = crate::check_identity_job_gdpr_invalidation(
+            &state,
+            Some(&tenant),
+            None,
+            Some(Utc::now()),
+        )
+        .await
+        .expect_err("missing job started_at with active erasure must fail closed with 410 Gone");
+        assert_eq!(missing_ts_err.status_code(), axum::http::StatusCode::GONE);
+
+        // 6. Ordinary non-identity pre-erasure job MUST preserve field-by-field redaction behavior
+        //    (2 rows kept, `r313.alice` redacted to `[REDACTED:GDPR]`).
+        let Json(plain_page) = get_search_job_results(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Path(plain_done.public_id()),
+            Query(JobResultsQuery {
+                offset: Some(0),
+                limit: Some(10),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plain_page.rows.len(), 2);
+        let plain_json = serde_json::to_string(&plain_page).unwrap();
+        assert!(!plain_json.contains("r313.alice"));
+        assert!(plain_json.contains(GDPR_REDACTED_PLACEHOLDER));
+
+        // 7. Non-UUIDv7 tombstone (missing extractable timestamp) MUST fail closed even for the
+        //    post-erasure job!
+        record_active_gdpr_tombstone(GdprTombstone {
+            tenant_id: tenant.clone(),
+            subject_identifier: "r313.legacy".to_string(),
+            subject_hash: None,
+            subject_type: "username".to_string(),
+            request_id: uuid::Uuid::new_v4(),
+        });
+        let legacy_err = get_search_job_results(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Path(post_id_done.public_id()),
+            Query(JobResultsQuery {
+                offset: Some(0),
+                limit: Some(10),
+            }),
+        )
+        .await
+        .expect_err("non-v7 tombstone without verifiable timestamp must fail closed with 410 Gone");
+        assert_eq!(legacy_err.status_code(), axum::http::StatusCode::GONE);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

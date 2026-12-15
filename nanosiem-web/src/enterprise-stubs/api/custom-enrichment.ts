@@ -36,6 +36,7 @@ export interface CustomEnrichmentDetail extends CustomEnrichmentSummary {
   code_version: number;
   config: Record<string, unknown>;
   credential_id: string | null;
+  connection_id?: string | null;
   allowed_domains: string[];
   timeout_secs: number;
   last_error: string | null;
@@ -50,6 +51,7 @@ export interface CreateCustomEnrichmentRequest {
   code_language?: string;
   config: Record<string, unknown>;
   credential_id?: string;
+  connection_id?: string;
   allowed_domains: string[];
   timeout_secs?: number;
 }
@@ -60,6 +62,9 @@ export interface UpdateCustomEnrichmentRequest {
   code?: string;
   config?: Record<string, unknown>;
   credential_id?: string;
+  clear_credential_id?: boolean;
+  connection_id?: string;
+  clear_connection_id?: boolean;
   allowed_domains?: string[];
   timeout_secs?: number;
   change_summary?: string;

@@ -16,16 +16,11 @@
 //! - Any environment variable that is unset, empty, or set to `"auto"` (case-insensitive)
 //!   resolves automatically; explicit operator overrides are always respected verbatim.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::storage::live_store::{parse_proc_meminfo_total_bytes, read_cgroup_memory_limit_bytes};
-
-const MIB: u64 = 1024 * 1024;
-const GIB: u64 = 1024 * MIB;
-const FALLBACK_MEMORY_BYTES: u64 = 4 * GIB;
-const MIN_EFFECTIVE_MEMORY_MIB: u64 = 256;
+const MIB: u64 = nano_budget::MIB;
+const MIN_EFFECTIVE_MEMORY_MIB: u64 = nano_budget::MIN_EFFECTIVE_MEMORY_MIB;
 /// Priority 0 DuckDB gate caps at `min(max_concurrent_duckdb, 4)` by default (`lanes.rs`).
 const DEFAULT_PRIORITY0_DUCKDB_CAP: usize = 4;
 
@@ -80,9 +75,18 @@ pub struct AutoSizedOcsfConfig {
     pub reader_cache_max_bytes: usize,
     /// Process-wide byte ceiling for the sharded LRU `StripeFilters` cache (`NANO_OCSF_STRIPE_FILTER_CACHE_BYTES`).
     pub stripe_filter_cache_bytes: usize,
+    /// Process-wide byte ceiling for the global LRU `RawTokenFilterCache` (`BinaryFuse16` segment
+    /// raw-token summaries), scaled from `stripe_filter_cache_bytes` (`(stripe_filter_cache_bytes / 2).clamp(1 MiB, 128 MiB)`).
+    pub raw_token_filter_cache_bytes: usize,
     /// Per-query Gear-2 Arrow/JSON result byte cap (`NANO_OCSF_GEAR2_MAX_RESULT_BYTES`; `0` disables).
     /// Cgroup-scaled: `32 MiB` on `<= 2 GiB`, `64 MiB` on `4 GiB`, `128 MiB` on `8 GiB`, `256 MiB` on `>= 16 GiB`.
     pub gear2_max_result_bytes: usize,
+    /// Per-query Gear-1 pure-Rust grouped aggregation heap-byte cap (`NANO_GEAR1_AGG_MAX_HEAP_BYTES`,
+    /// default `clamp(ram / 64, 64 MiB, 512 MiB)`).
+    pub gear1_agg_max_heap_bytes: usize,
+    /// Process-wide Gear-1 pure-Rust aggregation heap-byte pool cap across all concurrent queries
+    /// (`NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES`, default `clamp(ram / 4, 256 MiB, 8 GiB)`, R3-11).
+    pub gear1_agg_global_max_heap_bytes: usize,
 }
 
 impl AutoSizedOcsfConfig {
@@ -138,86 +142,33 @@ impl AutoSizedOcsfConfig {
     }
 
     /// Worst-case total explicitly budgeted memory MiB: DuckDB arenas + Gear-2 result buffers +
-    /// bounded `SegmentReader` cache + sharded `StripeFilters` cache.
+    /// bounded `SegmentReader` cache + sharded `StripeFilters` cache + global `RawTokenFilterCache`.
     pub fn worst_case_total_budgeted_mib(&self) -> u64 {
         let reader_mib = (self.reader_cache_max_bytes as u64).div_ceil(MIB);
         let filter_mib = (self.stripe_filter_cache_bytes as u64).div_ceil(MIB);
+        let raw_token_filter_mib = (self.raw_token_filter_cache_bytes as u64).div_ceil(MIB);
         self.worst_case_combined_duckdb_and_result_mib()
             .saturating_add(reader_mib)
             .saturating_add(filter_mib)
+            .saturating_add(raw_token_filter_mib)
     }
 }
 
 /// Returns `true` if an env var value is empty/whitespace or `"auto"` (ASCII case-insensitive).
 pub fn is_auto_or_empty(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto")
+    nano_budget::is_auto_or_empty(raw)
 }
 
 /// Parse a DuckDB / human memory string (e.g. `"256MB"`, `"1GB"`, `"1.5GiB"`, `"512M"`, or raw bytes)
 /// into whole MiB (floored at 1 MiB when valid and positive).
 pub fn parse_human_memory_mib(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        return None;
-    }
-    let split_idx = trimmed
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(trimmed.len());
-    let (num_part, unit_part) = trimmed.split_at(split_idx);
-    let value: f64 = num_part.trim().parse().ok()?;
-    if !value.is_finite() || value <= 0.0 {
-        return None;
-    }
-    let unit = unit_part.trim().to_ascii_lowercase();
-    let bytes = match unit.as_str() {
-        "" | "b" => value,
-        "k" | "kb" | "kib" => value * 1024.0,
-        "m" | "mb" | "mib" => value * (MIB as f64),
-        "g" | "gb" | "gib" => value * (GIB as f64),
-        "t" | "tb" | "tib" => value * (1024.0 * (GIB as f64)),
-        _ => return None,
-    };
-    if !bytes.is_finite() || bytes <= 0.0 {
-        return None;
-    }
-    Some(((bytes / (MIB as f64)).round() as u64).max(1))
+    nano_budget::parse_human_memory_mib(raw)
 }
 
 /// Parse a raw byte integer (e.g. `"67108864"`) or human memory string (e.g. `"48MB"`, `"128MiB"`,
 /// `"1GB"`) into exact bytes. Returns `None` for empty / `"auto"` / malformed / zero values.
 pub fn parse_human_memory_bytes(raw: &str) -> Option<usize> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        return None;
-    }
-    if let Ok(exact) = trimmed.parse::<u64>() {
-        if exact == 0 {
-            return None;
-        }
-        return usize::try_from(exact).ok();
-    }
-    let split_idx = trimmed
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(trimmed.len());
-    let (num_part, unit_part) = trimmed.split_at(split_idx);
-    let value: f64 = num_part.trim().parse().ok()?;
-    if !value.is_finite() || value <= 0.0 {
-        return None;
-    }
-    let unit = unit_part.trim().to_ascii_lowercase();
-    let bytes = match unit.as_str() {
-        "" | "b" => value,
-        "k" | "kb" | "kib" => value * 1024.0,
-        "m" | "mb" | "mib" => value * (MIB as f64),
-        "g" | "gb" | "gib" => value * (GIB as f64),
-        "t" | "tb" | "tib" => value * (1024.0 * (GIB as f64)),
-        _ => return None,
-    };
-    if !bytes.is_finite() || bytes <= 0.0 || bytes > (usize::MAX as f64) {
-        return None;
-    }
-    Some((bytes.round() as usize).max(1))
+    nano_budget::parse_human_memory_bytes(raw)
 }
 
 /// Minimum per-executor DuckDB `memory_limit` (MiB) when splitting a single federated permit
@@ -279,57 +230,17 @@ pub fn parse_gear2_max_result_bytes_setting(
 /// Parse Linux cgroup v2 `cpu.max` (`"<quota> <period>"`, e.g. `"200000 100000"` -> `Some(2)`).
 /// Returns `None` for `"max <period>"` or malformed values.
 pub fn parse_cgroup_v2_cpu_max(raw: &str) -> Option<usize> {
-    let mut parts = raw.split_whitespace();
-    let quota_str = parts.next()?;
-    let period_str = parts.next()?;
-    if quota_str.eq_ignore_ascii_case("max") {
-        return None;
-    }
-    let quota: u64 = quota_str.parse().ok()?;
-    let period: u64 = period_str.parse().ok()?;
-    if quota == 0 || period == 0 {
-        return None;
-    }
-    let cpus = quota.div_ceil(period).max(1);
-    usize::try_from(cpus).ok()
+    nano_budget::parse_cgroup_v2_cpu_max(raw)
 }
 
 /// Parse Linux cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us`.
 pub fn parse_cgroup_v1_cpu_quota(quota_raw: &str, period_raw: &str) -> Option<usize> {
-    let quota: i64 = quota_raw.trim().parse().ok()?;
-    let period: i64 = period_raw.trim().parse().ok()?;
-    if quota <= 0 || period <= 0 {
-        return None;
-    }
-    let cpus = (quota as u64).div_ceil(period as u64).max(1);
-    usize::try_from(cpus).ok()
+    nano_budget::parse_cgroup_v1_cpu_quota(quota_raw, period_raw)
 }
 
 /// Parse Linux cpuset list format (e.g. `"0-3"` -> 4, `"0,2,4-7"` -> 6) into CPU count.
 pub fn parse_cpuset_cpu_count(raw: &str) -> Option<usize> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut count: usize = 0;
-    for token in trimmed.split(',') {
-        let token = token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        if let Some((start_s, end_s)) = token.split_once('-') {
-            let start: usize = start_s.trim().parse().ok()?;
-            let end: usize = end_s.trim().parse().ok()?;
-            if end < start || end.saturating_sub(start) > 16_384 {
-                return None;
-            }
-            count = count.saturating_add(end - start + 1);
-        } else {
-            let _cpu: usize = token.parse().ok()?;
-            count = count.saturating_add(1);
-        }
-    }
-    (count > 0).then_some(count)
+    nano_budget::parse_cpuset_cpu_count(raw)
 }
 
 /// Build ordered candidate paths along `/proc/self/cgroup` (leaf -> ancestor -> root) for a
@@ -341,196 +252,32 @@ pub fn cgroup_controller_candidate_paths(
     v1_mount: &str,
     v1_file: &str,
 ) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if !paths.contains(&p) {
-            paths.push(p);
-        }
-    };
-    let mut push_hierarchy = |base: &str, rel: &str, file: &str| {
-        let trimmed = rel.trim().trim_start_matches('/');
-        if !trimmed.is_empty() && !trimmed.contains("..") {
-            let mut cur = PathBuf::from(base).join(trimmed);
-            let base_path = Path::new(base);
-            while cur != base_path {
-                push_unique(cur.join(file));
-                if !cur.pop() {
-                    break;
-                }
-            }
-        }
-        push_unique(Path::new(base).join(file));
-    };
-
-    for line in proc_self_cgroup.lines() {
-        let mut parts = line.splitn(3, ':');
-        let (Some(hier_id), Some(controllers), Some(rel_path)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if hier_id == "0" && controllers.is_empty() {
-            push_hierarchy("/sys/fs/cgroup", rel_path, v2_file);
-        } else if controllers.split(',').any(|c| c == v1_controller) {
-            push_hierarchy(v1_mount, rel_path, v1_file);
-        }
-    }
-
-    push_unique(Path::new("/sys/fs/cgroup").join(v2_file));
-    push_unique(Path::new(v1_mount).join(v1_file));
-    paths
+    nano_budget::cgroup_controller_candidate_paths(
+        proc_self_cgroup,
+        v2_file,
+        v1_controller,
+        v1_mount,
+        v1_file,
+    )
 }
 
-fn read_cgroup_cpu_limit() -> Option<usize> {
-    let proc_cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let mut tightest: Option<usize> = None;
-    let mut record = |n: usize| {
-        tightest = Some(match tightest {
-            Some(cur) => cur.min(n),
-            None => n,
-        });
-    };
-
-    for path in cgroup_controller_candidate_paths(
-        &proc_cgroup,
-        "cpu.max",
-        "cpu",
-        "/sys/fs/cgroup/cpu",
-        "cpu.cfs_quota_us",
-    ) {
-        if path.file_name().and_then(|n| n.to_str()) == Some("cpu.max") {
-            if let Ok(raw) = fs::read_to_string(&path) {
-                if let Some(cpus) = parse_cgroup_v2_cpu_max(&raw) {
-                    record(cpus);
-                }
-            }
-        } else if let Ok(quota_raw) = fs::read_to_string(&path) {
-            let period_path = path.with_file_name("cpu.cfs_period_us");
-            if let Ok(period_raw) = fs::read_to_string(&period_path) {
-                if let Some(cpus) = parse_cgroup_v1_cpu_quota(&quota_raw, &period_raw) {
-                    record(cpus);
-                }
-            }
+/// Convert a [`nano_budget::RuntimeResourceBudget`] into a backwards-compatible
+/// [`ContainerResourceProfile`].
+impl From<nano_budget::RuntimeResourceBudget> for ContainerResourceProfile {
+    fn from(budget: nano_budget::RuntimeResourceBudget) -> Self {
+        Self {
+            memory_bytes: budget.effective_memory_bytes,
+            memory_from_cgroup: budget.memory_from_cgroup(),
+            effective_cpus: budget.effective_cpus,
+            cpus_from_cgroup: budget.cpus_from_cgroup,
         }
-    }
-
-    for path in cgroup_controller_candidate_paths(
-        &proc_cgroup,
-        "cpu.max",
-        "cpu",
-        "/sys/fs/cgroup/cpu,cpuacct",
-        "cpu.cfs_quota_us",
-    ) {
-        if path.file_name().and_then(|n| n.to_str()) == Some("cpu.cfs_quota_us") {
-            if let Ok(quota_raw) = fs::read_to_string(&path) {
-                let period_path = path.with_file_name("cpu.cfs_period_us");
-                if let Ok(period_raw) = fs::read_to_string(&period_path) {
-                    if let Some(cpus) = parse_cgroup_v1_cpu_quota(&quota_raw, &period_raw) {
-                        record(cpus);
-                    }
-                }
-            }
-        }
-    }
-
-    for path in cgroup_controller_candidate_paths(
-        &proc_cgroup,
-        "cpuset.cpus.effective",
-        "cpuset",
-        "/sys/fs/cgroup/cpuset",
-        "cpuset.cpus",
-    ) {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Some(cpus) = parse_cpuset_cpu_count(&raw) {
-                record(cpus);
-            }
-        }
-    }
-
-    tightest
-}
-
-fn read_host_physical_memory_bytes() -> Option<u64> {
-    if let Ok(raw) = fs::read_to_string("/proc/meminfo") {
-        if let Some(bytes) = parse_proc_meminfo_total_bytes(&raw) {
-            return Some(bytes);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        extern "C" {
-            fn sysctlbyname(
-                name: *const std::ffi::c_char,
-                oldp: *mut std::ffi::c_void,
-                oldlenp: *mut usize,
-                newp: *const std::ffi::c_void,
-                newlen: usize,
-            ) -> i32;
-        }
-        let mut mem: u64 = 0;
-        let mut size = std::mem::size_of::<u64>();
-        let key = b"hw.memsize\0";
-        // SAFETY: `sysctlbyname` writes a single u64 into `mem` bounded by `size`.
-        let rc = unsafe {
-            sysctlbyname(
-                key.as_ptr().cast(),
-                (&mut mem as *mut u64).cast(),
-                &mut size,
-                std::ptr::null(),
-                0,
-            )
-        };
-        if rc == 0 && mem > 0 {
-            return Some(mem);
-        }
-    }
-    None
-}
-
-fn detect_container_resources_uncached() -> ContainerResourceProfile {
-    let host_cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .max(1);
-    let cgroup_cpus = read_cgroup_cpu_limit();
-    // Only mark `cpus_from_cgroup = true` when the cgroup actually constrains CPUs below
-    // host parallelism (unconstrained Linux hosts expose all host CPUs in `cpuset.cpus.effective`).
-    let (effective_cpus, cpus_from_cgroup) = match cgroup_cpus {
-        Some(cg) if cg < host_cpus => (cg.max(1), true),
-        _ => (host_cpus, false),
-    };
-
-    let explicit_budget = std::env::var("NANO_OCSF_MEMORY_BUDGET_BYTES")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&b| b >= 256 * MIB);
-    let cgroup_mem = read_cgroup_memory_limit_bytes();
-    let host_mem = read_host_physical_memory_bytes();
-
-    let (memory_bytes, memory_from_cgroup) = match (explicit_budget, cgroup_mem, host_mem) {
-        (Some(budget), Some(cg), Some(host)) => (budget.min(cg).min(host), true),
-        (Some(budget), Some(cg), None) => (budget.min(cg), true),
-        (Some(budget), None, Some(host)) => (budget.min(host), true),
-        (Some(budget), None, None) => (budget, true),
-        (None, Some(cg), Some(host)) => (cg.min(host), cg < host),
-        (None, Some(cg), None) => (cg, true),
-        (None, None, Some(host)) => (host, false),
-        (None, None, None) => (FALLBACK_MEMORY_BYTES, false),
-    };
-
-    ContainerResourceProfile {
-        memory_bytes,
-        memory_from_cgroup,
-        effective_cpus,
-        cpus_from_cgroup,
     }
 }
 
-static DETECTED_PROFILE: OnceLock<ContainerResourceProfile> = OnceLock::new();
-
-/// Return the cached [`ContainerResourceProfile`] detected for this container/host.
+/// Return the cached [`ContainerResourceProfile`] detected for this container/host
+/// (delegated to [`nano_budget::RuntimeResourceBudget::detect`]).
 pub fn detected_container_resources() -> ContainerResourceProfile {
-    *DETECTED_PROFILE.get_or_init(detect_container_resources_uncached)
+    ContainerResourceProfile::from(*nano_budget::RuntimeResourceBudget::detect())
 }
 
 /// Return the container's effective CPU count (cgroup-quota & cpuset aware, >= 1).
@@ -563,13 +310,23 @@ fn auto_duckdb_memory_limit_mib(mem_mib: u64) -> u64 {
         512
     } else if mem_mib <= 40_960 {
         1_024
+    } else if mem_mib <= 81_920 {
+        3_072
+    } else if mem_mib <= 163_840 {
+        4_096
     } else {
-        2_048
+        8_192
     }
 }
 
 fn auto_max_heavy_duckdb(mem_mib: u64, cpus: usize) -> usize {
-    if mem_mib > 10_240 && cpus >= 4 {
+    if mem_mib > 163_840 && cpus >= 16 {
+        8
+    } else if mem_mib > 81_920 && cpus >= 12 {
+        6
+    } else if mem_mib > 40_960 && cpus >= 8 {
+        4
+    } else if mem_mib > 10_240 && cpus >= 4 {
         2
     } else {
         1
@@ -582,9 +339,9 @@ fn auto_bg_duckdb_memory_limit_mib(mem_mib: u64, max_heavy: usize) -> u64 {
         return ((mem_mib.saturating_mul(18) / 100) / 8 * 8).clamp(24, 256);
     }
     // Allocate 20% of container RAM TOTAL across all heavy slots (not per connection!),
-    // snapped to clean 64 MiB steps and bounded 256 MB ..= 4 GB per connection.
+    // snapped to clean 64 MiB steps and bounded 256 MB ..= 6 GB per connection.
     let heavy_total_mib = (mem_mib.saturating_mul(20) / 100).max(256);
-    let per_slot = (heavy_total_mib / (max_heavy.max(1) as u64)).clamp(256, 4_096);
+    let per_slot = (heavy_total_mib / (max_heavy.max(1) as u64)).clamp(256, 6_144);
     let snapped = (per_slot / 64) * 64;
     snapped.max(256)
 }
@@ -666,8 +423,10 @@ fn auto_query_cpu_threads(mem_mib: u64, cpus: usize) -> usize {
         cpus.clamp(4, 12)
     } else if mem_mib <= 20_480 {
         cpus.clamp(4, 16)
-    } else {
+    } else if mem_mib <= 40_960 {
         cpus.clamp(4, 32)
+    } else {
+        cpus.clamp(4, 64)
     }
 }
 
@@ -683,8 +442,10 @@ fn auto_io_pool_threads(mem_mib: u64, cpus: usize) -> usize {
         cpus.clamp(4, 8)
     } else if mem_mib <= 20_480 {
         cpus.clamp(4, 12)
-    } else {
+    } else if mem_mib <= 40_960 {
         cpus.clamp(4, 16)
+    } else {
+        cpus.clamp(4, 32)
     }
 }
 
@@ -701,8 +462,11 @@ fn auto_max_cached_segment_readers(mem_mib: u64) -> usize {
         1_024
     } else if mem_mib <= 20_480 {
         2_048
-    } else {
+    } else if mem_mib <= 40_960 {
         4_096
+    } else {
+        // 512 entries per GiB above 40 GiB, capped at 32,768 on 64–256+ GiB hosts.
+        ((mem_mib / 1_024).saturating_mul(512)).clamp(8_192, 32_768) as usize
     }
 }
 
@@ -722,7 +486,8 @@ fn auto_reader_cache_max_bytes(mem_mib: u64) -> usize {
     } else if mem_mib <= 40_960 {
         1_536
     } else {
-        2_048
+        // 5% of RAM above 40 GiB up to 16 GiB (3.2 GiB at 64 GiB, 12.8 GiB at 256 GiB).
+        (mem_mib.saturating_mul(5) / 100).clamp(2_048, 16_384)
     };
     (mib as usize).saturating_mul(MIB as usize)
 }
@@ -745,14 +510,25 @@ fn auto_stripe_filter_cache_bytes(mem_mib: u64) -> usize {
     } else if mem_mib <= 40_960 {
         384
     } else {
-        512
+        // 3% of RAM above 40 GiB up to 8 GiB (1.92 GiB at 64 GiB, 7.68 GiB at 256 GiB).
+        (mem_mib.saturating_mul(3) / 100).clamp(512, 8_192)
     };
     (mib as usize).saturating_mul(MIB as usize)
 }
 
+/// Compute the byte ceiling for `global_raw_token_filter_cache()` scaled with
+/// `stripe_filter_cache_bytes`: `(stripe_filter_cache_bytes / 2).clamp(1 MiB, 128 MiB)`
+/// (`48 MiB` @ 4 GiB, `96 MiB` @ 8 GiB, `128 MiB` @ >=16 GiB) so it stays explicitly budgeted
+/// inside [`AutoSizedOcsfConfig::worst_case_total_budgeted_mib()`].
+#[inline]
+pub fn auto_raw_token_filter_cache_bytes(stripe_filter_cache_bytes: usize) -> usize {
+    (stripe_filter_cache_bytes / 2).clamp(1024 * 1024, 128 * 1024 * 1024)
+}
+
 /// Cgroup-scaled per-query Gear-2 Arrow/JSON result byte cap:
 /// proportional (~3% RAM, 4..=32 MiB) below 1 GiB, `32 MiB` on `1..=2.5 GiB`, `64 MiB` on `4 GiB`,
-/// `128 MiB` on `8 GiB`, `256 MiB` on `>= 16 GiB`.
+/// `128 MiB` on `8 GiB`, `256 MiB` on `16..=40 GiB`, `512 MiB` on `64 GiB`, `1 GiB` on `128 GiB`,
+/// `2 GiB` on `>= 160 GiB`.
 pub fn auto_gear2_max_result_bytes(mem_mib: u64) -> usize {
     let mib = if mem_mib < 1_024 {
         (mem_mib.saturating_mul(3) / 100).clamp(4, 32)
@@ -762,20 +538,29 @@ pub fn auto_gear2_max_result_bytes(mem_mib: u64) -> usize {
         64
     } else if mem_mib <= 10_240 {
         128
-    } else {
+    } else if mem_mib <= 40_960 {
         256
+    } else if mem_mib <= 81_920 {
+        512
+    } else if mem_mib <= 163_840 {
+        1_024
+    } else {
+        2_048
     };
     (mib as usize).saturating_mul(MIB as usize)
 }
 
 /// Auto-size the DuckDB `memory_limit` (in MiB) used by cold Parquet export connections
 /// (`open_cold_parquet_export_conn`) from container/host memory budget:
-/// - `< 1 GiB`    -> proportional 25% of RAM (clamped `64..=256 MiB`)
-/// - `<= 2.5 GiB` -> `256 MiB` (safe on 2 GiB hosts; file-backed export DB spills cleanly above 256 MiB)
-/// - `<= 5 GiB`   -> `512 MiB`
-/// - `<= 10 GiB`  -> `1024 MiB` (1 GB)
-/// - `<= 20 GiB`  -> `1536 MiB`
-/// - `> 20 GiB`   -> `2048 MiB` (2 GB)
+/// - `< 1 GiB`      -> proportional 25% of RAM (clamped `64..=256 MiB`)
+/// - `<= 2.5 GiB`   -> `256 MiB` (safe on 2 GiB hosts; file-backed export DB spills cleanly above 256 MiB)
+/// - `<= 5 GiB`     -> `512 MiB`
+/// - `<= 10 GiB`    -> `1024 MiB` (1 GB)
+/// - `<= 20 GiB`    -> `1536 MiB`
+/// - `<= 40 GiB`    -> `2048 MiB` (2 GB)
+/// - `<= 80 GiB`    -> `4096 MiB` (4 GB)
+/// - `<= 160 GiB`   -> `8192 MiB` (8 GB)
+/// - `> 160 GiB`    -> `16384 MiB` (16 GB)
 pub fn auto_parquet_export_memory_limit_mib(mem_mib: u64) -> u64 {
     if mem_mib < 1_024 {
         (mem_mib.saturating_mul(25) / 100).clamp(64, 256)
@@ -787,8 +572,14 @@ pub fn auto_parquet_export_memory_limit_mib(mem_mib: u64) -> u64 {
         1_024
     } else if mem_mib <= 20_480 {
         1_536
-    } else {
+    } else if mem_mib <= 40_960 {
         2_048
+    } else if mem_mib <= 81_920 {
+        4_096
+    } else if mem_mib <= 163_840 {
+        8_192
+    } else {
+        16_384
     }
 }
 
@@ -824,9 +615,14 @@ where
             return parsed_mib.clamp(64, 16_384);
         }
     }
-    let explicit_budget = lookup("NANO_OCSF_MEMORY_BUDGET_BYTES")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&b| b >= 256 * MIB);
+    let explicit_budget = lookup(nano_budget::ENV_MEMORY_BUDGET_BYTES)
+        .and_then(|s| nano_budget::parse_human_memory_bytes_u64(&s))
+        .filter(|&b| b >= 256 * MIB)
+        .or_else(|| {
+            lookup("NANO_OCSF_MEMORY_BUDGET_BYTES")
+                .and_then(|s| nano_budget::parse_human_memory_bytes_u64(&s))
+                .filter(|&b| b >= 256 * MIB)
+        });
     let eff_bytes = match explicit_budget {
         Some(budget) => profile.memory_bytes.min(budget),
         None => profile.memory_bytes,
@@ -845,6 +641,113 @@ pub fn resolved_parquet_export_memory_limit_mib() -> u64 {
 /// Resolve the current process's cold Parquet export DuckDB `SET memory_limit = '...'` value.
 pub fn resolved_parquet_export_memory_limit() -> String {
     format_duckdb_memory_limit(resolved_parquet_export_memory_limit_mib())
+}
+
+/// Environment variable overriding the per-query Gear-1 aggregation heap-byte cap
+/// (`NANO_GEAR1_AGG_MAX_HEAP_BYTES`, default `clamp(ram / 64, 64 MiB, 512 MiB)`).
+pub const GEAR1_AGG_MAX_HEAP_BYTES_ENV: &str = "NANO_GEAR1_AGG_MAX_HEAP_BYTES";
+/// Environment variable overriding the process-wide Gear-1 aggregation heap-byte pool cap across
+/// all concurrent queries (`NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES`, default
+/// `clamp(ram / 4, 256 MiB, 8 GiB)`, R3-11).
+pub const GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES_ENV: &str = "NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES";
+/// Minimum accepted explicit Gear-1 aggregation heap cap (`1 MiB`).
+pub const MIN_GEAR1_AGG_HEAP_BYTES: usize = 1024 * 1024;
+/// Maximum accepted explicit per-query Gear-1 aggregation heap cap (`4 GiB`).
+pub const MAX_GEAR1_AGG_PER_QUERY_HEAP_BYTES: usize = 4 * 1024 * 1024 * 1024;
+/// Maximum accepted explicit process-wide Gear-1 aggregation heap pool cap (`64 GiB`).
+pub const MAX_GEAR1_AGG_GLOBAL_HEAP_BYTES: usize = 64 * 1024 * 1024 * 1024;
+
+/// Resolve the raw (unclamped-against-global) per-query Gear-1 grouped aggregation heap-byte cap
+/// from `budget` and environment:
+/// - Explicit `NANO_GEAR1_AGG_MAX_HEAP_BYTES` (human size like `"128MB"` or raw bytes, clamped
+///   `1 MiB..=4 GiB`), ignoring empty / `"auto"`.
+/// - Otherwise [`nano_budget::RuntimeResourceBudget::gear1_agg_heap_budget_bytes`]
+///   (`clamp(ram / 64, 64 MiB, 512 MiB)`).
+fn resolve_gear1_agg_max_heap_bytes_raw<F>(
+    budget: &nano_budget::RuntimeResourceBudget,
+    lookup: &F,
+) -> usize
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup_non_auto(lookup, GEAR1_AGG_MAX_HEAP_BYTES_ENV)
+        .and_then(|s| parse_human_memory_bytes(&s))
+        .map(|b| b.clamp(MIN_GEAR1_AGG_HEAP_BYTES, MAX_GEAR1_AGG_PER_QUERY_HEAP_BYTES))
+        .unwrap_or_else(|| budget.gear1_agg_heap_budget_bytes())
+}
+
+/// Resolve the per-query Gear-1 grouped aggregation heap-byte cap from `budget` and environment:
+/// - Explicit `NANO_GEAR1_AGG_MAX_HEAP_BYTES` (human size like `"128MB"` or raw bytes, clamped
+///   `1 MiB..=4 GiB`), ignoring empty / `"auto"`.
+/// - Otherwise [`nano_budget::RuntimeResourceBudget::gear1_agg_heap_budget_bytes`]
+///   (`clamp(ram / 64, 64 MiB, 512 MiB)`).
+/// - Clamped to `<= resolve_gear1_agg_global_max_heap_bytes(budget, &lookup)` with a warning if an
+///   operator configured the per-query cap above the global pool (`P3-7`).
+pub fn resolve_gear1_agg_max_heap_bytes<F>(
+    budget: &nano_budget::RuntimeResourceBudget,
+    lookup: F,
+) -> usize
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw_per_query = resolve_gear1_agg_max_heap_bytes_raw(budget, &lookup);
+    let global = resolve_gear1_agg_global_max_heap_bytes(budget, &lookup);
+    if raw_per_query > global {
+        tracing::warn!(
+            configured_per_query_bytes = raw_per_query,
+            global_pool_bytes = global,
+            "{GEAR1_AGG_MAX_HEAP_BYTES_ENV} ({raw_per_query} bytes) exceeds {GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES_ENV} ({global} bytes); clamping per-query cap to global pool size"
+        );
+        return global;
+    }
+    raw_per_query
+}
+
+/// Resolve the process-wide Gear-1 aggregation heap-byte pool cap across all concurrent queries
+/// from `budget` and environment (R3-11):
+/// - Explicit `NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES` (human size like `"4GB"` or raw bytes,
+///   clamped `1 MiB..=64 GiB`), ignoring empty / `"auto"`.
+/// - Otherwise [`nano_budget::RuntimeResourceBudget::gear1_agg_global_heap_budget_bytes`]
+///   (`clamp(ram / 4, 256 MiB, 8 GiB)`).
+pub fn resolve_gear1_agg_global_max_heap_bytes<F>(
+    budget: &nano_budget::RuntimeResourceBudget,
+    lookup: F,
+) -> usize
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup_non_auto(&lookup, GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES_ENV)
+        .and_then(|s| parse_human_memory_bytes(&s))
+        .map(|b| b.clamp(MIN_GEAR1_AGG_HEAP_BYTES, MAX_GEAR1_AGG_GLOBAL_HEAP_BYTES))
+        .unwrap_or_else(|| budget.gear1_agg_global_heap_budget_bytes())
+}
+
+/// Resolve the current process's per-query Gear-1 aggregation heap-byte cap (`<= global pool`).
+pub fn resolved_gear1_agg_max_heap_bytes() -> usize {
+    static CLAMP_WARNED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let budget = nano_budget::RuntimeResourceBudget::detect();
+    let lookup = |k: &str| std::env::var(k).ok();
+    let raw = resolve_gear1_agg_max_heap_bytes_raw(budget, &lookup);
+    let global = resolve_gear1_agg_global_max_heap_bytes(budget, &lookup);
+    if raw > global {
+        if !CLAMP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                configured_per_query_bytes = raw,
+                global_pool_bytes = global,
+                "{GEAR1_AGG_MAX_HEAP_BYTES_ENV} ({raw} bytes) exceeds {GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES_ENV} ({global} bytes); clamping per-query cap to global pool size"
+            );
+        }
+        return global;
+    }
+    raw
+}
+
+/// Resolve the current process's global Gear-1 aggregation heap-byte pool cap (R3-11).
+pub fn resolved_gear1_agg_global_max_heap_bytes() -> usize {
+    resolve_gear1_agg_global_max_heap_bytes(nano_budget::RuntimeResourceBudget::detect(), |k| {
+        std::env::var(k).ok()
+    })
 }
 
 fn lookup_non_auto<F>(lookup: &F, key: &str) -> Option<String>
@@ -924,7 +827,7 @@ where
     let duckdb_pool_max = lookup_positive_usize(&lookup, "NANO_OCSF_DUCKDB_POOL_MAX")
         .or_else(|| lookup_positive_usize(&lookup, "NANO_OCSF_MAX_POOLED_DUCKDB_CONNS"))
         .map(|n| n.clamp(1, 16))
-        .unwrap_or_else(|| max_concurrent_duckdb.clamp(1, 8));
+        .unwrap_or_else(|| max_concurrent_duckdb.clamp(1, 16));
 
     let duckdb_threads = lookup_positive_usize(&lookup, "NANO_OCSF_DUCKDB_THREADS")
         .map(|n| n.clamp(1, 16))
@@ -958,6 +861,8 @@ where
         .map(|b| b.max(64 * 1024))
         .unwrap_or_else(|| auto_stripe_filter_cache_bytes(mem_mib));
 
+    let raw_token_filter_cache_bytes = auto_raw_token_filter_cache_bytes(stripe_filter_cache_bytes);
+
     let default_result_bytes = auto_gear2_max_result_bytes(mem_mib);
     let gear2_max_result_bytes = match parse_gear2_max_result_bytes_setting(
         lookup("NANO_OCSF_GEAR2_MAX_RESULT_BYTES").as_deref(),
@@ -969,6 +874,10 @@ where
             default_result_bytes
         }
     };
+
+    let budget = nano_budget::RuntimeResourceBudget::for_testing(profile.memory_bytes, cpus);
+    let gear1_agg_max_heap_bytes = resolve_gear1_agg_max_heap_bytes(&budget, &lookup);
+    let gear1_agg_global_max_heap_bytes = resolve_gear1_agg_global_max_heap_bytes(&budget, &lookup);
 
     AutoSizedOcsfConfig {
         profile,
@@ -986,7 +895,10 @@ where
         max_cached_segment_readers,
         reader_cache_max_bytes,
         stripe_filter_cache_bytes,
+        raw_token_filter_cache_bytes,
         gear2_max_result_bytes,
+        gear1_agg_max_heap_bytes,
+        gear1_agg_global_max_heap_bytes,
     }
 }
 
@@ -1085,6 +997,10 @@ pub fn resolved_reader_cache_max_bytes() -> usize {
 
 pub fn resolved_stripe_filter_cache_bytes() -> usize {
     resolve_current_auto_sized_config().stripe_filter_cache_bytes
+}
+
+pub fn resolved_raw_token_filter_cache_bytes() -> usize {
+    resolve_current_auto_sized_config().raw_token_filter_cache_bytes
 }
 
 /// Cgroup-scaled per-query Gear-2 Arrow/JSON result byte budget (`NANO_OCSF_GEAR2_MAX_RESULT_BYTES`;
@@ -1255,7 +1171,10 @@ pub fn log_resolved_auto_sizing_once() {
             max_cached_segment_readers = cfg.max_cached_segment_readers,
             reader_cache_max_bytes = cfg.reader_cache_max_bytes,
             stripe_filter_cache_bytes = cfg.stripe_filter_cache_bytes,
+            raw_token_filter_cache_bytes = cfg.raw_token_filter_cache_bytes,
             gear2_max_result_bytes = cfg.gear2_max_result_bytes,
+            gear1_agg_max_heap_bytes = cfg.gear1_agg_max_heap_bytes,
+            gear1_agg_global_max_heap_bytes = cfg.gear1_agg_global_max_heap_bytes,
             "nano/spool runtime hardware auto-sizing resolved"
         );
     });
@@ -1265,6 +1184,8 @@ pub fn log_resolved_auto_sizing_once() {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    const GIB: u64 = nano_budget::GIB;
 
     fn profile(gib: u64, cpus: usize) -> ContainerResourceProfile {
         ContainerResourceProfile {
@@ -1328,8 +1249,8 @@ mod tests {
     #[test]
     fn joint_multi_gate_duckdb_budget_never_exceeds_60_pct_across_all_tiers() {
         let empty = |_: &str| None;
-        for gib in [1u64, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128] {
-            for cpus in [1usize, 2, 4, 8, 16, 32, 60] {
+        for gib in [1u64, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256] {
+            for cpus in [1usize, 2, 4, 8, 16, 32, 60, 64] {
                 let cfg = resolve_auto_sized_config(profile(gib, cpus), empty);
                 let mem_mib = gib * 1024;
                 let max_allowed = mem_mib * 60 / 100;
@@ -1337,6 +1258,11 @@ mod tests {
                 assert!(
                     combined <= max_allowed,
                     "({gib} GiB, {cpus} vCPU): combined Interactive+P0+Heavy DuckDB = {combined} MiB > 60% budget ({max_allowed} MiB); cfg={cfg:?}"
+                );
+                assert!(
+                    cfg.worst_case_total_budgeted_mib() <= mem_mib,
+                    "({gib} GiB, {cpus} vCPU): total budgeted memory {} MiB > container RAM {mem_mib} MiB; cfg={cfg:?}",
+                    cfg.worst_case_total_budgeted_mib()
                 );
             }
         }
@@ -1435,19 +1361,49 @@ mod tests {
         assert_eq!(p32.max_cached_segment_readers, 4_096);
         assert_eq!(p32.stripe_filter_cache_bytes, 384 * MIB as usize);
 
-        // 64 GiB / 60 vCPU: 11*2GB + 4*2GB + 2*4GB = 38 GiB (59.4%)
+        // 64 GiB / 60 vCPU: 4*3GB + 4*3GB + 4*3264MB = 37,632 MiB (57.4% <= 60%)
         let p64 = resolve_auto_sized_config(profile(64, 60), empty);
-        assert_eq!(p64.duckdb_memory_limit, "2GB");
-        assert_eq!(p64.max_concurrent_duckdb, 11);
-        assert_eq!(p64.max_heavy_duckdb, 2);
-        assert_eq!(p64.bg_duckdb_memory_limit, "4GB");
+        assert_eq!(p64.duckdb_memory_limit, "3GB");
+        assert_eq!(p64.max_concurrent_duckdb, 4);
+        assert_eq!(p64.max_heavy_duckdb, 4);
+        assert_eq!(p64.bg_duckdb_memory_limit, "3264MB");
         assert_eq!(p64.duckdb_threads, 8);
         assert_eq!(p64.bg_duckdb_threads, 8);
-        assert_eq!(p64.duckdb_pool_max, 8);
-        assert_eq!(p64.query_cpu_threads, 32);
-        assert_eq!(p64.io_pool_threads, 16);
-        assert_eq!(p64.max_cached_segment_readers, 4_096);
-        assert_eq!(p64.stripe_filter_cache_bytes, 512 * MIB as usize);
+        assert_eq!(p64.duckdb_pool_max, 4);
+        assert_eq!(p64.query_cpu_threads, 60);
+        assert_eq!(p64.io_pool_threads, 32);
+        assert_eq!(p64.max_cached_segment_readers, 32_768);
+        assert_eq!(p64.reader_cache_max_bytes, 3_276 * MIB as usize);
+        assert_eq!(p64.stripe_filter_cache_bytes, 1_966 * MIB as usize);
+        assert_eq!(p64.gear2_max_result_bytes, 512 * MIB as usize);
+
+        // 256 GiB / 64 vCPU bare-metal: 9*8GB + 4*8GB + 8*6GB = 152 GiB (59.4% <= 60%)
+        let p256 = resolve_auto_sized_config(profile(256, 64), empty);
+        assert_eq!(p256.duckdb_memory_limit, "8GB");
+        assert_eq!(p256.max_concurrent_duckdb, 9);
+        assert_eq!(p256.max_heavy_duckdb, 8);
+        assert_eq!(p256.bg_duckdb_memory_limit, "6GB");
+        assert_eq!(p256.duckdb_threads, 8);
+        assert_eq!(p256.bg_duckdb_threads, 8);
+        assert_eq!(p256.duckdb_pool_max, 9);
+        assert_eq!(p256.query_cpu_threads, 64);
+        assert_eq!(p256.io_pool_threads, 32);
+        assert_eq!(p256.max_cached_segment_readers, 32_768);
+        assert_eq!(p256.reader_cache_max_bytes, 13_107 * MIB as usize);
+        assert_eq!(p256.stripe_filter_cache_bytes, 7_864 * MIB as usize);
+        assert_eq!(p256.gear2_max_result_bytes, 2_048 * MIB as usize);
+        assert_eq!(
+            resolve_parquet_export_memory_limit_mib(profile(64, 32), empty),
+            4_096
+        );
+        assert_eq!(
+            resolve_parquet_export_memory_limit_mib(profile(128, 32), empty),
+            8_192
+        );
+        assert_eq!(
+            resolve_parquet_export_memory_limit_mib(profile(256, 64), empty),
+            16_384
+        );
 
         // 16 GiB / 2 vCPU K8s pod: CPU limit constrains interactive AND heavy slots cleanly.
         let p16_2 = resolve_auto_sized_config(profile(16, 2), empty);
@@ -1652,10 +1608,11 @@ mod tests {
             }
         }
 
-        // Transition boundaries across 1 GiB .. 16 GiB (and 32/64 GiB):
+        // Transition boundaries across 1 GiB .. 256 GiB:
         let transitions = [
             1_024u64, 1_536, 1_537, 2_048, 2_560, 2_561, 4_096, 5_120, 5_121, 8_192, 10_240,
-            10_241, 16_384, 32_768, 65_536,
+            10_241, 16_384, 32_768, 40_960, 40_961, 65_536, 81_920, 81_921, 131_072, 163_840,
+            163_841, 262_144,
         ];
         for mem_mib in transitions {
             for cpus in [1usize, 2, 4, 8, 16, 60] {
@@ -1705,5 +1662,143 @@ mod tests {
             parse_gear2_max_result_bytes_setting(Some("not-a-size"), default).is_err(),
             "invalid explicit byte cap must return Err so callers can warn/report"
         );
+    }
+
+    #[test]
+    fn r3_11_gear1_agg_heap_per_query_and_global_pool_sizing_and_overrides() {
+        let empty = |_: &str| None;
+        const MIB_U: usize = MIB as usize;
+        const GIB_U: usize = GIB as usize;
+
+        for (gib, exp_per_query, exp_global) in [
+            (2u64, 64 * MIB_U, 512 * MIB_U),
+            (4, 64 * MIB_U, GIB_U),
+            (16, 256 * MIB_U, 4 * GIB_U),
+            (32, 512 * MIB_U, 8 * GIB_U),
+            (64, 512 * MIB_U, 8 * GIB_U),
+            (128, 512 * MIB_U, 8 * GIB_U),
+        ] {
+            let cfg = resolve_auto_sized_config(profile(gib, 16), empty);
+            assert_eq!(
+                cfg.gear1_agg_max_heap_bytes, exp_per_query,
+                "{gib} GiB per-query Gear-1 agg cap mismatch"
+            );
+            assert_eq!(
+                cfg.gear1_agg_global_max_heap_bytes, exp_global,
+                "{gib} GiB global Gear-1 agg pool cap mismatch"
+            );
+        }
+
+        // Explicit env overrides (human strings, raw bytes, "auto", clamping).
+        let b64 = nano_budget::RuntimeResourceBudget::for_testing(64 * GIB, 32);
+        let mut env = HashMap::new();
+        env.insert(GEAR1_AGG_MAX_HEAP_BYTES_ENV, "128MB".to_string());
+        env.insert(GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES_ENV, "2GB".to_string());
+        assert_eq!(
+            resolve_gear1_agg_max_heap_bytes(&b64, |k| env.get(k).cloned()),
+            128 * MIB_U
+        );
+        assert_eq!(
+            resolve_gear1_agg_global_max_heap_bytes(&b64, |k| env.get(k).cloned()),
+            2 * GIB_U
+        );
+
+        env.insert(GEAR1_AGG_MAX_HEAP_BYTES_ENV, "auto".to_string());
+        env.insert(GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES_ENV, " AUTO ".to_string());
+        assert_eq!(
+            resolve_gear1_agg_max_heap_bytes(&b64, |k| env.get(k).cloned()),
+            512 * MIB_U
+        );
+        assert_eq!(
+            resolve_gear1_agg_global_max_heap_bytes(&b64, |k| env.get(k).cloned()),
+            8 * GIB_U
+        );
+
+        // Floor and ceiling clamps on explicit overrides.
+        env.insert(GEAR1_AGG_MAX_HEAP_BYTES_ENV, "1024".to_string());
+        env.insert(GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES_ENV, "1024".to_string());
+        assert_eq!(
+            resolve_gear1_agg_max_heap_bytes(&b64, |k| env.get(k).cloned()),
+            MIN_GEAR1_AGG_HEAP_BYTES
+        );
+        assert_eq!(
+            resolve_gear1_agg_global_max_heap_bytes(&b64, |k| env.get(k).cloned()),
+            MIN_GEAR1_AGG_HEAP_BYTES
+        );
+    }
+
+    #[test]
+    fn p3_7_gear1_agg_per_query_clamped_to_global_pool_on_misconfiguration() {
+        const MIB_U: usize = MIB as usize;
+        const GIB_U: usize = GIB as usize;
+
+        // 1. Explicit per-query (2 GiB) > explicit global (512 MiB): per-query clamped to 512 MiB.
+        let b64 = nano_budget::RuntimeResourceBudget::for_testing(64 * GIB, 32);
+        let mut env = HashMap::new();
+        env.insert(GEAR1_AGG_MAX_HEAP_BYTES_ENV, "2GB".to_string());
+        env.insert(GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES_ENV, "512MB".to_string());
+        let per = resolve_gear1_agg_max_heap_bytes(&b64, |k| env.get(k).cloned());
+        let global = resolve_gear1_agg_global_max_heap_bytes(&b64, |k| env.get(k).cloned());
+        assert_eq!(global, 512 * MIB_U);
+        assert_eq!(per, 512 * MIB_U);
+        assert!(per <= global);
+
+        let cfg = resolve_auto_sized_config(profile(64, 32), |k| env.get(k).cloned());
+        assert_eq!(cfg.gear1_agg_max_heap_bytes, 512 * MIB_U);
+        assert_eq!(cfg.gear1_agg_global_max_heap_bytes, 512 * MIB_U);
+
+        // 2. Explicit per-query (2 GiB) > auto global (1 GiB on 4 GiB container): clamped to 1 GiB.
+        let b4 = nano_budget::RuntimeResourceBudget::for_testing(4 * GIB, 4);
+        env.clear();
+        env.insert(GEAR1_AGG_MAX_HEAP_BYTES_ENV, "2GB".to_string());
+        assert_eq!(
+            resolve_gear1_agg_global_max_heap_bytes(&b4, |k| env.get(k).cloned()),
+            GIB_U
+        );
+        assert_eq!(
+            resolve_gear1_agg_max_heap_bytes(&b4, |k| env.get(k).cloned()),
+            GIB_U
+        );
+
+        // 3. Auto per-query (512 MiB on 32 GiB host) > explicit global (256 MiB): clamped to 256 MiB.
+        let b32 = nano_budget::RuntimeResourceBudget::for_testing(32 * GIB, 16);
+        env.clear();
+        env.insert(GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES_ENV, "256MB".to_string());
+        assert_eq!(
+            resolve_gear1_agg_global_max_heap_bytes(&b32, |k| env.get(k).cloned()),
+            256 * MIB_U
+        );
+        assert_eq!(
+            resolve_gear1_agg_max_heap_bytes(&b32, |k| env.get(k).cloned()),
+            256 * MIB_U
+        );
+    }
+
+    #[test]
+    fn rc4_raw_token_filter_cache_budget_explicitly_accounted() {
+        let empty = |_: &str| None;
+        const MIB_U: usize = MIB as usize;
+
+        assert_eq!(auto_raw_token_filter_cache_bytes(512 * 1024), MIB_U);
+        assert_eq!(auto_raw_token_filter_cache_bytes(96 * MIB_U), 48 * MIB_U);
+        assert_eq!(auto_raw_token_filter_cache_bytes(192 * MIB_U), 96 * MIB_U);
+        assert_eq!(auto_raw_token_filter_cache_bytes(256 * MIB_U), 128 * MIB_U);
+        assert_eq!(auto_raw_token_filter_cache_bytes(512 * MIB_U), 128 * MIB_U);
+
+        let p4 = resolve_auto_sized_config(profile(4, 4), empty);
+        assert_eq!(p4.raw_token_filter_cache_bytes, 48 * MIB_U);
+        let p8 = resolve_auto_sized_config(profile(8, 8), empty);
+        assert_eq!(p8.raw_token_filter_cache_bytes, 96 * MIB_U);
+        let p16 = resolve_auto_sized_config(profile(16, 16), empty);
+        assert_eq!(p16.raw_token_filter_cache_bytes, 128 * MIB_U);
+        let p64 = resolve_auto_sized_config(profile(64, 32), empty);
+        assert_eq!(p64.raw_token_filter_cache_bytes, 128 * MIB_U);
+
+        // Verify worst_case_total_budgeted_mib includes raw_token_filter_cache_bytes.
+        let expected_p4 = p4.worst_case_combined_duckdb_and_result_mib()
+            + (p4.reader_cache_max_bytes as u64).div_ceil(MIB)
+            + (p4.stripe_filter_cache_bytes as u64).div_ceil(MIB)
+            + (p4.raw_token_filter_cache_bytes as u64).div_ceil(MIB);
+        assert_eq!(p4.worst_case_total_budgeted_mib(), expected_p4);
     }
 }

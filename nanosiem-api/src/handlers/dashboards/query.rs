@@ -132,6 +132,18 @@ pub async fn panel_query(
             } else {
                 nanosiem_core::search::RawSqlAuditAccess::Hidden
             };
+            let allow_enrichment_views = auth.has_permission(permissions::ENRICHMENTS_VIEW);
+            if !allow_enrichment_views
+                && matches!(
+                    nanosiem_search::nano_ocsf::agentlane::sql_references_entity_directory(&query),
+                    Ok(true)
+                )
+            {
+                return Err(ApiError::Forbidden(
+                    "Permission 'enrichments:view' is required to query entity_directory_leases or entity_directory_sensors"
+                        .to_string(),
+                ));
+            }
             let sql_request = nanosiem_core::RawSqlRequest {
                 sql: query,
                 time_range: request.time_range,
@@ -139,10 +151,13 @@ pub async fn panel_query(
                 offset: None,
             };
             (
-                state
-                    .user_search_service
-                    .search_sql(sql_request, &sql_scope, audit_access)
-                    .await?,
+                nanosiem_core::reports::service::with_enrichment_views_access(
+                    allow_enrichment_views,
+                    state
+                        .user_search_service
+                        .search_sql(sql_request, &sql_scope, audit_access),
+                )
+                .await?,
                 false,
                 None,
                 false,
@@ -228,14 +243,24 @@ pub async fn panel_query(
 
         let bypass = request.bypass_cache.unwrap_or(false);
         let caller_tenant = auth.explicit_tenant_id();
+        let allow_enrichment_views = auth.has_permission(permissions::ENRICHMENTS_VIEW);
+        let uses_identity_pipe = query_uses_resolve_identity(&parsed);
         let (resp, cached, age) = if let Some(ref nano) = state.nano_ocsf {
-            let scoped_nano = nano.for_tenant(caller_tenant.clone());
+            let scoped_nano = nano
+                .for_tenant(caller_tenant.clone())
+                .with_identity_enrichment(allow_enrichment_views);
+            let panel_cache = if uses_identity_pipe {
+                None
+            } else {
+                state.search_result_cache.as_ref()
+            };
             execute_piped_panel_nano_ocsf(
                 &scoped_nano,
                 &search_request,
                 &scope,
                 caller_tenant.as_deref(),
-                state.search_result_cache.as_ref(),
+                allow_enrichment_views,
+                panel_cache,
                 state.user_search_service.admission_controller(),
                 auth.claims.sub,
                 priority,
@@ -256,35 +281,33 @@ pub async fn panel_query(
             // cache-key computation below.
             let run_scope = scope.clone();
             let run = move |req: SearchRequest| async move {
-                search_service
-                    .search_with_admission(req, user_id, priority, &run_scope)
-                    .await
+                nanosiem_core::reports::service::with_enrichment_views_access(
+                    allow_enrichment_views,
+                    search_service.search_with_admission(req, user_id, priority, &run_scope),
+                )
+                .await
             };
 
-            match state.search_result_cache.as_ref() {
-                Some(cache) if !bypass => match cache
-                    .get_for_tenant(&search_request, &scope, caller_tenant.as_deref())
-                    .await
-                {
+            let panel_cache = if uses_identity_pipe {
+                None
+            } else {
+                state.search_result_cache.as_ref()
+            };
+            let cache_key = dashboard_panel_cache_key(
+                &search_request,
+                &scope,
+                caller_tenant.as_deref(),
+                allow_enrichment_views,
+            );
+            match panel_cache {
+                Some(cache) if !bypass => match cache.get_cached::<SearchResponse>(&cache_key).await {
                     Some(hit) => {
-                        let age = cache
-                            .age_secs(&SearchResultCache::cache_key_for_tenant(
-                                &search_request,
-                                &scope,
-                                caller_tenant.as_deref(),
-                            ))
-                            .await;
+                        let age = cache.age_secs(&cache_key).await;
                         (hit, true, age)
                     }
                     None => {
                         let resp = run(search_request.clone()).await?;
-                        spawn_cache_set(
-                            cache,
-                            &search_request,
-                            &resp,
-                            &scope,
-                            caller_tenant.as_deref(),
-                        );
+                        spawn_cache_set(cache, cache_key, &resp);
                         (resp, false, None)
                     }
                 },
@@ -292,13 +315,7 @@ pub async fn panel_query(
                     // Bypass: recompute live and repopulate the cache for the next
                     // caller (mirrors the search handler's cache-bypass refresh).
                     let resp = run(search_request.clone()).await?;
-                    spawn_cache_set(
-                        cache,
-                        &search_request,
-                        &resp,
-                        &scope,
-                        caller_tenant.as_deref(),
-                    );
+                    spawn_cache_set(cache, cache_key, &resp);
                     (resp, false, None)
                 }
                 None => (run(search_request).await?, false, None),
@@ -325,6 +342,109 @@ pub async fn panel_query(
         cached,
         cache_age_secs,
     }))
+}
+
+/// Build the dashboard panel Valkey cache key, including the caller's `enrichments:view`
+/// grant bit (`allow_identity_enrichment`) for defense in depth (Fable R2-7) so privileged
+/// and unprivileged viewers can never collide on a cached panel entry.
+fn dashboard_panel_cache_key(
+    request: &SearchRequest,
+    scope: &nanosiem_core::auth::ScopeSet,
+    tenant_id: Option<&str>,
+    allow_identity_enrichment: bool,
+) -> String {
+    let base = SearchResultCache::cache_key_for_tenant(request, scope, tenant_id);
+    format!("{base}:ev{}", u8::from(allow_identity_enrichment))
+}
+
+fn eval_uses_resolve_identity(expr: &nanosiem_core::query::EvalExpression) -> bool {
+    use nanosiem_core::query::EvalExpression;
+    match expr {
+        EvalExpression::FunctionCall { name, args } => {
+            name.eq_ignore_ascii_case("resolve_identity")
+                || args.iter().any(eval_uses_resolve_identity)
+        }
+        EvalExpression::BinaryOp { left, right, .. } => {
+            eval_uses_resolve_identity(left) || eval_uses_resolve_identity(right)
+        }
+        EvalExpression::Field(_) | EvalExpression::Literal(_) => false,
+    }
+}
+
+fn search_expr_uses_resolve_identity(expr: &nanosiem_core::query::SearchExpr) -> bool {
+    use nanosiem_core::query::SearchExpr;
+    match expr {
+        SearchExpr::And(l, r) | SearchExpr::Or(l, r) => {
+            search_expr_uses_resolve_identity(l) || search_expr_uses_resolve_identity(r)
+        }
+        SearchExpr::Not(i) | SearchExpr::Group(i) => search_expr_uses_resolve_identity(i),
+        SearchExpr::InSubsearch { subsearch, .. } => query_uses_resolve_identity(subsearch),
+        SearchExpr::FunctionFilter { function, .. }
+        | SearchExpr::FieldFunctionFilter { function, .. }
+        | SearchExpr::BooleanFunction(function)
+        | SearchExpr::EvalPredicate(function) => eval_uses_resolve_identity(function),
+        _ => false,
+    }
+}
+
+/// True if a parsed nPL pipeline includes `| resolve_identity` / `| resolve-identity`,
+/// `| asset`, or `resolve_identity(...)` anywhere in the AST — including `| join`, `| append`,
+/// `field IN [search ...]`, `| where` subsearches, `| eval`, aggregations, `| transaction`,
+/// `| sequence`, `| funnel`, and `| risk` (Fable R2-7, matching `handlers/search.rs:627-680`) —
+/// so its results are never shared across callers with differing `enrichments:view` grants.
+fn query_uses_resolve_identity(query: &nanosiem_core::query::Query) -> bool {
+    use nanosiem_core::query::{Command, Query, RiskScoreExpr};
+    match query {
+        Query::Search(expr) => search_expr_uses_resolve_identity(expr),
+        Query::Piped { source, command } => {
+            let cmd_uses = match command {
+                Command::ResolveIdentity { .. } | Command::Asset { .. } => true,
+                Command::Where { condition } => search_expr_uses_resolve_identity(condition),
+                Command::Eval { assignments } => assignments
+                    .iter()
+                    .any(|a| eval_uses_resolve_identity(&a.expression)),
+                Command::Stats { aggregations, .. }
+                | Command::EventStats { aggregations, .. }
+                | Command::StreamStats { aggregations, .. }
+                | Command::Chart { aggregations, .. }
+                | Command::Timechart { aggregations, .. } => aggregations.iter().any(|a| {
+                    a.field_expr
+                        .as_ref()
+                        .is_some_and(eval_uses_resolve_identity)
+                        || a.condition
+                            .as_ref()
+                            .is_some_and(eval_uses_resolve_identity)
+                }),
+                Command::Join { subsearch, .. } | Command::Append { subsearch, .. } => {
+                    query_uses_resolve_identity(subsearch)
+                }
+                Command::Transaction {
+                    startswith,
+                    endswith,
+                    ..
+                } => {
+                    startswith
+                        .as_ref()
+                        .is_some_and(search_expr_uses_resolve_identity)
+                        || endswith
+                            .as_ref()
+                            .is_some_and(search_expr_uses_resolve_identity)
+                }
+                Command::Sequence { conditions, .. } => {
+                    conditions.iter().any(search_expr_uses_resolve_identity)
+                }
+                Command::Funnel { steps, .. } => steps
+                    .iter()
+                    .any(|(_, cond)| search_expr_uses_resolve_identity(cond)),
+                Command::Risk { score, factor, .. } => {
+                    matches!(score, RiskScoreExpr::Dynamic(e) if eval_uses_resolve_identity(e))
+                        || factor.as_ref().is_some_and(eval_uses_resolve_identity)
+                }
+                _ => false,
+            };
+            cmd_uses || query_uses_resolve_identity(source)
+        }
+    }
 }
 
 /// Shared bounded DuckDB SQL sandbox executor for nanostore dashboard SQL panels.
@@ -391,7 +511,7 @@ async fn execute_sql_panel_nano_ocsf(
     scope: &nanosiem_core::auth::ScopeSet,
 ) -> Result<(SearchResponse, bool), ApiError> {
     use nanosiem_search::nano_ocsf::agentlane::{
-        sql_references_detection_finding, AgentLaneSqlRequest,
+        sql_references_detection_finding, sql_references_entity_directory, AgentLaneSqlRequest,
     };
 
     ensure_permission(auth, permissions::SEARCH_SQL)?;
@@ -422,8 +542,20 @@ async fn execute_sql_panel_nano_ocsf(
         ));
     }
 
+    let allow_enrichment_views = auth.has_permission(permissions::ENRICHMENTS_VIEW);
+    if !allow_enrichment_views
+        && matches!(sql_references_entity_directory(&cleaned_sql), Ok(true))
+    {
+        return Err(ApiError::Forbidden(
+            "Permission 'enrichments:view' is required to query entity_directory_leases or entity_directory_sensors"
+                .to_string(),
+        ));
+    }
+
     let caller_tenant = auth.explicit_tenant_id();
-    let scoped_nano = nano.for_tenant(caller_tenant.clone());
+    let scoped_nano = nano
+        .for_tenant(caller_tenant.clone())
+        .with_identity_enrichment(allow_enrichment_views);
     let principal = format!("dashboard-sql:{}", auth.source_scope_principal());
     let sql_req = AgentLaneSqlRequest {
         sql: cleaned_sql,
@@ -431,7 +563,14 @@ async fn execute_sql_panel_nano_ocsf(
         limit: Some(PANEL_ROW_LIMIT),
     };
     let sql_resp = panel_sql_executor()
-        .execute_sql_with_quota(&scoped_nano, &principal, &sql_req, scope, None)
+        .execute_sql_with_quota_and_enrichment_access(
+            &scoped_nano,
+            &principal,
+            &sql_req,
+            scope,
+            None,
+            allow_enrichment_views,
+        )
         .await
         .map_err(map_agentlane_sql_error)?;
 
@@ -552,14 +691,21 @@ async fn execute_piped_panel_nano_ocsf(
     search_request: &SearchRequest,
     scope: &nanosiem_core::auth::ScopeSet,
     tenant_id: Option<&str>,
+    allow_identity_enrichment: bool,
     cache: Option<&SearchResultCache>,
     admission: Option<&std::sync::Arc<nanosiem_core::search::AdmissionController>>,
     user_id: uuid::Uuid,
     priority: nanosiem_core::search::QueryPriority,
     bypass: bool,
 ) -> Result<(SearchResponse, bool, Option<u64>), ApiError> {
+    let cache_key = dashboard_panel_cache_key(
+        search_request,
+        scope,
+        tenant_id,
+        allow_identity_enrichment,
+    );
     match cache {
-        Some(cache) if !bypass => match cache.get_for_tenant(search_request, scope, tenant_id).await {
+        Some(cache) if !bypass => match cache.get_cached::<SearchResponse>(&cache_key).await {
             Some(mut hit) => {
                 // Carbon-14 P0-3: apply active GDPR tombstones on cached dashboard hits.
                 nanosiem_core::search::external_executor::redact_search_response_for_tenant(
@@ -567,13 +713,7 @@ async fn execute_piped_panel_nano_ocsf(
                     tenant_id,
                 )
                 .await;
-                let age = cache
-                    .age_secs(&SearchResultCache::cache_key_for_tenant(
-                        search_request,
-                        scope,
-                        tenant_id,
-                    ))
-                    .await;
+                let age = cache.age_secs(&cache_key).await;
                 Ok((hit, true, age))
             }
             None => {
@@ -587,7 +727,7 @@ async fn execute_piped_panel_nano_ocsf(
                     priority,
                 )
                 .await?;
-                spawn_cache_set(cache, search_request, &resp, scope, tenant_id);
+                spawn_cache_set(cache, cache_key, &resp);
                 Ok((resp, false, None))
             }
         },
@@ -602,7 +742,7 @@ async fn execute_piped_panel_nano_ocsf(
                 priority,
             )
             .await?;
-            spawn_cache_set(cache, search_request, &resp, scope, tenant_id);
+            spawn_cache_set(cache, cache_key, &resp);
             Ok((resp, false, None))
         }
         None => {
@@ -624,20 +764,16 @@ async fn execute_piped_panel_nano_ocsf(
 /// Populate the result cache in the background — mirrors
 /// `SearchResultCache::execute_or_cache`'s fire-and-forget SET so the caller
 /// isn't blocked on the Redis write (DSH8).
-fn spawn_cache_set(
-    cache: &SearchResultCache,
-    request: &SearchRequest,
-    response: &SearchResponse,
-    scope: &nanosiem_core::auth::ScopeSet,
-    tenant_id: Option<&str>,
-) {
+fn spawn_cache_set(cache: &SearchResultCache, cache_key: String, response: &SearchResponse) {
+    if response.results.is_empty()
+        || nanosiem_search::cache::response_has_uncacheable_warnings(response.warnings.as_deref())
+    {
+        return;
+    }
     let cache = cache.clone();
-    let req = request.clone();
     let resp = response.clone();
-    let scope = scope.clone();
-    let tenant = tenant_id.map(str::to_string);
     tokio::spawn(async move {
-        cache.set_for_tenant_owned(req, resp, scope, tenant).await;
+        cache.set_cached_owned(cache_key, resp).await;
     });
 }
 
@@ -963,6 +1099,7 @@ mod tests {
             &req,
             &restricted,
             None,
+            false,
             None,
             None,
             test_uid,
@@ -988,6 +1125,7 @@ mod tests {
             &star_req,
             &restricted,
             None,
+            false,
             None,
             None,
             test_uid,
@@ -1302,5 +1440,138 @@ mod tests {
             "expected TooManyRequests, got {err:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fable_p1_1_dashboard_sql_panel_gates_entity_directory_views_with_403() {
+        use axum::response::IntoResponse;
+        use chrono::{Duration, Utc};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::entity_directory::{
+            save_entity_directory_snapshot, EntityDirectoryBuilder, IdentityIpIntervalObservation,
+            SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_DHCP,
+        };
+        use nanosiem_core::{auth::ScopeSet, TimeRangeInput};
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!("fable_p1_1_dash_sql_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let dhcp_id = deterministic_source_type_id("dhcp");
+        let mut builder = EntityDirectoryBuilder::new(90);
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: "default".to_string(),
+            source_type_names: std::collections::BTreeMap::from([(dhcp_id, "dhcp".to_string())]),
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: "10.9.8.7".parse().unwrap(),
+                hostname: Some("fin-laptop-01".to_string()),
+                user: Some("alice".to_string()),
+                source_type_id: dhcp_id,
+                priority: ENTITY_DIR_PRIORITY_DHCP,
+                valid_from_ms: now_ms - 60_000,
+                valid_to_ms: now_ms,
+            }],
+            ..Default::default()
+        });
+        let snap = builder.build_snapshot(now_ms, 0, "rev1".to_string());
+        save_entity_directory_snapshot(&dir, &snap).unwrap();
+
+        let nano = std::sync::Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(Utc::now() - Duration::hours(1), Utc::now() + Duration::minutes(1));
+        let sql = "SELECT ip, hostname, user FROM entity_directory_leases LIMIT 10";
+
+        let make_auth = |perms: &[&str]| {
+            AuthContext::from_jwt(nanosiem_core::auth::TokenClaims {
+                sid: None,
+                iss: "test".to_string(),
+                aud: "test".to_string(),
+                sub: Uuid::now_v7(),
+                roles: Vec::new(),
+                permissions: perms.iter().map(|p| (*p).to_string()).collect(),
+                exp: i64::MAX,
+                iat: 0,
+                jti: Uuid::now_v7(),
+                purpose: "access".to_string(),
+            })
+        };
+
+        // 1. User with dashboards:view + search:sql but WITHOUT enrichments:view gets HTTP 403!
+        let no_enrich_auth = make_auth(&[permissions::DASHBOARDS_VIEW, permissions::SEARCH_SQL]);
+        let err = execute_sql_panel_nano_ocsf(&nano, &no_enrich_auth, sql, &tr, &ScopeSet::unrestricted())
+            .await
+            .expect_err("dashboard SQL panel without enrichments:view must fail closed");
+        assert!(
+            matches!(err, ApiError::Forbidden(ref m) if m.contains("enrichments:view")),
+            "expected Forbidden(enrichments:view), got {err:?}"
+        );
+        assert_eq!(err.into_response().status(), axum::http::StatusCode::FORBIDDEN);
+
+        // 2. User WITH enrichments:view succeeds and receives the lease.
+        let enrich_auth = make_auth(&[
+            permissions::DASHBOARDS_VIEW,
+            permissions::SEARCH_SQL,
+            permissions::ENRICHMENTS_VIEW,
+        ]);
+        let (resp, _) =
+            execute_sql_panel_nano_ocsf(&nano, &enrich_auth, sql, &tr, &ScopeSet::unrestricted())
+                .await
+                .expect("dashboard SQL panel with enrichments:view must succeed");
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0]["hostname"], serde_json::json!("fin-laptop-01"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fable_r2_7_recursive_identity_walker_and_enrichment_scoped_panel_cache_key() {
+        use chrono::{Duration, Utc};
+        use nanosiem_core::{auth::ScopeSet, TimeRangeInput};
+
+        let must_detect = [
+            "class_uid=4001 | resolve_identity src_endpoint.ip",
+            "class_uid=4001 | asset src_endpoint.ip",
+            "class_uid=4001 | where src_endpoint.ip IN [search class_uid=4001 | resolve_identity src_endpoint.ip | fields src_endpoint.ip]",
+            "src_endpoint.ip IN [search class_uid=4001 | resolve_identity src_endpoint.ip | fields src_endpoint.ip]",
+            "class_uid=4001 | join src_endpoint.ip [search class_uid=4001 | resolve_identity src_endpoint.ip]",
+            "class_uid=4001 | append [search class_uid=4001 | asset src_endpoint.ip]",
+            "class_uid=4001 | eval host=resolve_identity(src_endpoint.ip)",
+        ];
+        for q in must_detect {
+            let parsed = parse_query(q).unwrap_or_else(|e| panic!("failed parsing `{q}`: {e}"));
+            assert!(
+                query_uses_resolve_identity(&parsed),
+                "R2-7: recursive walker MUST detect identity enrichment in `{q}`"
+            );
+        }
+
+        let plain = parse_query("class_uid=4001 | stats count by src_endpoint.ip").unwrap();
+        assert!(
+            !query_uses_resolve_identity(&plain),
+            "plain query should remain cacheable"
+        );
+
+        let now = Utc::now();
+        let req = SearchRequest {
+            query: "class_uid=4001 | stats count by src_endpoint.ip".to_string(),
+            time_range: TimeRangeInput::new(now - Duration::hours(1), now),
+            limit: Some(100),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: true,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let scope = ScopeSet::unrestricted();
+        let key_priv = dashboard_panel_cache_key(&req, &scope, Some("tenant_a"), true);
+        let key_unpriv = dashboard_panel_cache_key(&req, &scope, Some("tenant_a"), false);
+        assert_ne!(
+            key_priv, key_unpriv,
+            "R2-7: dashboard panel cache key must separate allow_identity_enrichment=true vs false"
+        );
     }
 }

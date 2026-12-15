@@ -10,15 +10,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, SecondsFormat, Timelike, Utc};
+use nano_spool::query::gear1::QueryCancelContext;
+use nano_spool::query::npl::CiCompiledFilter;
 use nano_spool::query::{optimize_plan, NplPlan, PipeStage, SortKey};
 use nano_spool::storage::catalog::CatalogSegmentRecord;
 use nano_spool::storage::entity_directory::{
     configured_entity_dir_max_lease_age_ms, EntityDirectorySnapshot, EntityIpLookupResult,
-    ExportedIdentityLease, ResolvedIpLease, ResolvedUserProfile, ENTITY_DIR_NAT_AMBIGUITY_WINDOW_MS,
-    ENTITY_DIR_PRIORITY_STATIC_ASSET,
+    ExportedIdentityLease, IdentityCandidate, ResolvedIpLease, ResolvedUserProfile,
+    ENTITY_DIR_NAT_AMBIGUITY_WINDOW_MS, ENTITY_DIR_PRIORITY_STATIC_ASSET,
 };
 use nano_spool::storage::{ColdSegmentRef, LiveStoreSnapshot, SegmentReader};
 use nano_spool::types::{canonicalize_ip, CmpOp, FilterExpr, RbacScope};
@@ -46,19 +49,46 @@ use super::adapter::{
     is_unambiguous_detection_finding_source_name, resolve_time_range_ms,
     segment_meta_is_pure_signal_2004,
 };
+use super::agentlane::AgentLaneCancelToken;
 use super::backend::{NanoOcsfBackend, PinnedMultiVmCatalogView};
 use super::cutover::TelemetryOverview;
 use super::prevalence_cutover::{format_storage_bytes, NanoStoreStorageStats};
 use crate::error::SearchError;
 
-/// Bounded row scan cap for lightweight health/coverage/enrichment/inventory scans.
+/// Baseline row scan cap for lightweight health/coverage/enrichment/inventory scans
+/// (scaled dynamically at runtime by `nano_budget::RuntimeResourceBudget::scale_tier_multiplier`).
 const STRAGGLER_SCAN_CAP: usize = 25_000;
-/// Bounded row scan cap for identity resolution / directory discovery.
+/// Baseline row scan cap for identity resolution / directory discovery
+/// (scaled dynamically at runtime by `nano_budget::RuntimeResourceBudget::scale_tier_multiplier`).
 const IDENTITY_SCAN_CAP: usize = 20_000;
 /// Bounded row scan cap for direct single-user identity lookups (`lookup_identity_user`,
 /// `get_identity_user`). Keeps Gear-1 Pure Rust pushdown fast while still merging multiple
 /// recent events for the matched user into one complete [`UserRecord`] (`NANO-SERVER-17`).
 const IDENTITY_DIRECT_LOOKUP_CAP: usize = 512;
+/// Bounded row scan cap for selective inline `| resolve_identity` fallback scans
+/// (`fallback_needles.len() <= 32`). Matches `LAZY_RAMP_MAX_LIMIT` (`500`) so Gear-1 lazy waves
+/// ramp `4 -> 8 -> 16` and stop as soon as recent identity bindings are found.
+const IDENTITY_PIPE_SELECTIVE_FALLBACK_CAP: usize = 500;
+
+#[inline]
+fn scaled_scan_cap(base: usize) -> usize {
+    base.saturating_mul(nano_budget::RuntimeResourceBudget::detect().scale_tier_multiplier())
+}
+
+#[inline]
+fn straggler_scan_cap() -> usize {
+    scaled_scan_cap(STRAGGLER_SCAN_CAP)
+}
+
+#[inline]
+fn identity_scan_cap() -> usize {
+    scaled_scan_cap(IDENTITY_SCAN_CAP)
+}
+
+#[inline]
+fn slo_scan_cap() -> usize {
+    scaled_scan_cap(SLO_SCAN_CAP)
+}
 /// Bounded lookback window (days) for observed identity directory & IP resolution scans
 /// so we never open & pin 100% of all-time hot/cold segments simultaneously (Carbon #481 #7).
 pub(crate) const IDENTITY_LOOKBACK_DAYS: i64 = 30;
@@ -160,6 +190,23 @@ pub struct NanoIdentityObservation {
     #[serde(default)]
     pub title: Option<String>,
     pub source: Option<String>,
+    /// Classified identity provenance (`dhcp`, `fdr_aidmaster`, `edr_observed`, `auth_observed`,
+    /// `network_observed`, `static_asset`).
+    #[serde(default)]
+    pub identity_source: Option<String>,
+    /// Confidence computed by `EntityDirectorySnapshot` including the `[-20m, +20m]`
+    /// non-DHCP reassignment guard (`high`, `medium`, `low`, `ambiguous`).
+    #[serde(default)]
+    pub identity_confidence: Option<String>,
+    /// `true` when >=2 distinct non-DHCP hosts were observed on this IP inside `[-20m, +20m]`.
+    #[serde(default)]
+    pub reassignment_suspected: bool,
+    /// Gap in seconds between the query timestamp and the winning identity interval.
+    #[serde(default)]
+    pub identity_gap_secs: Option<i64>,
+    /// Deduplicated candidate hosts observed on this IP inside `[-20m, +20m]`.
+    #[serde(default)]
+    pub identity_candidates: Vec<IdentityCandidate>,
     pub observed_at: DateTime<Utc>,
 }
 
@@ -272,7 +319,7 @@ struct WindowOverlapOutcome {
 }
 
 impl NanoOcsfBackend {
-    fn straggler_snapshot(&self) -> Arc<LiveStoreSnapshot> {
+    pub(crate) fn straggler_snapshot(&self) -> Arc<LiveStoreSnapshot> {
         self.refresh_metadata_snapshot()
     }
 
@@ -380,7 +427,7 @@ impl NanoOcsfBackend {
             false,
             None,
             &cols,
-            STRAGGLER_SCAN_CAP,
+            straggler_scan_cap(),
         )?;
         if !rows.is_empty() {
 
@@ -1084,7 +1131,7 @@ impl NanoOcsfBackend {
             window_days,
             scope,
             now,
-            SLO_SCAN_CAP,
+            slo_scan_cap(),
         )
     }
 
@@ -1283,7 +1330,7 @@ impl NanoOcsfBackend {
             .collect(),
         );
         let scan_cap = scan_cap.max(1);
-        let (mut rows, scan_degraded) = self.scan_projected_rows_window_checked_pinned(
+        let (mut rows, scan_degraded) = match self.scan_projected_rows_window_checked_pinned(
             &snap,
             pinned_hot.as_ref(),
             &rbac,
@@ -1294,7 +1341,24 @@ impl NanoOcsfBackend {
             Some(service_filter),
             &cols,
             scan_cap + 1,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(ref err) if super::cold_tier::is_segment_storage_unavailable_error(err) => {
+                tracing::warn!(
+                    service = %target_lc,
+                    error = %err,
+                    "NanoOcsfBackend SLO log fallback scan encountered unavailable segment; marking coverage incomplete"
+                );
+                return Ok(NanoSloComputation {
+                    current: 1.0,
+                    total: 0,
+                    good: 0,
+                    no_data: true,
+                    complete: false,
+                });
+            }
+            Err(err) => return Err(err),
+        };
         if scan_degraded {
             data_degraded = true;
         }
@@ -1735,7 +1799,7 @@ impl NanoOcsfBackend {
     }
 
     #[inline]
-    fn effective_entity_dir_tenant<'a>(&'a self, tenant_id: Option<&'a str>) -> &'a str {
+    pub(crate) fn effective_entity_dir_tenant<'a>(&'a self, tenant_id: Option<&'a str>) -> &'a str {
         tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1780,6 +1844,11 @@ impl NanoOcsfBackend {
                             department,
                             title,
                             source: lease.source,
+                            identity_source: Some(lease.identity_source),
+                            identity_confidence: Some(lease.identity_confidence),
+                            reassignment_suspected: lease.reassignment_suspected,
+                            identity_gap_secs: lease.identity_gap_secs,
+                            identity_candidates: lease.identity_candidates,
                             observed_at,
                         }));
                     }
@@ -1789,7 +1858,7 @@ impl NanoOcsfBackend {
                 EntityIpLookupResult::Miss { fallback_required } => {
                     need_segment_fallback = fallback_required;
                 }
-                EntityIpLookupResult::Ambiguous => {
+                EntityIpLookupResult::Ambiguous { .. } => {
                     // Shared NAT gateway / proxy (>4 distinct active hostnames within 5m):
                     // refuse attribution cleanly and do NOT fall back to bind a random host.
                     return Ok(None);
@@ -1854,7 +1923,7 @@ impl NanoOcsfBackend {
             false,
             Some(ip_filter),
             &cols,
-            IDENTITY_SCAN_CAP,
+            identity_scan_cap(),
         )?;
 
         let mut best: Option<(u8, i64, NanoIdentityObservation)> = None;
@@ -1920,6 +1989,11 @@ impl NanoOcsfBackend {
                 department: None,
                 title: None,
                 source,
+                identity_source: None,
+                identity_confidence: None,
+                reassignment_suspected: false,
+                identity_gap_secs: None,
+                identity_candidates: Vec::new(),
                 observed_at,
             };
 
@@ -1951,9 +2025,21 @@ impl NanoOcsfBackend {
     /// FIRST (zero Postgres queries!), and falls back to PostgreSQL `user_registry` ONLY when the
     /// snapshot is absent or not yet PG-synced AND `NANO_ENTITY_DIR_PG_FALLBACK` is enabled.
     /// Returns `(display_name, department, email, title)`.
+    #[allow(dead_code)]
     pub(crate) async fn enrich_user_registry_metadata(
         &self,
         user: &str,
+    ) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+        self.enrich_user_registry_metadata_for_tenant(user, None)
+            .await
+    }
+
+    /// Tenant-scoped user-registry metadata lookup (Fable R1 P2-12): resolves strictly from the
+    /// caller's tenant slice in `EntityDirectorySnapshot` instead of `"default"`.
+    pub(crate) async fn enrich_user_registry_metadata_for_tenant(
+        &self,
+        user: &str,
+        tenant_id: Option<&str>,
     ) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
         let user = user.trim();
         if user.is_empty() {
@@ -1964,15 +2050,17 @@ impl NanoOcsfBackend {
             .await
             .unwrap_or_else(|_| self.store().snapshot());
         let ed = snap.entity_directory.as_deref();
+        let eff_tenant = self.effective_entity_dir_tenant(tenant_id);
         if let Some(ed) = ed {
-            let eff_tenant = self.effective_entity_dir_tenant(None);
             let (_, dn, dept, email, title) =
                 enrich_user_from_entity_directory(ed, eff_tenant, Some(user.to_string()), None);
             if dn.is_some() || dept.is_some() || email.is_some() || title.is_some() {
                 return (dn, dept, email, title);
             }
         }
-        if !allow_pg_user_registry_fallback(ed) {
+        // Only fall back to the single-tenant PG `user_registry` table for the `"default"` tenant
+        // so multi-tenant callers never read another tenant's directory profile.
+        if eff_tenant != "default" || !allow_pg_user_registry_fallback(ed) {
             return (None, None, None, None);
         }
         let Some(pool) = self.pg_pool() else {
@@ -2113,6 +2201,16 @@ impl NanoOcsfBackend {
         if needle.is_empty() {
             return None;
         }
+        let cancel_flag = super::pipes::current_post_pipe_cancel();
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        let cancel_ctx = cancel_flag
+            .as_ref()
+            .map(|f| QueryCancelContext::with_cancel_flag(Arc::clone(f)));
         let max_age_ms = i64::try_from(max_age.as_millis()).unwrap_or(86_400_000);
         let ed_max_age_ms = if max_age_ms > 0 {
             max_age_ms
@@ -2168,7 +2266,7 @@ impl NanoOcsfBackend {
                     EntityIpLookupResult::Miss { fallback_required } => {
                         need_segment_fallback = fallback_required;
                     }
-                    EntityIpLookupResult::Ambiguous => {
+                    EntityIpLookupResult::Ambiguous { .. } => {
                         // Shared NAT gateway / proxy: refuse attribution cleanly.
                         return None;
                     }
@@ -2178,8 +2276,22 @@ impl NanoOcsfBackend {
         if !need_segment_fallback {
             return user_dir_fallback;
         }
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            return None;
+        }
 
-        if !self.has_overlapping_data_for_window(&snap, &rbac, min_ts_ms, Some(ref_ms), false) {
+        if !self.has_overlapping_data_for_window_with_cancel(
+            &snap,
+            &rbac,
+            min_ts_ms,
+            Some(ref_ms),
+            false,
+            None,
+            cancel_ctx.as_ref(),
+        ) {
             return user_dir_fallback;
         }
 
@@ -2259,7 +2371,8 @@ impl NanoOcsfBackend {
             "user.uid",
         ];
 
-        let rows = match self.scan_projected_rows_window(
+        let scan_cap = identity_scan_cap().min(IDENTITY_PIPE_SELECTIVE_FALLBACK_CAP);
+        let rows = match self.scan_projected_rows_window_with_cancel(
             &snap,
             &rbac,
             scope,
@@ -2268,7 +2381,9 @@ impl NanoOcsfBackend {
             false,
             Some(filter),
             &cols,
-            IDENTITY_SCAN_CAP,
+            scan_cap,
+            None,
+            cancel_ctx.as_ref(),
         ) {
             Ok(r) => r,
             Err(_) => return user_dir_fallback,
@@ -2350,6 +2465,7 @@ impl NanoOcsfBackend {
                 department: None,
                 email,
                 title: None,
+                ..super::pipes::ResolvedIdentity::default()
             };
             let replace = match &best {
                 None => true,
@@ -2403,6 +2519,16 @@ impl NanoOcsfBackend {
         if values.is_empty() {
             return timelines;
         }
+        let cancel_flag = super::pipes::current_post_pipe_cancel();
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            return timelines;
+        }
+        let cancel_ctx = cancel_flag
+            .as_ref()
+            .map(|f| QueryCancelContext::with_cancel_flag(Arc::clone(f)));
         let mut distinct_vals: Vec<(String, String)> = Vec::with_capacity(values.len());
         let mut seen_needles: HashSet<String> = HashSet::with_capacity(values.len());
         for raw in values {
@@ -2823,7 +2949,7 @@ impl NanoOcsfBackend {
                                         fallback_values.push(raw.clone());
                                     }
                                 }
-                                EntityIpLookupResult::Ambiguous => {
+                                EntityIpLookupResult::Ambiguous { .. } => {
                                     // Shared NAT gateway / proxy: refuse attribution cleanly.
                                 }
                             }
@@ -2872,7 +2998,7 @@ impl NanoOcsfBackend {
                                             needs_fb = true;
                                         }
                                     }
-                                    EntityIpLookupResult::Ambiguous => {
+                                    EntityIpLookupResult::Ambiguous { .. } => {
                                         // Refuse attribution at ambiguous endpoints without
                                         // triggering segment-scan fallback to bind a random host.
                                     }
@@ -2963,14 +3089,40 @@ impl NanoOcsfBackend {
                                     let observed_at =
                                         DateTime::<Utc>::from_timestamp_millis(obs_ts_ms)
                                             .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true));
+                                    let identity_candidates = if era.reassignment_suspected {
+                                        match ed.lookup_ip_at(
+                                            eff_tenant,
+                                            &era.ip,
+                                            obs_ts_ms,
+                                            ed_max_age_ms,
+                                            Some(&rbac),
+                                        ) {
+                                            EntityIpLookupResult::Hit(l) => l.identity_candidates,
+                                            EntityIpLookupResult::Ambiguous { candidates, .. } => {
+                                                candidates
+                                            }
+                                            EntityIpLookupResult::Miss { .. } => Vec::new(),
+                                        }
+                                    } else {
+                                        Vec::new()
+                                    };
                                     let id = super::pipes::ResolvedIdentity {
                                         ip: Some(era.ip.clone()),
                                         hostname,
                                         user,
                                         fqdn,
                                         source,
+                                        identity_source: (!era.identity_source.is_empty())
+                                            .then(|| era.identity_source.clone()),
                                         observed_at,
-                                        confidence: "high".to_string(),
+                                        confidence: if !era.identity_confidence.is_empty() {
+                                            era.identity_confidence.clone()
+                                        } else {
+                                            "high".to_string()
+                                        },
+                                        reassignment_suspected: era.reassignment_suspected,
+                                        identity_gap_secs: era.identity_gap_secs,
+                                        identity_candidates,
                                         display_name,
                                         department,
                                         email,
@@ -3076,7 +3228,7 @@ impl NanoOcsfBackend {
                                                     break;
                                                 }
                                             }
-                                            EntityIpLookupResult::Ambiguous => {
+                                            EntityIpLookupResult::Ambiguous { .. } => {
                                                 // Shared NAT gateway / proxy: skip ambiguous instant
                                                 // without binding a random host.
                                                 if cursor <= min_event_ts_ms {
@@ -3110,18 +3262,23 @@ impl NanoOcsfBackend {
 
         // Raw segment scan fallback ONLY for keys that could not be resolved from `entity_directory`.
         if !fallback_values.is_empty()
-            && self.has_overlapping_data_for_window(
+            && !cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+            && self.has_overlapping_data_for_window_with_cancel(
                 &snap,
                 &rbac,
                 min_ts_ms,
                 Some(max_event_ts_ms),
                 false,
+                None,
+                cancel_ctx.as_ref(),
             )
         {
-            // For small entity sets (<= 32), push a selective bloom-pruned OR predicate down into
-            // segment scanning; for wide queries (e.g. `* | resolve-identity src_ip` over 200+ assets),
-            // do ONE single sequential projected scan and O(1) HashSet match in memory.
-            let filter = if fallback_needles.len() <= 32 {
+            // For small entity sets (<= 32), push a compact bloom-prunable `InSet` predicate
+            // sharing one `Arc<Vec<String>>` across entity columns; for wide queries (> 32),
+            // do ONE sequential projected scan and O(1) HashSet match in memory.
+            let build_fallback_filter = |vals: &[String]| -> Option<FilterExpr> {
                 let fields: &[&str] = match kind {
                     "user" => &[
                         "actor.user.name",
@@ -3136,25 +3293,27 @@ impl NanoOcsfBackend {
                     ],
                     _ => &["src_endpoint.ip", "device.ip", "dst_endpoint.ip"],
                 };
-                let mut preds = Vec::with_capacity(fields.len() * fallback_values.len());
-                for v in &fallback_values {
-                    let n = v.trim();
-                    if n.is_empty() {
-                        continue;
-                    }
-                    for f in fields {
-                        preds.push(FilterExpr::Compare {
-                            field: (*f).to_string(),
-                            op: CmpOp::Eq,
-                            value: n.to_string(),
-                        });
-                    }
+                let trimmed: Vec<String> = vals
+                    .iter()
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if trimmed.is_empty() {
+                    return None;
                 }
-                if preds.is_empty() {
-                    None
-                } else {
-                    Some(FilterExpr::Or(preds))
-                }
+                let shared = Arc::new(trimmed);
+                let preds: Vec<FilterExpr> = fields
+                    .iter()
+                    .map(|f| FilterExpr::InSet {
+                        field: (*f).to_string(),
+                        values: Arc::clone(&shared),
+                    })
+                    .collect();
+                Some(FilterExpr::Or(preds))
+            };
+            let filter = if fallback_needles.len() <= 32 {
+                build_fallback_filter(&fallback_values)
             } else {
                 None
             };
@@ -3176,18 +3335,30 @@ impl NanoOcsfBackend {
                 "user.uid",
             ];
 
-            if let Ok(rows) = self.scan_projected_rows_window(
-                &snap,
-                &rbac,
-                scope,
-                min_ts_ms,
-                Some(max_event_ts_ms),
-                false,
-                filter,
-                &cols,
-                IDENTITY_SCAN_CAP,
-            ) {
-                for row in &rows {
+            // Fable P2-1: Scale the fallback cap per needle when resolving multiple needles so one
+            // chatty IP cannot consume a shared 500-row cap and starve up to 31 other needles.
+            let selective_cap = identity_scan_cap().min(IDENTITY_PIPE_SELECTIVE_FALLBACK_CAP);
+            let scan_cap = if fallback_needles.len() <= 1 {
+                selective_cap
+            } else if fallback_needles.len() <= 32 {
+                fallback_needles
+                    .len()
+                    .saturating_mul(IDENTITY_PIPE_SELECTIVE_FALLBACK_CAP)
+                    .min(identity_scan_cap().min(4_000))
+            } else {
+                identity_scan_cap()
+            };
+
+            let mut seen_in_scans: HashSet<String> = HashSet::new();
+            let ingest_rows = |rows: &[BTreeMap<String, Value>],
+                                   active_needles: &HashSet<String>,
+                                   seen_in_scans: &mut HashSet<String>,
+                                   timelines: &mut HashMap<
+                                       String,
+                                       Vec<(i64, u8, super::pipes::ResolvedIdentity)>,
+                                   >,
+                                   distinct_users: &mut HashSet<String>| {
+                for row in rows {
                     let Some(ts_ms) = row_i64(row, "event_time_ms") else {
                         continue;
                     };
@@ -3223,19 +3394,18 @@ impl NanoOcsfBackend {
                     let raw_email =
                         first_non_empty(row, &["actor.user.email_addr", "user.email_addr"]);
 
-                    let quality: u8 =
-                        (ip.is_some() as u8) + (hostname.is_some() as u8) + (raw_user.is_some() as u8);
-                    if quality < 2 {
-                        continue;
-                    }
-
-                    // Collect every candidate entity key present on this row that is in `fallback_needles`.
+                    // Collect every candidate entity key present on this row that is in
+                    // `active_needles`, BEFORE `quality < 2` filtering so a chatty quality-1
+                    // entity is still recorded as seen and cannot starve quiet needles on retry.
                     let mut matched_keys: Vec<String> = Vec::with_capacity(2);
                     let mut push_if_needed = |val: Option<&str>| {
                         if let Some(s) = val {
                             let lc = s.trim().to_ascii_lowercase();
-                            if fallback_needles.contains(&lc) && !matched_keys.contains(&lc) {
-                                matched_keys.push(lc);
+                            if active_needles.contains(&lc) {
+                                seen_in_scans.insert(lc.clone());
+                                if !matched_keys.contains(&lc) {
+                                    matched_keys.push(lc);
+                                }
                             }
                         }
                     };
@@ -3259,6 +3429,12 @@ impl NanoOcsfBackend {
                         continue;
                     }
 
+                    let quality: u8 =
+                        (ip.is_some() as u8) + (hostname.is_some() as u8) + (raw_user.is_some() as u8);
+                    if quality < 2 {
+                        continue;
+                    }
+
                     let (user, display_name, department, email, title) = if let Some(ed) = ed_opt {
                         enrich_user_from_entity_directory(ed, eff_tenant, raw_user, raw_email)
                     } else {
@@ -3279,14 +3455,101 @@ impl NanoOcsfBackend {
                         department,
                         email,
                         title,
+                        ..super::pipes::ResolvedIdentity::default()
                     };
-                    record_pg_user_if_needed(&cand, &mut distinct_users);
+                    record_pg_user_if_needed(&cand, distinct_users);
 
                     for key in matched_keys {
                         timelines
                             .entry(key)
                             .or_default()
                             .push((ts_ms, quality, cand.clone()));
+                    }
+                }
+            };
+
+            if let Ok(rows) = self.scan_projected_rows_window_with_cancel(
+                &snap,
+                &rbac,
+                scope,
+                min_ts_ms,
+                Some(max_event_ts_ms),
+                false,
+                filter,
+                &cols,
+                scan_cap,
+                None,
+                cancel_ctx.as_ref(),
+            ) {
+                let hit_cap = rows.len() >= scan_cap;
+                ingest_rows(
+                    &rows,
+                    &fallback_needles,
+                    &mut seen_in_scans,
+                    &mut timelines,
+                    &mut distinct_users,
+                );
+
+                // Fable P2-1: If the combined multi-needle scan saturated `scan_cap` and left some
+                // needles with 0 rows (e.g., 1 chatty IP consumed all rows), run up to 4 bounded
+                // follow-up scans (500 rows each) strictly for the missing needles!
+                if hit_cap && fallback_needles.len() > 1 {
+                    const MAX_FOLLOWUP_BATCHES: usize = 4;
+                    let mut remaining_missing: Vec<(String, String)> = fallback_values
+                        .iter()
+                        .filter_map(|raw| {
+                            let lc = raw.trim().to_ascii_lowercase();
+                            (!lc.is_empty() && !seen_in_scans.contains(&lc))
+                                .then(|| (raw.clone(), lc))
+                        })
+                        .collect();
+                    for _ in 0..MAX_FOLLOWUP_BATCHES {
+                        remaining_missing.retain(|(_, lc)| !seen_in_scans.contains(lc));
+                        if remaining_missing.is_empty()
+                            || cancel_flag
+                                .as_ref()
+                                .is_some_and(|f| f.load(Ordering::Acquire))
+                        {
+                            break;
+                        }
+                        let batch_len = remaining_missing.len().min(32);
+                        let batch_vals: Vec<String> = remaining_missing[..batch_len]
+                            .iter()
+                            .map(|(raw, _)| raw.clone())
+                            .collect();
+                        let batch_needles: HashSet<String> = remaining_missing[..batch_len]
+                            .iter()
+                            .map(|(_, lc)| lc.clone())
+                            .collect();
+                        let Some(batch_filter) = build_fallback_filter(&batch_vals) else {
+                            break;
+                        };
+                        let Ok(batch_rows) = self.scan_projected_rows_window_with_cancel(
+                            &snap,
+                            &rbac,
+                            scope,
+                            min_ts_ms,
+                            Some(max_event_ts_ms),
+                            false,
+                            Some(batch_filter),
+                            &cols,
+                            selective_cap,
+                            None,
+                            cancel_ctx.as_ref(),
+                        ) else {
+                            break;
+                        };
+                        let prev_seen = seen_in_scans.len();
+                        ingest_rows(
+                            &batch_rows,
+                            &batch_needles,
+                            &mut seen_in_scans,
+                            &mut timelines,
+                            &mut distinct_users,
+                        );
+                        if batch_rows.len() < selective_cap || seen_in_scans.len() == prev_seen {
+                            remaining_missing.drain(..batch_len);
+                        }
                     }
                 }
             }
@@ -3729,15 +3992,16 @@ impl NanoOcsfBackend {
             })
             .collect(),
         );
+        let id_cap = identity_scan_cap();
         let mut rows = self.scan_observed_users_rows(
             scope,
             user_present_filter,
-            IDENTITY_SCAN_CAP + 1,
+            id_cap + 1,
         )?;
-        if rows.len() > IDENTITY_SCAN_CAP {
-            rows.truncate(IDENTITY_SCAN_CAP);
+        if rows.len() > id_cap {
+            rows.truncate(id_cap);
             tracing::warn!(
-                cap = IDENTITY_SCAN_CAP,
+                cap = id_cap,
                 "NanoOcsfBackend observed-users identity scan hit row cap; directory may be partial"
             );
         }
@@ -3803,7 +4067,7 @@ impl NanoOcsfBackend {
             false,
             None,
             &cols,
-            STRAGGLER_SCAN_CAP,
+            straggler_scan_cap(),
         )?;
 
         let mut stats = NanoEnrichmentHitStats::default();
@@ -3941,7 +4205,7 @@ impl NanoOcsfBackend {
             false,
             None,
             &cols,
-            STRAGGLER_SCAN_CAP,
+            straggler_scan_cap(),
         )?;
 
         let mut c = NanoMarketplaceCoverageCounts::default();
@@ -4217,7 +4481,7 @@ impl NanoOcsfBackend {
                     false,
                     None,
                     boundary_cols,
-                    STRAGGLER_SCAN_CAP,
+                    straggler_scan_cap(),
                 )?
             } else {
                 self.scan_projected_rows(
@@ -4230,7 +4494,7 @@ impl NanoOcsfBackend {
                     false,
                     None,
                     boundary_cols,
-                    STRAGGLER_SCAN_CAP,
+                    straggler_scan_cap(),
                 )?
             };
             for row in &rows {
@@ -4277,7 +4541,7 @@ impl NanoOcsfBackend {
                     false,
                     None,
                     &hunting_cols,
-                    STRAGGLER_SCAN_CAP,
+                    straggler_scan_cap(),
                 )?
             } else {
                 self.scan_projected_rows(
@@ -4290,7 +4554,7 @@ impl NanoOcsfBackend {
                     false,
                     None,
                     &hunting_cols,
-                    STRAGGLER_SCAN_CAP,
+                    straggler_scan_cap(),
                 )?
             };
             for row in &rows {
@@ -4536,7 +4800,7 @@ impl NanoOcsfBackend {
                 true,
                 None,
                 &hunting_field_projection_columns(),
-                STRAGGLER_SCAN_CAP,
+                straggler_scan_cap(),
             )?;
             if !rows.is_empty() {
                 for row in &rows {
@@ -4650,7 +4914,7 @@ impl NanoOcsfBackend {
                 false,
                 None,
                 &cols,
-                STRAGGLER_SCAN_CAP,
+                straggler_scan_cap(),
             )?;
             if !rows.is_empty() {
                 for row in &rows {
@@ -4913,24 +5177,6 @@ impl NanoOcsfBackend {
     // Internal Shared Projection Scan
     // ------------------------------------------------------------------------
 
-    fn check_overlapping_data_for_window(
-        &self,
-        snap: &LiveStoreSnapshot,
-        rbac: &RbacScope,
-        start_ms: Option<i64>,
-        end_ms: Option<i64>,
-        exclude_2004: bool,
-    ) -> Result<WindowOverlapOutcome, SearchError> {
-        self.check_overlapping_data_for_window_pinned(
-            snap,
-            None,
-            rbac,
-            start_ms,
-            end_ms,
-            exclude_2004,
-        )
-    }
-
     fn check_overlapping_data_for_window_pinned(
         &self,
         snap: &LiveStoreSnapshot,
@@ -4939,6 +5185,30 @@ impl NanoOcsfBackend {
         start_ms: Option<i64>,
         end_ms: Option<i64>,
         exclude_2004: bool,
+    ) -> Result<WindowOverlapOutcome, SearchError> {
+        self.check_overlapping_data_for_window_pinned_with_cancel(
+            snap,
+            pinned_hot,
+            rbac,
+            start_ms,
+            end_ms,
+            exclude_2004,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_overlapping_data_for_window_pinned_with_cancel(
+        &self,
+        snap: &LiveStoreSnapshot,
+        pinned_hot: Option<&PinnedMultiVmCatalogView>,
+        rbac: &RbacScope,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        exclude_2004: bool,
+        cancel: Option<&AgentLaneCancelToken>,
+        cancel_ctx: Option<&QueryCancelContext>,
     ) -> Result<WindowOverlapOutcome, SearchError> {
         let mut has_data = false;
         let mut degraded_reasons = Vec::new();
@@ -4969,55 +5239,22 @@ impl NanoOcsfBackend {
             }
         }
 
-        if !self.has_multi_vm_catalog() {
-            let live = self.filter_live_segments_for_query(
-                snap, rbac, None, None, start_ms, end_ms, &[],
-            );
-            let matching_live = if exclude_2004 {
-                live.iter()
-                    .any(|s| s.meta().class_uid != OCSF_CLASS_DETECTION_FINDING)
-            } else {
-                !live.is_empty()
-            };
-            if matching_live {
-                has_data = true;
-            }
+        // Unified zero-open Single-VM + Multi-VM overlap check: inspects in-memory catalog /
+        // manifest metadata only (`0` remote `.seg` opens on Multi-VM!).
+        let matching_live = if exclude_2004 {
+            let live = self
+                .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                    pinned_hot, snap, rbac, None, None, start_ms, end_ms, &[], cancel, cancel_ctx,
+                )?;
+            live.iter()
+                .any(|s| s.meta().class_uid != OCSF_CLASS_DETECTION_FINDING)
         } else {
-            let opened = self.resolve_segments_for_query_from_pinned_view(
-                pinned_hot,
-                snap,
-                rbac,
-                None,
-                None,
-                start_ms,
-                end_ms,
-                &[],
-                None,
-            )?;
-            if opened.skipped_corrupt_segments > 0 {
-                let sample = opened
-                    .failed_segment_ids
-                    .iter()
-                    .take(5)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                degraded_reasons.push(format!(
-                    "{} overlapping segment(s) failed to open ({sample})",
-                    opened.skipped_corrupt_segments
-                ));
-            }
-            let matching_open = if exclude_2004 {
-                opened
-                    .segments
-                    .iter()
-                    .any(|s| s.meta().class_uid != OCSF_CLASS_DETECTION_FINDING)
-            } else {
-                !opened.segments.is_empty()
-            };
-            if matching_open {
-                has_data = true;
-            }
+            self.has_overlapping_live_segments_zero_open(
+                pinned_hot, snap, rbac, None, None, start_ms, end_ms, &[], cancel, cancel_ctx,
+            )?
+        };
+        if matching_live {
+            has_data = true;
         }
 
         Ok(WindowOverlapOutcome {
@@ -5034,8 +5271,40 @@ impl NanoOcsfBackend {
         end_ms: Option<i64>,
         exclude_2004: bool,
     ) -> bool {
-        match self.check_overlapping_data_for_window(snap, rbac, start_ms, end_ms, exclude_2004) {
+        self.has_overlapping_data_for_window_with_cancel(
+            snap,
+            rbac,
+            start_ms,
+            end_ms,
+            exclude_2004,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn has_overlapping_data_for_window_with_cancel(
+        &self,
+        snap: &LiveStoreSnapshot,
+        rbac: &RbacScope,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        exclude_2004: bool,
+        cancel: Option<&AgentLaneCancelToken>,
+        cancel_ctx: Option<&QueryCancelContext>,
+    ) -> bool {
+        match self.check_overlapping_data_for_window_pinned_with_cancel(
+            snap,
+            None,
+            rbac,
+            start_ms,
+            end_ms,
+            exclude_2004,
+            cancel,
+            cancel_ctx,
+        ) {
             Ok(outcome) => outcome.has_data || !outcome.degraded_reasons.is_empty(),
+            Err(SearchError::Cancelled | SearchError::QueryTimeout(_)) => false,
             Err(_) => true,
         }
     }
@@ -5133,6 +5402,38 @@ impl NanoOcsfBackend {
         columns: &[&str],
         cap: usize,
     ) -> Result<(Vec<BTreeMap<String, Value>>, bool), SearchError> {
+        self.scan_projected_rows_window_checked_pinned_with_cancel(
+            snap,
+            pinned_hot,
+            rbac,
+            scope,
+            start_ms,
+            end_ms,
+            exclude_2004,
+            extra_filter,
+            columns,
+            cap,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_projected_rows_window_checked_pinned_with_cancel(
+        &self,
+        snap: &LiveStoreSnapshot,
+        pinned_hot: Option<&PinnedMultiVmCatalogView>,
+        rbac: &RbacScope,
+        scope: &ScopeSet,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        exclude_2004: bool,
+        extra_filter: Option<FilterExpr>,
+        columns: &[&str],
+        cap: usize,
+        cancel: Option<&AgentLaneCancelToken>,
+        cancel_ctx: Option<&QueryCancelContext>,
+    ) -> Result<(Vec<BTreeMap<String, Value>>, bool), SearchError> {
         let mut degraded = false;
         let has_cold = if !snap.cold_segments.is_empty() {
             let (surviving_cold, _) = nano_spool::query::gear2_duckdb::prune_cold_segments(
@@ -5158,31 +5459,14 @@ impl NanoOcsfBackend {
         } else {
             false
         };
-        if !self.has_multi_vm_catalog() {
-            let mut live = self.filter_live_segments_for_query(
-                snap, rbac, None, None, start_ms, end_ms, &[],
-            );
-            if exclude_2004 {
-                live.retain(|s| s.meta().class_uid != OCSF_CLASS_DETECTION_FINDING);
-            }
-            if live.is_empty() && !has_cold {
-                return Ok((Vec::new(), degraded));
-            }
-            let rows = self.scan_projected_rows_live(
-                &live,
-                snap,
-                rbac,
-                scope,
-                start_ms,
-                end_ms,
-                exclude_2004,
-                extra_filter,
-                columns,
-                cap,
-            )?;
-            Ok((rows, degraded))
-        } else {
-            let opened = self.resolve_segments_for_query_from_pinned_view(
+        let pre_open_filters: Vec<CiCompiledFilter> = extra_filter
+            .as_ref()
+            .filter(|f| !matches!(f, FilterExpr::True))
+            .and_then(|f| CiCompiledFilter::compile(f).ok())
+            .into_iter()
+            .collect();
+        let mut live = self
+            .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
                 pinned_hot,
                 snap,
                 rbac,
@@ -5190,32 +5474,109 @@ impl NanoOcsfBackend {
                 None,
                 start_ms,
                 end_ms,
-                &[],
-                None,
+                &pre_open_filters,
+                cancel,
+                cancel_ctx,
             )?;
-            if opened.skipped_corrupt_segments > 0 {
+        if exclude_2004 {
+            live.retain(|s| s.meta().class_uid != OCSF_CLASS_DETECTION_FINDING);
+        }
+        if live.is_empty() && !has_cold {
+            return Ok((Vec::new(), degraded));
+        }
+        match self.scan_projected_rows_live_with_cancel(
+            &live,
+            snap,
+            rbac,
+            scope,
+            start_ms,
+            end_ms,
+            exclude_2004,
+            extra_filter.clone(),
+            columns,
+            cap,
+            cancel,
+            cancel_ctx,
+        ) {
+            Ok(rows) => Ok((rows, degraded)),
+            Err(err) if super::cold_tier::is_segment_storage_unavailable_error(&err) => {
+                // P1-23 + CRE P1-8 + Fable P2-4: Preserve degraded-mode contract for
+                // health/coverage/inventory/enrichment/SLO straggler scans when hot or cold
+                // segments are unreachable: recover partial rows from healthy segments if
+                // available and return `(rows, degraded = true)` instead of hard-failing, while
+                // still propagating `Cancelled`, `QueryTimeout`, `BadRequest`, and non-storage
+                // `InternalError`.
                 degraded = true;
+                tracing::warn!(
+                    error = %err,
+                    live_segments = live.len(),
+                    has_cold,
+                    "straggler projected scan encountered unavailable segment; returning degraded result"
+                );
+                let is_hot_outage = matches!(
+                    &err,
+                    SearchError::InternalError(m)
+                        if m.starts_with("Hot segment storage unavailable:")
+                            || m.starts_with("Segment storage unavailable:")
+                );
+                if is_hot_outage && (live.len() > 1 || has_cold) {
+                    if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
+                        return Err(SearchError::Cancelled);
+                    }
+                    if let Some(ctx) = cancel_ctx {
+                        ctx.check()
+                            .map_err(|e| super::backend::map_nano_execution_error(e, cancel))?;
+                    }
+                    let scan_resistant = live.len()
+                        > nano_spool::query::LIVE_SEGMENT_WAVE_THRESHOLD
+                        || nano_spool::storage::live_store::live_segments_scan_resistant(&live);
+                    let opened =
+                        nano_spool::storage::live_store::open_live_segment_batch_with_cancel(
+                            &live,
+                            scan_resistant,
+                            cancel_ctx,
+                            cancel.map(AgentLaneCancelToken::cancel_flag),
+                        );
+                    if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
+                        return Err(SearchError::Cancelled);
+                    }
+                    if let Some(ctx) = cancel_ctx {
+                        ctx.check()
+                            .map_err(|e| super::backend::map_nano_execution_error(e, cancel))?;
+                    }
+                    let healthy_live: Vec<Arc<nano_spool::storage::LiveSegment>> = opened
+                        .readers
+                        .into_iter()
+                        .map(nano_spool::storage::LiveSegment::resident)
+                        .collect();
+                    if !healthy_live.is_empty() || has_cold {
+                        return match self.scan_projected_rows_live_with_cancel(
+                            &healthy_live,
+                            snap,
+                            rbac,
+                            scope,
+                            start_ms,
+                            end_ms,
+                            exclude_2004,
+                            extra_filter,
+                            columns,
+                            cap,
+                            cancel,
+                            cancel_ctx,
+                        ) {
+                            Ok(rows) => Ok((rows, true)),
+                            Err(err2)
+                                if super::cold_tier::is_segment_storage_unavailable_error(&err2) =>
+                            {
+                                Ok((Vec::new(), true))
+                            }
+                            Err(err2) => Err(err2),
+                        };
+                    }
+                }
+                Ok((Vec::new(), degraded))
             }
-            let mut segs = opened.segments;
-            if exclude_2004 {
-                segs.retain(|s| s.meta().class_uid != OCSF_CLASS_DETECTION_FINDING);
-            }
-            if segs.is_empty() && !has_cold {
-                return Ok((Vec::new(), degraded));
-            }
-            let rows = self.scan_projected_rows(
-                &segs,
-                snap,
-                rbac,
-                scope,
-                start_ms,
-                end_ms,
-                exclude_2004,
-                extra_filter,
-                columns,
-                cap,
-            )?;
-            Ok((rows, degraded))
+            Err(err) => Err(err),
         }
     }
 
@@ -5247,6 +5608,38 @@ impl NanoOcsfBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn scan_projected_rows_window_with_cancel(
+        &self,
+        snap: &LiveStoreSnapshot,
+        rbac: &RbacScope,
+        scope: &ScopeSet,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        exclude_2004: bool,
+        extra_filter: Option<FilterExpr>,
+        columns: &[&str],
+        cap: usize,
+        cancel: Option<&AgentLaneCancelToken>,
+        cancel_ctx: Option<&QueryCancelContext>,
+    ) -> Result<Vec<BTreeMap<String, Value>>, SearchError> {
+        let (rows, _degraded) = self.scan_projected_rows_window_checked_pinned_with_cancel(
+            snap,
+            None,
+            rbac,
+            scope,
+            start_ms,
+            end_ms,
+            exclude_2004,
+            extra_filter,
+            columns,
+            cap,
+            cancel,
+            cancel_ctx,
+        )?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn scan_projected_rows_live(
         &self,
         live_segments: &[Arc<nano_spool::storage::LiveSegment>],
@@ -5260,6 +5653,38 @@ impl NanoOcsfBackend {
         columns: &[&str],
         cap: usize,
     ) -> Result<Vec<BTreeMap<String, Value>>, SearchError> {
+        self.scan_projected_rows_live_with_cancel(
+            live_segments,
+            snap,
+            rbac,
+            scope,
+            start_ms,
+            end_ms,
+            exclude_2004,
+            extra_filter,
+            columns,
+            cap,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_projected_rows_live_with_cancel(
+        &self,
+        live_segments: &[Arc<nano_spool::storage::LiveSegment>],
+        snap: &LiveStoreSnapshot,
+        rbac: &RbacScope,
+        scope: &ScopeSet,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        exclude_2004: bool,
+        extra_filter: Option<FilterExpr>,
+        columns: &[&str],
+        cap: usize,
+        cancel: Option<&AgentLaneCancelToken>,
+        cancel_ctx: Option<&QueryCancelContext>,
+    ) -> Result<Vec<BTreeMap<String, Value>>, SearchError> {
         let plan = Self::build_projected_rows_plan(
             start_ms,
             end_ms,
@@ -5268,7 +5693,15 @@ impl NanoOcsfBackend {
             columns,
             cap,
         );
-        let qres = self.execute_plan_live_hot_and_cold(&plan, live_segments, snap, rbac, scope)?;
+        let qres = self.execute_plan_live_hot_and_cold_with_cancel(
+            &plan,
+            live_segments,
+            snap,
+            rbac,
+            scope,
+            cancel,
+            cancel_ctx,
+        )?;
         Ok(qres.rows)
     }
 
@@ -5479,7 +5912,7 @@ fn build_nano_disk_health_report(
     DiskHealthReport::new(volumes, notes)
 }
 
-fn scope_denies_source(scope: &ScopeSet, source_type: &str) -> bool {
+pub(crate) fn scope_denies_source(scope: &ScopeSet, source_type: &str) -> bool {
     super::adapter::scope_denies_source_name(scope, source_type)
 }
 
@@ -5619,14 +6052,23 @@ fn resolved_identity_from_lease(
         .or_else(|| lease.hostname.as_ref().filter(|h| h.contains('.')).cloned());
     let observed_at = DateTime::<Utc>::from_timestamp_millis(obs_ts_ms)
         .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true));
+    let confidence = if lease.identity_confidence.is_empty() {
+        confidence_for_age_ms(ref_ms, obs_ts_ms)
+    } else {
+        lease.identity_confidence
+    };
     super::pipes::ResolvedIdentity {
         ip: Some(lease.ip),
         hostname: lease.hostname,
         user,
         fqdn,
         source: lease.source,
+        identity_source: (!lease.identity_source.is_empty()).then_some(lease.identity_source),
         observed_at,
-        confidence: confidence_for_age_ms(ref_ms, obs_ts_ms),
+        confidence,
+        reassignment_suspected: lease.reassignment_suspected,
+        identity_gap_secs: lease.identity_gap_secs,
+        identity_candidates: lease.identity_candidates,
         display_name,
         department,
         email,
@@ -5684,14 +6126,23 @@ fn exported_era_to_resolved_identity(
     let source = (!era.source.is_empty()).then(|| era.source.clone());
     let observed_at = DateTime::<Utc>::from_timestamp_millis(obs_ts_ms)
         .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true));
+    let confidence = if era.identity_confidence.is_empty() {
+        confidence_for_age_ms(ref_ms, obs_ts_ms)
+    } else {
+        era.identity_confidence.clone()
+    };
     super::pipes::ResolvedIdentity {
         ip: Some(era.ip.clone()),
         hostname,
         user,
         fqdn,
         source,
+        identity_source: (!era.identity_source.is_empty()).then(|| era.identity_source.clone()),
         observed_at,
-        confidence: confidence_for_age_ms(ref_ms, obs_ts_ms),
+        confidence,
+        reassignment_suspected: era.reassignment_suspected,
+        identity_gap_secs: era.identity_gap_secs,
+        identity_candidates: Vec::new(),
         display_name,
         department,
         email,
@@ -5899,6 +6350,7 @@ fn resolve_host_from_entity_directory(
                     department: None,
                     email: None,
                     title: None,
+                    ..super::pipes::ResolvedIdentity::default()
                 }),
                 false,
             );
@@ -6070,6 +6522,7 @@ fn resolve_user_from_entity_directory(
                 .title
                 .clone()
                 .or_else(|| profile.as_ref().and_then(|p| p.title.clone())),
+            ..super::pipes::ResolvedIdentity::default()
         })
     } else {
         profile.map(|p| super::pipes::ResolvedIdentity {
@@ -6084,6 +6537,7 @@ fn resolve_user_from_entity_directory(
             department: p.department,
             email: p.email,
             title: p.title,
+            ..super::pipes::ResolvedIdentity::default()
         })
     };
 
@@ -10064,6 +10518,556 @@ mod tests {
             )
             .expect("segment-scan fallback must resolve historical user IP when ED > 100k entries");
         assert_eq!(resolved_user.ip.as_deref(), Some("10.77.1.10"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fable_p2_12_enrich_user_registry_metadata_for_tenant_uses_caller_tenant() {
+        use nano_spool::storage::entity_directory::{
+            save_entity_directory_snapshot, EntityDirectoryBuilder, PgUserRegistryInput,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "fable_p2_12_tenant_profile_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let mut builder = EntityDirectoryBuilder::new(90);
+        builder.apply_pg_user_registry(
+            "tenant_a",
+            vec![PgUserRegistryInput {
+                username: "alice".to_string(),
+                upn: Some("alice@tenant-a.example".to_string()),
+                email: Some("alice@tenant-a.example".to_string()),
+                display_name: Some("Alice TenantA".to_string()),
+                department: Some("EngA".to_string()),
+                title: Some("LeadA".to_string()),
+                external_id: None,
+            }],
+            (now_ms, 1),
+            now_ms,
+        );
+        builder.apply_pg_user_registry(
+            "tenant_b",
+            vec![PgUserRegistryInput {
+                username: "alice".to_string(),
+                upn: Some("alice@tenant-b.example".to_string()),
+                email: Some("alice@tenant-b.example".to_string()),
+                display_name: Some("Alice TenantB".to_string()),
+                department: Some("FinB".to_string()),
+                title: Some("DirB".to_string()),
+                external_id: None,
+            }],
+            (now_ms, 1),
+            now_ms,
+        );
+        let snap = builder.build_snapshot(now_ms, 0, "rev1".to_string());
+        save_entity_directory_snapshot(&dir, &snap).unwrap();
+
+        let backend = NanoOcsfBackend::open(&dir).unwrap();
+        let (dn_a, dept_a, email_a, title_a) = backend
+            .enrich_user_registry_metadata_for_tenant("alice", Some("tenant_a"))
+            .await;
+        assert_eq!(dn_a.as_deref(), Some("Alice TenantA"));
+        assert_eq!(dept_a.as_deref(), Some("EngA"));
+        assert_eq!(email_a.as_deref(), Some("alice@tenant-a.example"));
+        assert_eq!(title_a.as_deref(), Some("LeadA"));
+
+        let (dn_b, dept_b, email_b, title_b) = backend
+            .enrich_user_registry_metadata_for_tenant("alice", Some("tenant_b"))
+            .await;
+        assert_eq!(dn_b.as_deref(), Some("Alice TenantB"));
+        assert_eq!(dept_b.as_deref(), Some("FinB"));
+        assert_eq!(email_b.as_deref(), Some("alice@tenant-b.example"));
+        assert_eq!(title_b.as_deref(), Some("DirB"));
+
+        let (dn_default, _, _, _) = backend
+            .enrich_user_registry_metadata_for_tenant("alice", None)
+            .await;
+        assert!(dn_default.is_none(), "default tenant must not leak tenant_a/tenant_b profile");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v262_rc4_multi_vm_resolve_identity_zero_open_overlap_lazy_fallback_and_cancel() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::catalog::{
+            CatalogSegmentRecord, CatalogTier, InMemorySegmentCatalog, SegmentCatalog,
+            SegmentFormat,
+        };
+        use nano_spool::storage::object_store::{InMemoryObjectStore, ObjectMeta, ObjectStore};
+        use nano_spool::storage::{ColdTierConfig, SegmentWriter, WriterConfig};
+        use nano_spool::types::OcsfVersion;
+
+        struct CountingStore {
+            inner: InMemoryObjectStore,
+            reads: Mutex<Vec<String>>,
+        }
+        impl CountingStore {
+            fn new() -> Self {
+                Self {
+                    inner: InMemoryObjectStore::new(),
+                    reads: Mutex::new(Vec::new()),
+                }
+            }
+            fn take_reads(&self) -> Vec<String> {
+                std::mem::take(&mut *self.reads.lock().unwrap())
+            }
+        }
+        impl ObjectStore for CountingStore {
+            fn head(&self, key: &str) -> nano_spool::storage::Result<ObjectMeta> {
+                self.reads.lock().unwrap().push(key.to_string());
+                self.inner.head(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                offset: u64,
+                len: usize,
+            ) -> nano_spool::storage::Result<Vec<u8>> {
+                self.reads.lock().unwrap().push(key.to_string());
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> nano_spool::storage::Result<Vec<u8>> {
+                self.reads.lock().unwrap().push(key.to_string());
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn delete(&self, key: &str) -> nano_spool::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> nano_spool::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "v262_rc4_mvm_resolve_id_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = Arc::new(CountingStore::new());
+        let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::default());
+        let now_ms = Utc::now().timestamp_millis();
+        let st_okta = deterministic_source_type_id("okta");
+
+        let (bytes, meta) = SegmentWriter::write_to_vec(
+            vec![make_record(
+                now_ms - 30_000,
+                3002,
+                "okta",
+                json!({
+                    "class_uid": 3002,
+                    "src_endpoint": { "ip": "10.88.1.42", "hostname": "wkstn-mvm-42" },
+                    "user": { "name": "alice.mvm" }
+                }),
+                1,
+            )],
+            WriterConfig {
+                segment_id: "seg_mvm_id_1".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let key = "segments/seg_mvm_id_1.seg";
+        let sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&bytes));
+        store.put(key, &bytes).unwrap();
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_mvm_id_1".into(),
+                node_id: "ingest-0".to_string(),
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                format: SegmentFormat::Seg,
+                object_uri: format!("mem://{key}"),
+                object_key: key.to_string(),
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: meta.row_count,
+                bytes: bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: vec![st_okta],
+                source_type_names: BTreeMap::from([(st_okta, "okta".to_string())]),
+                tenant_ids: vec!["default".to_string()],
+                sha256: sha,
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        let backend = Arc::new(
+            NanoOcsfBackend::open_with_multi_vm(
+                &dir,
+                catalog,
+                store.clone(),
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+        let (snap, pinned, _) = backend.straggler_pinned_snapshot_checked().unwrap();
+        let rbac = backend.scope_set_to_rbac_for_snapshot(&scope, &snap);
+
+        // 1. Multi-VM `check_overlapping_data_for_window_pinned` MUST perform 0 remote `.seg` opens!
+        let _ = store.take_reads();
+        let ov = backend
+            .check_overlapping_data_for_window_pinned(
+                &snap,
+                pinned.as_ref(),
+                &rbac,
+                Some(now_ms - 120_000),
+                Some(now_ms),
+                false,
+            )
+            .unwrap();
+        assert!(ov.has_data, "expected Multi-VM overlap hit");
+        assert!(
+            store.take_reads().is_empty(),
+            "check_overlapping_data_for_window_pinned MUST do 0 remote opens on Multi-VM"
+        );
+
+        // 2. Pre-cancelled post-pipe context aborts BOTH batch & single pipe identity resolvers
+        //    with 0 remote opens AND surfaces cancellation out of `execute_post_pipeline`!
+        let cancelled_flag = Arc::new(AtomicBool::new(true));
+        let _ = store.take_reads();
+        let batch_cancelled = crate::nano_ocsf::pipes::with_scoped_post_pipe_cancel(
+            Arc::clone(&cancelled_flag),
+            || {
+                backend.resolve_identities_batch_for_pipe_sync(
+                    "ip",
+                    &["10.88.1.42".to_string()],
+                    now_ms - 60_000,
+                    now_ms,
+                    std::time::Duration::from_secs(3_600),
+                    &scope,
+                    None,
+                )
+            },
+        );
+        assert!(batch_cancelled.is_empty());
+        assert!(
+            store.take_reads().is_empty(),
+            "pre-cancelled batch pipe resolve MUST perform 0 remote opens"
+        );
+
+        let single_cancelled = crate::nano_ocsf::pipes::with_scoped_post_pipe_cancel(
+            Arc::clone(&cancelled_flag),
+            || {
+                backend.resolve_identity_value_for_pipe_sync(
+                    "ip",
+                    "10.88.1.42",
+                    now_ms,
+                    std::time::Duration::from_secs(3_600),
+                    &scope,
+                    None,
+                )
+            },
+        );
+        assert!(single_cancelled.is_none());
+        assert!(
+            store.take_reads().is_empty(),
+            "pre-cancelled single pipe resolve MUST perform 0 remote opens"
+        );
+
+        let stages = vec![crate::nano_ocsf::pipes::PostPipeStage::Command(
+            nanosiem_core::query::Command::ResolveIdentity {
+                field: "src_endpoint.ip".to_string(),
+                max_age: std::time::Duration::from_secs(3_600),
+            },
+        )];
+        let rt = backend.build_post_pipe_runtime(&scope, None, true);
+        let ctx = crate::nano_ocsf::pipes::PostPipeContext::standalone(now_ms);
+        let pipe_err = crate::nano_ocsf::pipes::with_scoped_post_pipe_runtime(rt, || {
+            crate::nano_ocsf::pipes::with_scoped_post_pipe_cancel(
+                Arc::clone(&cancelled_flag),
+                || {
+                    crate::nano_ocsf::pipes::execute_post_pipeline(
+                        vec![json!({ "src_endpoint.ip": "10.88.1.42", "timestamp": now_ms })],
+                        &stages,
+                        &ctx,
+                    )
+                },
+            )
+        })
+        .expect_err("cancelled | resolve_identity stage must return Err");
+        assert!(
+            pipe_err.to_ascii_lowercase().contains("cancel"),
+            "expected cancellation error, got: {pipe_err}"
+        );
+
+        // 3. Uncancelled Multi-VM batch pipe fallback resolves cleanly via lazy LiveSegment waves!
+        let resolved = backend.resolve_identities_batch_for_pipe_sync(
+            "ip",
+            &["10.88.1.42".to_string()],
+            now_ms - 60_000,
+            now_ms,
+            std::time::Duration::from_secs(3_600),
+            &scope,
+            None,
+        );
+        let entries = resolved
+            .get("10.88.1.42")
+            .expect("lazy Multi-VM fallback must resolve 10.88.1.42");
+        assert_eq!(entries[0].2.hostname.as_deref(), Some("wkstn-mvm-42"));
+        assert_eq!(entries[0].2.user.as_deref(), Some("alice.mvm"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v262_rc4_r2_degraded_straggler_scan_and_chatty_ip_anti_starvation() {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::catalog::{
+            CatalogSegmentRecord, CatalogTier, InMemorySegmentCatalog, SegmentCatalog,
+            SegmentFormat,
+        };
+        use nano_spool::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use nano_spool::storage::{ColdTierConfig, SegmentWriter, WriterConfig};
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "v262_rc4_r2_stragglers_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::default());
+        let now_ms = Utc::now().timestamp_millis();
+        let st_id = deterministic_source_type_id("windows_security");
+
+        // Build 1 chatty IP (1_200 recent events -> exceeds 1_000 / 2_000 / 500 caps) + 3 quiet IPs
+        // (1 older event each) to prove Fable P2-1 anti-starvation resolves ALL 4 needles!
+        let mut recs: Vec<OcsfRecord> = Vec::with_capacity(1_203);
+        for i in 0..3u64 {
+            let ts = now_ms - 30_000 + (i as i64) * 100;
+            let ip = format!("10.99.0.{}", i + 2);
+            let host = format!("quiet-host-{}", i + 2);
+            let user = format!("quiet.user.{}", i + 2);
+            let payload = serde_json::json!({
+                "class_uid": 3002,
+                "time": ts,
+                "device": { "hostname": host },
+                "src_endpoint": { "ip": ip, "hostname": host },
+                "user": { "name": user },
+                "status": "Success"
+            });
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            recs.push(OcsfRecord {
+                id: mint_uuidv8(ts, 3002, st_id, i + 1),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: st_id,
+                source_type: "windows_security".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            });
+        }
+        for i in 0..2_200u64 {
+            let ts = now_ms - 5_000 + (i as i64);
+            let payload = serde_json::json!({
+                "class_uid": 3002,
+                "time": ts,
+                "device": { "hostname": "chatty-gw" },
+                "src_endpoint": { "ip": "10.99.0.1", "hostname": "chatty-gw" },
+                "user": { "name": "chatty.svc" },
+                "status": "Success"
+            });
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            recs.push(OcsfRecord {
+                id: mint_uuidv8(ts, 3002, st_id, 100 + i),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: st_id,
+                source_type: "windows_security".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            });
+        }
+
+        let (good_bytes, good_meta) = SegmentWriter::write_to_vec(
+            recs,
+            WriterConfig {
+                segment_id: "seg_good_r2".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let good_key = "segments/seg_good_r2.seg".to_string();
+        let good_sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&good_bytes));
+        store.put(&good_key, &good_bytes).unwrap();
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_good_r2".into(),
+                node_id: "ingest-0".to_string(),
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                format: SegmentFormat::Seg,
+                object_uri: format!("mem://{good_key}"),
+                object_key: good_key,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: good_meta.min_event_time_ms,
+                max_event_time_ms: good_meta.max_event_time_ms,
+                row_count: good_meta.row_count,
+                bytes: good_bytes.len() as u64,
+                raw_wire_bytes: good_meta.raw_wire_bytes,
+                source_type_ids: vec![st_id],
+                source_type_names: BTreeMap::from([(st_id, "windows_security".to_string())]),
+                tenant_ids: vec!["default".to_string()],
+                sha256: good_sha,
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        let backend = Arc::new(
+            NanoOcsfBackend::open_with_multi_vm(
+                &dir,
+                catalog.clone(),
+                store.clone(),
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        // 1. Fable P2-1: 1 chatty IP (2_200 rows > 4 * 500 = 2_000 cap) MUST NOT starve 3 quiet IPs!
+        let resolved = backend.resolve_identities_batch_for_pipe_sync(
+            "ip",
+            &[
+                "10.99.0.1".to_string(),
+                "10.99.0.2".to_string(),
+                "10.99.0.3".to_string(),
+                "10.99.0.4".to_string(),
+            ],
+            now_ms - 60_000,
+            now_ms + 10_000,
+            std::time::Duration::from_secs(3_600),
+            &scope,
+            None,
+        );
+        assert_eq!(
+            resolved.get("10.99.0.1").map(|v| v[0].2.hostname.as_deref()),
+            Some(Some("chatty-gw")),
+            "chatty IP must resolve"
+        );
+        for i in 2..=4 {
+            let ip = format!("10.99.0.{i}");
+            let want_host = format!("quiet-host-{i}");
+            let entries = resolved
+                .get(&ip)
+                .unwrap_or_else(|| panic!("quiet IP {ip} was starved by chatty IP! resolved={:?}", resolved.keys().collect::<Vec<_>>()));
+            assert_eq!(entries[0].2.hostname.as_deref(), Some(want_host.as_str()));
+        }
+
+        // 2. CRE P1-8 / Fable P2-4: Register a missing/unreachable remote segment alongside the
+        //    healthy segment -> `scan_projected_rows_window_checked_pinned_with_cancel` MUST return
+        //    partial healthy rows + `degraded == true` instead of hard-failing, AND still propagate
+        //    `SearchError::Cancelled` when cancelled!
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_missing_r2".into(),
+                node_id: "ingest-0".to_string(),
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                format: SegmentFormat::Seg,
+                object_uri: "mem://segments/seg_missing_r2.seg".to_string(),
+                object_key: "segments/seg_missing_r2.seg".to_string(),
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: now_ms - 60_000,
+                max_event_time_ms: now_ms + 10_000,
+                row_count: 10,
+                bytes: 4096,
+                raw_wire_bytes: 4096,
+                source_type_ids: vec![st_id],
+                source_type_names: BTreeMap::from([(st_id, "windows_security".to_string())]),
+                tenant_ids: vec!["default".to_string()],
+                sha256: "0".repeat(64),
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        let (snap, pinned) = backend.force_refresh_metadata_snapshot_pinned();
+        let rbac = backend.scope_set_to_rbac_for_snapshot(&scope, &snap);
+        let cols = ["event_time_ms", "src_endpoint.ip"];
+        let (rows, degraded) = backend
+            .scan_projected_rows_window_checked_pinned_with_cancel(
+                &snap,
+                pinned.as_ref(),
+                &rbac,
+                &scope,
+                Some(now_ms - 60_000),
+                Some(now_ms + 10_000),
+                false,
+                None,
+                &cols,
+                10,
+                None,
+                None,
+            )
+            .expect("partial Multi-VM outage must degrade gracefully instead of hard-failing");
+        assert!(degraded, "partial Multi-VM outage must set degraded=true");
+        assert!(
+            !rows.is_empty(),
+            "partial Multi-VM outage must preserve healthy rows from readable segments"
+        );
+
+        // Cancelled scan must still propagate `SearchError::Cancelled` (never swallowed by degraded mode).
+        let cancel_ctx = QueryCancelContext::with_cancel_flag(Arc::new(AtomicBool::new(true)));
+        let cancel_err = backend
+            .scan_projected_rows_window_checked_pinned_with_cancel(
+                &snap,
+                pinned.as_ref(),
+                &rbac,
+                &scope,
+                Some(now_ms - 60_000),
+                Some(now_ms + 10_000),
+                false,
+                None,
+                &cols,
+                10,
+                None,
+                Some(&cancel_ctx),
+            )
+            .expect_err("cancelled straggler scan must return Err");
+        assert!(
+            matches!(cancel_err, SearchError::Cancelled),
+            "expected SearchError::Cancelled, got {cancel_err:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

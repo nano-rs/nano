@@ -211,28 +211,43 @@ impl Default for NanoSignalProcessorConfig {
 }
 
 impl NanoSignalProcessorConfig {
-    /// Load configuration from environment variables with safe clamped defaults.
+    /// Load configuration from environment variables and [`nano_budget::RuntimeResourceBudget`]
+    /// with safe clamped defaults.
     pub fn from_env() -> Self {
         let poll_interval_ms = std::env::var("NANO_OCSF_SIGNAL_POLL_INTERVAL_MS")
             .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_SIGNAL_POLL_INTERVAL_MS)
             .clamp(25, 30_000);
         let rule_sync_interval_secs = std::env::var("NANO_OCSF_TIER0_RULE_SYNC_SECS")
             .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_TIER0_RULE_SYNC_SECS)
             .clamp(1, 300);
         let drain_batch_size = std::env::var("NANO_OCSF_SIGNAL_BATCH_SIZE")
             .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_TIER0_DRAIN_LIMIT)
             .clamp(1, MAX_TIER0_DRAIN_LIMIT);
         let default_suppression_window_secs = std::env::var("NANO_OCSF_SIGNAL_SUPPRESSION_SECS")
             .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_SUPPRESSION_WINDOW_SECS)
             .max(1);
+        let dedup_cache_capacity = std::env::var("NANO_OCSF_SIGNAL_DEDUP_CACHE_CAPACITY")
+            .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| {
+                nano_budget::RuntimeResourceBudget::detect()
+                    .detection_dedup_cache_capacity()
+                    .max(DEFAULT_SIGNAL_DEDUP_CACHE_CAPACITY)
+            });
         let ingest_urls = resolve_nano_ocsf_ingest_urls();
         let ingest_url = ingest_urls.first().cloned();
         Self {
@@ -240,7 +255,7 @@ impl NanoSignalProcessorConfig {
             rule_sync_interval_secs,
             drain_batch_size,
             default_suppression_window_secs,
-            dedup_cache_capacity: DEFAULT_SIGNAL_DEDUP_CACHE_CAPACITY,
+            dedup_cache_capacity,
             ingest_url,
             ingest_urls,
         }

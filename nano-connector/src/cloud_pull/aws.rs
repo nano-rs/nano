@@ -11,6 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest;
@@ -2871,6 +2872,249 @@ pub fn is_fdr_lookup_manifest(manifest: &FdrManifest) -> bool {
     !manifest.files.is_empty() && manifest.files.iter().all(|f| is_lookup_path(&f.path))
 }
 
+/// Maximum records sent per gzipped batch to `POST /internal/entity-directory/fdr-lookups`.
+const FDR_LOOKUPS_MAX_BATCH_RECORDS: usize = 4_000;
+
+/// Classify a CrowdStrike FDR lookup manifest into one of the 3 Entity-Directory identity tables
+/// (`"aidmaster"`, `"managedassets"`, or `"userinfo"`). Returns `None` for non-identity tables
+/// (`appinfo`, `sensorversion`, `osversion`, `notmanaged`, etc.) which are skipped safely.
+pub fn fdr_identity_lookup_table(manifest: &FdrManifest) -> Option<&'static str> {
+    let classify_path = |raw: &str| -> Option<&'static str> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        for seg in lower.split('/') {
+            let trimmed = seg.strip_prefix("fdrv2-").unwrap_or(seg);
+            if trimmed == "aidmaster"
+                || trimmed.starts_with("aidmaster-")
+                || trimmed.starts_with("aidmaster_")
+            {
+                return Some("aidmaster");
+            }
+            if trimmed == "managedassets"
+                || trimmed.starts_with("managedassets-")
+                || trimmed.starts_with("managedassets_")
+            {
+                return Some("managedassets");
+            }
+            if trimmed == "userinfo"
+                || trimmed.starts_with("userinfo-")
+                || trimmed.starts_with("userinfo_")
+            {
+                return Some("userinfo");
+            }
+        }
+        None
+    };
+
+    if let Some(t) = classify_path(&manifest.path_prefix) {
+        return Some(t);
+    }
+    for f in &manifest.files {
+        if let Some(t) = classify_path(&f.path) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// Normalize a candidate NanoStore base URL from environment variables, stripping known
+/// ingest/lookup path suffixes and rejecting non-http(s) entries.
+fn normalize_fdr_lookups_base_url(raw: &str) -> Option<String> {
+    for entry in raw
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+    {
+        let base = entry
+            .strip_suffix("/internal/entity-directory/fdr-lookups")
+            .or_else(|| entry.strip_suffix("/services/collector/event/1.0"))
+            .or_else(|| entry.strip_suffix("/services/collector/event"))
+            .or_else(|| entry.strip_suffix("/ingest"))
+            .unwrap_or(entry)
+            .trim_end_matches('/');
+        if !base.is_empty() && reqwest::Url::parse(base).ok().and_then(|u| u.host_str().map(|_| ())).is_some() {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+/// Resolve the FDR lookups endpoint URL and dedicated narrow-scope auth token from an
+/// environment lookup closure (P1-12, R2-3):
+/// - Endpoint precedence: `NANO_FDR_LOOKUPS_URL`, then `NANO_OCSF_INGEST_URLS` (first valid
+///   `http(s)://` entry), then `NANO_OCSF_INGEST_URL`, then `NANO_OCSF_URL`.
+/// - Token: strictly requires non-empty `NANO_FDR_LOOKUPS_TOKEN` (never falls back to broad
+///   `NANO_INTERNAL_CONTROL_TOKEN`). When unset/empty, returns `None` so callers skip before
+///   downloading lookup manifests instead of downloading and hitting 401.
+fn resolve_fdr_lookups_endpoint_from(
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<(String, String)> {
+    let base = [
+        "NANO_FDR_LOOKUPS_URL",
+        "NANO_OCSF_INGEST_URLS",
+        "NANO_OCSF_INGEST_URL",
+        "NANO_OCSF_URL",
+    ]
+    .into_iter()
+    .find_map(|var| env(var).and_then(|raw| normalize_fdr_lookups_base_url(&raw)))?;
+    let token = env("NANO_FDR_LOOKUPS_TOKEN")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let url = format!("{base}/internal/entity-directory/fdr-lookups");
+    Some((url, token))
+}
+
+fn resolve_fdr_lookups_endpoint_from_env() -> Option<(String, String)> {
+    resolve_fdr_lookups_endpoint_from(&|k| std::env::var(k).ok())
+}
+
+/// Error disposition for CrowdStrike FDR lookup manifest ingestion (P2-21, R2-3):
+/// lookup failures must NEVER poison telemetry queues or stall `fdr:cursor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FdrLookupErrorDisposition {
+    /// Auth/permission error (`401`/`403`): warn, increment auth-failure metric, and RETAIN
+    /// the SQS receipt for redelivery so misconfigured/rotated tokens never silently discard
+    /// aidmaster/managedassets/userinfo manifests (R2-3).
+    AuthFailureRetry { status: u16 },
+    /// Deterministic payload/schema poison (`400`/`413`/`422`, parse/checksum/decompression):
+    /// track via `PoisonPillTracker` and dead-letter/delete once attempts reach cap.
+    Poison,
+    /// Transient transport/throttling/5xx error: retain SQS receipt for redelivery without
+    /// marking `had_batch_failure` for sibling telemetry manifests.
+    TransientRetry,
+}
+
+/// Visibility backoff applied via SQS `ChangeMessageVisibility` when an FDR lookup manifest
+/// fails due to auth/token mismatch (`401`/`403`) — 30 minutes (Fable R3-5).
+const FDR_LOOKUP_AUTH_FAILURE_VISIBILITY_BACKOFF_SECS: u32 = 1_800;
+/// Visibility backoff applied via SQS `ChangeMessageVisibility` when an FDR lookup manifest
+/// fails due to a transient error (5xx/429/transport) — 15 minutes (Fable R3-5).
+const FDR_LOOKUP_TRANSIENT_VISIBILITY_BACKOFF_SECS: u32 = 900;
+/// Safety margin (seconds) subtracted from the SQS 12-hour total visibility budget
+/// when clamping retry backoffs (P3-9).
+const FDR_LOOKUP_VISIBILITY_BUDGET_MARGIN_SECS: u64 = 60;
+/// Floor (seconds) applied when clamping a backoff to a small positive remaining budget
+/// (still strictly below 12h because [`FDR_LOOKUP_VISIBILITY_BUDGET_MARGIN_SECS`] = 60s).
+const FDR_LOOKUP_MIN_CLAMPED_BACKOFF_SECS: u32 = 30;
+
+/// Compute the SQS visibility timeout (in seconds, clamped to the remaining SQS 12-hour
+/// total message visibility budget [`MAX_SQS_VISIBILITY_SECS`]) for a failed CrowdStrike
+/// FDR lookup manifest so a misconfigured token or downstream outage does not re-download
+/// multi-MB lookup objects from S3 every default visibility timeout (Fable R3-5 + P3-9).
+///
+/// Preserves larger operator-configured visibility timeouts (`max(base, backoff)`), clamps
+/// against `remaining = MAX_SQS_VISIBILITY_SECS - (elapsed_secs + 60)` (flooring positive
+/// `remaining` at 30s), and returns `None` when the 12-hour visibility budget is exhausted
+/// or for [`FdrLookupErrorDisposition::Poison`] (which follows the bounded poison tracker).
+fn fdr_lookup_retry_visibility_timeout_secs(
+    disposition: FdrLookupErrorDisposition,
+    base_visibility_timeout_secs: u32,
+    elapsed_secs: u64,
+) -> Option<u32> {
+    let min_backoff = match disposition {
+        FdrLookupErrorDisposition::AuthFailureRetry { .. } => {
+            FDR_LOOKUP_AUTH_FAILURE_VISIBILITY_BACKOFF_SECS
+        }
+        FdrLookupErrorDisposition::TransientRetry => FDR_LOOKUP_TRANSIENT_VISIBILITY_BACKOFF_SECS,
+        FdrLookupErrorDisposition::Poison => return None,
+    };
+    let remaining = u64::from(MAX_SQS_VISIBILITY_SECS).saturating_sub(
+        elapsed_secs.saturating_add(FDR_LOOKUP_VISIBILITY_BUDGET_MARGIN_SECS),
+    );
+    if remaining == 0 {
+        return None;
+    }
+    let ceiling = (remaining as u32).max(FDR_LOOKUP_MIN_CLAMPED_BACKOFF_SECS);
+    let desired = base_visibility_timeout_secs.max(min_backoff);
+    Some(desired.min(ceiling))
+}
+
+fn classify_fdr_lookup_error(err: &AwsError) -> FdrLookupErrorDisposition {
+    match err {
+        AwsError::Http {
+            status: status @ (401 | 403),
+            ..
+        } => FdrLookupErrorDisposition::AuthFailureRetry { status: *status },
+        AwsError::Http {
+            status: 400 | 413 | 422,
+            ..
+        }
+        | AwsError::Parse(_)
+        | AwsError::ChecksumMismatch { .. }
+        | AwsError::Oversize(_) => FdrLookupErrorDisposition::Poison,
+        _ => FdrLookupErrorDisposition::TransientRetry,
+    }
+}
+
+async fn post_fdr_lookups_batch(
+    http: &reqwest::Client,
+    endpoint_url: &str,
+    internal_token: Option<&str>,
+    tenant_id: &str,
+    batch_id: &str,
+    table: &str,
+    observed_at_ms: i64,
+    records: &[Value],
+) -> Result<(), AwsError> {
+    let envelope = serde_json::json!({
+        "batch_id": batch_id,
+        "tenant_id": tenant_id,
+        "table": table,
+        "observed_at_ms": observed_at_ms,
+        "records": records,
+    });
+    let json_bytes = serde_json::to_vec(&envelope)
+        .map_err(|e| AwsError::Parse(format!("serialize FDR lookups batch: {e}")))?;
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder
+        .write_all(&json_bytes)
+        .map_err(|e| AwsError::Transport(format!("gzip encode FDR lookups batch: {e}")))?;
+    let gzip_bytes = encoder
+        .finish()
+        .map_err(|e| AwsError::Transport(format!("gzip finish FDR lookups batch: {e}")))?;
+
+    let mut last_err: Option<AwsError> = None;
+    for attempt in 0..3u32 {
+        let mut req = http
+            .post(endpoint_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::CONTENT_ENCODING, "gzip")
+            .header("X-Tenant-Id", tenant_id)
+            .body(gzip_bytes.clone());
+        if let Some(tok) = internal_token {
+            req = req.header("X-Nano-Internal-Token", tok);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => return Ok(()),
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let detail = resp.text().await.unwrap_or_default();
+                let err = if status == 429 || status >= 500 {
+                    AwsError::Throttled { status }
+                } else {
+                    AwsError::Http { status, detail }
+                };
+                if status == 429 || status >= 500 {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt + 1))).await;
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(err) => {
+                last_err = Some(AwsError::Transport(sanitize_reqwest_error(&err).to_string()));
+                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt + 1))).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        AwsError::Transport("failed to post FDR lookups batch after retries".into())
+    }))
+}
+
 #[derive(Debug, Clone)]
 pub struct CrowdstrikeFdrConfig {
     pub source_name: String,
@@ -2989,6 +3233,14 @@ pub struct CrowdstrikeFdrDriver {
     checkpoints: Option<(Uuid, Arc<dyn CheckpointStore>)>,
     cutoff_state: Arc<Mutex<FdrCutoffState>>,
     progress: Option<Arc<dyn BatchProgressRecorder>>,
+    poison_tracker: Arc<nanosiem_core::system_health::PoisonPillTracker>,
+    /// Reusable HTTP client for `/internal/entity-directory/fdr-lookups` honoring
+    /// `NANO_INTERNAL_TLS_CA_FILE` and client mTLS certificates (R2-29).
+    lookups_http: reqwest::Client,
+    /// Log once at INFO level when FDR lookups are skipped due to missing URL/token (R2-3).
+    lookups_unconfigured_logged: Arc<AtomicBool>,
+    #[cfg(test)]
+    lookups_endpoint_override: Option<(String, Option<String>)>,
     circuit_key_override: Option<String>,
     credential_fingerprint: Option<String>,
     health_pool: Option<sqlx::PgPool>,
@@ -3036,6 +3288,10 @@ impl CrowdstrikeFdrDriver {
             .max(1)
             .min(Semaphore::MAX_PERMITS);
         let byte_sem = Arc::new(Semaphore::new(byte_sem_max_kib));
+        let lookups_http = nanosiem_core::internal_tls_client::nanostore_client_builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| AwsError::Config(format!("build FDR lookups HTTP client: {e}")))?;
 
         Ok(Self {
             cfg,
@@ -3049,10 +3305,37 @@ impl CrowdstrikeFdrDriver {
             checkpoints: None,
             cutoff_state: Arc::new(Mutex::new(initial_state)),
             progress: None,
+            poison_tracker: Arc::new(nanosiem_core::system_health::PoisonPillTracker::new(
+                "cloud_pull:crowdstrike_fdr",
+                cloud_pull_poison_max_attempts(),
+            )),
+            lookups_http,
+            lookups_unconfigured_logged: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            lookups_endpoint_override: None,
             circuit_key_override: None,
             credential_fingerprint: None,
             health_pool: None,
         })
+    }
+
+    /// Override the deterministic poison-message dead-letter cap (default 5).
+    pub fn with_poison_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.poison_tracker = Arc::new(nanosiem_core::system_health::PoisonPillTracker::new(
+            "cloud_pull:crowdstrike_fdr",
+            max_attempts,
+        ));
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_lookups_endpoint_for_tests(
+        mut self,
+        url: impl Into<String>,
+        token: Option<String>,
+    ) -> Self {
+        self.lookups_endpoint_override = Some((url.into(), token));
+        self
     }
 
     /// Attach a durable [`CheckpointStore`] (`PgCheckpointStore` in production,
@@ -3214,6 +3497,7 @@ impl CrowdstrikeFdrDriver {
             return Ok(PollOutcome::default());
         };
         let messages = messages_res?;
+        let received_at = Instant::now();
 
         let mut outcome = PollOutcome {
             messages_received: messages.len(),
@@ -3245,6 +3529,13 @@ impl CrowdstrikeFdrDriver {
             let byte_sem = Arc::clone(&self.byte_sem);
             let byte_sem_max_kib = self.byte_sem_max_kib;
             let progress = self.progress.clone();
+            let poison_tracker = Arc::clone(&self.poison_tracker);
+            let lookups_http = self.lookups_http.clone();
+            let lookups_unconfigured_logged = Arc::clone(&self.lookups_unconfigured_logged);
+            #[cfg(test)]
+            let lookups_endpoint_override = self.lookups_endpoint_override.clone();
+            #[cfg(not(test))]
+            let lookups_endpoint_override: Option<(String, Option<String>)> = None;
             let mut task_cancel = cancel.clone();
 
             tasks.spawn(async move {
@@ -3259,8 +3550,13 @@ impl CrowdstrikeFdrDriver {
                     byte_sem,
                     byte_sem_max_kib,
                     progress,
+                    poison_tracker,
+                    &lookups_http,
+                    lookups_unconfigured_logged,
+                    lookups_endpoint_override,
                     cutoff,
                     msg,
+                    received_at,
                     &mut task_cancel,
                 )
                 .await
@@ -3458,8 +3754,13 @@ async fn process_fdr_manifest_message(
     byte_sem: Arc<Semaphore>,
     byte_sem_max_kib: usize,
     progress: Option<Arc<dyn BatchProgressRecorder>>,
+    poison_tracker: Arc<nanosiem_core::system_health::PoisonPillTracker>,
+    lookups_http: &reqwest::Client,
+    lookups_unconfigured_logged: Arc<AtomicBool>,
+    lookups_endpoint_override: Option<(String, Option<String>)>,
     start_cutoff: Option<DateTime<Utc>>,
     msg: SqsMessage,
+    received_at: Instant,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<(PollOutcome, Option<DateTime<Utc>>), AwsError> {
     if *cancel.borrow() {
@@ -3468,33 +3769,25 @@ async fn process_fdr_manifest_message(
     let manifest: FdrManifest = serde_json::from_str(&msg.body)
         .map_err(|e| AwsError::Parse(format!("invalid CrowdStrike FDR manifest JSON: {e}")))?;
     let manifest_ts = manifest.timestamp_utc();
+    let is_lookup = is_fdr_lookup_manifest(&manifest);
 
-    // 1. Drop and delete lookup snapshots (`fdrv2-*` / aidmaster / managedassets) by design.
-    if is_fdr_lookup_manifest(&manifest) {
-        tracing::debug!(
-            source = %cfg.source_name,
-            path_prefix = %manifest.path_prefix,
-            "dropping and deleting CrowdStrike FDR lookup snapshot manifest by design"
-        );
-        sqs.delete_message(&msg.receipt_handle).await?;
-        return Ok((
-            PollOutcome {
-                messages_received: 1,
-                messages_deleted: 1,
-                messages_skipped: 1,
-                ..Default::default()
-            },
-            None,
-        ));
-    }
-
-    // 2. Enforce `start_from` cutoff: skip & delete manifests older than cutoff.
-    if let (Some(cutoff), Some(m_ts)) = (start_cutoff, manifest_ts) {
+    // 1. Enforce `start_from` cutoff FIRST (before downloading manifests, P2-22):
+    //    - Telemetry manifests respect all cutoffs (`At`, `Now`, `Cursor`).
+    //    - Lookup manifests respect ONLY static anchors (`At`, `Now`), NEVER the moving
+    //      telemetry `Cursor` (R2-25: SQS standard queues are unordered and `fdr:cursor`
+    //      advances independently of lookup manifests).
+    let effective_cutoff = if is_lookup && matches!(cfg.start_from, FdrStartFrom::Cursor) {
+        None
+    } else {
+        start_cutoff
+    };
+    if let (Some(cutoff), Some(m_ts)) = (effective_cutoff, manifest_ts) {
         if m_ts < cutoff {
             tracing::debug!(
                 source = %cfg.source_name,
                 manifest_ts = %m_ts,
                 %cutoff,
+                is_lookup,
                 "skipping and deleting CrowdStrike FDR manifest older than start_from cutoff"
             );
             sqs.delete_message(&msg.receipt_handle).await?;
@@ -3508,6 +3801,420 @@ async fn process_fdr_manifest_message(
                 None,
             ));
         }
+    }
+
+    // 2. Handle lookup snapshots (`fdrv2-*` / aidmaster / managedassets / userinfo / appinfo ...):
+    //    - Identity lookup tables (`aidmaster`, `managedassets`, `userinfo`) are downloaded under
+    //      the SAME `file_sem` + `byte_sem` memory permits as telemetry files (P2-22) and streamed
+    //      in bounded gzipped batches (`<= 4,000` records) to `{base}/internal/entity-directory/fdr-lookups`
+    //      using dedicated `NANO_FDR_LOOKUPS_TOKEN` over the shared internal-TLS HTTP client (R2-29)
+    //      BEFORE `sqs.delete_message`.
+    //    - R2-3 / P2-21: Lookup failures NEVER return `Err` into `had_batch_failure` (so telemetry
+    //      `fdr:cursor` never stalls): `401`/`403` -> warn, increment auth-failure metric, and
+    //      RETAIN the SQS receipt for redelivery (never silently discard lookup manifests on token
+    //      misconfiguration); `400`/`413`/`422`/parse/checksum -> `PoisonPillTracker` dead-letter
+    //      cap; transient errors -> warn and retain SQS receipt.
+    //    - Missing URL OR missing/empty `NANO_FDR_LOOKUPS_TOKEN` on an identity lookup table skips
+    //      BEFORE S3 download (logged once at INFO, then DEBUG) and deletes cleanly (R2-3).
+    //    - Non-identity tables (`appinfo`, `sensorversion`, `osversion`, `notmanaged`) skip & delete.
+    if is_lookup {
+        let identity_table = fdr_identity_lookup_table(&manifest);
+        let resolved_endpoint: Option<(String, String)> = match lookups_endpoint_override {
+            Some((url, tok)) => tok
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .map(|t| (url, t)),
+            None => resolve_fdr_lookups_endpoint_from_env(),
+        };
+        if let (Some(table), Some((endpoint_url, internal_token))) =
+            (identity_table, resolved_endpoint)
+        {
+            if !manifest.files.is_empty() {
+                let msg_key = if msg.message_id.is_empty() {
+                    msg.receipt_handle.clone()
+                } else {
+                    msg.message_id.clone()
+                };
+                let _heartbeat = AbortOnDrop(spawn_visibility_heartbeat(
+                    sqs.clone(),
+                    msg.receipt_handle.clone(),
+                    cfg.visibility_timeout_secs,
+                    Some(Duration::from_secs(u64::from(cfg.max_hold_secs))),
+                ));
+                let lookup_res: Result<Option<usize>, AwsError> = async {
+                    let eff_tenant = cfg
+                        .tenant_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default")
+                        .to_string();
+                    let observed_at_ms = manifest_ts
+                        .map(|dt| dt.timestamp_millis())
+                        .unwrap_or_else(|| Utc::now().timestamp_millis());
+                    let mut total_forwarded = 0usize;
+
+                    for file in &manifest.files {
+                        if *cancel.borrow() {
+                            return Ok(None);
+                        }
+                        // P2-22: Acquire the exact same driver-wide file concurrency and
+                        // inflight-byte permits as telemetry manifests before S3 GET!
+                        let Some(f_permit_res) =
+                            run_or_cancel(file_sem.clone().acquire_owned(), cancel).await
+                        else {
+                            return Ok(None);
+                        };
+                        let _f_permit = f_permit_res
+                            .map_err(|_| AwsError::Config("FDR file semaphore closed".into()))?;
+
+                        let needed_kib = file
+                            .size
+                            .map(|s| {
+                                usize::try_from(s)
+                                    .unwrap_or(usize::MAX)
+                                    .div_ceil(1024)
+                                    .saturating_add(DEFAULT_STREAM_CHUNK_BYTES / 1024)
+                            })
+                            .unwrap_or(2048)
+                            .clamp(1, byte_sem_max_kib) as u32;
+                        let Some(b_permit_res) =
+                            run_or_cancel(byte_sem.clone().acquire_many_owned(needed_kib), cancel)
+                                .await
+                        else {
+                            return Ok(None);
+                        };
+                        let _b_permit = b_permit_res.map_err(|_| {
+                            AwsError::Config("FDR byte budget semaphore closed".into())
+                        })?;
+
+                        let Some(get_res) = run_or_cancel(
+                            s3.get_object(&manifest.bucket, &file.path, cfg.max_inflight_bytes),
+                            cancel,
+                        )
+                        .await
+                        else {
+                            return Ok(None);
+                        };
+                        let raw_bytes = get_res?;
+
+                        if let Some(expected_raw) = file
+                            .checksum
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if cfg.checksum != FdrChecksumMode::Off {
+                                let actual = hex::encode(
+                                    digest::digest(&digest::SHA256, &raw_bytes).as_ref(),
+                                );
+                                if !actual.eq_ignore_ascii_case(expected_raw) {
+                                    match cfg.checksum {
+                                        FdrChecksumMode::Verify => {
+                                            return Err(AwsError::ChecksumMismatch {
+                                                path: file.path.clone(),
+                                                expected: expected_raw.to_string(),
+                                                actual,
+                                            });
+                                        }
+                                        FdrChecksumMode::Warn => {
+                                            tracing::warn!(
+                                                source = %cfg.source_name,
+                                                path = %file.path,
+                                                expected = %expected_raw,
+                                                actual = %actual,
+                                                "CrowdStrike FDR lookup SHA-256 mismatch (checksum=warn; continuing)"
+                                            );
+                                        }
+                                        FdrChecksumMode::Off => {}
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut reader = open_s3_line_chunk_reader(
+                            &raw_bytes,
+                            &file.path,
+                            None,
+                            cfg.max_inflight_bytes,
+                        )
+                        .map_err(map_split_error)?;
+                        let mut batch_idx = 0usize;
+                        while let Some(lines) = reader
+                            .next_chunk(FDR_LOOKUPS_MAX_BATCH_RECORDS, DEFAULT_STREAM_CHUNK_BYTES)
+                            .map_err(map_split_error)?
+                        {
+                            if *cancel.borrow() {
+                                return Ok(None);
+                            }
+                            let mut records = Vec::with_capacity(lines.len());
+                            for line in lines {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                                    if val.is_object() {
+                                        records.push(val);
+                                    }
+                                }
+                            }
+                            if records.is_empty() {
+                                continue;
+                            }
+                            let batch_id =
+                                format!("{}:{}:{}", manifest.bucket, file.path, batch_idx);
+                            batch_idx += 1;
+                            let Some(post_res) = run_or_cancel(
+                                post_fdr_lookups_batch(
+                                    lookups_http,
+                                    &endpoint_url,
+                                    Some(internal_token.as_str()),
+                                    &eff_tenant,
+                                    &batch_id,
+                                    table,
+                                    observed_at_ms,
+                                    &records,
+                                ),
+                                cancel,
+                            )
+                            .await
+                            else {
+                                return Ok(None);
+                            };
+                            post_res?;
+                            total_forwarded += records.len();
+                        }
+                    }
+                    Ok(Some(total_forwarded))
+                }
+                .await;
+
+                // P3-8: Stop the visibility heartbeat BEFORE applying backoff or deleting the
+                // receipt so an in-flight heartbeat tick can never overwrite the retry backoff.
+                drop(_heartbeat);
+
+                match lookup_res {
+                    Ok(None) => return Ok((PollOutcome::default(), None)),
+                    Ok(Some(total_forwarded)) => {
+                        poison_tracker.record_success(&msg_key);
+                        tracing::info!(
+                            source = %cfg.source_name,
+                            table,
+                            path_prefix = %manifest.path_prefix,
+                            records = total_forwarded,
+                            "forwarded CrowdStrike FDR identity lookup manifest to Entity Directory"
+                        );
+                        sqs.delete_message(&msg.receipt_handle).await?;
+                        return Ok((
+                            PollOutcome {
+                                messages_received: 1,
+                                messages_deleted: 1,
+                                events_emitted: total_forwarded,
+                                ..Default::default()
+                            },
+                            None,
+                        ));
+                    }
+                    Err(err) => {
+                        let disposition = classify_fdr_lookup_error(&err);
+                        let elapsed_secs = received_at.elapsed().as_secs();
+                        match disposition {
+                            FdrLookupErrorDisposition::AuthFailureRetry { status } => {
+                                metrics::counter!(
+                                    "nano_cloud_pull_fdr_lookups_auth_failures_total",
+                                    "driver" => "crowdstrike_fdr",
+                                    "status" => status.to_string()
+                                )
+                                .increment(1);
+                                let backoff_secs = fdr_lookup_retry_visibility_timeout_secs(
+                                    disposition,
+                                    cfg.visibility_timeout_secs,
+                                    elapsed_secs,
+                                );
+                                if let Some(backoff_secs) = backoff_secs {
+                                    if let Err(vis_err) = sqs
+                                        .change_message_visibility(
+                                            &msg.receipt_handle,
+                                            backoff_secs,
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            source = %cfg.source_name,
+                                            table,
+                                            status,
+                                            visibility_backoff_secs = backoff_secs,
+                                            error = %vis_err,
+                                            "failed to extend SQS visibility backoff after CrowdStrike FDR lookup auth failure"
+                                        );
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        source = %cfg.source_name,
+                                        table,
+                                        status,
+                                        elapsed_secs,
+                                        "skipping SQS visibility backoff after CrowdStrike FDR lookup auth failure: remaining 12h visibility budget exhausted"
+                                    );
+                                }
+                                tracing::warn!(
+                                    source = %cfg.source_name,
+                                    table,
+                                    status,
+                                    visibility_backoff_secs = ?backoff_secs,
+                                    path_prefix = %manifest.path_prefix,
+                                    error = %err,
+                                    "CrowdStrike FDR lookups endpoint rejected auth ({status}); retaining SQS lookup manifest with visibility backoff without stalling telemetry cursor (verify NANO_FDR_LOOKUPS_TOKEN matches NanoStore ingest)"
+                                );
+                                return Ok((
+                                    PollOutcome {
+                                        messages_received: 1,
+                                        ..Default::default()
+                                    },
+                                    None,
+                                ));
+                            }
+                            FdrLookupErrorDisposition::Poison => {
+                                match poison_tracker.record_failure(&msg_key, Utc::now()) {
+                                    nanosiem_core::system_health::PoisonVerdict::DeadLetter {
+                                        attempts,
+                                        max_attempts,
+                                    } => {
+                                        tracing::error!(
+                                            source = %cfg.source_name,
+                                            table,
+                                            message_id = %msg_key,
+                                            attempts,
+                                            max_attempts,
+                                            error = %err,
+                                            "CrowdStrike FDR lookup poison manifest hit dead-letter cap; deleting SQS receipt without stalling telemetry"
+                                        );
+                                        metrics::counter!(
+                                            "nano_cloud_pull_dead_letter_events_total",
+                                            "driver" => "crowdstrike_fdr",
+                                            "reason" => "lookup_poison_pill"
+                                        )
+                                        .increment(1);
+                                        let _ = sqs.delete_message(&msg.receipt_handle).await;
+                                        return Ok((
+                                            PollOutcome {
+                                                messages_received: 1,
+                                                messages_deleted: 1,
+                                                messages_skipped: 1,
+                                                ..Default::default()
+                                            },
+                                            None,
+                                        ));
+                                    }
+                                    nanosiem_core::system_health::PoisonVerdict::Retry {
+                                        attempts,
+                                        max_attempts,
+                                    } => {
+                                        tracing::warn!(
+                                            source = %cfg.source_name,
+                                            table,
+                                            message_id = %msg_key,
+                                            attempts,
+                                            max_attempts,
+                                            error = %err,
+                                            "CrowdStrike FDR lookup manifest failed with client/parse error; retaining SQS receipt for bounded retry without stalling telemetry cursor"
+                                        );
+                                        return Ok((
+                                            PollOutcome {
+                                                messages_received: 1,
+                                                ..Default::default()
+                                            },
+                                            None,
+                                        ));
+                                    }
+                                }
+                            }
+                            FdrLookupErrorDisposition::TransientRetry => {
+                                let backoff_secs = fdr_lookup_retry_visibility_timeout_secs(
+                                    disposition,
+                                    cfg.visibility_timeout_secs,
+                                    elapsed_secs,
+                                );
+                                if let Some(backoff_secs) = backoff_secs {
+                                    if let Err(vis_err) = sqs
+                                        .change_message_visibility(
+                                            &msg.receipt_handle,
+                                            backoff_secs,
+                                        )
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            source = %cfg.source_name,
+                                            table,
+                                            visibility_backoff_secs = backoff_secs,
+                                            error = %vis_err,
+                                            "failed to extend SQS visibility backoff after transient CrowdStrike FDR lookup error"
+                                        );
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        source = %cfg.source_name,
+                                        table,
+                                        elapsed_secs,
+                                        "skipping SQS visibility backoff after transient CrowdStrike FDR lookup error: remaining 12h visibility budget exhausted"
+                                    );
+                                }
+                                tracing::warn!(
+                                    source = %cfg.source_name,
+                                    table,
+                                    visibility_backoff_secs = ?backoff_secs,
+                                    path_prefix = %manifest.path_prefix,
+                                    error = %err,
+                                    "transient error forwarding CrowdStrike FDR lookup manifest; retaining SQS receipt with visibility backoff without stalling telemetry cursor"
+                                );
+                                return Ok((
+                                    PollOutcome {
+                                        messages_received: 1,
+                                        ..Default::default()
+                                    },
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(table) = identity_table {
+            if !lookups_unconfigured_logged.swap(true, AtomicOrdering::Relaxed) {
+                tracing::info!(
+                    source = %cfg.source_name,
+                    table,
+                    path_prefix = %manifest.path_prefix,
+                    "skipping CrowdStrike FDR identity lookup manifests before download because lookups endpoint or NANO_FDR_LOOKUPS_TOKEN is not configured"
+                );
+            } else {
+                tracing::debug!(
+                    source = %cfg.source_name,
+                    table,
+                    path_prefix = %manifest.path_prefix,
+                    "skipping CrowdStrike FDR identity lookup manifest before download (lookups endpoint or NANO_FDR_LOOKUPS_TOKEN unset)"
+                );
+            }
+        } else {
+            tracing::debug!(
+                source = %cfg.source_name,
+                path_prefix = %manifest.path_prefix,
+                "skipping and deleting non-identity CrowdStrike FDR lookup snapshot manifest"
+            );
+        }
+        sqs.delete_message(&msg.receipt_handle).await?;
+        return Ok((
+            PollOutcome {
+                messages_received: 1,
+                messages_deleted: 1,
+                messages_skipped: 1,
+                ..Default::default()
+            },
+            None,
+        ));
     }
 
     if manifest.files.is_empty() {
@@ -3836,6 +4543,7 @@ mod tests {
             cid: None,
         };
         assert!(is_fdr_lookup_manifest(&lookup_prefix));
+        assert_eq!(fdr_identity_lookup_table(&lookup_prefix), Some("aidmaster"));
 
         let lookup_managed = FdrManifest {
             bucket: "cs-fdr".into(),
@@ -3845,6 +4553,32 @@ mod tests {
             cid: None,
         };
         assert!(is_fdr_lookup_manifest(&lookup_managed));
+        assert_eq!(
+            fdr_identity_lookup_table(&lookup_managed),
+            Some("managedassets")
+        );
+
+        let lookup_userinfo = FdrManifest {
+            bucket: "cs-fdr".into(),
+            path_prefix: "cid/fdrv2-userinfo/2026/01/01".into(),
+            files: vec![],
+            timestamp: None,
+            cid: None,
+        };
+        assert!(is_fdr_lookup_manifest(&lookup_userinfo));
+        assert_eq!(fdr_identity_lookup_table(&lookup_userinfo), Some("userinfo"));
+
+        for skipped in ["appinfo", "sensorversion", "osversion", "notmanaged"] {
+            let m = FdrManifest {
+                bucket: "cs-fdr".into(),
+                path_prefix: format!("cid/fdrv2-{skipped}/2026/01/01"),
+                files: vec![],
+                timestamp: None,
+                cid: None,
+            };
+            assert!(is_fdr_lookup_manifest(&m));
+            assert_eq!(fdr_identity_lookup_table(&m), None);
+        }
 
         let events_manifest = FdrManifest {
             bucket: "cs-fdr".into(),
@@ -5065,6 +5799,672 @@ mod tests {
                 "HTTP 404 load-balancer/routing error must NEVER dead-letter/delete queued SQS messages"
             );
         }
+
+        srv.abort();
+    }
+
+    #[test]
+    fn fdr_lookup_endpoint_and_token_resolution_precedence() {
+        use std::collections::HashMap;
+
+        let empty: HashMap<&str, &str> = HashMap::new();
+        assert_eq!(
+            resolve_fdr_lookups_endpoint_from(&|k| empty.get(k).map(|v| (*v).to_string())),
+            None
+        );
+
+        let multi = HashMap::from([
+            (
+                "NANO_OCSF_INGEST_URLS",
+                "http://nano-spool-1:18080/services/collector/event,http://nano-spool-2:18080",
+            ),
+            ("NANO_OCSF_URL", "http://legacy:18080"),
+            ("NANO_FDR_LOOKUPS_TOKEN", "narrow-tok"),
+            ("NANO_INTERNAL_CONTROL_TOKEN", "ctrl-tok"),
+        ]);
+        assert_eq!(
+            resolve_fdr_lookups_endpoint_from(&|k| multi.get(k).map(|v| (*v).to_string())),
+            Some((
+                "http://nano-spool-1:18080/internal/entity-directory/fdr-lookups".to_string(),
+                "narrow-tok".to_string(),
+            ))
+        );
+
+        // R2-3: Unset or empty NANO_FDR_LOOKUPS_TOKEN returns None (even when URL or
+        // NANO_INTERNAL_CONTROL_TOKEN is present) so lookups skip before S3 download.
+        let url_without_token = HashMap::from([("NANO_OCSF_URL", "https://spool.local:18080/")]);
+        assert_eq!(
+            resolve_fdr_lookups_endpoint_from(&|k| url_without_token.get(k).map(|v| (*v).to_string())),
+            None
+        );
+        let url_with_blank_token = HashMap::from([
+            ("NANO_OCSF_URL", "https://spool.local:18080/"),
+            ("NANO_FDR_LOOKUPS_TOKEN", "   "),
+        ]);
+        assert_eq!(
+            resolve_fdr_lookups_endpoint_from(&|k| url_with_blank_token.get(k).map(|v| (*v).to_string())),
+            None
+        );
+        let ctrl_only = HashMap::from([
+            ("NANO_OCSF_URL", "https://spool.local:18080/"),
+            ("NANO_INTERNAL_CONTROL_TOKEN", "ctrl-only"),
+        ]);
+        assert_eq!(
+            resolve_fdr_lookups_endpoint_from(&|k| ctrl_only.get(k).map(|v| (*v).to_string())),
+            None
+        );
+
+        assert_eq!(
+            classify_fdr_lookup_error(&AwsError::Http {
+                status: 401,
+                detail: "unauth".into(),
+            }),
+            FdrLookupErrorDisposition::AuthFailureRetry { status: 401 }
+        );
+        assert_eq!(
+            classify_fdr_lookup_error(&AwsError::Http {
+                status: 403,
+                detail: "forbidden".into(),
+            }),
+            FdrLookupErrorDisposition::AuthFailureRetry { status: 403 }
+        );
+        for st in [400u16, 413, 422] {
+            assert_eq!(
+                classify_fdr_lookup_error(&AwsError::Http {
+                    status: st,
+                    detail: "bad".into(),
+                }),
+                FdrLookupErrorDisposition::Poison
+            );
+        }
+        assert_eq!(
+            classify_fdr_lookup_error(&AwsError::Throttled { status: 429 }),
+            FdrLookupErrorDisposition::TransientRetry
+        );
+        assert_eq!(
+            classify_fdr_lookup_error(&AwsError::Transport("timeout".into())),
+            FdrLookupErrorDisposition::TransientRetry
+        );
+    }
+
+    #[test]
+    fn fdr_lookup_retry_visibility_backoff_selection_and_clamping() {
+        assert_eq!(
+            fdr_lookup_retry_visibility_timeout_secs(
+                FdrLookupErrorDisposition::AuthFailureRetry { status: 401 },
+                300,
+                0,
+            ),
+            Some(FDR_LOOKUP_AUTH_FAILURE_VISIBILITY_BACKOFF_SECS)
+        );
+        assert_eq!(
+            fdr_lookup_retry_visibility_timeout_secs(
+                FdrLookupErrorDisposition::AuthFailureRetry { status: 403 },
+                300,
+                0,
+            ),
+            Some(1_800)
+        );
+        assert_eq!(
+            fdr_lookup_retry_visibility_timeout_secs(
+                FdrLookupErrorDisposition::TransientRetry,
+                300,
+                0,
+            ),
+            Some(FDR_LOOKUP_TRANSIENT_VISIBILITY_BACKOFF_SECS)
+        );
+        assert_eq!(
+            fdr_lookup_retry_visibility_timeout_secs(FdrLookupErrorDisposition::Poison, 300, 0),
+            None
+        );
+        // Never shorten an operator-configured visibility timeout larger than the backoff floor.
+        assert_eq!(
+            fdr_lookup_retry_visibility_timeout_secs(
+                FdrLookupErrorDisposition::TransientRetry,
+                3_600,
+                0,
+            ),
+            Some(3_600)
+        );
+        // P3-9: Clamp against remaining SQS 12h total message visibility budget (43200s - 60s margin).
+        assert_eq!(
+            fdr_lookup_retry_visibility_timeout_secs(
+                FdrLookupErrorDisposition::AuthFailureRetry { status: 401 },
+                99_999,
+                0,
+            ),
+            Some(MAX_SQS_VISIBILITY_SECS - 60)
+        );
+        // Long-held message (11h48m20s elapsed): remaining = 43200 - (42500 + 60) = 640s.
+        assert_eq!(
+            fdr_lookup_retry_visibility_timeout_secs(
+                FdrLookupErrorDisposition::AuthFailureRetry { status: 401 },
+                300,
+                42_500,
+            ),
+            Some(640)
+        );
+        // Near-exhausted budget (remaining = 10s > 0): floor at 30s (43130 + 30 = 43160 <= 43200).
+        assert_eq!(
+            fdr_lookup_retry_visibility_timeout_secs(
+                FdrLookupErrorDisposition::TransientRetry,
+                300,
+                43_130,
+            ),
+            Some(30)
+        );
+        // Exhausted 12h visibility budget returns None so caller skips ChangeMessageVisibility.
+        assert_eq!(
+            fdr_lookup_retry_visibility_timeout_secs(
+                FdrLookupErrorDisposition::AuthFailureRetry { status: 401 },
+                300,
+                43_140,
+            ),
+            None
+        );
+        assert_eq!(
+            fdr_lookup_retry_visibility_timeout_secs(
+                FdrLookupErrorDisposition::TransientRetry,
+                300,
+                50_000,
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn fdr_lookup_poison_401_cutoff_and_telemetry_cursor_isolation() {
+        use http_body_util::{BodyExt, Full};
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        #[derive(Default)]
+        struct FdrMockState {
+            queue: std::sync::Mutex<Vec<(String, String, String)>>,
+            deleted: std::sync::Mutex<Vec<String>>,
+            visibility_changes: std::sync::Mutex<Vec<(String, u32)>>,
+            s3_objects: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+            s3_get_paths: std::sync::Mutex<Vec<String>>,
+            lookup_status: AtomicU16,
+            lookup_posts: AtomicUsize,
+            lookup_seen_token: std::sync::Mutex<Option<String>>,
+        }
+
+        let state = Arc::new(FdrMockState::default());
+        state.lookup_status.store(422, Ordering::SeqCst);
+
+        let gzip_bytes = |s: &str| -> Vec<u8> {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(s.as_bytes()).unwrap();
+            enc.finish().unwrap()
+        };
+        let lookup_gz = gzip_bytes("{\"aid\":\"a1\",\"ComputerName\":\"H1\",\"LocalAddressIP4\":\"10.0.0.1\"}\n");
+        let events_gz = gzip_bytes("{\"event_simpleName\":\"ProcessRollup2\",\"aid\":\"a1\"}\n");
+        {
+            let mut objs = state.s3_objects.lock().unwrap();
+            objs.insert("cid/fdrv2-aidmaster/old/part-0.gz".into(), lookup_gz.clone());
+            objs.insert("cid/fdrv2-aidmaster/new/part-0.gz".into(), lookup_gz.clone());
+            objs.insert("cid/fdrv2-aidmaster/auth/part-0.gz".into(), lookup_gz);
+            objs.insert("cid/data/2026/part-0.gz".into(), events_gz);
+        }
+
+        let cutoff_ts = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let old_ts_ms = (cutoff_ts - chrono::Duration::hours(2)).timestamp_millis();
+        let new_ts_ms = (cutoff_ts + chrono::Duration::hours(1)).timestamp_millis();
+
+        let mk_manifest = |prefix: &str, path: &str, ts_ms: i64| -> String {
+            serde_json::json!({
+                "bucket": "cs-fdr",
+                "pathPrefix": prefix,
+                "timestamp": ts_ms,
+                "files": [{ "path": path, "size": 64 }]
+            })
+            .to_string()
+        };
+        let escape_xml = |s: &str| -> String {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        };
+
+        // Enqueue: (1) old telemetry manifest before moving cursor, (2) poison lookup manifest (422),
+        // and (3) healthy sibling telemetry manifest in the SAME poll!
+        {
+            let mut q = state.queue.lock().unwrap();
+            q.push((
+                "msg-old-telemetry".into(),
+                "rh-old-telemetry".into(),
+                mk_manifest("cid/data/2026/old", "cid/data/2026/old/part-0.gz", old_ts_ms),
+            ));
+            q.push((
+                "msg-poison-lookup".into(),
+                "rh-poison-lookup".into(),
+                mk_manifest("cid/fdrv2-aidmaster/new", "cid/fdrv2-aidmaster/new/part-0.gz", new_ts_ms),
+            ));
+            q.push((
+                "msg-telemetry".into(),
+                "rh-telemetry".into(),
+                mk_manifest("cid/data/2026", "cid/data/2026/part-0.gz", new_ts_ms),
+            ));
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&st_srv);
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                                let st = Arc::clone(&st);
+                                async move {
+                                    let method = req.method().clone();
+                                    let path = req.uri().path().to_string();
+                                    let tok_hdr = req
+                                        .headers()
+                                        .get("X-Nano-Internal-Token")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_string);
+                                    let body_bytes =
+                                        req.into_body().collect().await.unwrap().to_bytes();
+                                    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+
+                                    if path == "/internal/entity-directory/fdr-lookups" {
+                                        st.lookup_posts.fetch_add(1, Ordering::SeqCst);
+                                        *st.lookup_seen_token.lock().unwrap() = tok_hdr;
+                                        let code = st.lookup_status.load(Ordering::SeqCst);
+                                        return Ok::<_, std::convert::Infallible>(
+                                            hyper::Response::builder()
+                                                .status(code)
+                                                .body(Full::new(bytes::Bytes::from_static(b"{}")))
+                                                .unwrap(),
+                                        );
+                                    }
+                                    if path.contains("/services/collector/event") {
+                                        return Ok(hyper::Response::builder()
+                                            .status(200)
+                                            .body(Full::new(bytes::Bytes::from_static(
+                                                b"{\"text\":\"Success\",\"code\":0}",
+                                            )))
+                                            .unwrap());
+                                    }
+                                    if method == hyper::Method::GET {
+                                        let key = path
+                                            .trim_start_matches('/')
+                                            .strip_prefix("cs-fdr/")
+                                            .unwrap_or(path.trim_start_matches('/'))
+                                            .to_string();
+                                        st.s3_get_paths.lock().unwrap().push(key.clone());
+                                        let data = st
+                                            .s3_objects
+                                            .lock()
+                                            .unwrap()
+                                            .get(&key)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        return Ok(hyper::Response::builder()
+                                            .status(200)
+                                            .body(Full::new(bytes::Bytes::from(data)))
+                                            .unwrap());
+                                    }
+                                    if body_str.contains("Action=ReceiveMessage") {
+                                        let msgs = st.queue.lock().unwrap().clone();
+                                        let mut xml = String::from(
+                                            "<ReceiveMessageResponse><ReceiveMessageResult>",
+                                        );
+                                        for (id, rh, b) in msgs {
+                                            let b_esc = escape_xml(&b);
+                                            xml.push_str(&format!(
+                                                "<Message><MessageId>{id}</MessageId><ReceiptHandle>{rh}</ReceiptHandle><Body>{b_esc}</Body></Message>"
+                                            ));
+                                        }
+                                        xml.push_str(
+                                            "</ReceiveMessageResult></ReceiveMessageResponse>",
+                                        );
+                                        return Ok(hyper::Response::builder()
+                                            .status(200)
+                                            .body(Full::new(bytes::Bytes::from(xml)))
+                                            .unwrap());
+                                    }
+                                    if body_str.contains("Action=ChangeMessageVisibility") {
+                                        let mut rh_val = String::new();
+                                        let mut vis_val: u32 = 0;
+                                        for pair in body_str.split('&') {
+                                            if let Some(rh) = pair.strip_prefix("ReceiptHandle=") {
+                                                rh_val = percent_decode_str(rh)
+                                                    .decode_utf8_lossy()
+                                                    .into_owned();
+                                            } else if let Some(v) =
+                                                pair.strip_prefix("VisibilityTimeout=")
+                                            {
+                                                vis_val = v.parse().unwrap_or(0);
+                                            }
+                                        }
+                                        st.visibility_changes
+                                            .lock()
+                                            .unwrap()
+                                            .push((rh_val, vis_val));
+                                        return Ok(hyper::Response::builder()
+                                            .status(200)
+                                            .body(Full::new(bytes::Bytes::from_static(
+                                                b"<ChangeMessageVisibilityResponse/>",
+                                            )))
+                                            .unwrap());
+                                    }
+                                    if body_str.contains("Action=DeleteMessage") {
+                                        for pair in body_str.split('&') {
+                                            if let Some(rh) = pair.strip_prefix("ReceiptHandle=") {
+                                                let dec = percent_decode_str(rh)
+                                                    .decode_utf8_lossy()
+                                                    .into_owned();
+                                                st.deleted.lock().unwrap().push(dec.clone());
+                                                st.queue
+                                                    .lock()
+                                                    .unwrap()
+                                                    .retain(|(_, r, _)| r != &dec);
+                                            }
+                                        }
+                                        return Ok(hyper::Response::builder()
+                                            .status(200)
+                                            .body(Full::new(bytes::Bytes::from_static(
+                                                b"<DeleteMessageResponse/>",
+                                            )))
+                                            .unwrap());
+                                    }
+                                    Ok(hyper::Response::builder()
+                                        .status(200)
+                                        .body(Full::new(bytes::Bytes::from_static(b"<ok/>")))
+                                        .unwrap())
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let creds = AwsCredentialsProvider::new(
+            crate::cloud_pull::AwsAuthConfig::static_keys(
+                "AKIA",
+                crate::service::feed::Secret::new("secret"),
+                None,
+                "us-west-2",
+                "fdr-lookup-hardening-test",
+            )
+            .with_loopback_for_tests(None),
+        )
+        .unwrap();
+        let cfg = CrowdstrikeFdrConfig::from_connection_config(
+            "fdr-lookup-hardening-test",
+            &serde_json::json!({
+                "queue_url": format!("{base}/111/fdr-queue"),
+                "region": "us-west-2",
+                "endpoint": base,
+                "start_from": "cursor",
+                "checksum": "off",
+                "poll_secs": 1
+            }),
+            Some("tenant-a".into()),
+        )
+        .unwrap()
+        .with_loopback_for_tests();
+        let emitter = CloudPullHecEmitter::new(
+            crate::cloud_pull::CloudPullHecConfig::new(
+                &base,
+                crate::service::feed::Secret::new("hec-tok"),
+                "crowdstrike_fdr",
+            ),
+        )
+        .unwrap();
+        let cp_store = Arc::new(crate::kafka_pull::MemoryCheckpointStore::default());
+        let src_id = Uuid::new_v4();
+        cp_store
+            .save_offset(src_id, FDR_CURSOR_KEY, cutoff_ts.timestamp_millis())
+            .await
+            .unwrap();
+        let driver = CrowdstrikeFdrDriver::new(
+            cfg,
+            creds,
+            CloudPullRouter::with_default(Some("crowdstrike_falcon".into())),
+            emitter,
+        )
+        .unwrap()
+        .with_checkpoint_store(src_id, cp_store.clone())
+        .with_poison_max_attempts(2)
+        .with_lookups_endpoint_for_tests(
+            format!("{base}/internal/entity-directory/fdr-lookups"),
+            Some("narrow-fdr-tok".into()),
+        );
+
+        // Poll 1:
+        // - Old telemetry manifest skipped BEFORE S3 download & deleted!
+        // - Telemetry manifest succeeds & advances `fdr:cursor` EVEN THOUGH poison lookup failed (422)!
+        // - Poison lookup retained on attempt 1 of 2, and sent narrow token header!
+        let o1 = driver.poll_once().await.unwrap();
+        assert_eq!(o1.events_emitted, 1);
+        assert_eq!(
+            cp_store.load_offset(src_id, FDR_CURSOR_KEY).await.unwrap(),
+            Some(new_ts_ms),
+            "P2-21: lookup failure MUST NOT stall telemetry fdr:cursor advance!"
+        );
+        assert_eq!(
+            state.lookup_seen_token.lock().unwrap().as_deref(),
+            Some("narrow-fdr-tok")
+        );
+        {
+            let gets = state.s3_get_paths.lock().unwrap();
+            assert!(
+                !gets.iter().any(|p| p.contains("/old/")),
+                "telemetry manifest older than fdr:cursor MUST NOT be downloaded: {gets:?}"
+            );
+        }
+        {
+            let del = state.deleted.lock().unwrap();
+            assert!(del.contains(&"rh-old-telemetry".to_string()));
+            assert!(del.contains(&"rh-telemetry".to_string()));
+            assert!(
+                !del.contains(&"rh-poison-lookup".to_string()),
+                "attempt 1 of 2 should retain receipt"
+            );
+        }
+
+        // Poll 2: poison lookup hits dead-letter cap (attempt 2 of 2) and is deleted!
+        let o2 = driver.poll_once().await.unwrap();
+        assert_eq!(o2.messages_deleted, 1);
+        assert_eq!(o2.messages_skipped, 1);
+        assert!(state
+            .deleted
+            .lock()
+            .unwrap()
+            .contains(&"rh-poison-lookup".to_string()));
+
+        // Poll 3 (R2-25): In `start_from = "cursor"` mode, a lookup manifest strictly older than
+        // the advanced moving `fdr:cursor` MUST still be downloaded and forwarded (NOT skipped)!
+        state.lookup_status.store(200, Ordering::SeqCst);
+        let posts_before = state.lookup_posts.load(Ordering::SeqCst);
+        state.queue.lock().unwrap().push((
+            "msg-old-lookup-cursor".into(),
+            "rh-old-lookup-cursor".into(),
+            mk_manifest("cid/fdrv2-aidmaster/old", "cid/fdrv2-aidmaster/old/part-0.gz", old_ts_ms),
+        ));
+        let o3 = driver.poll_once().await.unwrap();
+        assert_eq!(o3.messages_deleted, 1);
+        assert_eq!(o3.messages_skipped, 0);
+        assert_eq!(o3.events_emitted, 1);
+        assert_eq!(
+            state.lookup_posts.load(Ordering::SeqCst),
+            posts_before + 1,
+            "R2-25: lookup manifest older than moving fdr:cursor must still be forwarded"
+        );
+        assert!(
+            state
+                .s3_get_paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("fdrv2-aidmaster/old/")),
+            "R2-25: lookup manifest older than moving fdr:cursor must be downloaded"
+        );
+
+        // Poll 4 (R2-3 + R3-5): 401/403 auth failure on lookup MUST retain SQS receipt for
+        // redelivery AND extend visibility backoff (1800s) so multi-MB lookup files aren't
+        // re-downloaded every default visibility timeout!
+        state.visibility_changes.lock().unwrap().clear();
+        state.lookup_status.store(401, Ordering::SeqCst);
+        state.queue.lock().unwrap().push((
+            "msg-401-lookup".into(),
+            "rh-401-lookup".into(),
+            mk_manifest("cid/fdrv2-aidmaster/auth", "cid/fdrv2-aidmaster/auth/part-0.gz", new_ts_ms),
+        ));
+        let o4 = driver.poll_once().await.unwrap();
+        assert_eq!(o4.messages_deleted, 0, "R2-3: 401 MUST NOT delete SQS lookup receipt");
+        assert_eq!(o4.messages_skipped, 0);
+        assert!(
+            !state
+                .deleted
+                .lock()
+                .unwrap()
+                .contains(&"rh-401-lookup".to_string()),
+            "R2-3: 401 must retain lookup manifest for redelivery"
+        );
+        assert!(
+            state
+                .visibility_changes
+                .lock()
+                .unwrap()
+                .contains(&(
+                    "rh-401-lookup".to_string(),
+                    FDR_LOOKUP_AUTH_FAILURE_VISIBILITY_BACKOFF_SECS
+                )),
+            "R3-5: 401 must extend SQS visibility timeout to 1800s"
+        );
+
+        // Poll 5a (R3-5): 503 transient failure retains receipt AND extends visibility backoff (900s).
+        state.visibility_changes.lock().unwrap().clear();
+        state.lookup_status.store(503, Ordering::SeqCst);
+        let o5_transient = driver.poll_once().await.unwrap();
+        assert_eq!(o5_transient.messages_deleted, 0, "503 MUST NOT delete SQS lookup receipt");
+        assert!(
+            state
+                .visibility_changes
+                .lock()
+                .unwrap()
+                .contains(&(
+                    "rh-401-lookup".to_string(),
+                    FDR_LOOKUP_TRANSIENT_VISIBILITY_BACKOFF_SECS
+                )),
+            "R3-5: transient failure must extend SQS visibility timeout to 900s"
+        );
+
+        // Poll 5b (R2-3 + R3-5): 403 also retains SQS receipt with 1800s backoff; once fixed to 200 it succeeds!
+        state.visibility_changes.lock().unwrap().clear();
+        state.lookup_status.store(403, Ordering::SeqCst);
+        let o5 = driver.poll_once().await.unwrap();
+        assert_eq!(o5.messages_deleted, 0, "R2-3: 403 MUST NOT delete SQS lookup receipt");
+        assert!(
+            state
+                .visibility_changes
+                .lock()
+                .unwrap()
+                .contains(&(
+                    "rh-401-lookup".to_string(),
+                    FDR_LOOKUP_AUTH_FAILURE_VISIBILITY_BACKOFF_SECS
+                )),
+            "R3-5: 403 must extend SQS visibility timeout to 1800s"
+        );
+        state.lookup_status.store(200, Ordering::SeqCst);
+        let o6 = driver.poll_once().await.unwrap();
+        assert_eq!(o6.messages_deleted, 1);
+        assert_eq!(o6.events_emitted, 1);
+        assert!(state
+            .deleted
+            .lock()
+            .unwrap()
+            .contains(&"rh-401-lookup".to_string()));
+
+        // Poll 6 (R2-3 + R2-25): Static anchor (`start_from = "at"`) skips old lookup manifests
+        // BEFORE S3 download, and missing/empty `NANO_FDR_LOOKUPS_TOKEN` skips new lookup manifests
+        // BEFORE S3 download (0 S3 GETs, 0 HTTP POSTs)!
+        state.s3_get_paths.lock().unwrap().clear();
+        let posts_before_skip = state.lookup_posts.load(Ordering::SeqCst);
+        state.queue.lock().unwrap().push((
+            "msg-static-old-lookup".into(),
+            "rh-static-old-lookup".into(),
+            mk_manifest("cid/fdrv2-aidmaster/old", "cid/fdrv2-aidmaster/old/part-0.gz", old_ts_ms),
+        ));
+        state.queue.lock().unwrap().push((
+            "msg-notok-lookup".into(),
+            "rh-notok-lookup".into(),
+            mk_manifest("cid/fdrv2-aidmaster/new", "cid/fdrv2-aidmaster/new/part-0.gz", new_ts_ms),
+        ));
+        let cfg_static = CrowdstrikeFdrConfig::from_connection_config(
+            "fdr-lookup-static-notok-test",
+            &serde_json::json!({
+                "queue_url": format!("{base}/111/fdr-queue"),
+                "region": "us-west-2",
+                "endpoint": base,
+                "start_from": cutoff_ts.to_rfc3339(),
+                "checksum": "off",
+                "poll_secs": 1
+            }),
+            Some("tenant-a".into()),
+        )
+        .unwrap()
+        .with_loopback_for_tests();
+        let creds_static = AwsCredentialsProvider::new(
+            crate::cloud_pull::AwsAuthConfig::static_keys(
+                "AKIA",
+                crate::service::feed::Secret::new("secret"),
+                None,
+                "us-west-2",
+                "fdr-lookup-static-notok-test",
+            )
+            .with_loopback_for_tests(None),
+        )
+        .unwrap();
+        let emitter_static = CloudPullHecEmitter::new(
+            crate::cloud_pull::CloudPullHecConfig::new(
+                &base,
+                crate::service::feed::Secret::new("hec-tok"),
+                "crowdstrike_fdr",
+            ),
+        )
+        .unwrap();
+        let driver_notok = CrowdstrikeFdrDriver::new(
+            cfg_static,
+            creds_static,
+            CloudPullRouter::with_default(Some("crowdstrike_falcon".into())),
+            emitter_static,
+        )
+        .unwrap()
+        .with_lookups_endpoint_for_tests(
+            format!("{base}/internal/entity-directory/fdr-lookups"),
+            None,
+        );
+        let o7 = driver_notok.poll_once().await.unwrap();
+        assert_eq!(o7.messages_deleted, 2);
+        assert_eq!(o7.messages_skipped, 2);
+        assert!(
+            state.s3_get_paths.lock().unwrap().is_empty(),
+            "R2-3/R2-25: static-anchor-skipped and missing-token lookup manifests MUST NOT trigger S3 GET"
+        );
+        assert_eq!(
+            state.lookup_posts.load(Ordering::SeqCst),
+            posts_before_skip,
+            "R2-3: missing NANO_FDR_LOOKUPS_TOKEN MUST NOT POST to /internal/entity-directory/fdr-lookups"
+        );
 
         srv.abort();
     }

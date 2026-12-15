@@ -107,13 +107,19 @@ const MAX_GROUP_KEY_BYTES: usize = 4 * 1024;
 /// Maximum cumulative group-key byte budget for `apply_top_rare_stage` (`16 MiB`).
 const MAX_TOP_RARE_GROUP_KEY_BYTES: usize = 16 * 1024 * 1024;
 
-/// Cgroup-scaled default lookup cache byte cap (`32 MiB` on `<= 5_120 MiB`, `128 MiB` above).
+/// Dynamically scaled lookup cache byte cap (`NANO_LOOKUP_CACHE_MAX_BYTES` when explicit,
+/// else [`nano_budget::RuntimeResourceBudget::lookup_cache_max_bytes`], `clamp(5% RAM, 32 MiB, 4 GiB)`).
 fn configured_lookup_cache_max_bytes() -> usize {
-    if nano_spool::sizing::effective_container_memory_mib() <= 5_120 {
-        32 * 1024 * 1024
-    } else {
-        DEFAULT_MAX_LOOKUP_CACHE_BYTES
+    if let Ok(raw) = std::env::var("NANO_LOOKUP_CACHE_MAX_BYTES") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Some(bytes) = nano_budget::parse_human_memory_bytes(&raw) {
+                if bytes > 0 {
+                    return bytes;
+                }
+            }
+        }
     }
+    nano_budget::RuntimeResourceBudget::detect().lookup_cache_max_bytes()
 }
 
 /// Iteratively estimate the resident heap + inline byte footprint of a [`serde_json::Value`].
@@ -215,6 +221,12 @@ pub fn with_scoped_post_pipe_cancel<R, F: FnOnce() -> R>(cancel: Arc<AtomicBool>
     let previous = ACTIVE_POST_PIPE_CANCEL.with(|slot| slot.borrow_mut().replace(cancel));
     let _guard = PostPipeCancelResetGuard { previous };
     f()
+}
+
+/// Return a cloned handle to the active cooperative cancellation flag for synchronous
+/// post-pipeline stages (e.g. `| resolve_identity` fallback scans) running on this thread.
+pub(crate) fn current_post_pipe_cancel() -> Option<Arc<AtomicBool>> {
+    ACTIVE_POST_PIPE_CANCEL.with(|slot| slot.borrow().as_ref().map(Arc::clone))
 }
 
 #[inline]
@@ -1428,9 +1440,21 @@ pub struct ResolvedIdentity {
     pub hostname: Option<String>,
     pub user: Option<String>,
     pub fqdn: Option<String>,
+    /// Raw telemetry `source_type` that produced the observation (e.g. `windows_dhcp`,
+    /// `crowdstrike_fdr_aidmaster`, `windows_security`).
     pub source: Option<String>,
+    /// Classified identity provenance: `"dhcp"`, `"fdr_aidmaster"`, `"edr_observed"`,
+    /// `"auth_observed"`, `"network_observed"`, or `"static_asset"`.
+    pub identity_source: Option<String>,
     pub observed_at: Option<String>,
+    /// Effective confidence level (`"high"`, `"medium"`, `"low"`, `"ambiguous"`, `"stale"`).
     pub confidence: String,
+    /// `true` when >=2 distinct non-DHCP hosts were observed on this IP inside `[-20m, +20m]`.
+    pub reassignment_suspected: bool,
+    /// Distance in seconds between the event timestamp and the winning identity interval.
+    pub identity_gap_secs: Option<i64>,
+    /// Deduplicated candidate hosts observed on this IP inside `[-20m, +20m]`.
+    pub identity_candidates: Vec<nano_spool::storage::entity_directory::IdentityCandidate>,
     pub display_name: Option<String>,
     pub department: Option<String>,
     pub email: Option<String>,
@@ -1494,6 +1518,12 @@ pub struct PostPipeRuntime<'a> {
     pub max_mvexpand_rows: usize,
     /// Configured ceiling on distinct groups in post-processing `stats` / `timechart` / `top` / `rare`.
     pub max_post_processing_groups: usize,
+    /// Optional tenant-scoped GDPR Art. 17 tombstones + salt applied INSIDE `| resolve_identity`
+    /// BEFORE downstream `| eval` stages can transform erased identity fields (Fable R1 P2-10).
+    pub gdpr_redaction: Option<(
+        &'a [nanosiem_core::search::external_executor::GdprTombstone],
+        Option<&'a str>,
+    )>,
 }
 
 impl Default for PostPipeRuntime<'_> {
@@ -1510,6 +1540,7 @@ impl Default for PostPipeRuntime<'_> {
             max_group_array_size: DEFAULT_MAX_GROUP_ARRAY_SIZE,
             max_mvexpand_rows: MAX_MVEXPAND_TOTAL_ROWS,
             max_post_processing_groups: MAX_POST_GROUPS,
+            gdpr_redaction: None,
         }
     }
 }
@@ -1531,6 +1562,10 @@ pub struct OwnedPostPipeRuntime {
     pub max_group_array_size: usize,
     pub max_mvexpand_rows: usize,
     pub max_post_processing_groups: usize,
+    pub gdpr_redaction: Option<(
+        Vec<nanosiem_core::search::external_executor::GdprTombstone>,
+        Option<String>,
+    )>,
 }
 
 impl Default for OwnedPostPipeRuntime {
@@ -1547,6 +1582,7 @@ impl Default for OwnedPostPipeRuntime {
             max_group_array_size: DEFAULT_MAX_GROUP_ARRAY_SIZE,
             max_mvexpand_rows: MAX_MVEXPAND_TOTAL_ROWS,
             max_post_processing_groups: MAX_POST_GROUPS,
+            gdpr_redaction: None,
         }
     }
 }
@@ -1576,6 +1612,15 @@ pub fn with_scoped_post_pipe_runtime<R, F: FnOnce() -> R>(
     let previous = ACTIVE_POST_PIPE_RUNTIME.with(|slot| slot.borrow_mut().replace(runtime));
     let _guard = PostPipeRuntimeResetGuard { previous };
     f()
+}
+
+/// Return a clone of any active thread-local GDPR redaction context so nested
+/// `build_post_pipe_runtime` scopes never drop active GDPR tombstones.
+pub(crate) fn active_post_pipe_gdpr_redaction() -> Option<(
+    Vec<nanosiem_core::search::external_executor::GdprTombstone>,
+    Option<String>,
+)> {
+    ACTIVE_POST_PIPE_RUNTIME.with(|slot| slot.borrow().as_ref().and_then(|r| r.gdpr_redaction.clone()))
 }
 
 /// Overlay `iqr_stages` (Wave A `Anomaly method=iqr` stage indices) onto the active
@@ -2455,6 +2500,10 @@ pub fn execute_post_pipeline(
             max_group_array_size: owned.max_group_array_size,
             max_mvexpand_rows: owned.max_mvexpand_rows,
             max_post_processing_groups: owned.max_post_processing_groups,
+            gdpr_redaction: owned
+                .gdpr_redaction
+                .as_ref()
+                .map(|(t, s)| (t.as_slice(), s.as_deref())),
         };
         execute_post_pipeline_with_runtime(rows, stages, ctx, &runtime)
     } else {
@@ -2946,7 +2995,7 @@ pub fn execute_post_pipeline_with_runtime(
                         ctx,
                         runtime,
                         &mut warnings,
-                    );
+                    )?;
                 }
                 Command::Ai { prompt, max_rows } => {
                     rows = apply_ai_stage(rows, prompt, *max_rows, runtime, &mut warnings);
@@ -3055,6 +3104,86 @@ fn field_is_empty(obj: &Map<String, Value>, key: &str) -> bool {
     }
 }
 
+/// Return `true` when `val` matches any active GDPR Art. 17 tombstone.
+#[inline]
+pub(crate) fn value_matches_gdpr_tombstone(
+    val: &str,
+    tombstones: &[nanosiem_core::search::external_executor::GdprTombstone],
+    salt: Option<&str>,
+) -> bool {
+    !val.is_empty()
+        && nanosiem_core::search::external_executor::redact_string(val, tombstones, salt) != val
+}
+
+/// Fail-closed GDPR Art. 17 scrubbing for a resolved identity record (Fable R1 P2-10):
+/// if ANY identity attribute (`lookup_key`, `ip`, `hostname`, `fqdn`, `user`, `display_name`,
+/// `email`, `department`, `title`) OR ANY candidate (`hostname`, `user`) matches a tombstone,
+/// drop the ENTIRE profile, candidates, and binding (`None`) BEFORE downstream `| eval` pipes
+/// can read or transform any attribute of the erased subject.
+pub(crate) fn scrub_resolved_identity_for_gdpr(
+    lookup_key: Option<&str>,
+    resolved: Option<ResolvedIdentity>,
+    gdpr_redaction: Option<(
+        &[nanosiem_core::search::external_executor::GdprTombstone],
+        Option<&str>,
+    )>,
+) -> Option<ResolvedIdentity> {
+    let id = resolved?;
+    let Some((tombstones, salt)) = gdpr_redaction else {
+        return Some(id);
+    };
+    if tombstones.is_empty() {
+        return Some(id);
+    }
+    let any_field_matches = lookup_key
+        .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+        || id
+            .ip
+            .as_deref()
+            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+        || id
+            .hostname
+            .as_deref()
+            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+        || id
+            .fqdn
+            .as_deref()
+            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+        || id
+            .user
+            .as_deref()
+            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+        || id
+            .display_name
+            .as_deref()
+            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+        || id
+            .email
+            .as_deref()
+            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+        || id
+            .department
+            .as_deref()
+            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+        || id
+            .title
+            .as_deref()
+            .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+        || id.identity_candidates.iter().any(|c| {
+            c.hostname
+                .as_deref()
+                .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+                || c.user
+                    .as_deref()
+                    .is_some_and(|v| value_matches_gdpr_tombstone(v, tombstones, salt))
+        });
+    if any_field_matches {
+        None
+    } else {
+        Some(id)
+    }
+}
+
 fn apply_resolve_identity_stage(
     mut rows: Vec<Value>,
     field: &str,
@@ -3062,7 +3191,8 @@ fn apply_resolve_identity_stage(
     ctx: &PostPipeContext<'_>,
     runtime: &PostPipeRuntime<'_>,
     warnings: &mut Vec<QueryWarningOutput>,
-) -> Vec<Value> {
+) -> Result<Vec<Value>, String> {
+    check_post_pipe_cancelled()?;
     if runtime.batch_identity_resolver.is_none() && runtime.identity_resolver.is_none() {
         warnings.push(QueryWarningOutput {
             severity: "warning".to_string(),
@@ -3071,7 +3201,7 @@ fn apply_resolve_identity_stage(
             suggestion: Some("Use `/api/identity/resolve` or attach an identity resolver on the query engine".to_string()),
             impact: Some("Identity columns were not enriched".to_string()),
         });
-        return rows;
+        return Ok(rows);
     }
 
     let kind = resolve_identity_kind(field);
@@ -3111,17 +3241,25 @@ fn apply_resolve_identity_stage(
     // Fast path: single-pass batched temporal ASOF resolution (1 segment scan total,
     // zero entity cap, exact millisecond `ts <= event_ts_ms && ts >= event_ts_ms - max_age`).
     let batch_timelines = if !distinct_vals.is_empty() {
-        runtime
+        check_post_pipe_cancelled()?;
+        let out = runtime
             .batch_identity_resolver
-            .map(|batch_fn| batch_fn(kind, &distinct_vals, min_ts_ms, max_ts_ms, max_age))
+            .map(|batch_fn| batch_fn(kind, &distinct_vals, min_ts_ms, max_ts_ms, max_age));
+        check_post_pipe_cancelled()?;
+        out
     } else {
         None
     };
 
     let mut fallback_memo: HashMap<(String, i64), Option<ResolvedIdentity>> = HashMap::new();
 
-    for (row, (raw_val, event_ts_ms)) in rows.iter_mut().zip(extracted.into_iter()) {
-        let resolved = match raw_val {
+    for (idx, (row, (raw_val, event_ts_ms))) in
+        rows.iter_mut().zip(extracted.into_iter()).enumerate()
+    {
+        if (idx & 63) == 0 {
+            check_post_pipe_cancelled()?;
+        }
+        let resolved = match raw_val.as_deref() {
             Some(val) => {
                 if let Some(ref timelines) = batch_timelines {
                     let lc = val.to_ascii_lowercase();
@@ -3153,29 +3291,97 @@ fn apply_resolve_identity_stage(
                         best.map(|(_, ts, id)| {
                             let mut out = id.clone();
                             let age_secs = (event_ts_ms - ts).max(0) / 1_000;
-                            out.confidence = match age_secs {
-                                s if s < 3_600 => "high",
-                                s if s < 14_400 => "medium",
-                                s if s < 86_400 => "low",
-                                _ => "stale",
+                            // Preserve EntityDirectorySnapshot's reassignment guard ("ambiguous" /
+                            // "low") and non-DHCP gap-capped confidence — NEVER overwrite them
+                            // upward with naive age-only logic.
+                            let conf_rank = |c: &str| -> u8 {
+                                match c {
+                                    "ambiguous" => 0,
+                                    "stale" => 1,
+                                    "low" => 2,
+                                    "medium" => 3,
+                                    "high" => 4,
+                                    _ => 5,
+                                }
+                            };
+                            if out.reassignment_suspected || out.confidence == "ambiguous" {
+                                if out.confidence.is_empty() {
+                                    out.confidence = "ambiguous".to_string();
+                                }
+                            } else if let Some(ref id_src) = out.identity_source {
+                                let eff_gap = out
+                                    .identity_gap_secs
+                                    .map(|g| g.max(age_secs))
+                                    .unwrap_or(age_secs);
+                                let age_cap = match id_src.as_str() {
+                                    "static_asset" => "high",
+                                    "dhcp" => match age_secs {
+                                        s if s < 3_600 => "high",
+                                        s if s < 14_400 => "medium",
+                                        s if s < 86_400 => "low",
+                                        _ => "stale",
+                                    },
+                                    "fdr_aidmaster" | "edr_observed" => match eff_gap {
+                                        s if s <= 300 => "high",
+                                        s if s <= 1_200 => "medium",
+                                        s if s < 86_400 => "low",
+                                        _ => "stale",
+                                    },
+                                    _ => match eff_gap {
+                                        s if s <= 1_200 => "medium",
+                                        s if s < 86_400 => "low",
+                                        _ => "stale",
+                                    },
+                                };
+                                if out.confidence.is_empty()
+                                    || conf_rank(age_cap) < conf_rank(&out.confidence)
+                                {
+                                    out.confidence = age_cap.to_string();
+                                }
+                                if id_src != "static_asset" && out.identity_gap_secs.is_none() {
+                                    out.identity_gap_secs = Some(eff_gap);
+                                }
+                            } else {
+                                let age_conf = match age_secs {
+                                    s if s < 3_600 => "high",
+                                    s if s < 14_400 => "medium",
+                                    s if s < 86_400 => "low",
+                                    _ => "stale",
+                                };
+                                if out.confidence.is_empty()
+                                    || conf_rank(age_conf) < conf_rank(&out.confidence)
+                                {
+                                    out.confidence = age_conf.to_string();
+                                }
                             }
-                            .to_string();
                             out
                         })
                     })
                 } else if let Some(resolver) = runtime.identity_resolver {
+                    check_post_pipe_cancelled()?;
                     let bucket = event_ts_ms.div_euclid(60_000);
                     let cache_key = (val.to_ascii_lowercase(), bucket);
-                    fallback_memo
+                    let res = fallback_memo
                         .entry(cache_key)
-                        .or_insert_with(|| resolver(kind, &val, event_ts_ms, max_age))
-                        .clone()
+                        .or_insert_with(|| resolver(kind, val, event_ts_ms, max_age))
+                        .clone();
+                    check_post_pipe_cancelled()?;
+                    res
                 } else {
                     None
                 }
             }
             None => None,
         };
+
+        // P2-10: Enforce GDPR tombstone redaction INSIDE `| resolve_identity` before emitting
+        // any binding/profile fields so downstream `| eval x=base64_encode(user)` never sees
+        // erased PII or unredacted profile attributes (`display_name`, `email`, `department`, `title`).
+        let resolved = scrub_resolved_identity_for_gdpr(
+            raw_val.as_deref(),
+            resolved,
+            runtime.gdpr_redaction,
+        );
 
         let Some(obj) = row.as_object_mut() else {
             continue;
@@ -3259,6 +3465,22 @@ fn apply_resolve_identity_stage(
                 } else {
                     None
                 };
+                let effective_confidence = if id.confidence.is_empty() {
+                    if id.reassignment_suspected {
+                        "ambiguous".to_string()
+                    } else {
+                        "low".to_string()
+                    }
+                } else {
+                    id.confidence.clone()
+                };
+                let effective_source = id.identity_source.clone().or_else(|| id.source.clone());
+                let candidates_json = if id.identity_candidates.is_empty() {
+                    None
+                } else {
+                    serde_json::to_value(&id.identity_candidates).ok()
+                };
+
                 if let Some(pfx) = prefix {
                     if let Some(name) = id
                         .display_name
@@ -3275,12 +3497,21 @@ fn apply_resolve_identity_stage(
                     );
                     obj.insert(
                         format!("{pfx}_confidence"),
-                        Value::String(if id.confidence.is_empty() {
-                            "low".to_string()
-                        } else {
-                            id.confidence.clone()
-                        }),
+                        Value::String(effective_confidence.clone()),
                     );
+                    if let Some(ref src) = effective_source {
+                        obj.insert(format!("{pfx}_source"), Value::String(src.clone()));
+                    }
+                    obj.insert(
+                        format!("{pfx}_reassignment_suspected"),
+                        Value::Bool(id.reassignment_suspected),
+                    );
+                    if let Some(gap) = id.identity_gap_secs {
+                        obj.insert(format!("{pfx}_gap_secs"), Value::Number(gap.into()));
+                    }
+                    if let Some(ref cands) = candidates_json {
+                        obj.insert(format!("{pfx}_candidates"), cands.clone());
+                    }
                     if let Some(ref dept) = id.department {
                         obj.insert(format!("{pfx}_department"), Value::String(dept.clone()));
                     }
@@ -3300,16 +3531,22 @@ fn apply_resolve_identity_stage(
 
                 obj.insert(
                     "identity_confidence".to_string(),
-                    Value::String(if id.confidence.is_empty() {
-                        "low".to_string()
-                    } else {
-                        id.confidence
-                    }),
+                    Value::String(effective_confidence),
                 );
+                obj.insert(
+                    "reassignment_suspected".to_string(),
+                    Value::Bool(id.reassignment_suspected),
+                );
+                if let Some(gap) = id.identity_gap_secs {
+                    obj.insert("identity_gap_secs".to_string(), Value::Number(gap.into()));
+                }
+                if let Some(cands) = candidates_json {
+                    obj.insert("identity_candidates".to_string(), cands);
+                }
                 if let Some(obs) = id.observed_at {
                     obj.insert("identity_observed_at".to_string(), Value::String(obs));
                 }
-                if let Some(src) = id.source {
+                if let Some(src) = effective_source {
                     obj.insert("identity_source".to_string(), Value::String(src));
                 }
                 if let Some(fqdn) = id.fqdn {
@@ -3341,7 +3578,7 @@ fn apply_resolve_identity_stage(
         }
     }
 
-    rows
+    Ok(rows)
 }
 
 fn tag_rows_ai_status(rows: &mut [Value], verdict: &str, reasoning: Option<&str>) {
@@ -11943,6 +12180,7 @@ mod tests {
                     confidence: "high".to_string(),
                     observed_at: Some("2026-11-27T12:00:00Z".to_string()),
                     source: Some("windows_security".to_string()),
+                    ..ResolvedIdentity::default()
                 }),
                 ("ip", "10.0.2.90") => Some(ResolvedIdentity {
                     ip: Some("10.0.2.90".to_string()),
@@ -11956,6 +12194,7 @@ mod tests {
                     confidence: "medium".to_string(),
                     observed_at: Some("2026-11-27T11:00:00Z".to_string()),
                     source: Some("dhcp".to_string()),
+                    ..ResolvedIdentity::default()
                 }),
                 _ => None,
             }
@@ -11992,6 +12231,148 @@ mod tests {
         let r1 = &out.rows[1];
         assert!(r1.get("src_identity_name").is_none());
         assert!(r1.get("dest_identity_name").is_none());
+    }
+
+    #[test]
+    fn fable_p2_10_resolve_identity_redacts_before_eval_base64_and_drops_entire_profile() {
+        let resolver = |kind: &str, value: &str, _ts_ms: i64, _max_age: Duration| -> Option<ResolvedIdentity> {
+            if kind == "ip" && value == "10.0.1.50" {
+                Some(ResolvedIdentity {
+                    ip: Some("10.0.1.50".to_string()),
+                    hostname: Some("wkstn-fin-01".to_string()),
+                    fqdn: Some("wkstn-fin-01.corp.local".to_string()),
+                    user: Some("erased.alice".to_string()),
+                    display_name: Some("Alice Hidden".to_string()),
+                    department: Some("Executive".to_string()),
+                    email: Some("a.hidden@corp.local".to_string()),
+                    title: Some("CFO".to_string()),
+                    confidence: "high".to_string(),
+                    observed_at: Some("2026-12-14T12:00:00Z".to_string()),
+                    source: Some("dhcp".to_string()),
+                    ..ResolvedIdentity::default()
+                })
+            } else {
+                None
+            }
+        };
+        let tombstones = vec![nanosiem_core::search::external_executor::GdprTombstone {
+            tenant_id: "default".to_string(),
+            subject_identifier: "erased.alice".to_string(),
+            subject_hash: None,
+            subject_type: "username".to_string(),
+            request_id: uuid::Uuid::nil(),
+        }];
+        let rt = PostPipeRuntime {
+            identity_resolver: Some(&resolver),
+            gdpr_redaction: Some((&tombstones, None)),
+            ..PostPipeRuntime::default()
+        };
+        let ctx = PostPipeContext::standalone(10_000);
+        let rows = vec![json!({"src_endpoint.ip": "10.0.1.50"})];
+        let parsed = nanosiem_core::query::parse_query(
+            "* | resolve_identity src_endpoint.ip | eval exfil=base64_encode(user)",
+        )
+        .unwrap();
+        let stages = unwind_cmds(&parsed);
+        let out = execute_post_pipeline_with_runtime(rows, &stages, &ctx, &rt).unwrap();
+        let r0 = &out.rows[0];
+        assert_eq!(r0["identity_confidence"], json!("none"));
+        assert!(r0.get("user").is_none());
+        assert!(r0.get("actor.user.name").is_none());
+        assert!(r0.get("identity_display_name").is_none());
+        assert!(r0.get("identity_email").is_none());
+        assert!(r0.get("identity_department").is_none());
+        assert!(r0.get("identity_title").is_none());
+        assert!(r0.get("src_host").is_none());
+        let exfil = r0.get("exfil").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            !exfil.contains("ZXJhc2VkLmFsaWNl"),
+            "downstream | eval base64_encode(user) must NEVER see erased user: {r0:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_identity_preserves_reassignment_guard_and_candidates_without_age_override() {
+        let event_ts_ms: i64 = 1_770_000_600_000;
+        let obs_ts_ms: i64 = event_ts_ms - 60_000; // 1 minute ago (age-only would falsely say "high")
+        let candidates = vec![
+            nano_spool::storage::entity_directory::IdentityCandidate {
+                hostname: Some("laptop-a".to_string()),
+                user: Some("alice".to_string()),
+                source: Some("crowdstrike_fdr_aidmaster".to_string()),
+                identity_source: "fdr_aidmaster".to_string(),
+                priority: 85,
+                valid_from_ms: event_ts_ms - 600_000,
+                valid_to_ms: event_ts_ms - 600_000,
+                gap_secs: 600,
+            },
+            nano_spool::storage::entity_directory::IdentityCandidate {
+                hostname: Some("laptop-b".to_string()),
+                user: Some("bob".to_string()),
+                source: Some("crowdstrike_fdr_aidmaster".to_string()),
+                identity_source: "fdr_aidmaster".to_string(),
+                priority: 85,
+                valid_from_ms: event_ts_ms + 480_000,
+                valid_to_ms: event_ts_ms + 480_000,
+                gap_secs: 480,
+            },
+        ];
+        let batch_resolver = move |kind: &str,
+                                   _vals: &[String],
+                                   _min_ts: i64,
+                                   _max_ts: i64,
+                                   _max_age: Duration| {
+            let mut map = HashMap::new();
+            if kind == "ip" {
+                map.insert(
+                    "10.50.1.77".to_string(),
+                    vec![(
+                        obs_ts_ms,
+                        3u8,
+                        ResolvedIdentity {
+                            ip: Some("10.50.1.77".to_string()),
+                            hostname: Some("laptop-a".to_string()),
+                            user: Some("alice".to_string()),
+                            source: Some("crowdstrike_fdr_aidmaster".to_string()),
+                            identity_source: Some("fdr_aidmaster".to_string()),
+                            confidence: "ambiguous".to_string(),
+                            reassignment_suspected: true,
+                            identity_gap_secs: Some(600),
+                            identity_candidates: candidates.clone(),
+                            ..ResolvedIdentity::default()
+                        },
+                    )],
+                );
+            }
+            map
+        };
+
+        let rt = PostPipeRuntime {
+            batch_identity_resolver: Some(&batch_resolver),
+            ..PostPipeRuntime::default()
+        };
+        let ctx = PostPipeContext::standalone(10_000);
+        let rows = vec![json!({
+            "src_endpoint.ip": "10.50.1.77",
+            "event_time_ms": event_ts_ms
+        })];
+        let parsed =
+            nanosiem_core::query::parse_query("* | resolve_identity src_endpoint.ip").unwrap();
+        let stages = unwind_cmds(&parsed);
+        let out = execute_post_pipeline_with_runtime(rows, &stages, &ctx, &rt).unwrap();
+
+        assert_eq!(out.rows.len(), 1);
+        let r = &out.rows[0];
+        assert_eq!(r["identity_source"], json!("fdr_aidmaster"));
+        assert_eq!(r["identity_confidence"], json!("ambiguous"));
+        assert_eq!(r["reassignment_suspected"], json!(true));
+        assert_eq!(r["identity_gap_secs"], json!(600));
+        assert_eq!(r["identity_candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(r["src_identity_source"], json!("fdr_aidmaster"));
+        assert_eq!(r["src_identity_confidence"], json!("ambiguous"));
+        assert_eq!(r["src_identity_reassignment_suspected"], json!(true));
+        assert_eq!(r["src_identity_gap_secs"], json!(600));
+        assert_eq!(r["src_identity_candidates"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]

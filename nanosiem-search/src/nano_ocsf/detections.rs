@@ -219,7 +219,9 @@ fn default_enabled() -> bool {
 }
 
 fn default_max_seen_segments() -> usize {
-    DEFAULT_MAX_SEEN_SEGMENTS
+    nano_budget::RuntimeResourceBudget::detect()
+        .detection_max_seen_segments()
+        .max(DEFAULT_MAX_SEEN_SEGMENTS)
 }
 
 fn default_max_alerts_per_rule_per_tick() -> usize {
@@ -227,7 +229,15 @@ fn default_max_alerts_per_rule_per_tick() -> usize {
 }
 
 fn default_post_pipeline_scan_cap() -> usize {
-    POST_PIPELINE_SCAN_CAP
+    nano_budget::RuntimeResourceBudget::detect()
+        .post_pipeline_scan_cap()
+        .max(POST_PIPELINE_SCAN_CAP)
+}
+
+fn default_dedup_cache_capacity() -> usize {
+    nano_budget::RuntimeResourceBudget::detect()
+        .detection_dedup_cache_capacity()
+        .max(DEFAULT_DEDUP_CACHE_CAPACITY)
 }
 
 /// Configuration for Chronicle-style segment-driven 72-hour late-arrival back-checks.
@@ -259,43 +269,69 @@ impl Default for LateArrivalBackcheckConfig {
         Self {
             max_late_arrival_hours: DEFAULT_MAX_LATE_ARRIVAL_HOURS,
             max_backcheck_windows_per_tick: DEFAULT_MAX_BACKCHECK_WINDOWS_PER_TICK,
-            dedup_cache_capacity: DEFAULT_DEDUP_CACHE_CAPACITY,
-            max_seen_segments: DEFAULT_MAX_SEEN_SEGMENTS,
+            dedup_cache_capacity: default_dedup_cache_capacity(),
+            max_seen_segments: default_max_seen_segments(),
             max_alerts_per_rule_per_tick: DEFAULT_MAX_ALERTS_PER_RULE_PER_TICK,
-            post_pipeline_scan_cap: POST_PIPELINE_SCAN_CAP,
+            post_pipeline_scan_cap: default_post_pipeline_scan_cap(),
         }
     }
 }
 
 impl LateArrivalBackcheckConfig {
-    /// Build configuration from environment variables with canonical defaults (`72h`, `64` windows).
+    /// Build configuration from environment variables and [`nano_budget::RuntimeResourceBudget`]
+    /// (always honoring explicit non-`"auto"` env overrides).
     pub fn from_env() -> Self {
+        let budget = nano_budget::RuntimeResourceBudget::detect();
         let max_late_arrival_hours = std::env::var(LATE_ARRIVAL_HOURS_ENV)
             .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_MAX_LATE_ARRIVAL_HOURS);
         let max_backcheck_windows_per_tick = std::env::var(MAX_BACKCHECK_WINDOWS_ENV)
             .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(DEFAULT_MAX_BACKCHECK_WINDOWS_PER_TICK)
             .max(1);
         let max_seen_segments = std::env::var(MAX_SEEN_SEGMENTS_ENV)
             .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MAX_SEEN_SEGMENTS);
+            .unwrap_or_else(|| {
+                budget
+                    .detection_max_seen_segments()
+                    .max(DEFAULT_MAX_SEEN_SEGMENTS)
+            });
+        let dedup_cache_capacity = std::env::var("NANO_OCSF_DETECTION_DEDUP_CACHE_CAPACITY")
+            .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| {
+                budget
+                    .detection_dedup_cache_capacity()
+                    .max(DEFAULT_DEDUP_CACHE_CAPACITY)
+            });
+        let post_pipeline_scan_cap = std::env::var("NANO_OCSF_POST_PIPELINE_SCAN_CAP")
+            .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| budget.post_pipeline_scan_cap().max(POST_PIPELINE_SCAN_CAP));
         let max_alerts_per_rule_per_tick = std::env::var(MAX_ALERTS_PER_RULE_PER_TICK_ENV)
             .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_MAX_ALERTS_PER_RULE_PER_TICK);
         Self {
             max_late_arrival_hours,
             max_backcheck_windows_per_tick,
-            dedup_cache_capacity: DEFAULT_DEDUP_CACHE_CAPACITY,
+            dedup_cache_capacity,
             max_seen_segments,
             max_alerts_per_rule_per_tick,
-            post_pipeline_scan_cap: POST_PIPELINE_SCAN_CAP,
+            post_pipeline_scan_cap,
         }
     }
 

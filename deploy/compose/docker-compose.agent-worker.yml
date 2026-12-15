@@ -175,11 +175,20 @@ services:
           cpus: "${NANO_AGENT_WORKER_CPU_LIMIT:-2}"
           pids: 128
 
-  # Auto-wire nano-api to the internal enclave supervisor bridge on `nano-internal`.
+  # Auto-wire nano-api and nano-search to the internal enclave supervisor bridge on `nano-internal`.
   # `NANO_AGENT_WORKER_URL` is natively origin-allowlisted by `ai_providers.rs`
   # without disabling global SSRF protection for arbitrary private URLs!
   nano-api:
     image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-api:${NANO_VERSION:-latest}
+    environment:
+      NANO_AGENT_WORKER_URL: "http://agent-worker-supervisor:8090/v1"
+      NANO_AGENT_WORKER_BRIDGE_TOKEN: "${NANO_AGENT_WORKER_BRIDGE_TOKEN:?NANO_AGENT_WORKER_BRIDGE_TOKEN must be set}"
+    networks:
+      - default
+      - nano-internal
+
+  nano-search:
+    image: ${NANO_IMAGE_PREFIX:-ghcr.io/nano-rs/nano}-search:${NANO_VERSION:-latest}
     environment:
       NANO_AGENT_WORKER_URL: "http://agent-worker-supervisor:8090/v1"
       NANO_AGENT_WORKER_BRIDGE_TOKEN: "${NANO_AGENT_WORKER_BRIDGE_TOKEN:?NANO_AGENT_WORKER_BRIDGE_TOKEN must be set}"
@@ -196,7 +205,7 @@ volumes:
   workbenches: {}
 
 networks:
-  # Isolated internal link between `nano-api` and `agent-worker-supervisor` ONLY.
+  # Isolated internal link between `nano-api` / `nano-search` and `agent-worker-supervisor` ONLY.
   nano-internal:
     driver: bridge
     internal: true

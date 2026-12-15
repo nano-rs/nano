@@ -24,6 +24,7 @@ name = "clickhouse_migrator"
 path = "src/bin/clickhouse_migrator.rs"
 
 [dependencies]
+nano-budget = { path = "../nano-budget" }
 nanosiem-core = { path = "../nanosiem-core" }
 # NAN-4914: connector pull feeds (bundled specs, feed store) — open core.
 nano-connector = { path = "../nano-connector" }

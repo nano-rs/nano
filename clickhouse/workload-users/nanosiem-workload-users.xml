@@ -118,6 +118,8 @@
         <query>GRANT SELECT ON nanosiem.ip_prevalence_final</query>
         <query>GRANT SELECT ON nanosiem.ip_enrichment_dict_staging</query>
         <query>GRANT SELECT ON nanosiem.ip_geo_attrs_history</query>
+        <query>GRANT SELECT ON nanosiem.ip_context_dict_staging</query>
+        <query>GRANT SELECT ON nanosiem.ip_context_attrs_history</query>
         <query>GRANT SELECT ON nanosiem.ioc_enrichment_dict_staging</query>
         <query>GRANT SELECT ON nanosiem.custom_ioc_enrichment_dict_staging</query>
         <query>GRANT SELECT ON nanosiem.custom_enrichment_dict_staging</query>

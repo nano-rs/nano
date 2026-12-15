@@ -55,11 +55,55 @@ function previewKeys(profile: SchemaProfileId): string[] {
 }
 const PREVIEW_MAX = 5;
 
-function flattenObject(obj: Record<string, unknown>, prefix = ''): Array<{ key: string; value: unknown }> {
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function tryParseJsonStructured(v: unknown): Record<string, unknown> | Record<string, unknown>[] | null {
+  if (typeof v !== 'string') return null;
+  const trimmed = v.trim();
+  const isObjStr = trimmed.startsWith('{') && trimmed.endsWith('}');
+  const isArrStr = trimmed.startsWith('[{') && trimmed.endsWith(']');
+  if (!isObjStr && !isArrStr) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (isPlainObject(parsed) && Object.keys(parsed).length > 0) {
+      return parsed;
+    }
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed.every(isPlainObject)) {
+      return parsed;
+    }
+  } catch {
+    // Keep original string when not valid JSON.
+  }
+  return null;
+}
+
+function flattenObject(obj: Record<string, unknown>, prefix = '', depth = 0): Array<{ key: string; value: unknown }> {
+  if (depth > 8) return prefix ? [{ key: prefix, value: obj }] : [];
   return Object.entries(obj).flatMap(([k, v]) => {
     const key = prefix ? `${prefix}.${k}` : k;
-    if (typeof v === 'object' && v !== null && !Array.isArray(v)) {
-      return flattenObject(v as Record<string, unknown>, key);
+    if (isPlainObject(v)) {
+      return flattenObject(v, key, depth + 1);
+    }
+    if (Array.isArray(v) && v.length > 0 && v.every(isPlainObject)) {
+      if (v.length === 1) {
+        return flattenObject(v[0], key, depth + 1);
+      }
+      return v.flatMap((elem, idx) => flattenObject(elem, `${key}[${idx}]`, depth + 1));
+    }
+    // Avoid expanding raw log message payloads into fake schema keys.
+    if (key !== 'message' && key !== 'raw_data' && key !== 'raw_log') {
+      const parsed = tryParseJsonStructured(v);
+      if (parsed) {
+        if (Array.isArray(parsed)) {
+          if (parsed.length === 1) {
+            return flattenObject(parsed[0], key, depth + 1);
+          }
+          return parsed.flatMap((elem, idx) => flattenObject(elem, `${key}[${idx}]`, depth + 1));
+        }
+        return flattenObject(parsed, key, depth + 1);
+      }
     }
     return [{ key, value: v }];
   });
@@ -76,8 +120,15 @@ function fieldCategory(name: string): number {
     name === 'first_seen' || name === 'last_seen'
   ) return 1;
   // UDM `enriched_*`/`ioc_*`; OCSF `*.location.*`, `*.autonomous_system.*`,
-  // `enrichments.*` (NAN-5271).
-  if (name.startsWith('enriched.') || isGeoEnrichmentField(name) || isIocField(name)) return 2;
+  // `enrichments.*` / `enrichments[i].*` (NAN-5271).
+  if (
+    name.startsWith('enriched.') ||
+    name === 'enrichments' ||
+    name.startsWith('enrichments.') ||
+    name.startsWith('enrichments[') ||
+    isGeoEnrichmentField(name) ||
+    isIocField(name)
+  ) return 2;
   if (name.startsWith('lookup.') || name.startsWith('lookup_')) return 3;
   if (name.startsWith('ext.')) return 4;
   return 5;
@@ -99,7 +150,7 @@ function isInternalField(key: string): boolean {
   return key.startsWith('_match_') || key.startsWith('_nano_');
 }
 
-function visibleFields(event: Record<string, unknown>): string[] {
+function visibleFieldEntries(event: Record<string, unknown>): Array<{ key: string; value: unknown }> {
   return flattenObject(event)
     .filter(({ key, value }) => {
       if (isInternalField(key)) return false;
@@ -108,12 +159,11 @@ function visibleFields(event: Record<string, unknown>): string[] {
         key === 'prevalence_type' || key === 'total_occurrences';
       return isPrevalence || !isClickHouseDefault(value, key);
     })
-    .map(({ key }) => key)
     .sort((a, b) => {
-      const ca = fieldCategory(a);
-      const cb = fieldCategory(b);
+      const ca = fieldCategory(a.key);
+      const cb = fieldCategory(b.key);
       if (ca !== cb) return ca - cb;
-      return a.localeCompare(b);
+      return a.key.localeCompare(b.key);
     });
 }
 
@@ -215,21 +265,22 @@ function formatFieldValue(v: unknown, field: string): string {
   return typeof v === 'object' ? JSON.stringify(v) : String(v);
 }
 
-function getFieldValue(event: Record<string, unknown>, field: string): string {
-  // NAN-5300: matched events carry OCSF columns as FLAT dotted keys
-  // (`"process.name"`); a pure nested walk dropped every one of them.
-  const v = resolveEventPath(event, field);
-  if (v === undefined) return '';
-  if (isClickHouseDefault(v, field)) return '';
+function previewFormattedValue(v: unknown, field: string): string {
+  if (v === undefined || v === null || isClickHouseDefault(v, field)) return '';
   const s = formatFieldValue(v, field);
   return s.length > FIELD_PREVIEW_MAX ? `${s.slice(0, FIELD_PREVIEW_MAX)}… (${s.length} chars)` : s;
 }
 
-// Untruncated value for the copy button (the grid shows a bounded preview).
-function fullFieldValue(event: Record<string, unknown>, field: string): string {
-  const v = resolveEventPath(event, field);
-  if (v === undefined || isClickHouseDefault(v, field)) return '';
+function fullFormattedValue(v: unknown, field: string): string {
+  if (v === undefined || v === null || isClickHouseDefault(v, field)) return '';
   return formatFieldValue(v, field);
+}
+
+function getFieldValue(event: Record<string, unknown>, field: string): string {
+  // NAN-5300: matched events carry OCSF columns as FLAT dotted keys
+  // (`"process.name"`); a pure nested walk dropped every one of them.
+  const v = resolveEventPath(event, field);
+  return previewFormattedValue(v, field);
 }
 
 interface EventViewerProps {
@@ -353,7 +404,7 @@ export function EventViewer({
             const backcheck = raw._nano_late_arrival_backcheck === true;
             const rowSpan = isAggregateRow(raw) ? rowWindow(raw) : undefined;
             const latencyCell = backcheck ? <BackcheckBadge /> : <LatencyPill latency={lat} />;
-            const fields = isExpanded ? visibleFields(e) : [];
+            const fieldEntries = isExpanded ? visibleFieldEntries(e) : [];
             const messageField = getFieldValue(e, 'message');
 
             const standardPairs: Array<[string, string]> = [];
@@ -416,7 +467,7 @@ export function EventViewer({
                       )}
                     </div>
                     {messageField && (
-                      <div className="font-mono text-[11px] text-foreground/90 leading-[1.45] line-clamp-2 break-all">
+                      <div className="font-mono text-[11px] text-foreground/90 leading-[1.45] line-clamp-2 [overflow-wrap:anywhere]">
                         {messageField}
                       </div>
                     )}
@@ -449,22 +500,26 @@ export function EventViewer({
                     </div>
 
                     {/* Full field grid */}
-                    <div className="grid grid-cols-1 @min-[720px]:grid-cols-2 gap-x-5 gap-y-1">
-                      {fields.map((f) => {
-                        const v = getFieldValue(e, f);
-                        if (!v) return null;
-                        return (
-                          <div key={f} className="group flex items-start gap-2 border-b border-border/20 py-[3px]">
-                            <span className={cn('min-w-[130px] shrink-0 text-[10.5px] font-mono', fieldKeyColor(f))}>
-                              {f}:
-                            </span>
-                            <span className="text-[10.5px] font-mono text-foreground/90 break-all leading-[1.5]">
-                              {v}
-                            </span>
-                            <CopyValueButton field={f} value={fullFieldValue(e, f)} />
-                          </div>
-                        );
-                      })}
+                    <div className="@container">
+                      <div className="grid grid-cols-1 @min-[720px]:grid-cols-2 gap-x-5 gap-y-1">
+                        {fieldEntries.map(({ key: f, value: rawVal }) => {
+                          const v = previewFormattedValue(rawVal, f);
+                          if (!v) return null;
+                          return (
+                            <div key={f} className="group flex items-start gap-2 border-b border-border/20 py-[3px] min-w-0">
+                              <div className="flex-1 min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                                <span className={cn('min-w-[130px] max-w-full shrink-0 text-[10.5px] font-mono [overflow-wrap:anywhere]', fieldKeyColor(f))}>
+                                  {f}:
+                                </span>
+                                <span className="flex-1 min-w-[160px] max-w-full text-[10.5px] font-mono text-foreground/90 [overflow-wrap:anywhere] leading-[1.5]">
+                                  {v}
+                                </span>
+                              </div>
+                              <CopyValueButton field={f} value={fullFormattedValue(rawVal, f)} />
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
 
                     {/* Raw JSON */}

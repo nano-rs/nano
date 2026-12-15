@@ -249,6 +249,7 @@ export function entryRequirement(entry: MarketplaceCatalogEntry, caps: Capabilit
 }
 
 function entryStage(entry: MarketplaceCatalogEntry): string {
+  if (entry.execution_backend === 'bulk_feed') return 'declarative_bulk_feed';
   if (entry.execution_backend === 'identity' || entry.category === 'identity') return 'identity_directory_sync';
   if (entry.execution_backend === 'collector' || entry.category === 'collector') return 'scheduled_pull';
   if (entry.category === 'agent' || 'artifact_types' in (entry.config ?? {})) return 'agent_on_demand';
@@ -260,10 +261,26 @@ function entryReason(entry: MarketplaceCatalogEntry, requirement: InventoryRequi
   if (requirement) return 'requires_capability';
   if (!entry.installed) return 'not_installed';
   if (!entry.enabled) return 'disabled';
-  // A lookup's key lives on its threat-intel provider, not on the catalog row.
-  if (entry.requires_credential === 'required' && !entry.has_credentials && entry.execution_backend !== 'lookup') return 'missing_credentials';
+  // A lookup's key lives on its threat-intel provider, not on the catalog row;
+  // a bulk_feed may also bind credentials via a saved vault connection_id.
+  const hasBulkFeedConnection =
+    entry.execution_backend === 'bulk_feed' &&
+    typeof entry.config?.connection_id === 'string' &&
+    entry.config.connection_id.trim().length > 0;
+  if (
+    entry.requires_credential === 'required' &&
+    !entry.has_credentials &&
+    !hasBulkFeedConnection &&
+    entry.execution_backend !== 'lookup'
+  ) {
+    return 'missing_credentials';
+  }
   if (entry.last_sync_status === 'failed' || entry.last_error) return 'sync_failed';
-  const syncs = entry.category === 'data' || entry.execution_backend === 'native' || entry.category === 'identity';
+  const syncs =
+    entry.category === 'data' ||
+    entry.execution_backend === 'native' ||
+    entry.execution_backend === 'bulk_feed' ||
+    entry.category === 'identity';
   if (syncs && !entry.last_sync_at && !entry.is_syncing) return 'not_synced';
   return null;
 }

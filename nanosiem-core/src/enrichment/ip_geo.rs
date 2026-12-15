@@ -51,6 +51,18 @@ pub const IP_STAGING_REFRESH: &str = "nanosiem.ip_enrichment_dict_refresh";
 /// The dictionaries in reload order: attrs (the superset) before the trie.
 pub const IP_GEO_DICTS: [&str; 2] = [IP_GEO_ATTRS_DICT, IP_GEO_TRIE_DICT];
 
+/// Additive IP context IP_TRIE dictionary (`clickhouse/205_bulk_feed_slots.sql`):
+/// network -> `ctx_id` (UInt64).
+pub const IP_CONTEXT_TRIE_DICT: &str = "nanosiem.ip_context_trie_dict";
+/// Additive IP context HASHED dictionary: `ctx_id` -> `(namespace, slug, attrs_json)`.
+pub const IP_CONTEXT_ATTRS_DICT: &str = "nanosiem.ip_context_attrs_dict";
+/// Refreshable APPEND view recording recent IP context attribute combinations.
+pub const IP_CONTEXT_HISTORY_REFRESH: &str = "nanosiem.ip_context_attrs_history_refresh";
+/// Refreshable view materializing active IP context rows into staging.
+pub const IP_CONTEXT_STAGING_REFRESH: &str = "nanosiem.ip_context_dict_refresh";
+/// Reload order for IP context dictionaries: attrs before trie.
+pub const IP_CONTEXT_DICTS: [&str; 2] = [IP_CONTEXT_ATTRS_DICT, IP_CONTEXT_TRIE_DICT];
+
 /// Attempts per dictionary reload in [`reload_pair`].
 const RELOAD_ATTEMPTS: u32 = 3;
 /// Upper bound on waiting for a refreshable view.
@@ -67,6 +79,9 @@ pub const IP_GEO_ATTRIBUTES: [&str; 7] = [
     "as_domain",
 ];
 
+/// The three attributes [`IP_CONTEXT_ATTRS_DICT`] serves (`clickhouse/205_bulk_feed_slots.sql`).
+pub const IP_CONTEXT_ATTRIBUTES: [&str; 3] = ["namespace", "slug", "attrs_json"];
+
 /// ClickHouse expression for one geo attribute of the IP in `ip` (a String
 /// expression). Returns '' for an empty IP, an IP no network covers, or an
 /// unknown geo_id, exactly like the former single `ip_enrichment_dict`
@@ -77,6 +92,78 @@ pub fn geo_attr_expr(attr: &str, ip: &str) -> String {
          dictGetOrDefault('{IP_GEO_TRIE_DICT}', 'geo_id', toIPv4OrDefault({ip}), toUInt64(0)), \
          dictGetOrDefault('{IP_GEO_TRIE_DICT}', 'geo_id', toIPv6OrDefault({ip}), toUInt64(0))), ''), '')"
     )
+}
+
+/// ClickHouse expression for one IP context attribute (`attrs_json`, `namespace`, or `slug`)
+/// from the split `ip_context_trie_dict` / `ip_context_attrs_dict` pair.
+pub fn ip_context_attr_expr(attr: &str, ip: &str) -> String {
+    format!(
+        "if({ip} != '', dictGetOrDefault('{IP_CONTEXT_ATTRS_DICT}', '{attr}', if(isIPv4String({ip}), \
+         dictGetOrDefault('{IP_CONTEXT_TRIE_DICT}', 'ctx_id', toIPv4OrDefault({ip}), toUInt64(0)), \
+         dictGetOrDefault('{IP_CONTEXT_TRIE_DICT}', 'ctx_id', toIPv6OrDefault({ip}), toUInt64(0))), ''), '')"
+    )
+}
+
+/// Build the parameterized ClickHouse `SELECT` query for bulk IP geo/ASN dictionary lookups
+/// over an injected `Array(String)` of IPs (`SELECT arrayJoin(?) AS ip`).
+pub fn bulk_ip_geo_lookup_sql() -> String {
+    let attr = |name: &str| geo_attr_expr(name, "ip");
+    format!(
+        "SELECT \
+            ip, \
+            {country}, {country_code}, {continent}, {continent_code}, \
+            {asn}, {as_name}, {as_domain} \
+         FROM (SELECT arrayJoin(?) AS ip)",
+        country = attr("country"),
+        country_code = attr("country_code"),
+        continent = attr("continent"),
+        continent_code = attr("continent_code"),
+        asn = attr("asn"),
+        as_name = attr("as_name"),
+        as_domain = attr("as_domain"),
+    )
+}
+
+/// Build the parameterized ClickHouse `SELECT` query for bulk additive IP context dictionary
+/// lookups (`ip_context_trie_dict` -> `ip_context_attrs_dict`, migration 205 / Fable P1-9)
+/// over an injected `Array(String)` of IPs (`SELECT arrayJoin(?) AS ip`).
+pub fn bulk_ip_context_lookup_sql() -> String {
+    let attr = |name: &str| ip_context_attr_expr(name, "ip");
+    format!(
+        "SELECT \
+            ip, \
+            {namespace}, {slug}, {attrs_json} \
+         FROM (SELECT arrayJoin(?) AS ip)",
+        namespace = attr("namespace"),
+        slug = attr("slug"),
+        attrs_json = attr("attrs_json"),
+    )
+}
+
+/// `SYSTEM RELOAD DICTIONARY` statements for the IP context dictionaries, attrs first.
+pub fn ip_context_reload_statements(on_cluster: &str) -> Vec<String> {
+    IP_CONTEXT_DICTS
+        .iter()
+        .map(|dict| format!("SYSTEM RELOAD DICTIONARY{on_cluster} {dict}"))
+        .collect()
+}
+
+/// Reload both IP context dictionaries as one generation (attrs before trie).
+pub async fn reload_ip_context_pair(
+    ch_admin: &clickhouse::Client,
+    ch: &clickhouse::Client,
+    on_cluster: &str,
+) -> Result<()> {
+    refresh_view_and_wait(ch_admin, IP_CONTEXT_HISTORY_REFRESH, on_cluster).await?;
+    let ch = crate::db::dual_pool::runtime_on_cluster_ddl_options(on_cluster)
+        .iter()
+        .fold(ch.clone(), |client, (name, value)| {
+            client.with_setting(*name, *value)
+        });
+    for sql in ip_context_reload_statements(on_cluster) {
+        reload_with_retry(&ch, &sql).await?;
+    }
+    Ok(())
 }
 
 /// `SYSTEM RELOAD DICTIONARY` statements for the geo dictionaries, in

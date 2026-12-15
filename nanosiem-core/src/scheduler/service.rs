@@ -408,11 +408,41 @@ impl SchedulerService {
 
         // NAN-2018 + WS4: SSRF-validate, resolve, and DNS-pin EVERY hop
         // (including redirects), refuse HTTPS -> HTTP downgrades, and strip
-        // `job.auth_headers` whenever a redirect crosses origin boundaries.
-        let auth_headers: Option<Vec<(String, String)>> = job
-            .auth_headers
-            .as_ref()
-            .map(|h| h.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        // auth headers whenever a redirect crosses origin boundaries.
+        //
+        // Connection vault consolidation (backward-compatible):
+        // - When `connection_id` is `Some(cid)`, decrypt from `cloud_credentials`
+        //   (fail-closed if missing or undecryptable!), map vault auth fields to
+        //   HTTP headers, then overlay any explicit `job.auth_headers`.
+        // - When `connection_id` is `None`, run the existing `auth_headers` path
+        //   100% unchanged.
+        let auth_headers: Option<Vec<(String, String)>> = if let Some(cid) = job.connection_id {
+            let crypto = crate::crypto::EncryptionService::try_from_env().map_err(|e| {
+                SchedulerError::FetchError(format!(
+                    "Failed to resolve vault connection {cid}: {e}"
+                ))
+            })?;
+            let cred_repo =
+                crate::parsers::CredentialRepository::with_crypto(self.pool.clone(), crypto);
+            let payload = cred_repo.get_decrypted(cid).await.map_err(|e| {
+                SchedulerError::FetchError(format!(
+                    "Failed to resolve vault connection {cid}: {e}"
+                ))
+            })?;
+            let _ = cred_repo.mark_used(cid).await;
+            let resolved =
+                build_auth_headers_from_credential(&payload, job.auth_headers.as_ref())?;
+            if resolved.is_empty() {
+                return Err(SchedulerError::FetchError(format!(
+                    "vault connection {cid} produced no usable auth headers"
+                )));
+            }
+            Some(resolved)
+        } else {
+            job.auth_headers
+                .as_ref()
+                .map(|h| h.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        };
         let response = SsrfValidator::http_allowed_validator()
             .get_with_pinned_redirects(
                 &job.url,
@@ -1130,6 +1160,134 @@ mod tests {
     }
 }
 
+/// Build outbound HTTP authentication headers from a decrypted `cloud_credentials`
+/// JSON object, overlaying any explicit per-job `auth_headers`.
+///
+/// Supported vault payload keys (matched case-insensitively across both lowercase and
+/// uppercase connector spec names such as `API_TOKEN`, `SPUR_TOKEN`, `API_KEY`,
+/// `BEARER_TOKEN`, `TOKEN`, `AUTHORIZATION`, `HEADERS`, `USERNAME`/`PASSWORD`, `HEADER_NAME`;
+/// later keys overwrite same-name headers case-insensitively, and explicit `auth_headers`
+/// always overlay last):
+/// 1. `headers` / `HEADERS`: JSON object of `{ "Header-Name": "value" }`
+/// 2. `username` + `password` (`USERNAME` + `PASSWORD`): HTTP Basic `Authorization: Basic <base64>`
+/// 3. `spur_token` / `SPUR_TOKEN`: `<header_name>` (default `Token`)
+/// 4. `header_name` + `api_key` (`HEADER_NAME` + `API_KEY`, default `X-API-Key`)
+/// 5. `api_token` / `API_TOKEN`: `<header_name>` if set, else `Authorization: Bearer <token>`
+/// 6. `bearer_token` / `token` (`BEARER_TOKEN` / `TOKEN`): `Authorization: Bearer <token>`
+/// 7. `authorization` / `AUTHORIZATION`: verbatim `Authorization` header value
+///
+/// **Fail-closed (Fable R1 P1-4):** returns `Err(SchedulerError::FetchError(...))` if the
+/// vault credential payload itself produces zero usable authentication headers — never
+/// running a connection-bound job unauthenticated.
+pub fn build_auth_headers_from_credential(
+    payload: &serde_json::Value,
+    explicit_headers: Option<&std::collections::HashMap<String, String>>,
+) -> Result<Vec<(String, String)>, SchedulerError> {
+    let Some(obj) = payload.as_object() else {
+        return Err(SchedulerError::FetchError(
+            "Vault credential payload must be a JSON object".to_string(),
+        ));
+    };
+
+    let get_ci = |target: &str| -> Option<&serde_json::Value> {
+        obj.get(target).or_else(|| {
+            obj.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                .map(|(_, v)| v)
+        })
+    };
+    let non_empty_ci = |target: &str| -> Option<&str> {
+        get_ci(target)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let format_bearer = |tok: &str| -> String {
+        if tok
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+        {
+            tok.to_string()
+        } else {
+            format!("Bearer {tok}")
+        }
+    };
+
+    // Case-insensitive header map preserving the winning header casing.
+    let mut headers: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+    let insert_header = |headers: &mut std::collections::BTreeMap<String, (String, String)>,
+                         name: String,
+                         value: String| {
+        let trimmed_name = name.trim().to_string();
+        if !trimmed_name.is_empty() && !value.is_empty() {
+            headers.insert(trimmed_name.to_ascii_lowercase(), (trimmed_name, value));
+        }
+    };
+
+    if let Some(map) = get_ci("headers").and_then(|v| v.as_object()) {
+        for (k, v) in map {
+            if let Some(val) = v.as_str() {
+                insert_header(&mut headers, k.clone(), val.to_string());
+            }
+        }
+    }
+
+    if let (Some(user), Some(pass)) = (
+        non_empty_ci("username"),
+        get_ci("password").and_then(|v| v.as_str()),
+    ) {
+        let raw = format!("{user}:{pass}");
+        let encoded =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, raw.as_bytes());
+        insert_header(&mut headers, "Authorization".to_string(), format!("Basic {encoded}"));
+    }
+
+    let custom_header_name = non_empty_ci("header_name");
+
+    if let Some(spur_tok) = non_empty_ci("spur_token") {
+        let header_name = custom_header_name.unwrap_or("Token");
+        insert_header(&mut headers, header_name.to_string(), spur_tok.to_string());
+    }
+
+    if let Some(api_key) = non_empty_ci("api_key") {
+        let header_name = custom_header_name.unwrap_or("X-API-Key");
+        insert_header(&mut headers, header_name.to_string(), api_key.to_string());
+    }
+
+    if let Some(api_tok) = non_empty_ci("api_token") {
+        if let Some(header_name) = custom_header_name {
+            insert_header(&mut headers, header_name.to_string(), api_tok.to_string());
+        } else {
+            insert_header(&mut headers, "Authorization".to_string(), format_bearer(api_tok));
+        }
+    }
+
+    if let Some(tok) = non_empty_ci("bearer_token").or_else(|| non_empty_ci("token")) {
+        insert_header(&mut headers, "Authorization".to_string(), format_bearer(tok));
+    }
+
+    if let Some(auth) = non_empty_ci("authorization") {
+        insert_header(&mut headers, "Authorization".to_string(), auth.to_string());
+    }
+
+    // Fable R1 P1-4: Fail closed if the vault credential itself produced zero auth headers,
+    // even when unrelated explicit headers are configured on the job.
+    if headers.is_empty() {
+        return Err(SchedulerError::FetchError(
+            "vault connection produced no usable auth headers".to_string(),
+        ));
+    }
+
+    if let Some(explicit) = explicit_headers {
+        for (k, v) in explicit {
+            insert_header(&mut headers, k.clone(), v.clone());
+        }
+    }
+
+    Ok(headers.into_values().collect())
+}
+
 /// Refuse outbound scheduled feed fetches when `AIRGAP_MODE=true`.
 pub(crate) fn ensure_scheduler_egress_allowed(air_gapped: bool) -> Result<(), SchedulerError> {
     if air_gapped {
@@ -1187,6 +1345,189 @@ mod airgap_tests {
                 Some(4_096),
             ),
             128 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn vault_connection_auth_header_mapping_and_explicit_overlay_precedence() {
+        use std::collections::HashMap;
+
+        // 1. Bearer token + explicit header overlay (explicit wins on collision, adds new headers).
+        let payload = serde_json::json!({
+            "bearer_token": "vault-secret-tok",
+            "headers": {
+                "X-Tenant": "acme",
+                "X-Override": "from-vault"
+            }
+        });
+        let explicit = HashMap::from([
+            ("x-override".to_string(), "from-explicit".to_string()),
+            ("X-Extra".to_string(), "extra-val".to_string()),
+        ]);
+        let headers: HashMap<String, String> =
+            build_auth_headers_from_credential(&payload, Some(&explicit))
+                .expect("valid vault payload")
+                .into_iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                .collect();
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer vault-secret-tok")
+        );
+        assert_eq!(headers.get("x-tenant").map(String::as_str), Some("acme"));
+        assert_eq!(
+            headers.get("x-override").map(String::as_str),
+            Some("from-explicit")
+        );
+        assert_eq!(
+            headers.get("x-extra").map(String::as_str),
+            Some("extra-val")
+        );
+
+        // 2. API key header (`header_name` + `api_key`).
+        let api_key_payload = serde_json::json!({
+            "header_name": "Token",
+            "api_key": "spur-api-key"
+        });
+        let headers = build_auth_headers_from_credential(&api_key_payload, None).unwrap();
+        assert_eq!(
+            headers,
+            vec![("Token".to_string(), "spur-api-key".to_string())]
+        );
+
+        // 3. Basic auth (`username` + `password`).
+        let basic_payload = serde_json::json!({
+            "username": "alice",
+            "password": "s3cr3t"
+        });
+        let headers = build_auth_headers_from_credential(&basic_payload, None).unwrap();
+        assert_eq!(
+            headers,
+            vec![("Authorization".to_string(), "Basic YWxpY2U6czNjcjN0".to_string())]
+        );
+
+        // 4. Verbatim `authorization` takes precedence over `token`.
+        let verbatim_payload = serde_json::json!({
+            "token": "ignored-tok",
+            "authorization": "ApiKey custom-scheme"
+        });
+        let headers = build_auth_headers_from_credential(&verbatim_payload, None).unwrap();
+        assert_eq!(
+            headers,
+            vec![("Authorization".to_string(), "ApiKey custom-scheme".to_string())]
+        );
+
+        // 5. Non-object vault payload fails closed.
+        assert!(build_auth_headers_from_credential(&serde_json::json!("not-an-object"), None).is_err());
+
+        // 6. Uppercase / case-insensitive spec keys (`API_TOKEN`, `SPUR_TOKEN`, `API_KEY`,
+        // `BEARER_TOKEN`, `TOKEN`, `AUTHORIZATION`, `HEADERS`, `USERNAME`/`PASSWORD`, `HEADER_NAME`).
+        let api_token_headers =
+            build_auth_headers_from_credential(&serde_json::json!({ "API_TOKEN": "okta-tok-1" }), None)
+                .unwrap();
+        assert_eq!(
+            api_token_headers,
+            vec![("Authorization".to_string(), "Bearer okta-tok-1".to_string())]
+        );
+
+        let spur_headers =
+            build_auth_headers_from_credential(&serde_json::json!({ "SPUR_TOKEN": "spur-tok-1" }), None)
+                .unwrap();
+        assert_eq!(
+            spur_headers,
+            vec![("Token".to_string(), "spur-tok-1".to_string())]
+        );
+
+        let custom_key_headers = build_auth_headers_from_credential(
+            &serde_json::json!({ "HEADER_NAME": "X-Custom-Auth", "API_KEY": "k-123" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            custom_key_headers,
+            vec![("X-Custom-Auth".to_string(), "k-123".to_string())]
+        );
+
+        let upper_basic = build_auth_headers_from_credential(
+            &serde_json::json!({ "USERNAME": "alice", "PASSWORD": "s3cr3t" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            upper_basic,
+            vec![("Authorization".to_string(), "Basic YWxpY2U6czNjcjN0".to_string())]
+        );
+
+        let upper_headers = build_auth_headers_from_credential(
+            &serde_json::json!({ "HEADERS": { "X-Feed-Key": "val-1" } }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            upper_headers,
+            vec![("X-Feed-Key".to_string(), "val-1".to_string())]
+        );
+
+        // 7. P1-4 Fail-closed: an unmappable / empty vault payload MUST error — NEVER return empty/None
+        // even when explicit headers are supplied on the job.
+        let unmappable = serde_json::json!({ "CLIENT_SECRET": "oauth-only", "TENANT_ID": "abc" });
+        let err = build_auth_headers_from_credential(&unmappable, Some(&explicit))
+            .expect_err("unmappable vault payload must fail closed");
+        assert!(
+            err.to_string().contains("no usable auth headers"),
+            "unexpected error: {err}"
+        );
+        let empty_err = build_auth_headers_from_credential(&serde_json::json!({}), None)
+            .expect_err("empty vault payload must fail closed");
+        assert!(
+            empty_err.to_string().contains("no usable auth headers"),
+            "unexpected error: {empty_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_job_with_missing_connection_id_fails_closed() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:9/nanosiem")
+            .unwrap();
+        let service = SchedulerService::new(pool);
+        let now = Utc::now();
+        let job = ScheduledJob {
+            id: Uuid::now_v7(),
+            name: "vault-backed-lookup".to_string(),
+            description: None,
+            cron_expression: "0 * * * *".to_string(),
+            url: "https://example.invalid/feed.csv".to_string(),
+            auth_headers: None,
+            connection_id: Some(Uuid::now_v7()),
+            destination: crate::upload::UploadDestination::LookupTable {
+                table_name: "t".to_string(),
+                primary_key: None,
+                mode: crate::upload::LookupMode::Replace,
+            },
+            parser_config: crate::upload::ParserConfig::default(),
+            retry_policy: RetryPolicy {
+                max_retries: 0,
+                retry_delay_secs: 1,
+            },
+            enabled: true,
+            last_run_at: None,
+            last_run_status: None,
+            last_run_error: None,
+            next_run_at: None,
+            lookup_table_name: "t".to_string(),
+            created_at: now,
+            updated_at: now,
+            claim_generation: 0,
+            claim_run_id: None,
+        };
+        let err = service
+            .fetch_and_process(&job, Uuid::now_v7(), None)
+            .await
+            .expect_err("unreachable/missing vault connection_id must fail closed before HTTP fetch");
+        assert!(
+            err.to_string().contains("Failed to resolve vault connection"),
+            "unexpected error: {err}"
         );
     }
 }

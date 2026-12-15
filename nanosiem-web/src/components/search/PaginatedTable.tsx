@@ -6,6 +6,12 @@ import { InfoTip } from '@/components/ui/info-tip';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, BookOpen, ArrowUp, ArrowDown, ArrowUpDown, Copy, Check, Table, Download } from 'lucide-react';
 import { IpIdentityPopover } from './IpIdentityPopover';
+import {
+  IdentityCandidatesDisclosure,
+  IdentityConfidenceGuard,
+} from './IdentityConfidenceGuard';
+import { parseIdentityCandidates } from './identity-confidence';
+import type { IdentityConfidenceLevel } from '@/lib/api/types';
 import { useSchemaEntityMap } from '@/hooks/useSchemaEntityMap';
 import { SEMANTIC_FIELDS, semanticFieldsFor } from '@/lib/schema-fields';
 import { cn, isClickHouseDefault } from '@/lib/utils';
@@ -734,9 +740,57 @@ export function PaginatedTable({
                       );
                     }
 
+                    // Non-DHCP IP reassignment confidence guard cells from `| resolve_identity`
+                    const isIdentityConfidenceCol =
+                      key === 'identity_confidence' || key.endsWith('_identity_confidence');
+                    if (isIdentityConfidenceCol && typeof value === 'string' && value.trim()) {
+                      const prefix = key.slice(0, key.length - 'identity_confidence'.length);
+                      const rowFields = result.fields;
+                      const suspected =
+                        rowFields[`${prefix}reassignment_suspected`] === true ||
+                        rowFields[`${prefix}identity_reassignment_suspected`] === true ||
+                        rowFields.reassignment_suspected === true;
+                      const srcProv = rowFields[`${prefix}identity_source`] ?? rowFields.identity_source;
+                      const gapVal = rowFields[`${prefix}identity_gap_secs`] ?? rowFields.identity_gap_secs;
+                      const cands = parseIdentityCandidates(
+                        rowFields[`${prefix}identity_candidates`] ?? rowFields.identity_candidates,
+                      );
+                      return (
+                        <TableCell key={key} className="px-3 py-1.5 align-top">
+                          <IdentityConfidenceGuard
+                            compact
+                            guard={{
+                              identity_confidence: value as IdentityConfidenceLevel,
+                              identity_source: typeof srcProv === 'string' ? srcProv : null,
+                              reassignment_suspected: suspected,
+                              identity_gap_secs: typeof gapVal === 'number' ? gapVal : null,
+                              identity_candidates: cands,
+                            }}
+                          />
+                        </TableCell>
+                      );
+                    }
+
+                    const isIdentityCandidatesCol =
+                      key === 'identity_candidates' || key.endsWith('_identity_candidates');
+                    if (isIdentityCandidatesCol) {
+                      const cands = parseIdentityCandidates(value);
+                      if (cands.length > 0) {
+                        return (
+                          <TableCell key={key} className="px-3 py-1.5 align-top">
+                            <IdentityCandidatesDisclosure candidates={cands} compact />
+                          </TableCell>
+                        );
+                      }
+                    }
+
                     const formattedNumber = typeof value === 'number' && !isTime
                       ? (Number.isInteger(value) ? String(value) : value.toFixed(2))
                       : null;
+                    const rowTimestampIso =
+                      result.timestamp instanceof Date && !Number.isNaN(result.timestamp.getTime())
+                        ? result.timestamp.toISOString()
+                        : undefined;
 
                     return (
                       <TableCell
@@ -778,7 +832,7 @@ export function PaginatedTable({
                             )}
                             {/* IP identity popover for IP fields */}
                             {resolveEntityType(key) === 'ip' && typeof value === 'string' && value.trim() && (
-                              <IpIdentityPopover ip={value} />
+                              <IpIdentityPopover ip={value} timestamp={rowTimestampIso} />
                             )}
                             {/* Add to notebook button for entity fields */}
                             {(() => {

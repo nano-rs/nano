@@ -57,6 +57,7 @@ async fn async_main(runtime_config: SearchRuntimeConfig) -> Result<()> {
     let _tracing_guard = nanosiem_core::telemetry::init_tracing("nanosiem-search");
     // NAN-6097: zero-new-crate opt-in Sentry Envelope v7 telemetry (no-op unless SENTRY_DSN is set).
     let _sentry_guard = nanosiem_core::sentry_telemetry::init_from_env("nanosiem-search");
+    nano_budget::RuntimeResourceBudget::detect().log_resolved("nanosiem-search");
 
     tracing::info!(
         worker_threads = runtime_config.worker_threads,
@@ -130,9 +131,10 @@ async fn async_main(runtime_config: SearchRuntimeConfig) -> Result<()> {
                     data_dir = %data_dir.display(),
                     "Booting in nano-ocsf mode (PostgreSQL connected, ZERO ClickHouse)"
                 );
-                let dual_pool_config =
+                let mut dual_pool_config =
                     DualPoolConfig::from_env_with_clickhouse_url("http://127.0.0.1:1".to_string())
                         .map_err(|e| anyhow::anyhow!("Failed to load database config: {}", e))?;
+                apply_budget_pg_pool_default(&mut dual_pool_config);
                 let dual_pool = DualPool::new_without_clickhouse(&dual_pool_config)
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to connect to PostgreSQL: {}", e))?;
@@ -146,8 +148,9 @@ async fn async_main(runtime_config: SearchRuntimeConfig) -> Result<()> {
         } else {
             // Initialize DualPool (ClickHouse + PostgreSQL)
             tracing::info!("Connecting to databases...");
-            let dual_pool_config = DualPoolConfig::from_env()
+            let mut dual_pool_config = DualPoolConfig::from_env()
                 .map_err(|e| anyhow::anyhow!("Failed to load database config: {}", e))?;
+            apply_budget_pg_pool_default(&mut dual_pool_config);
 
             let mut dual_pool = DualPool::new(&dual_pool_config)
                 .await
@@ -356,6 +359,18 @@ async fn async_main(runtime_config: SearchRuntimeConfig) -> Result<()> {
     .await?;
 
     Ok(())
+}
+
+fn apply_budget_pg_pool_default(config: &mut DualPoolConfig) {
+    let explicit_pg_max = std::env::var("PG_MAX_CONNECTIONS")
+        .ok()
+        .filter(|s| !nano_budget::is_auto_or_empty(s))
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0);
+    if explicit_pg_max.is_none() {
+        config.pg_max_connections = nano_budget::RuntimeResourceBudget::detect()
+            .pg_pool_max_connections();
+    }
 }
 
 async fn verify_postgres_schema(dual_pool: &DualPool) -> Result<()> {

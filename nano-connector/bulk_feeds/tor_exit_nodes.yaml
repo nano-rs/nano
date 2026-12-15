@@ -1,0 +1,25 @@
+# Official declarative BulkFeed specification for the Tor Project bulk exit node list.
+# Compiles into NanoIocFeedDoc folded into NanoStore's BinaryFuse8 IocMatcher and ClickHouse.
+version: 1
+slug: tor_exit_nodes
+name: "Tor Exit Nodes"
+description: "Active Tor network exit node IP addresses published by the Tor Project."
+kind: ioc
+slot: ioc
+schedule: "0 */3 * * *"
+allow:
+  - host: check.torproject.org
+    path_prefixes:
+      - "/torbulkexitlist"
+auth:
+  type: none
+source:
+  url: "https://check.torproject.org/torbulkexitlist"
+  compression: none
+  format: lines
+  max_decompressed_bytes: 16777216
+  comment_prefix: "#"
+key:
+  static_ioc_type: ip
+  static_threat_type: tor_exit
+  static_confidence: 90

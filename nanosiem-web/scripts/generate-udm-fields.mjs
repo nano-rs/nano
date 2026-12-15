@@ -34,9 +34,9 @@ if (existsSync(resolve(ROOT, '../nano-main/docs-site/public'))) {
 const EXTRA_TS_FIELDS = [
   '_time', '_inserted_at',
   'first_seen', 'last_seen', 'count', 'raw_risk_score',
-  'prevalence_domain', 'prevalence_registered_domain',
+  'prevalence_file_hash', 'prevalence_domain', 'prevalence_registered_domain',
   'prevalence_dst_ip', 'prevalence_src_ip', 'prevalence_web_src_ip',
-  'prevalence_process_name', 'prevalence_parent_child',
+  'prevalence_process_name', 'prevalence_parent_child', 'prevalence_min',
   'prevalence_host_count', 'prevalence_rarity', 'prevalence_is_exact',
   'hash_prevalence', 'hash_first_seen',
   'domain_prevalence', 'domain_first_seen', 'domain_last_seen',

@@ -54,6 +54,7 @@ import { urlFirstRowIsHeader } from '@/lib/lookup-header';
 import type { FileFormat, UpsertLookupIngestionRequest } from '@/lib/api';
 import { lookupRowId } from '@/lib/api/types';
 import { SourceTag, type LookupSource } from '@/components/lookup/shared';
+import { VaultConnectionSelect } from '@/components/credentials/VaultConnectionSelect';
 import {
   useLookupTable,
   useLookupQuery,
@@ -181,7 +182,16 @@ export function LookupTableView() {
 
   const [ingestionOpen, setIngestionOpen] = useState(false);
   const [ingestionForm, setIngestionForm] = useState<{
-    url: string; cron_expression: string; format: FileFormat; mode: 'replace' | 'append'; enabled: boolean; hasHeader: boolean;
+    url: string;
+    cron_expression: string;
+    format: FileFormat;
+    mode: 'replace' | 'append';
+    enabled: boolean;
+    hasHeader: boolean;
+    connection_id: string;
+    initial_connection_id: string;
+    auth_headers: Array<{ key: string; value: string }>;
+    auth_headers_modified: boolean;
   } | null>(null);
   const [ingestionDirty, setIngestionDirty] = useState(false);
   const [ingestionHeaderEdited, setIngestionHeaderEdited] = useState(false);
@@ -210,6 +220,7 @@ export function LookupTableView() {
   useEffect(() => {
     if (ingestion && !ingestionForm) {
       setIngestionHeaderEdited(ingestion.parser_config.has_header != null);
+      const storedConnectionId = ingestion.connection_id ?? '';
       setIngestionForm({
         url: ingestion.url,
         cron_expression: ingestion.cron_expression,
@@ -217,6 +228,10 @@ export function LookupTableView() {
         hasHeader: ingestion.parser_config.has_header ?? ingestion.parser_config.csv_has_headers ?? true,
         mode: ingestion.destination.mode || 'replace',
         enabled: ingestion.enabled,
+        connection_id: storedConnectionId,
+        initial_connection_id: storedConnectionId,
+        auth_headers: Object.entries(ingestion.auth_headers ?? {}).map(([key, value]) => ({ key, value })),
+        auth_headers_modified: false,
       });
       setIngestionOpen(true);
     }
@@ -224,6 +239,11 @@ export function LookupTableView() {
 
   const updateIngestionField = <K extends keyof NonNullable<typeof ingestionForm>>(key: K, value: NonNullable<typeof ingestionForm>[K]) => {
     setIngestionForm((prev) => prev ? { ...prev, [key]: value } : prev);
+    setIngestionDirty(true);
+  };
+
+  const updateInlineAuthHeaders = (next: Array<{ key: string; value: string }>) => {
+    setIngestionForm((prev) => prev ? { ...prev, auth_headers: next, auth_headers_modified: true } : prev);
     setIngestionDirty(true);
   };
 
@@ -241,9 +261,30 @@ export function LookupTableView() {
 
   const handleSaveIngestion = async () => {
     if (!name || !ingestionForm) return;
+    const cleanedHeaders: Record<string, string> = {};
+    for (const row of ingestionForm.auth_headers) {
+      const k = row.key.trim();
+      if (k) cleanedHeaders[k] = row.value;
+    }
+    const shouldIncludeHeaders =
+      ingestionForm.auth_headers_modified ||
+      (!ingestion && Object.keys(cleanedHeaders).length > 0);
+    const nextConnectionId = ingestionForm.connection_id.trim();
+    const storedConnectionId = ingestionForm.initial_connection_id.trim();
+    // R2-26: Backend treats omitted `connection_id` as "keep stored binding" (P3-1).
+    // When switching a stored connection back to None/Manual, explicitly send
+    // `clear_connection_id: true` and omit `connection_id`; when unchanged, omit
+    // `clear_connection_id`.
+    const detachingConnection = Boolean(storedConnectionId) && !nextConnectionId;
     const request: UpsertLookupIngestionRequest = {
       url: ingestionForm.url,
       cron_expression: ingestionForm.cron_expression,
+      ...(detachingConnection
+        ? { clear_connection_id: true }
+        : nextConnectionId
+          ? { connection_id: nextConnectionId }
+          : {}),
+      ...(shouldIncludeHeaders ? { auth_headers: cleanedHeaders } : {}),
       parser_config: { format: ingestionForm.format, has_header: ingestionHeaderEdited ? ingestionForm.hasHeader : undefined },
       mode: ingestionForm.mode,
       enabled: ingestionForm.enabled,
@@ -252,6 +293,16 @@ export function LookupTableView() {
       await upsertIngestion({ name, request });
       toast({ title: 'Ingestion saved' });
       setIngestionDirty(false);
+      setIngestionForm((prev) =>
+        prev
+          ? {
+              ...prev,
+              connection_id: nextConnectionId,
+              initial_connection_id: nextConnectionId,
+              auth_headers_modified: false,
+            }
+          : prev,
+      );
       refetchIngestion();
     } catch (err) {
       toast({ title: 'Failed to save ingestion', description: err instanceof Error ? err.message : 'Unknown error', variant: 'destructive' });
@@ -304,7 +355,18 @@ export function LookupTableView() {
 
   const startNewIngestion = () => {
     setIngestionHeaderEdited(false);
-    setIngestionForm({ url: '', cron_expression: '0 0 * * *', format: 'csv', mode: 'replace', enabled: true, hasHeader: true });
+    setIngestionForm({
+      url: '',
+      cron_expression: '0 0 * * *',
+      format: 'csv',
+      mode: 'replace',
+      enabled: true,
+      hasHeader: true,
+      connection_id: '',
+      initial_connection_id: '',
+      auth_headers: [],
+      auth_headers_modified: false,
+    });
     setIngestionDirty(true);
     setIngestionOpen(true);
   };
@@ -801,6 +863,11 @@ export function LookupTableView() {
                       <span className={`inline-flex items-center h-[18px] px-1.5 rounded-sm border font-mono text-[10.5px] ${ingestion.enabled ? 'text-[var(--success)] bg-[color-mix(in_srgb,var(--success)_10%,transparent)] border-[color-mix(in_srgb,var(--success)_30%,transparent)]' : 'text-muted-foreground bg-foreground/[0.05] border-border'}`}>
                         {ingestion.enabled ? 'enabled' : 'disabled'}
                       </span>
+                      {ingestion.connection_id && (
+                        <span className="inline-flex items-center h-[18px] px-1.5 rounded-sm border border-primary/30 bg-primary/10 text-primary font-mono text-[10.5px]">
+                          vault connection
+                        </span>
+                      )}
                     </div>
                   )}
                   {!ingestion && !ingestionForm && (
@@ -904,6 +971,119 @@ export function LookupTableView() {
                           </div>
                         </div>
 
+                        {/* Connection (saved vault credential) + legacy inline auth headers fallback */}
+                        <div className="space-y-2 rounded-md border border-border/70 bg-foreground/[0.015] p-2.5">
+                          <VaultConnectionSelect
+                            label="Connection"
+                            value={ingestionForm.connection_id || undefined}
+                            onChange={(cid) => updateIngestionField('connection_id', cid ?? '')}
+                            disabled={!canEdit}
+                            noneLabel="None — use public URL or inline auth headers"
+                            testId="lookup-ingestion-connection-select"
+                            helpText={
+                              ingestionForm.connection_id
+                                ? 'Saved vault credentials are injected automatically; inline auth headers are optional.'
+                                : 'Optionally select a saved HTTP/SaaS vault credential instead of entering inline headers.'
+                            }
+                          />
+
+                          {/* Legacy inline auth headers hint & editor */}
+                          {!ingestionForm.connection_id && ingestionForm.auth_headers.length > 0 && (
+                            <div
+                              data-testid="legacy-inline-headers-hint"
+                              className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+                            >
+                              <CircleAlert className="w-3.5 h-3.5 mt-0.5 shrink-0" strokeWidth={1.75} />
+                              <span>
+                                Using legacy inline auth headers. Select a saved Connection above to migrate outbound credentials to the vault.
+                              </span>
+                            </div>
+                          )}
+
+                          {ingestionForm.connection_id && ingestionForm.auth_headers.length > 0 && canEdit && (
+                            <div className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-background/60 px-2.5 py-1.5 text-[10.5px] font-mono text-muted-foreground">
+                              <span>
+                                {ingestionForm.auth_headers.length} inline header{ingestionForm.auth_headers.length === 1 ? '' : 's'} will overlay the connection.
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => updateInlineAuthHeaders([])}
+                                className="text-primary hover:underline shrink-0"
+                              >
+                                Clear legacy inline headers
+                              </button>
+                            </div>
+                          )}
+
+                          {ingestionForm.auth_headers.length > 0 && (
+                            <div className="space-y-1.5" data-testid="lookup-inline-auth-headers">
+                              <div className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/70">
+                                Inline auth headers {ingestionForm.connection_id ? '(optional override)' : '(legacy)'}
+                              </div>
+                              {ingestionForm.auth_headers.map((row, idx) => {
+                                const isRedacted = row.value === '***REDACTED***';
+                                return (
+                                  <div key={idx} className="flex items-center gap-1.5">
+                                    <Input
+                                      value={row.key}
+                                      readOnly={isRedacted}
+                                      title={
+                                        isRedacted
+                                          ? 'Header name is read-only while value is redacted; enter a new value or remove this row to rename.'
+                                          : undefined
+                                      }
+                                      onChange={(e) => {
+                                        if (isRedacted) return;
+                                        const next = ingestionForm.auth_headers.map((item, i) =>
+                                          i === idx ? { ...item, key: e.target.value } : item,
+                                        );
+                                        updateInlineAuthHeaders(next);
+                                      }}
+                                      placeholder="Header name (e.g. Authorization)"
+                                      aria-label={`Auth header name ${idx + 1}`}
+                                      className={`h-[28px] text-[11.5px] font-mono border-border rounded-md${isRedacted ? ' bg-muted/40 text-muted-foreground cursor-not-allowed' : ''}`}
+                                    />
+                                    <Input
+                                      type={isRedacted ? 'text' : 'password'}
+                                      value={row.value}
+                                      onChange={(e) => {
+                                        const next = ingestionForm.auth_headers.map((item, i) =>
+                                          i === idx ? { ...item, value: e.target.value } : item,
+                                        );
+                                        updateInlineAuthHeaders(next);
+                                      }}
+                                      placeholder="Header value"
+                                      aria-label={`Auth header value ${idx + 1}`}
+                                      className="h-[28px] text-[11.5px] font-mono border-border rounded-md"
+                                    />
+                                    {canEdit && (
+                                      <button
+                                        type="button"
+                                        onClick={() => updateInlineAuthHeaders(ingestionForm.auth_headers.filter((_, i) => i !== idx))}
+                                        className="h-[28px] w-[28px] shrink-0 rounded-md border border-border text-muted-foreground hover:text-destructive inline-flex items-center justify-center"
+                                        aria-label={`Remove header ${row.key || idx + 1}`}
+                                      >
+                                        <X className="w-3 h-3" strokeWidth={2} />
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={() => updateInlineAuthHeaders([...ingestionForm.auth_headers, { key: '', value: '' }])}
+                              className="inline-flex items-center gap-1 text-[10.5px] font-mono text-muted-foreground hover:text-foreground"
+                            >
+                              <Plus className="w-3 h-3" strokeWidth={2} />
+                              {ingestionForm.auth_headers.length > 0 ? 'Add another header' : 'Add inline auth header (optional)'}
+                            </button>
+                          )}
+                        </div>
+
                         <div className="space-y-1.5">
                           <Label className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/70">Schedule</Label>
                           <div className="flex gap-2">
@@ -985,6 +1165,10 @@ export function LookupTableView() {
                                     hasHeader: ingestion.parser_config.has_header ?? ingestion.parser_config.csv_has_headers ?? true,
                                     mode: ingestion.destination.mode || 'replace',
                                     enabled: ingestion.enabled,
+                                    connection_id: ingestion.connection_id ?? '',
+                                    initial_connection_id: ingestion.connection_id ?? '',
+                                    auth_headers: Object.entries(ingestion.auth_headers ?? {}).map(([key, value]) => ({ key, value })),
+                                    auth_headers_modified: false,
                                   });
                                 } else {
                                   setIngestionHeaderEdited(false);

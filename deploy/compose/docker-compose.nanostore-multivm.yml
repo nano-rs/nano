@@ -121,10 +121,12 @@ x-object-store-env: &object-store-env
 x-catalog-env: &catalog-env
   DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-nanosiem}:${POSTGRES_PASSWORD:?set a database password}@postgres:5432/${POSTGRES_DB:-nanosiem}}
   NANO_CATALOG_URL: ${NANO_CATALOG_URL:-${DATABASE_URL:-postgres://${POSTGRES_USER:-nanosiem}:${POSTGRES_PASSWORD:?set a database password}@postgres:5432/${POSTGRES_DB:-nanosiem}}}
+  # Default 8 keeps bundled PG safe if unset; resource-sizing.sh emits an explicit fitted cap in .env.
   NANO_CATALOG_MAX_CONNECTIONS: "${NANO_CATALOG_MAX_CONNECTIONS:-8}"
   # Round 3 #4: ingest replicas share Idempotency-Key dedup and tenant quota through this
   # Postgres (read only by the ingest server; empty keeps them per replica).
   NANO_INGEST_SHARED_STATE_URL: ${NANO_INGEST_SHARED_STATE_URL-${DATABASE_URL:-postgres://${POSTGRES_USER:-nanosiem}:${POSTGRES_PASSWORD:?set a database password}@postgres:5432/${POSTGRES_DB:-nanosiem}}}
+  NANO_SHARED_STATE_MAX_CONNECTIONS: "${NANO_SHARED_STATE_MAX_CONNECTIONS:-8}"
   REDIS_URL: ${REDIS_URL:-redis://redis:6379}
 
 services:
@@ -292,6 +294,7 @@ services:
       - "6000"
     environment:
       <<: [*object-store-env, *catalog-env, *internal-auth-env, *internal-admin-env]
+      NANO_FDR_LOOKUPS_TOKEN: ${NANO_FDR_LOOKUPS_TOKEN:-}
       MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
       RUST_LOG: ${RUST_LOG:-info}
       NANO_ROLE: ingest
@@ -311,7 +314,12 @@ services:
       NANO_VECTOR_NATIVE_CA_FILE: ${NANO_VECTOR_NATIVE_CA_FILE:-/etc/nano/vector-native/client-ca.crt}
       NANO_VECTOR_NATIVE_TRUST_SOURCE_TYPE: ${NANO_VECTOR_NATIVE_TRUST_SOURCE_TYPE:-false}
       NANO_VECTOR_NATIVE_TENANT_ID: ${NANO_VECTOR_NATIVE_TENANT_ID:-}
-      NANO_OCSF_MAX_WAL_BYTES: ${NANO_OCSF_MAX_WAL_BYTES:-2147483648}
+      # Unified nano-budget runtime auto-scaling ("auto" detects cgroup/host RAM + CPU;
+      # empty WAL cap auto-sizes to 25% of WAL volume via statvfs, clamped 2..64 GiB).
+      NANO_MEMORY_BUDGET_BYTES: ${NANO_INGEST_MEMORY_BUDGET_BYTES:-${NANO_MEMORY_BUDGET_BYTES:-auto}}
+      NANO_CPU_BUDGET: ${NANO_INGEST_CPU_BUDGET:-${NANO_CPU_BUDGET:-auto}}
+      NANO_ROLE_MEMORY_SHARE_PCT: ${NANO_INGEST_ROLE_MEMORY_SHARE_PCT:-${NANO_ROLE_MEMORY_SHARE_PCT:-auto}}
+      NANO_OCSF_MAX_WAL_BYTES: ${NANO_OCSF_MAX_WAL_BYTES:-}
       NANO_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
       NANO_OCSF_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
       NANO_OCSF_IPINFO_MMDB: ${NANO_OCSF_IPINFO_MMDB:-/var/lib/nanosiem/enrichment_feeds/ipinfo.mmdb}
@@ -373,6 +381,7 @@ services:
       - "6000"
     environment:
       <<: [*object-store-env, *catalog-env, *internal-auth-env, *internal-admin-env]
+      NANO_FDR_LOOKUPS_TOKEN: ${NANO_FDR_LOOKUPS_TOKEN:-}
       MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
       RUST_LOG: ${RUST_LOG:-info}
       NANO_ROLE: ingest
@@ -392,7 +401,12 @@ services:
       NANO_VECTOR_NATIVE_CA_FILE: ${NANO_VECTOR_NATIVE_CA_FILE:-/etc/nano/vector-native/client-ca.crt}
       NANO_VECTOR_NATIVE_TRUST_SOURCE_TYPE: ${NANO_VECTOR_NATIVE_TRUST_SOURCE_TYPE:-false}
       NANO_VECTOR_NATIVE_TENANT_ID: ${NANO_VECTOR_NATIVE_TENANT_ID:-}
-      NANO_OCSF_MAX_WAL_BYTES: ${NANO_OCSF_MAX_WAL_BYTES:-2147483648}
+      # Unified nano-budget runtime auto-scaling ("auto" detects cgroup/host RAM + CPU;
+      # empty WAL cap auto-sizes to 25% of WAL volume via statvfs, clamped 2..64 GiB).
+      NANO_MEMORY_BUDGET_BYTES: ${NANO_INGEST_MEMORY_BUDGET_BYTES:-${NANO_MEMORY_BUDGET_BYTES:-auto}}
+      NANO_CPU_BUDGET: ${NANO_INGEST_CPU_BUDGET:-${NANO_CPU_BUDGET:-auto}}
+      NANO_ROLE_MEMORY_SHARE_PCT: ${NANO_INGEST_ROLE_MEMORY_SHARE_PCT:-${NANO_ROLE_MEMORY_SHARE_PCT:-auto}}
+      NANO_OCSF_MAX_WAL_BYTES: ${NANO_OCSF_MAX_WAL_BYTES:-}
       NANO_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
       NANO_OCSF_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
       NANO_OCSF_IPINFO_MMDB: ${NANO_OCSF_IPINFO_MMDB:-/var/lib/nanosiem/enrichment_feeds/ipinfo.mmdb}
@@ -444,7 +458,14 @@ services:
       NANO_ROLE: compactor
       NANO_NODE_ID: compactor-1
       NANO_SEGMENT_FORMAT: ${NANO_COMPACTOR_FORMAT:-seg}
+      NANO_MEMORY_BUDGET_BYTES: ${NANO_COMPACTOR_MEMORY_BUDGET_BYTES:-${NANO_MEMORY_BUDGET_BYTES:-auto}}
+      NANO_CPU_BUDGET: ${NANO_COMPACTOR_CPU_BUDGET:-${NANO_CPU_BUDGET:-auto}}
+      NANO_ROLE_MEMORY_SHARE_PCT: ${NANO_COMPACTOR_ROLE_MEMORY_SHARE_PCT:-${NANO_ROLE_MEMORY_SHARE_PCT:-auto}}
       NANO_OCSF_L2_COMPACT_THRESHOLD: ${NANO_OCSF_L2_COMPACT_THRESHOLD:-4}
+      # Empty defaults trigger cgroup/host auto-sizing via nano-budget; set values in .env to pin.
+      NANO_OCSF_COMPACTION_MAX_BATCH_WIRE_BYTES: ${NANO_OCSF_COMPACTION_MAX_BATCH_WIRE_BYTES:-}
+      NANO_OCSF_COMPACTION_MAX_BATCH_ROWS: ${NANO_OCSF_COMPACTION_MAX_BATCH_ROWS:-}
+      NANO_OCSF_COMPACTION_MAX_BATCH_RAW_BYTES: ${NANO_OCSF_COMPACTION_MAX_BATCH_RAW_BYTES:-}
       NANO_OCSF_COMPACTION_WORKERS: ${NANO_OCSF_COMPACTION_WORKERS:-}
       NANO_OCSF_RETENTION_DAYS: ${NANO_OCSF_RETENTION_DAYS:-${NANO_RETENTION_DAYS:-365}}
       NANO_OCSF_GC_GRACE_SECS: ${NANO_OCSF_GC_GRACE_SECS:-3600}
@@ -485,9 +506,18 @@ services:
       LOOKUP_STORAGE_BACKEND: postgres
       NANO_OCSF_DATA_DIR: /var/cache/nanostore
       NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
-      NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-2GiB}
+      NANO_MEMORY_BUDGET_BYTES: ${NANO_SEARCH_MEMORY_BUDGET_BYTES:-${NANO_MEMORY_BUDGET_BYTES:-auto}}
+      NANO_CPU_BUDGET: ${NANO_SEARCH_CPU_BUDGET:-${NANO_CPU_BUDGET:-auto}}
+      NANO_ROLE_MEMORY_SHARE_PCT: ${NANO_SEARCH_ROLE_MEMORY_SHARE_PCT:-${NANO_ROLE_MEMORY_SHARE_PCT:-auto}}
+      NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-}
       NANO_CACHE_DIR: /var/cache/nanostore/nvme_cache
-      NANO_CACHE_MAX_BYTES: ${NANO_CACHE_MAX_BYTES:-21474836480}
+      # Finite Compose default (4 GiB): Docker named volumes share the host root disk so `auto`
+      # would otherwise size every co-located service to 75% of root (R2-20).
+      NANO_CACHE_MAX_BYTES: ${NANO_SEARCH_CACHE_MAX_BYTES:-${NANO_CACHE_MAX_BYTES:-4294967296}}
+      NANO_RANGE_RAM_CACHE_BYTES: ${NANO_RANGE_RAM_CACHE_BYTES:-}
+      NANO_OCSF_IO_THREADS: ${NANO_OCSF_IO_THREADS:-}
+      NANO_OCSF_QUERY_IO_THREADS: ${NANO_OCSF_QUERY_IO_THREADS:-}
+      PG_MAX_CONNECTIONS: ${NANO_SEARCH_PG_MAX_CONNECTIONS:-${PG_MAX_CONNECTIONS:-}}
       NANO_OCSF_INGEST_URL: ${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080
       NANO_OCSF_INGEST_URLS: ${NANO_OCSF_INGEST_URLS:-${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080,${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-2:18080}
       # Empty defaults trigger cgroup-aware auto-sizing in rc.8+ while remaining rollback-safe with rc.7.
@@ -554,9 +584,12 @@ services:
       LOOKUP_STORAGE_BACKEND: postgres
       NANO_OCSF_DATA_DIR: /var/cache/nanostore
       NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
-      NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-2GiB}
+      NANO_MEMORY_BUDGET_BYTES: ${NANO_AGENTLANE_MEMORY_BUDGET_BYTES:-${NANO_MEMORY_BUDGET_BYTES:-auto}}
+      NANO_CPU_BUDGET: ${NANO_AGENTLANE_CPU_BUDGET:-${NANO_CPU_BUDGET:-auto}}
+      NANO_ROLE_MEMORY_SHARE_PCT: ${NANO_AGENTLANE_ROLE_MEMORY_SHARE_PCT:-${NANO_ROLE_MEMORY_SHARE_PCT:-auto}}
+      NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_AGENTLANE_DUCKDB_MAX_TEMP_SIZE:-${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-}}
       NANO_CACHE_DIR: /var/cache/nanostore/nvme_cache
-      NANO_CACHE_MAX_BYTES: ${NANO_AGENTLANE_CACHE_MAX_BYTES:-4294967296}
+      NANO_CACHE_MAX_BYTES: ${NANO_AGENTLANE_CACHE_MAX_BYTES:-2147483648}
       NANO_OCSF_INGEST_URL: ${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080
       NANO_OCSF_INGEST_URLS: ${NANO_OCSF_INGEST_URLS:-${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080,${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-2:18080}
       NANO_AGENTLANE_QUOTA_TIER: ${NANO_AGENTLANE_QUOTA_TIER:-standard}
@@ -623,9 +656,17 @@ services:
       NANO_PARSERS_DIR: ${NANO_PARSERS_DIR:-/etc/nanosiem/parsers}
       NANO_OCSF_DATA_DIR: /var/cache/nanostore
       NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
-      NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-2GiB}
+      NANO_SCRATCH_DIR: /var/tmp/nanostore-scratch
+      NANO_MEMORY_BUDGET_BYTES: ${NANO_API_MEMORY_BUDGET_BYTES:-${NANO_MEMORY_BUDGET_BYTES:-auto}}
+      NANO_CPU_BUDGET: ${NANO_API_CPU_BUDGET:-${NANO_CPU_BUDGET:-auto}}
+      NANO_ROLE_MEMORY_SHARE_PCT: ${NANO_API_ROLE_MEMORY_SHARE_PCT:-${NANO_ROLE_MEMORY_SHARE_PCT:-auto}}
+      NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-}
       NANO_CACHE_DIR: /var/cache/nanostore/nvme_cache
       NANO_CACHE_MAX_BYTES: ${NANO_API_CACHE_MAX_BYTES:-2147483648}
+      NANO_RANGE_RAM_CACHE_BYTES: ${NANO_API_RANGE_RAM_CACHE_BYTES:-}
+      NANO_OCSF_IO_THREADS: ${NANO_API_OCSF_IO_THREADS:-}
+      NANO_OCSF_QUERY_IO_THREADS: ${NANO_API_OCSF_QUERY_IO_THREADS:-}
+      PG_MAX_CONNECTIONS: ${NANO_API_PG_MAX_CONNECTIONS:-${PG_MAX_CONNECTIONS:-}}
       NANO_SERVICE_TOKEN: ${NANO_SERVICE_TOKEN:-}
       NANO_LICENSE_WITNESS_DIR: /var/lib/nanosiem-license-witness
       NANO_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
@@ -716,9 +757,17 @@ services:
       LOOKUP_STORAGE_BACKEND: postgres
       NANO_OCSF_DATA_DIR: /var/cache/nanostore
       NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
-      NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-2GiB}
+      NANO_SCRATCH_DIR: /var/tmp/nanostore-scratch
+      NANO_MEMORY_BUDGET_BYTES: ${NANO_JOBS_MEMORY_BUDGET_BYTES:-${NANO_MEMORY_BUDGET_BYTES:-auto}}
+      NANO_CPU_BUDGET: ${NANO_JOBS_CPU_BUDGET:-${NANO_CPU_BUDGET:-auto}}
+      NANO_ROLE_MEMORY_SHARE_PCT: ${NANO_JOBS_ROLE_MEMORY_SHARE_PCT:-${NANO_ROLE_MEMORY_SHARE_PCT:-auto}}
+      NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-}
       NANO_CACHE_DIR: /var/cache/nanostore/nvme_cache
-      NANO_CACHE_MAX_BYTES: ${NANO_JOBS_CACHE_MAX_BYTES:-4294967296}
+      NANO_CACHE_MAX_BYTES: ${NANO_JOBS_CACHE_MAX_BYTES:-2147483648}
+      NANO_RANGE_RAM_CACHE_BYTES: ${NANO_JOBS_RANGE_RAM_CACHE_BYTES:-}
+      NANO_OCSF_IO_THREADS: ${NANO_JOBS_OCSF_IO_THREADS:-}
+      NANO_OCSF_QUERY_IO_THREADS: ${NANO_JOBS_OCSF_QUERY_IO_THREADS:-}
+      PG_MAX_CONNECTIONS: ${NANO_JOBS_PG_MAX_CONNECTIONS:-${PG_MAX_CONNECTIONS:-}}
       NANO_SERVICE_TOKEN: ${NANO_SERVICE_TOKEN:-}
       NANO_LICENSE_WITNESS_DIR: /var/lib/nanosiem-license-witness
       NANO_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
@@ -815,6 +864,7 @@ services:
       NANO_OCSF_INGEST_URLS: ${NANO_OCSF_INGEST_URLS:-${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-1:18080,${NANO_INTERNAL_SCHEME:-http}://nano-ocsf-ingest-2:18080}
       NANO_INGEST_TOKEN: ${NANO_INGEST_TOKEN:-}
       NANO_PLATFORM_INGEST_TOKEN: ${NANO_PLATFORM_INGEST_TOKEN:-${NANO_INGEST_TOKEN:-}}
+      NANO_FDR_LOOKUPS_TOKEN: ${NANO_FDR_LOOKUPS_TOKEN:-}
       NANO_CLOUD_PULL_ENABLED: "${NANO_CLOUD_PULL_ENABLED:-1}"
       NANO_AZURE_ENDPOINT_ALLOWLIST: ${NANO_AZURE_ENDPOINT_ALLOWLIST:-}
       # Wave 6C (C3): sources without keys may use this host's cloud identity (AWS IRSA / ECS /

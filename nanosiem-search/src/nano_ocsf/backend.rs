@@ -21,7 +21,7 @@ use nano_spool::query::gear2_duckdb::{
     shared_cold_lru_cache,
 };
 use nano_spool::query::{
-    filter_may_match_live_segment, is_header_only_stats_eligible,
+    analyze_pure_meta_filter, filter_may_match_live_segment, is_header_only_stats_eligible,
     is_header_only_stats_eligible_live_segments, optimize_plan, prune_cold_segments,
     resolve_by_uuidv8_over_segments, source_type_hint_matches_names, AggFunc, AggSpec,
     ColumnarQueryResult, ColumnarResultTable, DuckDbConfig, ExecutionGear, FusedHistogram,
@@ -32,7 +32,6 @@ use nano_spool::query::{
 };
 use nano_spool::storage::entity_directory::{
     decode_entity_directory_snapshot_bytes, entity_dir_object_key, EntityDirectorySnapshot,
-    MAX_ENTITY_DIR_SNAPSHOT_BYTES,
 };
 use nano_spool::storage::live_store::{
     decode_prevalence_snapshot_with_index_bytes, PrevalenceSnapshotIndex,
@@ -79,9 +78,11 @@ use serde_json::Value;
 use super::adapter::{
     build_scan_filter_only, classify_live_2004_for_explain, compile_core_query,
     compile_core_query_with_dataset, compile_parsed_query_for_scope, count_visible_2004_rows_live,
-    count_visible_2004_rows_reader, filter_2004_live_segments_with_masks,
-    filter_2004_segments_with_masks, finding_origin_visible_record,
-    is_detection_finding_source_name, peek_cached_2004_segment, preprocess_and_parse_query,
+    count_visible_2004_rows_reader, duckdb_stages_safe_for_post_head_cap,
+    filter_2004_live_segments_with_masks, filter_2004_segments_with_masks,
+    find_hoistable_post_head_limit, finding_origin_visible_record,
+    hoist_post_head_limit_into_compiled, is_detection_finding_source_name,
+    peek_cached_2004_segment, preprocess_and_parse_query,
     prevalence_snapshot_direct_read_allowed, query_contains_unresolved_ioc,
     resolve_enrichment_feeds_dir_from_env, resolve_ioc_sources_in_query_for_tenant,
     resolve_time_range_ms, segment_meta_is_pure_signal_2004, strip_top_level_time_bounds,
@@ -96,11 +97,12 @@ use super::duckdb_join::{
 };
 use super::duckdb_pushdown::{
     duckdb_stages_contain_subsearch, execute_duckdb_deep_page_raw,
-    execute_duckdb_pushdown_with_telemetry, unwind_query_parts, SearchLane,
+    execute_duckdb_deep_page_raw_over_live, execute_duckdb_pushdown_with_telemetry,
+    unwind_query_parts, SearchLane,
 };
 use super::fields::{format_epoch_ms_rfc3339, is_internal_storage_column, map_udm_to_ocsf_field};
 use super::lanes::{
-    compute_priority0_scratch_reserve_bytes, current_active_search_lane,
+    compute_priority0_scratch_reserve_bytes, current_active_search_lane, is_background_priority,
     priority0_duckdb_concurrency_gate, priority0_duckdb_max_concurrent, resolve_inprocess_lanes,
     with_active_search_lane, LaneHeadroomSnapshot, QueryLane, QueryLaneConfig,
     QueryLaneController,
@@ -130,7 +132,88 @@ use crate::handlers::{
 
 const DEFAULT_RAW_LIMIT: usize = 100;
 const MAX_RAW_LIMIT: usize = 10_000;
+/// Maximum `| head K` / page limit eligible for the isolated `InteractiveFastWave` lane.
+const FAST_WAVE_MAX_HEAD: usize = 500;
+/// Env var overriding the post-cutoff histogram scan budget (milliseconds) for filtered
+/// implicit-limit UI searches over lazy wave corpora (`500..=30_000`, default `3_000`).
+const HISTOGRAM_BUDGET_MS_ENV: &str = "NANO_OCSF_HISTOGRAM_BUDGET_MS";
+const DEFAULT_HISTOGRAM_BUDGET_MS: u64 = 3_000;
+
+fn configured_histogram_budget_ms() -> u64 {
+    std::env::var(HISTOGRAM_BUDGET_MS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_HISTOGRAM_BUDGET_MS)
+        .clamp(500, 30_000)
+}
+
+/// Fast-path classification for interactive searches (`<50us`, zero disk/GCS I/O) used to
+/// route zero-I/O Tier-A metadata queries and bounded Gear-1 fast-wave queries onto isolated
+/// admission and execution lanes so heavy interactive scans never head-of-line starve them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InteractiveFastClass {
+    /// Zero-I/O Tier-A header-only metadata query (e.g. `* | stats count() by class_uid`).
+    TierAMetadata,
+    /// Bounded Gear-1 fast-wave query (e.g. `class_uid=4001 dst_endpoint.ip="..." | head 10`).
+    FastWave,
+    /// Heavy aggregation, DuckDB pushdown, cold-tier query, specialized view, or deep scan.
+    Standard,
+}
+/// Base floor for post-pipeline scan row cap (`50_000` on `< 8 GiB`); runtime execution scales
+/// across RAM tiers (`50k / 100k / 200k / 400k`) via [`configured_post_pipeline_scan_cap`].
 const POST_PIPELINE_SCAN_CAP: usize = 50_000;
+
+/// Resolve post-pipeline scan row cap from `NANO_OCSF_POST_PIPELINE_SCAN_CAP` (unset/`"auto"`
+/// scales via [`nano_budget::RuntimeResourceBudget::post_pipeline_scan_cap`]).
+pub(crate) fn configured_post_pipeline_scan_cap() -> usize {
+    if let Ok(raw) = std::env::var("NANO_OCSF_POST_PIPELINE_SCAN_CAP") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                if n > 0 {
+                    return n.clamp(1_000, 5_000_000);
+                }
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect()
+        .post_pipeline_scan_cap()
+        .max(POST_PIPELINE_SCAN_CAP)
+}
+
+/// Resolve maximum retained background jobs in memory (`NANO_SEARCH_MAX_STORED_JOBS`;
+/// unset/`"auto"` scales `500 * scale_tier_multiplier()`, `500..=4_000`).
+pub(crate) fn configured_max_stored_nano_jobs() -> usize {
+    if let Ok(raw) = std::env::var("NANO_SEARCH_MAX_STORED_JOBS") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                if n > 0 {
+                    return n.clamp(50, 50_000);
+                }
+            }
+        }
+    }
+    MAX_STORED_NANO_JOBS.saturating_mul(
+        nano_budget::RuntimeResourceBudget::detect().scale_tier_multiplier(),
+    )
+}
+
+/// Resolve maximum stored rows per background job (`NANO_SEARCH_JOB_MAX_STORED_ROWS`;
+/// unset/`"auto"` scales via [`nano_budget::RuntimeResourceBudget::post_pipeline_scan_cap`],
+/// `50k..=400k`).
+pub(crate) fn configured_nano_job_max_stored_rows() -> usize {
+    if let Ok(raw) = std::env::var("NANO_SEARCH_JOB_MAX_STORED_ROWS") {
+        if !nano_budget::is_auto_or_empty(&raw) {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                if n > 0 {
+                    return n.clamp(1_000, 5_000_000);
+                }
+            }
+        }
+    }
+    nano_budget::RuntimeResourceBudget::detect()
+        .post_pipeline_scan_cap()
+        .max(NANO_JOB_MAX_STORED_ROWS)
+}
 
 /// Parsed search input handed to [`NanoOcsfBackend::execute_search_input_sync_with_lane`]:
 /// either a standard `nanosiem-core` AST or a pre-compiled native `nano-spool` plan (used for
@@ -149,7 +232,7 @@ const DEFAULT_CATALOG_FULL_RESYNC_SECS: u64 = 300;
 pub(crate) fn max_limit_for_lane(lane: SearchLane) -> usize {
     match lane {
         SearchLane::Interactive => MAX_RAW_LIMIT,
-        SearchLane::Priority0 | SearchLane::HeavyLongHaul => NANO_JOB_MAX_STORED_ROWS,
+        SearchLane::Priority0 | SearchLane::HeavyLongHaul => configured_nano_job_max_stored_rows(),
     }
 }
 
@@ -443,6 +526,25 @@ pub(crate) fn push_degraded_warning(
                 .to_string(),
         ),
         impact: Some(impact),
+    });
+}
+
+pub(crate) fn push_partial_histogram_warning(warnings: &mut Vec<QueryWarningOutput>) {
+    if warnings.iter().any(|w| w.code == "HISTOGRAM_PARTIAL") {
+        return;
+    }
+    warnings.push(QueryWarningOutput {
+        severity: "warning".to_string(),
+        code: "HISTOGRAM_PARTIAL".to_string(),
+        message: "Returned event rows are the exact newest matches, while the histogram and total count reflect only the newest scanned time window within the interactive budget.".to_string(),
+        suggestion: Some(
+            "Narrow the time range or add more selective filters for an exact full-window timeline and total count."
+                .to_string(),
+        ),
+        impact: Some(
+            "Older buckets beyond the scanned time window were skipped and total_count is a lower bound."
+                .to_string(),
+        ),
     });
 }
 
@@ -748,16 +850,34 @@ impl<V: Clone> BoundedLruReaderCache<V> {
     }
 }
 
-/// Default bounded LRU open reader capacity for `MultiVmCatalogState` (`NANO_OCSF_MAX_OPEN_READERS`,
-/// NAN-6092) so 90d catalogs do not exhaust file descriptors or RSS.
-const DEFAULT_MAX_OPEN_READERS: usize = 1_024;
+/// Pure resolver for [`configured_max_open_readers`] (`NANO_OCSF_MAX_OPEN_READERS`, NAN-6092):
+/// honors an explicit positive numeric override; otherwise scales dynamically with available RAM
+/// via [`nano_budget::RuntimeResourceBudget::remote_max_open_readers`] (`1_024` @ <=4 GiB ->
+/// `8_192` @ 32 GiB -> `16_384` @ >=64 GiB) when unset, empty, `"auto"`, or `"0"`.
+pub(crate) fn resolve_max_open_readers<F>(
+    budget: &nano_budget::RuntimeResourceBudget,
+    lookup_env: F,
+) -> usize
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = lookup_env("NANO_OCSF_MAX_OPEN_READERS") {
+        let trimmed = raw.trim();
+        if !nano_budget::is_auto_or_empty(trimmed) {
+            if let Ok(n) = trimmed.parse::<usize>() {
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+    }
+    budget.remote_max_open_readers()
+}
 
 pub(crate) fn configured_max_open_readers() -> usize {
-    std::env::var("NANO_OCSF_MAX_OPEN_READERS")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_MAX_OPEN_READERS)
+    resolve_max_open_readers(nano_budget::RuntimeResourceBudget::detect(), |k| {
+        std::env::var(k).ok()
+    })
 }
 
 static SCRATCH_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1052,22 +1172,112 @@ pub fn resolve_scratch_dir(data_dir: &Path) -> PathBuf {
     fallback
 }
 
-/// Resolve the bounded Multi-VM local cache size in bytes (NEW-P0-7).
+/// Resolve the bounded Multi-VM local cache size in bytes (NEW-P0-7 + Fable R1 P2-1).
 ///
-/// Precedence: `NANO_CACHE_MAX_BYTES` -> `NANO_NVME_CACHE_MAX_BYTES` -> `4 GiB`.
-fn resolve_cache_max_bytes_with<F>(get_env: F) -> u64
+/// Precedence:
+/// 1. Explicit positive byte size in `NANO_CACHE_MAX_BYTES` -> `NANO_NVME_CACHE_MAX_BYTES`
+///    (raw bytes or IEC/SI suffix via `nano_budget::parse_human_memory_bytes_u64`).
+/// 2. When unset or `"auto"`, `75%` of the cache filesystem capacity via
+///    `nano_budget::disk_budget(&cache_dir).map(|d| d.nvme_cache_cap_bytes())` (bounded by
+///    available bytes and `2 TiB`).
+/// 3. Fallback `DEFAULT_MULTI_VM_CACHE_MAX_BYTES` (`4 GiB`) when filesystem probing is unavailable.
+fn resolve_cache_max_bytes_with_disk<F>(
+    get_env: F,
+    disk_budget: Option<nano_budget::DiskBudget>,
+) -> u64
 where
     F: Fn(&str) -> Option<String>,
 {
     for var in ["NANO_CACHE_MAX_BYTES", "NANO_NVME_CACHE_MAX_BYTES"] {
-        if let Some(val) = get_env(var)
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&b| b > 0)
-        {
-            return val;
+        if let Some(raw) = get_env(var) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                continue;
+            }
+            if let Some(val) = nano_budget::parse_human_memory_bytes_u64(trimmed)
+                .or_else(|| trimmed.parse::<u64>().ok())
+                .filter(|&b| b > 0)
+            {
+                return val;
+            }
         }
     }
-    DEFAULT_MULTI_VM_CACHE_MAX_BYTES
+    disk_budget
+        .map(|d| d.nvme_cache_cap_bytes())
+        .filter(|&b| b > 0)
+        .unwrap_or(DEFAULT_MULTI_VM_CACHE_MAX_BYTES)
+}
+
+/// Resolve co-located NVMe cache and DuckDB scratch byte caps using
+/// [`nano_budget::resolve_shared_disk_caps`] (Fable R1 P2-7):
+/// - When `cache_dir` and `scratch_spill_dir` reside on the same filesystem (`st_dev`),
+///   their auto caps split a single `<= 85%` volume ceiling instead of summing to `145%`.
+/// - When they are on distinct filesystems, each retains its full solo percentage.
+/// - Explicit env overrides (`NANO_CACHE_MAX_BYTES` / `NANO_NVME_CACHE_MAX_BYTES` and
+///   `NANO_OCSF_MAX_TOTAL_SCRATCH_BYTES`) take precedence over auto-derived caps.
+pub(crate) fn resolve_shared_cache_and_scratch_caps_with<F>(
+    cache_dir: &Path,
+    scratch_spill_dir: &Path,
+    get_env: F,
+) -> (u64, u64)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let _ = std::fs::create_dir_all(cache_dir);
+    let _ = std::fs::create_dir_all(scratch_spill_dir);
+    let caps = nano_budget::resolve_shared_disk_caps(&[
+        (nano_budget::DiskConsumer::NvmeCache, cache_dir),
+        (nano_budget::DiskConsumer::DuckDbScratch, scratch_spill_dir),
+    ]);
+    let auto_cache = caps
+        .iter()
+        .find(|(c, _)| *c == nano_budget::DiskConsumer::NvmeCache)
+        .and_then(|(_, b)| *b);
+    let auto_scratch = caps
+        .iter()
+        .find(|(c, _)| *c == nano_budget::DiskConsumer::DuckDbScratch)
+        .and_then(|(_, b)| *b);
+
+    let cache_bytes = ["NANO_CACHE_MAX_BYTES", "NANO_NVME_CACHE_MAX_BYTES"]
+        .into_iter()
+        .find_map(|var| {
+            let raw = get_env(var)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                return None;
+            }
+            nano_budget::parse_human_memory_bytes_u64(trimmed)
+                .or_else(|| trimmed.parse::<u64>().ok())
+                .filter(|&b| b > 0)
+        })
+        .or_else(|| auto_cache.filter(|&b| b > 0))
+        .unwrap_or(DEFAULT_MULTI_VM_CACHE_MAX_BYTES);
+
+    let scratch_bytes = get_env("NANO_OCSF_MAX_TOTAL_SCRATCH_BYTES")
+        .filter(|s| !nano_budget::is_auto_or_empty(s))
+        .and_then(|s| super::workload_monitor::parse_size_bytes(s.trim()))
+        .filter(|&b| b > 0)
+        .or_else(|| {
+            // R3-9: Enforce the 2 GiB DuckDB scratch floor (clamped to 70% of filesystem total)
+            // on the production shared-disk path so a nearly-full PVC never freezes a tiny quota.
+            let raw = auto_scratch?;
+            let floor_adjusted = match nano_budget::disk_budget(scratch_spill_dir) {
+                Some(fs) => nano_budget::apply_duckdb_scratch_floor(raw, fs.total_bytes),
+                None => raw,
+            };
+            (floor_adjusted > 0).then_some(floor_adjusted)
+        })
+        .unwrap_or(super::workload_monitor::DEFAULT_MAX_TOTAL_SCRATCH_BYTES);
+
+    (cache_bytes, scratch_bytes)
+}
+
+#[cfg(test)]
+fn resolve_cache_max_bytes_with<F>(get_env: F) -> u64
+where
+    F: Fn(&str) -> Option<String>,
+{
+    resolve_cache_max_bytes_with_disk(get_env, None)
 }
 
 /// Resolve the writable disk cache directory for Multi-VM range caches & cold Parquet caches
@@ -1509,6 +1719,17 @@ pub(crate) struct OpenSegmentsOutcome {
     pub failed_segment_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OpenInflightKey {
+    segment_id: String,
+    object_key: String,
+    sha256: String,
+    bypass_reader_cache: bool,
+    effective_range_epoch: u64,
+    effective_reader_epoch: u64,
+    retired: bool,
+}
+
 type OpenInflightSlot = Arc<(Mutex<Option<Result<Arc<SegmentReader>, String>>>, Condvar)>;
 
 fn resolve_multi_vm_enrichment_cache_dir(fallback_root: &Path) -> PathBuf {
@@ -1590,8 +1811,10 @@ struct MultiVmCatalogState {
     /// Single atomically published hot+cold+meta catalog view (`P1-17`, `P1-23`).
     published_view: RwLock<PublishedCatalogView>,
     cached_readers: Mutex<BoundedLruReaderCache<Arc<SegmentReader>>>,
-    /// Keyed singleflight deduplicating concurrent cold opens of the same `segment_id` (`FP-5A`).
-    open_inflight: Mutex<HashMap<String, OpenInflightSlot>>,
+    /// Keyed singleflight deduplicating concurrent cold opens of the same segment across both
+    /// cached and scan-resistant (`bypass_reader_cache`) paths while isolating epochs & retired
+    /// segments (`FP-5A`, `P1-17`, `D30-11`).
+    open_inflight: Mutex<HashMap<OpenInflightKey, OpenInflightSlot>>,
     /// Cached combined `(remote_weak, local_gen, merged)` snapshot so combined local+remote mode
     /// avoids re-cloning the full remote snapshot on every search (Opus `M3`) while using a
     /// `Weak<LiveStoreSnapshot>` identity handle to prevent `Arc::as_ptr` ABA stale/tombstoned
@@ -1719,10 +1942,15 @@ impl MultiVmCatalogState {
             }
         };
 
-        let cache_max_bytes = resolve_cache_max_bytes_with(|k| std::env::var(k).ok());
+        let cache_root = resolve_cache_dir(scratch_dir);
+        let spill_root = scratch_dir.join("duckdb_spill");
+        let (cache_max_bytes, _) = resolve_shared_cache_and_scratch_caps_with(
+            &cache_root,
+            &spill_root,
+            |k| std::env::var(k).ok(),
+        );
         let (range_cache_max_bytes, cold_cache_max_bytes) =
             split_nvme_cache_budgets(cache_max_bytes, explicit_cold_cache_max_bytes_from_env());
-        let cache_root = resolve_cache_dir(scratch_dir);
         let range_cache_dir = cache_root.join("nvme_range_cache");
         let range_cache = match NvmeRangeCache::open(&range_cache_dir, range_cache_max_bytes) {
             Ok(c) => Arc::new(c),
@@ -1779,7 +2007,12 @@ impl MultiVmCatalogState {
         refresh_ttl: StdDuration,
         max_open_readers: usize,
     ) -> anyhow::Result<Arc<Self>> {
-        let cache_max_bytes = resolve_cache_max_bytes_with(|k| std::env::var(k).ok());
+        let spill_root = scratch_dir.join("duckdb_spill");
+        let (cache_max_bytes, _) = resolve_shared_cache_and_scratch_caps_with(
+            scratch_dir,
+            &spill_root,
+            |k| std::env::var(k).ok(),
+        );
         let (range_cache_max_bytes, cold_cache_max_bytes) =
             split_nvme_cache_budgets(cache_max_bytes, explicit_cold_cache_max_bytes_from_env());
         let range_cache_dir = scratch_dir.join("nvme_range_cache");
@@ -2052,10 +2285,14 @@ impl MultiVmCatalogState {
                 let snap_unchanged =
                     st.last_etag.as_deref() == Some(meta.etag.as_str()) && st.snapshot.is_some();
                 if !snap_unchanged {
-                    if meta.size > MAX_REMOTE_PREVALENCE_SNAP_BYTES {
+                    let max_remote_prev_bytes = nano_budget::RuntimeResourceBudget::detect()
+                        .prevalence_snapshot_decode_cap_bytes()
+                        .max(MAX_REMOTE_PREVALENCE_SNAP_BYTES as usize) as u64;
+                    if meta.size > max_remote_prev_bytes {
                         tracing::warn!(
                             key = REMOTE_PREVALENCE_SNAP_KEY,
                             bytes = meta.size,
+                            max_bytes = max_remote_prev_bytes,
                             "Remote prevalence.snap exceeds safety cap; skipping sync"
                         );
                     } else {
@@ -2233,6 +2470,15 @@ impl MultiVmCatalogState {
     }
 
     fn sync_remote_entity_directory_throttled(&self) -> Option<Arc<EntityDirectorySnapshot>> {
+        self.sync_remote_entity_directory_throttled_with_cap(
+            nano_spool::storage::entity_directory::configured_entity_dir_snapshot_max_bytes(),
+        )
+    }
+
+    fn sync_remote_entity_directory_throttled_with_cap(
+        &self,
+        max_ed_bytes: usize,
+    ) -> Option<Arc<EntityDirectorySnapshot>> {
         // Mirror `sync_remote_prevalence_throttled`: throttle remote `HEAD` probes to 30s when
         // `refresh_ttl > 0`, while preserving immediate sync for deterministic tests (`refresh_ttl == 0`).
         let throttle = self.refresh_ttl.max(StdDuration::from_secs(30));
@@ -2257,42 +2503,110 @@ impl MultiVmCatalogState {
             ""
         };
         let ed_key = entity_dir_object_key(prefix);
+        let gen_key = nano_spool::storage::entity_directory::entity_dir_gen_marker_key(prefix);
+        // P2-10c: Read the GDPR erasure generation marker BEFORE checking `snap_unchanged` or
+        // retaining a cached snapshot on decode/fetch/oversize failure so stale pre-erasure
+        // snapshots are ALWAYS discarded fail-closed.
+        let mut marker_read_failed = false;
+        let marker_gen: Option<u64> = match self.object_store.get_all(&gen_key) {
+            Ok(bytes) => match std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                Some(g) => Some(g),
+                None => {
+                    tracing::warn!(
+                        key = %gen_key,
+                        "Corrupt remote entity_dir.gen erasure marker; discarding cached entity directory snapshot fail-closed"
+                    );
+                    st.last_etag = None;
+                    st.snapshot = None;
+                    return None;
+                }
+            },
+            Err(StorageError::NotFound { .. }) => None,
+            Err(err) => {
+                marker_read_failed = true;
+                tracing::warn!(
+                    key = %gen_key,
+                    error = %err,
+                    "Failed reading remote entity_dir.gen erasure marker"
+                );
+                None
+            }
+        };
+        if let Some(req_gen) = marker_gen {
+            if st
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.erasure_generation() < req_gen)
+            {
+                tracing::info!(
+                    cached_gen = st.snapshot.as_ref().map(|s| s.erasure_generation()).unwrap_or(0),
+                    marker_gen = req_gen,
+                    "Cached entity_dir.snap is behind GDPR erasure marker; discarding stale pre-erasure snapshot"
+                );
+                st.last_etag = None;
+                st.snapshot = None;
+            }
+        }
         match self.object_store.head(&ed_key) {
             Ok(meta) => {
                 let snap_unchanged = !meta.etag.is_empty()
                     && st.last_etag.as_deref() == Some(meta.etag.as_str())
                     && st.snapshot.is_some();
                 if !snap_unchanged {
-                    if meta.size > MAX_ENTITY_DIR_SNAPSHOT_BYTES as u64 {
+                    let mut refresh_failed = false;
+                    if meta.size > max_ed_bytes as u64 {
+                        nano_spool::storage::entity_directory::record_entity_dir_snapshot_oversize_skip();
                         tracing::warn!(
                             key = %ed_key,
                             bytes = meta.size,
-                            max_bytes = MAX_ENTITY_DIR_SNAPSHOT_BYTES,
-                            "Remote entity_dir.snap exceeds safety cap; skipping sync"
+                            max_bytes = max_ed_bytes,
+                            env_var = nano_spool::storage::entity_directory::ENTITY_DIR_MAX_SNAPSHOT_BYTES_ENV,
+                            "Remote entity_dir.snap exceeds safety cap; skipping refresh (configure NANO_ENTITY_DIR_MAX_SNAPSHOT_BYTES to raise cap)"
                         );
+                        refresh_failed = true;
                     } else {
                         match self.object_store.get_all(&ed_key) {
                             Ok(bytes) => {
-                                if bytes.len() > MAX_ENTITY_DIR_SNAPSHOT_BYTES {
+                                if bytes.len() > max_ed_bytes {
+                                    nano_spool::storage::entity_directory::record_entity_dir_snapshot_oversize_skip();
                                     tracing::warn!(
                                         key = %ed_key,
                                         bytes = bytes.len(),
-                                        max_bytes = MAX_ENTITY_DIR_SNAPSHOT_BYTES,
-                                        "Downloaded entity_dir.snap exceeds safety cap; skipping sync"
+                                        max_bytes = max_ed_bytes,
+                                        env_var = nano_spool::storage::entity_directory::ENTITY_DIR_MAX_SNAPSHOT_BYTES_ENV,
+                                        "Downloaded entity_dir.snap exceeds safety cap; skipping refresh (configure NANO_ENTITY_DIR_MAX_SNAPSHOT_BYTES to raise cap)"
                                     );
+                                    refresh_failed = true;
                                 } else {
                                     match decode_entity_directory_snapshot_bytes(&bytes) {
                                         Ok(loaded) => {
-                                            st.last_etag =
-                                                (!meta.etag.is_empty()).then_some(meta.etag);
-                                            st.snapshot = Some(Arc::new(loaded));
+                                            if marker_gen.is_some_and(|req_gen| {
+                                                loaded.erasure_generation() < req_gen
+                                            }) {
+                                                tracing::warn!(
+                                                    key = %ed_key,
+                                                    loaded_gen = loaded.erasure_generation(),
+                                                    marker_gen = marker_gen.unwrap_or(0),
+                                                    "Remote entity_dir.snap is behind GDPR erasure marker; refusing pre-erasure snapshot"
+                                                );
+                                                st.last_etag = None;
+                                                st.snapshot = None;
+                                            } else {
+                                                st.last_etag =
+                                                    (!meta.etag.is_empty()).then_some(meta.etag);
+                                                st.snapshot = Some(Arc::new(loaded));
+                                            }
                                         }
                                         Err(err) => {
                                             tracing::warn!(
                                                 key = %ed_key,
                                                 error = %err,
-                                                "Failed decoding remote entity_dir.snap in memory"
+                                                "Failed decoding remote entity_dir.snap in memory; keeping last good snapshot unless behind GDPR erasure marker"
                                             );
+                                            refresh_failed = true;
                                         }
                                     }
                                 }
@@ -2305,10 +2619,28 @@ impl MultiVmCatalogState {
                                 tracing::warn!(
                                     key = %ed_key,
                                     error = %err,
-                                    "Failed fetching remote entity_dir.snap"
+                                    "Failed fetching remote entity_dir.snap; keeping last good snapshot unless behind GDPR erasure marker"
                                 );
+                                refresh_failed = true;
                             }
                         }
+                    }
+                    // Fable R2-5: Only discard the last good cached snapshot on refresh failure
+                    // when `entity_dir.gen` could not be verified (`marker_read_failed`) OR an
+                    // existing erasure marker proves the cached snapshot is behind it. When
+                    // `marker_gen.is_none()` and `!marker_read_failed` (no erasure has occurred),
+                    // retain the last good snapshot across transient GET / oversize / decode errors.
+                    if refresh_failed
+                        && (marker_read_failed
+                            || st
+                                .snapshot
+                                .as_ref()
+                                .is_some_and(|s| {
+                                    marker_gen.is_some_and(|g| s.erasure_generation() < g)
+                                }))
+                    {
+                        st.last_etag = None;
+                        st.snapshot = None;
                     }
                 }
             }
@@ -2322,6 +2654,10 @@ impl MultiVmCatalogState {
                     error = %err,
                     "Remote entity_dir.snap HEAD probe skipped"
                 );
+                if marker_read_failed {
+                    st.last_etag = None;
+                    st.snapshot = None;
+                }
             }
         }
         st.snapshot.clone()
@@ -3129,150 +3465,54 @@ impl MultiVmCatalogState {
         selection_range_epoch: Option<u64>,
         selection_reader_epoch: Option<u64>,
     ) -> Result<Arc<SegmentReader>, String> {
-        if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
-            return Err("cancelled".to_string());
-        }
-        {
-            let mut cache = self
-                .cached_readers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !cache.is_retired(&rec.segment_id) {
-                if let Some(existing) = cache.get(&rec.segment_id) {
-                    return Ok(existing);
-                }
-            }
-        }
+        let active_deadline = ACTIVE_SEARCH_DEADLINE.with(|c| c.get());
+        self.open_remote_segment_range_cached_with_epochs_and_flag(
+            rec,
+            cancel.map(AgentLaneCancelToken::cancel_flag),
+            None,
+            active_deadline,
+            bypass_reader_cache,
+            selection_range_epoch,
+            selection_reader_epoch,
+        )
+    }
 
-        // D30-11 + P1-17: Wide historical scans (`survivors.len() > cached_readers_cap`) open
-        // purely via HTTP Range reads (`SegmentReader::open_source`), bypassing both `<= 512 KiB`
-        // `MemoryByteReader` inlining AND `cached_readers` insertion so a 30d scan never thrashes
-        // the hot working-set reader cache or OOMs on inline buffers! Bind the range source to
-        // `selection_range_epoch` captured BEFORE retirement/invalidation AND verify neither
-        // `cached_readers` nor `range_cache` retired this segment so stale opens can NEVER
-        // repopulate RAM or NVMe cache!
-        if bypass_reader_cache {
-            let already_retired = self
-                .cached_readers
-                .lock()
-                .map(|c| {
-                    c.is_retired(&rec.segment_id)
-                        || selection_reader_epoch
-                            .is_some_and(|sel_ep| c.invalidation_epoch() != sel_ep)
-                })
-                .unwrap_or(true);
-            let live_range_epoch = self.range_cache.invalidation_epoch();
-            let range_epoch = selection_range_epoch
-                .unwrap_or(live_range_epoch)
-                .min(live_range_epoch);
-            let key_retired = self
-                .range_cache
-                .is_key_retired_since(rec.effective_object_key(), range_epoch);
-            let cache_opt = (!already_retired && !key_retired).then(|| Arc::clone(&self.range_cache));
-            let src = CachedObjectSource::from_meta_with_epoch(
-                Arc::clone(&self.object_store),
-                cache_opt,
-                ObjectMeta {
-                    key: rec.effective_object_key().to_string(),
-                    size: rec.bytes,
-                    etag: rec.sha256.clone(),
-                    last_modified_ms: Some(rec.created_at_ms),
-                },
-                range_epoch,
-            );
-            return SegmentReader::open_source(Arc::new(src))
-                .map(Arc::new)
-                .map_err(|err| {
-                    let msg = err.to_string();
-                    tracing::warn!(
-                        segment_id = %rec.segment_id,
-                        object_key = %rec.effective_object_key(),
-                        error = %msg,
-                        "Failed opening wide-scan multi-VM segment via CachedObjectSource range reads"
-                    );
-                    msg
-                });
-        }
-
-        // Keyed singleflight (`FP-5A`): if another query is already opening this segment from
-        // GCS/S3, wait on its Condvar with bounded timeout + cooperative cancel check (Opus M4).
-        let (slot, is_leader) = {
-            let mut inflight = self
-                .open_inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = inflight.get(&rec.segment_id) {
-                (Arc::clone(existing), false)
-            } else {
-                let s: OpenInflightSlot = Arc::new((Mutex::new(None), Condvar::new()));
-                inflight.insert(rec.segment_id.clone(), Arc::clone(&s));
-                (s, true)
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn open_remote_segment_range_cached_with_epochs_and_flag(
+        &self,
+        rec: &CatalogSegmentRecord,
+        cancel_flag: Option<&AtomicBool>,
+        cancel_ctx: Option<&QueryCancelContext>,
+        query_deadline: Option<Instant>,
+        bypass_reader_cache: bool,
+        selection_range_epoch: Option<u64>,
+        selection_reader_epoch: Option<u64>,
+    ) -> Result<Arc<SegmentReader>, String> {
+        let effective_deadline = match (cancel_ctx.and_then(|c| c.deadline()), query_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         };
-
-        if !is_leader {
-            let (lock, cvar) = &*slot;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let deadline = Instant::now() + StdDuration::from_secs(30);
-            while guard.is_none() {
-                if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
-                    return Err("cancelled".to_string());
-                }
-                if Instant::now() >= deadline {
-                    return Err(format!(
-                        "timed out waiting for in-flight open of segment {}",
-                        rec.segment_id
-                    ));
-                }
-                let (g, _) = cvar
-                    .wait_timeout(guard, StdDuration::from_millis(25))
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = g;
+        let check_abort = || -> Result<(), String> {
+            if let Some(ctx) = cancel_ctx {
+                ctx.check().map_err(|e| e.to_string())?;
             }
-            return guard
-                .as_ref()
-                .cloned()
-                .unwrap_or_else(|| Err("segment open leader failed without result".to_string()));
-        }
-
-        struct OpenLeaderGuard<'a> {
-            inflight: &'a Mutex<HashMap<String, OpenInflightSlot>>,
-            seg_id: String,
-            slot: OpenInflightSlot,
-            finished: bool,
-        }
-        impl Drop for OpenLeaderGuard<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut map) = self.inflight.lock() {
-                    if map
-                        .get(&self.seg_id)
-                        .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
-                    {
-                        map.remove(&self.seg_id);
-                    }
-                }
-                if !self.finished {
-                    let (lock, cvar) = &*self.slot;
-                    if let Ok(mut guard) = lock.lock() {
-                        *guard = Some(Err("remote segment open leader panicked".to_string()));
-                    }
-                    cvar.notify_all();
-                }
+            if effective_deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err("query timed out (deadline exceeded)".to_string());
             }
-        }
-        let mut leader_guard = OpenLeaderGuard {
-            inflight: &self.open_inflight,
-            seg_id: rec.segment_id.clone(),
-            slot: Arc::clone(&slot),
-            finished: false,
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return Err("cancelled".to_string());
+            }
+            Ok(())
         };
+        check_abort()?;
 
-        // Re-check cache after claiming leadership in case a prior leader populated it just before,
-        // and bind BOTH reader cache AND range cache to the selection epochs captured when this
-        // segment was selected from `PublishedCatalogView` (`P1-17`). Because reader retirement
-        // runs strictly BEFORE range-cache invalidation, checking `is_retired` + `selection_range_epoch`
-        // closes the split-window race completely!
-        let (open_reader_epoch, already_retired) = {
+        // Fast-path warm `cached_readers` hit (served even when `bypass_reader_cache == true` so
+        // wide scans reuse already-warm readers without evicting them) + compute singleflight key
+        // isolating `object_key`, `sha256`, `bypass_reader_cache`, selection epochs, and retired
+        // segments (`P1-17`, `D30-11`, `P3-2`).
+        let (init_reader_epoch, init_reader_stale_or_retired) = {
             let mut cache = self
                 .cached_readers
                 .lock()
@@ -3280,20 +3520,6 @@ impl MultiVmCatalogState {
             let retired_now = cache.is_retired(&rec.segment_id);
             if !retired_now {
                 if let Some(existing) = cache.get(&rec.segment_id) {
-                    if let Ok(mut map) = self.open_inflight.lock() {
-                        if map
-                            .get(&rec.segment_id)
-                            .is_some_and(|ex| Arc::ptr_eq(ex, &slot))
-                        {
-                            map.remove(&rec.segment_id);
-                        }
-                    }
-                    let (lock, cvar) = &*slot;
-                    if let Ok(mut guard) = lock.lock() {
-                        *guard = Some(Ok(Arc::clone(&existing)));
-                    }
-                    leader_guard.finished = true;
-                    cvar.notify_all();
                     return Ok(existing);
                 }
             }
@@ -3304,6 +3530,147 @@ impl MultiVmCatalogState {
             let stale_or_retired = retired_now || cur_reader_epoch != eff_reader_epoch;
             (eff_reader_epoch, stale_or_retired)
         };
+        let init_live_range_epoch = self.range_cache.invalidation_epoch();
+        let init_range_epoch = selection_range_epoch
+            .unwrap_or(init_live_range_epoch)
+            .min(init_live_range_epoch);
+        let init_key_retired = self
+            .range_cache
+            .is_key_retired_since(rec.effective_object_key(), init_range_epoch);
+        let inflight_key = OpenInflightKey {
+            segment_id: rec.segment_id.clone(),
+            object_key: rec.effective_object_key().to_string(),
+            sha256: rec.sha256.clone(),
+            bypass_reader_cache,
+            effective_range_epoch: init_range_epoch,
+            effective_reader_epoch: init_reader_epoch,
+            retired: init_reader_stale_or_retired || init_key_retired,
+        };
+
+        // Always-on keyed singleflight (`FP-5A` + v2.6.2-rc.3): deduplicate concurrent cold opens
+        // of the same segment across BOTH cached and `bypass_reader_cache == true` wide scans so
+        // concurrent queries never issue N redundant footer fetches per segment!
+        let (slot, is_leader) = {
+            let mut inflight = self
+                .open_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = inflight.get(&inflight_key) {
+                (Arc::clone(existing), false)
+            } else {
+                let s: OpenInflightSlot = Arc::new((Mutex::new(None), Condvar::new()));
+                inflight.insert(inflight_key.clone(), Arc::clone(&s));
+                (s, true)
+            }
+        };
+
+        if !is_leader {
+            let (lock, cvar) = &*slot;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let default_deadline = Instant::now() + StdDuration::from_secs(30);
+            let wait_deadline = match effective_deadline {
+                Some(qd) => qd.min(default_deadline),
+                None => default_deadline,
+            };
+            while guard.is_none() {
+                check_abort()?;
+                let now = Instant::now();
+                if now >= wait_deadline {
+                    return Err(format!(
+                        "timed out waiting for in-flight open of segment {}",
+                        rec.segment_id
+                    ));
+                }
+                let wait_for = wait_deadline
+                    .saturating_duration_since(now)
+                    .min(StdDuration::from_millis(25));
+                let (g, _) = cvar
+                    .wait_timeout(guard, wait_for)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = g;
+            }
+            return guard
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| Err("segment open leader failed without result".to_string()));
+        }
+
+        struct OpenLeaderGuard<'a> {
+            inflight: &'a Mutex<HashMap<OpenInflightKey, OpenInflightSlot>>,
+            key: OpenInflightKey,
+            slot: OpenInflightSlot,
+            finished: bool,
+        }
+        impl Drop for OpenLeaderGuard<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                    if map
+                        .get(&self.key)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+                    {
+                        map.remove(&self.key);
+                    }
+                }
+                if !self.finished {
+                    let (lock, cvar) = &*self.slot;
+                    {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = Some(Err("remote segment open leader panicked".to_string()));
+                    }
+                    cvar.notify_all();
+                }
+            }
+        }
+        let mut leader_guard = OpenLeaderGuard {
+            inflight: &self.open_inflight,
+            key: inflight_key.clone(),
+            slot: Arc::clone(&slot),
+            finished: false,
+        };
+
+        // Re-check cache after claiming leadership in case a prior leader populated it just before,
+        // and bind BOTH reader cache AND range cache to the selection epochs captured when this
+        // segment was selected from `PublishedCatalogView` (`P1-17`). Because reader retirement
+        // runs strictly BEFORE range-cache invalidation, checking `is_retired` + `selection_range_epoch`
+        // closes the split-window race completely!
+        let (cached_hit, open_reader_epoch, already_retired) = {
+            let mut cache = self
+                .cached_readers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let retired_now = cache.is_retired(&rec.segment_id);
+            let hit = if !retired_now {
+                cache.get(&rec.segment_id)
+            } else {
+                None
+            };
+            let cur_reader_epoch = cache.invalidation_epoch();
+            let eff_reader_epoch = selection_reader_epoch
+                .unwrap_or(cur_reader_epoch)
+                .min(cur_reader_epoch);
+            let stale_or_retired = retired_now || cur_reader_epoch != eff_reader_epoch;
+            (hit, eff_reader_epoch, stale_or_retired)
+        };
+        if let Some(existing) = cached_hit {
+            {
+                let mut map = self.open_inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if map
+                    .get(&inflight_key)
+                    .is_some_and(|ex| Arc::ptr_eq(ex, &slot))
+                {
+                    map.remove(&inflight_key);
+                }
+            }
+            let (lock, cvar) = &*slot;
+            {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(Ok(Arc::clone(&existing)));
+            }
+            leader_guard.finished = true;
+            cvar.notify_all();
+            return Ok(existing);
+        }
         let live_range_epoch = self.range_cache.invalidation_epoch();
         let range_source_epoch = selection_range_epoch
             .unwrap_or(live_range_epoch)
@@ -3324,9 +3691,15 @@ impl MultiVmCatalogState {
             },
             range_source_epoch,
         );
+        // D30-11: When `bypass_reader_cache == true` (wide historical scans), NEVER inline
+        // `<= 512 KiB` buffers into `MemoryByteReader` and NEVER insert into `cached_readers` —
+        // always open via `SegmentReader::open_source` over `CachedObjectSource`.
         const SMALL_REMOTE_SEG_INLINE_BYTES: u64 = 512 * 1024;
         let mut inline_mem_bytes: usize = 0;
-        let open_res = if rec.bytes > 0 && rec.bytes <= SMALL_REMOTE_SEG_INLINE_BYTES {
+        let open_res = if !bypass_reader_cache
+            && rec.bytes > 0
+            && rec.bytes <= SMALL_REMOTE_SEG_INLINE_BYTES
+        {
             match src.read_full_segment_cached() {
                 Ok(bytes) => {
                     inline_mem_bytes = bytes.len();
@@ -3340,22 +3713,25 @@ impl MultiVmCatalogState {
         let outcome = match open_res {
             Ok(reader) => {
                 let arc = Arc::new(reader);
-                let reader_mem_bytes = arc.estimated_heap_bytes().saturating_add(inline_mem_bytes);
-                let mut cache = self
-                    .cached_readers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                // P1-17: Never repopulate `cached_readers` if this segment was retired or any
-                // tombstone invalidation completed while the remote open was in flight.
-                if !already_retired
-                    && !cache.is_retired(&rec.segment_id)
-                    && cache.invalidation_epoch() == open_reader_epoch
-                {
-                    cache.insert_with_bytes(
-                        rec.segment_id.clone(),
-                        Arc::clone(&arc),
-                        reader_mem_bytes,
-                    );
+                if !bypass_reader_cache {
+                    let reader_mem_bytes =
+                        arc.estimated_heap_bytes().saturating_add(inline_mem_bytes);
+                    let mut cache = self
+                        .cached_readers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    // P1-17: Never repopulate `cached_readers` if this segment was retired or any
+                    // tombstone invalidation completed while the remote open was in flight.
+                    if !already_retired
+                        && !cache.is_retired(&rec.segment_id)
+                        && cache.invalidation_epoch() == open_reader_epoch
+                    {
+                        cache.insert_with_bytes(
+                            rec.segment_id.clone(),
+                            Arc::clone(&arc),
+                            reader_mem_bytes,
+                        );
+                    }
                 }
                 Ok(arc)
             }
@@ -3364,6 +3740,7 @@ impl MultiVmCatalogState {
                 tracing::warn!(
                     segment_id = %rec.segment_id,
                     object_key = %rec.effective_object_key(),
+                    bypass_reader_cache,
                     error = %msg,
                     "Failed lazily opening multi-VM segment via CachedObjectSource range reads"
                 );
@@ -3371,18 +3748,21 @@ impl MultiVmCatalogState {
             }
         };
 
-        // Remove from `open_inflight` (ptr-checked) BEFORE notifying waiters.
-        if let Ok(mut map) = self.open_inflight.lock() {
+        // Remove from `open_inflight` (ptr-checked) BEFORE notifying waiters (`P3-1`: recover
+        // poisoned mutexes so waiters never wedge for 30s).
+        {
+            let mut map = self.open_inflight.lock().unwrap_or_else(|e| e.into_inner());
             if map
-                .get(&rec.segment_id)
+                .get(&inflight_key)
                 .is_some_and(|ex| Arc::ptr_eq(ex, &slot))
             {
-                map.remove(&rec.segment_id);
+                map.remove(&inflight_key);
             }
         }
         {
             let (lock, cvar) = &*slot;
-            if let Ok(mut guard) = lock.lock() {
+            {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(outcome.clone());
             }
             leader_guard.finished = true;
@@ -3684,6 +4064,198 @@ impl MultiVmCatalogState {
         })
     }
 
+    /// Prune remote hot catalog segments by `(tenant_id, source_type_ids, class_uid,
+    /// min/max_event_time_ms, scan_filters)` in memory and wrap each surviving
+    /// [`CatalogSegmentRecord`] in a strictly zero-I/O lazy [`LiveSegment::from_remote_opener`]
+    /// handle (plus any non-duplicate surviving local WAL/in-memory segments from `meta_snap`).
+    ///
+    /// Performs **0** object-store range GETs on construction so:
+    /// - Tier-A header-only stats (`* | stats count() by class_uid`, etc.) execute with **0**
+    ///   remote opens from catalog metadata alone.
+    /// - Small-limit early-exit queries (`| head 1`, `| sort -event_time_ms | head 5`,
+    ///   `| resolve_identity ... | head 20`) open only the initial ramping wave (`<= 4` segments)
+    ///   instead of eagerly opening all surviving remote segments!
+    /// - Wide scans (`survivors.len() > cached_reader_capacity()`) automatically enable LRU
+    ///   scan-resistance (`open_uncached()` -> `bypass_reader_cache = true`) while still
+    ///   deduplicating concurrent opens via `open_inflight` singleflight.
+    #[allow(clippy::too_many_arguments)]
+    fn build_lazy_live_segments_from_pinned_view(
+        self: &Arc<Self>,
+        pinned_view: Option<&PinnedMultiVmCatalogView>,
+        meta_snap: &LiveStoreSnapshot,
+        rbac: &RbacScope,
+        class_uid_set: Option<&ClassUidSet>,
+        source_type_hint: Option<&[String]>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        scan_filters: &[CiCompiledFilter],
+        cancel: Option<&AgentLaneCancelToken>,
+        cancel_ctx: Option<&QueryCancelContext>,
+    ) -> Result<Vec<Arc<LiveSegment>>, SearchError> {
+        if let Some(ctx) = cancel_ctx {
+            ctx.check().map_err(|e| map_nano_execution_error(e, cancel))?;
+        }
+        if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
+            return Err(SearchError::Cancelled);
+        }
+        let owned_view;
+        let view = match pinned_view {
+            Some(v) => v,
+            None => {
+                owned_view = self.snapshot_pinned_hot_view();
+                &owned_view
+            }
+        };
+        let catalog_entries = &view.hot_catalog;
+        let sel_range_epoch = Some(view.selection_range_epoch);
+        let sel_reader_epoch = Some(view.selection_reader_epoch);
+        let reader_cache_cap = self.cached_reader_capacity();
+        let cancel_flag = cancel.map(AgentLaneCancelToken::cancel_flag_arc);
+        let cancel_ctx_cloned = cancel_ctx.cloned();
+
+        let catalog_rec_may_match_constant =
+            |rec: &CatalogSegmentRecord, f: &CiCompiledFilter| -> bool {
+                if rec.class_uid == 0 {
+                    return true;
+                }
+                let single_src = if rec.source_type_ids.len() == 1 && rec.source_type_ids[0] != 0 {
+                    rec.source_type_names
+                        .get(&rec.source_type_ids[0])
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                nano_spool::query::eval_segment_constant_filter(
+                    &f.root,
+                    rec.class_uid,
+                    single_src,
+                ) != Some(false)
+            };
+
+        let mut out: Vec<Arc<LiveSegment>> = Vec::new();
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+
+        for rec in catalog_entries.iter() {
+            if !(rec.allows_rbac(rbac)
+                && class_uid_set.is_none_or(|set| set.matches(rec.class_uid))
+                && source_type_hint_matches_names(source_type_hint, &rec.source_type_names)
+                && start_ms.is_none_or(|s| rec.max_event_time_ms >= s)
+                && end_ms.is_none_or(|e| rec.min_event_time_ms <= e)
+                && (scan_filters.is_empty()
+                    || scan_filters
+                        .iter()
+                        .any(|f| catalog_rec_may_match_constant(rec, f))))
+            {
+                continue;
+            }
+            if !seen_ids.insert(rec.segment_id.clone()) {
+                continue;
+            }
+            let tenant_id = rbac
+                .tenant_id
+                .as_ref()
+                .filter(|tid| rec.tenant_ids.iter().any(|t| t == *tid))
+                .cloned()
+                .or_else(|| rec.tenant_ids.first().cloned())
+                .unwrap_or_else(|| "default".to_string());
+            let source_type_counts = if rec.source_type_ids.len() == 1 {
+                BTreeMap::from([(rec.source_type_ids[0], rec.row_count)])
+            } else {
+                BTreeMap::new()
+            };
+            let object_key = rec.effective_object_key().to_string();
+            let file_name = object_key
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rec.segment_id)
+                .to_string();
+            let meta = nano_spool::types::SegmentMeta {
+                segment_id: rec.segment_id.clone(),
+                path: object_key,
+                tenant_id,
+                class_uid: rec.class_uid,
+                ocsf_version: rec.ocsf_version,
+                min_event_time_ms: rec.min_event_time_ms,
+                max_event_time_ms: rec.max_event_time_ms,
+                row_count: rec.row_count,
+                stripe_count: 1,
+                raw_wire_bytes: rec.raw_wire_bytes,
+                segment_file_bytes: rec.bytes,
+                source_type_ids: rec.source_type_ids.clone(),
+                section_bytes: BTreeMap::new(),
+                enrichment_provenance: Vec::new(),
+                source_type_counts,
+                source_type_names: rec.source_type_names.clone(),
+            };
+            let mvm = Arc::clone(self);
+            let rec_owned = rec.clone();
+            let cancel_for_opener = cancel_flag.clone();
+            let cancel_ctx_for_opener = cancel_ctx_cloned.clone();
+            let opener: Arc<
+                dyn Fn(bool) -> anyhow::Result<Arc<SegmentReader>> + Send + Sync,
+            > = Arc::new(move |bypass_reader_cache: bool| {
+                mvm.open_remote_segment_range_cached_with_epochs_and_flag(
+                    &rec_owned,
+                    cancel_for_opener.as_deref(),
+                    cancel_ctx_for_opener.as_ref(),
+                    None,
+                    bypass_reader_cache,
+                    sel_range_epoch,
+                    sel_reader_epoch,
+                )
+                .map_err(anyhow::Error::msg)
+            });
+            out.push(LiveSegment::from_remote_opener(
+                meta,
+                file_name,
+                Some(reader_cache_cap),
+                opener,
+            ));
+        }
+
+        // Merge any non-duplicate local WAL/in-memory segments that survive the same pruning
+        // predicates (empty in pure Multi-VM search pods, populated in hybrid/test setups).
+        for seg in &meta_snap.segments {
+            let m = seg.meta();
+            if !seen_ids.insert(m.segment_id.clone()) {
+                continue;
+            }
+            if !rbac.allows_segment(&m.tenant_id, &m.source_type_ids) {
+                continue;
+            }
+            if let Some(set) = class_uid_set {
+                if !set.matches(m.class_uid) {
+                    continue;
+                }
+            }
+            if !source_type_hint_matches_names(source_type_hint, &m.source_type_names) {
+                continue;
+            }
+            if let Some(s) = start_ms {
+                if m.max_event_time_ms < s {
+                    continue;
+                }
+            }
+            if let Some(e) = end_ms {
+                if m.min_event_time_ms > e {
+                    continue;
+                }
+            }
+            if !scan_filters.is_empty()
+                && !scan_filters
+                    .iter()
+                    .any(|f| filter_may_match_live_segment(seg, f))
+            {
+                continue;
+            }
+            out.push(Arc::clone(seg));
+        }
+
+        Ok(out)
+    }
+
     fn open_pruned_segments_with_stats(
         &self,
         meta_snap: &LiveStoreSnapshot,
@@ -3803,6 +4375,10 @@ pub struct NanoOcsfBackend {
     /// Optional fixed tenant scope applied to all snapshot/catalog/query operations
     /// created via [`Self::for_tenant`] (used by Agent Lane and tenant-isolated callers).
     tenant_filter: Option<String>,
+    /// Explicit per-request `enrichments:view` grant governing `| resolve_identity` and `| asset`
+    /// directory enrichment (Fable R1 P1-2). `None` defers to the fail-closed task-local
+    /// `nanosiem_core::reports::service::current_enrichment_views_access()` (`false` by default).
+    allow_identity_enrichment: Option<bool>,
     /// Default execution [`SearchLane`] inherited by synchronous helpers / special view
     /// workers spawned from a lane-scoped view (`Self::for_search_lane`).
     default_search_lane: SearchLane,
@@ -3936,7 +4512,30 @@ impl NanoOcsfBackend {
         let spill_root = scratch_dir.join("duckdb_spill");
         let p0_duckdb_cap = priority0_duckdb_max_concurrent();
         let (_, per_p0_configured) = super::cold_tier::resolve_interactive_max_temp_spec();
-        let base_scratch_quota = ScratchQuotaManager::from_env(spill_root.clone());
+        let cache_root_for_budget = multi_vm
+            .as_ref()
+            .map(|m| m.cache_dir.clone())
+            .unwrap_or_else(|| resolve_cache_dir(&scratch_dir));
+        let (_, shared_scratch_bytes) = resolve_shared_cache_and_scratch_caps_with(
+            &cache_root_for_budget,
+            &spill_root,
+            |k| std::env::var(k).ok(),
+        );
+        let base_scratch_quota = {
+            let mgr = ScratchQuotaManager::new(
+                spill_root.clone(),
+                shared_scratch_bytes,
+                super::workload_monitor::DEFAULT_MIN_SCRATCH_FREE_DISK_PCT,
+            );
+            if let Some(wait_ms) = std::env::var("NANO_OCSF_SCRATCH_ACQUIRE_WAIT_MS")
+                .ok()
+                .filter(|s| !nano_budget::is_auto_or_empty(s))
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                mgr.set_acquire_wait(StdDuration::from_millis(wait_ms));
+            }
+            mgr
+        };
         // kestrel P0: size the Priority 0 reserve from the SAME clamped per-query spill used at
         // query time (a legacy `10GB` would otherwise eat half the scratch budget).
         let per_p0_scratch = super::workload_monitor::clamp_per_query_scratch_bytes(
@@ -4089,6 +4688,7 @@ impl NanoOcsfBackend {
             multi_vm,
             lookup_provider: Arc::new(RwLock::new(None)),
             tenant_filter: None,
+            allow_identity_enrichment: None,
             default_search_lane: SearchLane::Interactive,
             default_cancel_token: None,
             ai_client: Arc::new(RwLock::new(None)),
@@ -4132,6 +4732,26 @@ impl NanoOcsfBackend {
         let mut cloned = (**self).clone();
         cloned.tenant_filter = normalized;
         Arc::new(cloned)
+    }
+
+    /// Return a lightweight view of this backend carrying an explicit `enrichments:view`
+    /// authorization decision for `| resolve_identity` and `| asset` directory lookups
+    /// (Fable R1 P1-2).
+    pub fn with_identity_enrichment(self: &Arc<Self>, allowed: bool) -> Arc<Self> {
+        if self.allow_identity_enrichment == Some(allowed) {
+            return Arc::clone(self);
+        }
+        let mut cloned = (**self).clone();
+        cloned.allow_identity_enrichment = Some(allowed);
+        Arc::new(cloned)
+    }
+
+    /// Whether directory-backed identity enrichment (`| resolve_identity`, `| asset`) is
+    /// authorized on this backend view. Fails closed (`false`) unless explicitly granted via
+    /// [`Self::with_identity_enrichment`] or an active `with_enrichment_views_access(true)` scope.
+    pub fn allows_identity_enrichment(&self) -> bool {
+        self.allow_identity_enrichment
+            .unwrap_or_else(nanosiem_core::reports::service::current_enrichment_views_access)
     }
 
     /// Active tenant filter pinned onto this backend view, if any.
@@ -4523,6 +5143,647 @@ impl NanoOcsfBackend {
         ))
     }
 
+    /// Resolve `(AdmissionLane, QueryLane)` once for an HTTP `/api/search*` request so handlers
+    /// and `NanoOcsfBackend` never double-classify and never bypass Gate 1 via
+    /// `QueryPriority::Detection`.
+    pub(crate) fn resolve_interactive_admission_and_query_lane(
+        &self,
+        req: &SearchRequest,
+        parsed: Option<&nanosiem_core::Query>,
+        scope: &ScopeSet,
+        tenant_override: Option<&str>,
+        resolved_query_lane: QueryLane,
+        priority: nanosiem_core::search::QueryPriority,
+    ) -> (nanosiem_core::search::AdmissionLane, QueryLane) {
+        if resolved_query_lane != QueryLane::Interactive
+            || priority != nanosiem_core::search::QueryPriority::Interactive
+        {
+            return (
+                nanosiem_core::search::AdmissionLane::Primary,
+                resolved_query_lane,
+            );
+        }
+        let fast_class = parsed
+            .map(|ast| self.classify_interactive_fast_class(req, ast, scope, tenant_override))
+            .unwrap_or(InteractiveFastClass::Standard);
+        match fast_class {
+            InteractiveFastClass::TierAMetadata => (
+                nanosiem_core::search::AdmissionLane::TierA,
+                QueryLane::InteractiveTierA,
+            ),
+            InteractiveFastClass::FastWave => (
+                nanosiem_core::search::AdmissionLane::Fast,
+                QueryLane::InteractiveFastWave,
+            ),
+            InteractiveFastClass::Standard => (
+                nanosiem_core::search::AdmissionLane::Primary,
+                QueryLane::Interactive,
+            ),
+        }
+    }
+
+    /// Lightweight shape-first, zero disk/GCS I/O, zero snapshot-clone classifier separating
+    /// provably zero-I/O Tier-A metadata queries and bounded Gear-1 fast-wave queries from heavy
+    /// interactive scans so fast searches never head-of-line starve behind slow queries in
+    /// `AdmissionController` or `QueryLaneController`.
+    pub fn classify_interactive_fast_class(
+        &self,
+        req: &SearchRequest,
+        parsed: &nanosiem_core::Query,
+        scope: &ScopeSet,
+        tenant_override: Option<&str>,
+    ) -> InteractiveFastClass {
+        if req
+            .priority
+            .as_deref()
+            .is_some_and(is_background_priority)
+        {
+            return InteractiveFastClass::Standard;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let Ok((mut start_ms, mut end_ms)) = resolve_time_range_ms(Some(&req.time_range), now_ms)
+        else {
+            return InteractiveFastClass::Standard;
+        };
+        let Ok((without_dataset, resolved_dataset)) =
+            nanosiem_core::search::query_processing::resolve_dataset_selector(
+                &req.query,
+                req.dataset.as_deref(),
+            )
+        else {
+            return InteractiveFastClass::Standard;
+        };
+        if let Some(ds) = resolved_dataset.as_deref() {
+            if !ds.eq_ignore_ascii_case("logs") {
+                return InteractiveFastClass::Standard;
+            }
+        }
+
+        // Reuse the caller's already-parsed AST directly whenever `req.query` carries no
+        // inline `dataset=` / `earliest=` / `latest=` / `| risk` / `| tree` rewrite directives.
+        let trimmed_raw = req.query.trim();
+        let trimmed_no_ds = without_dataset.trim();
+        let lower_hint = trimmed_no_ds.to_ascii_lowercase();
+        let needs_reparse = trimmed_no_ds != trimmed_raw
+            || lower_hint.contains("earliest=")
+            || lower_hint.contains("latest=")
+            || lower_hint.contains("| risk")
+            || lower_hint.contains("| tree")
+            || lower_hint.contains("| prevalence");
+        let reparsed_ast;
+        let (ast, meta_info) = if needs_reparse {
+            let Ok((p, e_ms, l_ms, _ds, meta)) =
+                preprocess_and_parse_query(&req.query, req.dataset.as_deref(), now_ms)
+            else {
+                return InteractiveFastClass::Standard;
+            };
+            if let Some(s) = e_ms {
+                start_ms = Some(s);
+            }
+            if let Some(e) = l_ms {
+                end_ms = Some(e);
+            }
+            if meta.is_risk_rollup_view {
+                return InteractiveFastClass::Standard;
+            }
+            reparsed_ast = p;
+            (&reparsed_ast, meta)
+        } else {
+            (parsed, QueryPreprocessMeta::default())
+        };
+
+        if let (Some(s), Some(e)) = (start_ms, end_ms) {
+            if s > e {
+                return InteractiveFastClass::Standard;
+            }
+        }
+
+        // Shape-first `<5us` bailout BEFORE compiling or touching any snapshot/catalog
+        // (`Fable P2-5`): reject non-header stats, heavy aggs, specialized views, non-time
+        // sorts, large heads, and standard raw UI searches with ZERO catalog walk and ZERO clone!
+        if !ast_may_qualify_for_interactive_fast_class(ast, req)
+            || nanosiem_core::search::query_processing::extract_asset_command(ast).is_some()
+            || nanosiem_core::search::query_processing::extract_tree_command(ast).is_some()
+            || nanosiem_core::search::query_processing::extract_lateral_command(ast).is_some()
+            || nanosiem_core::search::query_processing::extract_cloud_command(ast).is_some()
+            || nanosiem_core::search::query_processing::extract_baseline_command(ast).is_some()
+            || query_has_command(ast, |c| {
+                matches!(
+                    c,
+                    nanosiem_core::query::Command::Retro { .. }
+                        | nanosiem_core::query::Command::Ai { .. }
+                        | nanosiem_core::query::Command::InputLookup { .. }
+                )
+            })
+            || query_contains_in_subsearch(ast)
+            || query_contains_unresolved_ioc(ast)
+        {
+            return InteractiveFastClass::Standard;
+        }
+
+        let Ok(mut compiled) = compile_with_runtime_post_stages(
+            ast,
+            start_ms,
+            end_ms,
+            now_ms,
+            resolved_dataset,
+            meta_info,
+            req.query.clone(),
+            scope.signals_denied(),
+        ) else {
+            return InteractiveFastClass::Standard;
+        };
+        super::adapter::enforce_native_prevalence_scope(&mut compiled, scope);
+
+        if !compiled.duckdb_stages.is_empty() {
+            return InteractiveFastClass::Standard;
+        }
+
+        let pure_meta = analyze_pure_meta_filter(&compiled.plan.scan_filter);
+
+        // Determine candidate shape purely from the compiled plan BEFORE touching any
+        // snapshot or hot catalog!
+        enum CandidateShape {
+            TierA {
+                needs_source_type_name: bool,
+                needs_time_extrema: bool,
+                timechart_span_ms: Option<i64>,
+            },
+            FastWave {
+                needs_wave_threshold_check: bool,
+            },
+        }
+
+        let tier_a_candidate = if compiled.post_stages.is_empty() && !compiled.plan.stages.is_empty()
+        {
+            pure_meta.as_ref().and_then(|pmf| {
+                if pmf.uses_metadata_log_source
+                    || !compiled.plan.stages[1..].iter().all(|s| {
+                        matches!(
+                            s,
+                            PipeStage::Sort(_)
+                                | PipeStage::Head(_)
+                                | PipeStage::Table(_)
+                                | PipeStage::Rename(_)
+                                | PipeStage::Where(_)
+                                | PipeStage::Eval { .. }
+                        )
+                    })
+                {
+                    return None;
+                }
+                let (group_fields, needs_time_extrema, timechart_span_ms, valid_stage0) =
+                    match &compiled.plan.stages[0] {
+                        PipeStage::Stats { aggs, by } => {
+                            let valid_aggs = !aggs.is_empty()
+                                && aggs.iter().all(|a| match &a.func {
+                                    AggFunc::Count => true,
+                                    AggFunc::Min(f) | AggFunc::Max(f)
+                                        if f == "event_time_ms" =>
+                                    {
+                                        true
+                                    }
+                                    _ => false,
+                                });
+                            let valid_by = by.iter().all(|b| is_header_only_field_name(b));
+                            let time_extrema =
+                                aggs.iter().any(|a| !matches!(a.func, AggFunc::Count));
+                            (by.as_slice(), time_extrema, None, valid_aggs && valid_by)
+                        }
+                        PipeStage::Top { fields, .. } | PipeStage::Rare { fields, .. } => {
+                            let valid = !fields.is_empty()
+                                && fields.iter().all(|f| is_header_only_field_name(f));
+                            (fields.as_slice(), false, None, valid)
+                        }
+                        PipeStage::Timechart { span_ms, aggs, by } => {
+                            let valid = *span_ms > 0
+                                && compiled.plan.stages.len() == 1
+                                && by.is_empty()
+                                && aggs.len() == 1
+                                && matches!(aggs[0].func, AggFunc::Count);
+                            (&[][..], false, Some(*span_ms), valid)
+                        }
+                        _ => (&[][..], false, None, false),
+                    };
+                if !valid_stage0 {
+                    return None;
+                }
+                let needs_source_type_name = group_fields
+                    .iter()
+                    .any(|f| matches!(f.as_str(), "source_type" | "_source_type"))
+                    || pmf.allowed_sources.is_some();
+                Some(CandidateShape::TierA {
+                    needs_source_type_name,
+                    needs_time_extrema,
+                    timechart_span_ms,
+                })
+            })
+        } else {
+            None
+        };
+
+        let candidate = if let Some(tier_a) = tier_a_candidate {
+            tier_a
+        } else {
+            if compiled.is_aggregation || compiled.plan.gear != ExecutionGear::Gear1PureRust {
+                return InteractiveFastClass::Standard;
+            }
+            if !compiled.post_stages.is_empty() {
+                let Some(hoisted) = find_hoistable_post_head_limit(&compiled.post_stages) else {
+                    return InteractiveFastClass::Standard;
+                };
+                if hoisted > FAST_WAVE_MAX_HEAD {
+                    return InteractiveFastClass::Standard;
+                }
+                let has_heavy_post_cmd = compiled.post_stages.iter().any(|st| {
+                    matches!(
+                        st,
+                        PostPipeStage::Transaction { .. }
+                            | PostPipeStage::Command(
+                                nanosiem_core::query::Command::Join { .. }
+                                    | nanosiem_core::query::Command::Append { .. }
+                                    | nanosiem_core::query::Command::Ai { .. }
+                                    | nanosiem_core::query::Command::InputLookup { .. }
+                                    | nanosiem_core::query::Command::Transaction { .. }
+                                    | nanosiem_core::query::Command::Sequence { .. }
+                                    | nanosiem_core::query::Command::Funnel { .. }
+                            )
+                    )
+                });
+                if has_heavy_post_cmd {
+                    return InteractiveFastClass::Standard;
+                }
+            }
+
+            let stages_fast_wave_safe = compiled.plan.stages.iter().all(|s| match s {
+                PipeStage::Head(_)
+                | PipeStage::Table(_)
+                | PipeStage::Rename(_)
+                | PipeStage::Eval { .. } => true,
+                PipeStage::Prevalence { conditions, .. } => conditions.is_empty(),
+                PipeStage::Sort(keys) => keys
+                    .first()
+                    .is_some_and(|k| k.descending && is_time_sort_field_name(&k.field)),
+                _ => false,
+            });
+            if !stages_fast_wave_safe {
+                return InteractiveFastClass::Standard;
+            }
+
+            let explicit_head_cap = compiled
+                .plan
+                .stages
+                .iter()
+                .filter_map(|s| match s {
+                    PipeStage::Head(n) => Some(*n),
+                    _ => None,
+                })
+                .min();
+            let offset = req.offset.unwrap_or(0);
+            let explicit_fast_ok = explicit_head_cap
+                .is_some_and(|cap| offset.saturating_add(cap) <= FAST_WAVE_MAX_HEAD);
+            let implicit_skip_hist_ok = !compiled.has_explicit_limit
+                && req.skip_histogram
+                && offset.saturating_add(req.limit.unwrap_or(DEFAULT_RAW_LIMIT))
+                    <= FAST_WAVE_MAX_HEAD
+                && pure_meta.is_some();
+            if !explicit_fast_ok && !implicit_skip_hist_ok {
+                return InteractiveFastClass::Standard;
+            }
+            CandidateShape::FastWave {
+                needs_wave_threshold_check: !explicit_fast_ok && self.multi_vm.is_none(),
+            }
+        };
+
+        // Lock-free in-memory snapshot check (ZERO disk, manifest, Postgres, or GCS I/O, and
+        // ZERO `filter_snapshot_for_tenant` deep clone — tenant_id is checked directly per segment).
+        #[cfg(test)]
+        TEST_CLASSIFY_SNAPSHOT_TOUCHES.fetch_add(1, Ordering::Relaxed);
+        let local_snap = self.store.snapshot();
+        let snap = if let Some(ref mvm) = self.multi_vm {
+            mvm.cached_metadata_snapshot_lockfree(&local_snap)
+        } else {
+            local_snap
+        };
+        let rbac = self.rbac_for_scope_and_tenant(scope, &snap, tenant_override);
+        let effective_tenant = rbac.tenant_id.as_deref();
+        let class_uid_set = effective_class_uid_set(&compiled);
+
+        if !snap.cold_segments.is_empty()
+            && self.has_overlapping_cold_segments_with_class_set(
+                &snap,
+                &compiled.plan,
+                class_uid_set.as_ref(),
+                &rbac,
+            )
+        {
+            return InteractiveFastClass::Standard;
+        }
+
+        let seg_survives = |tenant_id: &str,
+                            tenant_ids: &[String],
+                            source_type_ids: &[u16],
+                            class_uid: u32,
+                            min_t: i64,
+                            max_t: i64|
+         -> bool {
+            let tenant_ok = effective_tenant.is_none_or(|t| {
+                if !tenant_ids.is_empty() {
+                    tenant_ids.iter().any(|ct| ct == t)
+                } else {
+                    tenant_id == t
+                }
+            });
+            if !tenant_ok {
+                return false;
+            }
+            if !rbac.allows_segment(tenant_id, source_type_ids)
+                && !source_type_ids.iter().any(|&id| rbac.allows(id))
+            {
+                return false;
+            }
+            if let Some(ref cset) = class_uid_set {
+                if !cset.matches(class_uid) {
+                    return false;
+                }
+            }
+            if let Some(ref pmf) = pure_meta {
+                if !pmf.matches_class_uid(class_uid) {
+                    return false;
+                }
+                if pmf.min_time_ms.is_some_and(|lo| max_t < lo)
+                    || pmf.max_time_ms.is_some_and(|hi| min_t > hi)
+                {
+                    return false;
+                }
+            }
+            if start_ms.is_some_and(|s| max_t < s) || end_ms.is_some_and(|e| min_t > e) {
+                return false;
+            }
+            true
+        };
+
+        match candidate {
+            CandidateShape::FastWave {
+                needs_wave_threshold_check,
+            } => {
+                if !needs_wave_threshold_check {
+                    return InteractiveFastClass::FastWave;
+                }
+                let mut surviving_hot_count: usize = 0;
+                for seg in &snap.segments {
+                    if seg.is_cold() {
+                        continue;
+                    }
+                    let m = seg.meta();
+                    if seg_survives(
+                        &m.tenant_id,
+                        &[],
+                        &m.source_type_ids,
+                        m.class_uid,
+                        m.min_event_time_ms,
+                        m.max_event_time_ms,
+                    ) {
+                        surviving_hot_count += 1;
+                        if surviving_hot_count > LIVE_SEGMENT_WAVE_THRESHOLD {
+                            return InteractiveFastClass::FastWave;
+                        }
+                    }
+                }
+                InteractiveFastClass::Standard
+            }
+            CandidateShape::TierA {
+                needs_source_type_name,
+                needs_time_extrema,
+                timechart_span_ms,
+            } => {
+                let pmf = pure_meta.as_ref().expect("TierA requires pure_meta");
+                let needs_per_stid = needs_source_type_name || rbac.is_source_restricted();
+                let restrict_2004 = scope.is_restricted() || scope.signals_denied();
+
+                // Verify EVERY surviving non-empty segment provably executes zero-I/O in
+                // Gear-1 `partition_header_only_stats` (`Fable P1-2` / `CRE P0-1`), or Hybrid
+                // Tier-A (non-timechart `Stats`/`Top`/`Rare`) with `>= 1` zero-I/O enclosed
+                // segment(s) and `<= 8` straddling/remainder segment(s) totaling `<= 2_000_000`
+                // rows (`InteractiveFastClass::FastWave`, Fable RC5 P2-3), so real-world time
+                // windows (`now - 2h`, `now - 24h`) with 1–4 boundary-straddling segments never
+                // get head-of-line starved behind heavy full-corpus `Standard` scans.
+                const TIER_A_HYBRID_FAST_WAVE_MAX_REMAINDER_SEGS: usize = 8;
+                const TIER_A_HYBRID_FAST_WAVE_MAX_REMAINDER_ROWS: u64 = 2_000_000;
+                let mut enclosed_segs: usize = 0;
+                let mut remainder_segs: usize = 0;
+                let mut remainder_rows: u64 = 0;
+
+                // Mirror `gear1::segment_source_type_hint_may_match` so `source_type="okta" | stats ...`
+                // prunes unrelated segments BEFORE counting `enclosed_segs` / `remainder_segs` (CRE RC5 P2-4).
+                let allowed_sources_may_match =
+                    |source_type_ids: &[u16], source_type_names: &BTreeMap<u16, String>| -> bool {
+                        let Some(allowed) = pmf.allowed_sources.as_deref() else {
+                            return true;
+                        };
+                        if !source_type_ids.is_empty()
+                            && !source_type_ids.contains(&0)
+                            && source_type_ids
+                                .iter()
+                                .all(|id| source_type_names.contains_key(id))
+                        {
+                            source_type_names.values().any(|name| {
+                                allowed.iter().any(|h| name.eq_ignore_ascii_case(h))
+                            })
+                        } else {
+                            true
+                        }
+                    };
+
+                let common_zero_io_ok = |min_t: i64, max_t: i64| -> bool {
+                    if start_ms.is_some_and(|s| min_t < s)
+                        || pmf.min_time_ms.is_some_and(|lo| min_t < lo)
+                        || end_ms.is_some_and(|e| max_t > e)
+                        || pmf.max_time_ms.is_some_and(|hi| max_t > hi)
+                    {
+                        return false;
+                    }
+                    if let Some(span_ms) = timechart_span_ms {
+                        if min_t.div_euclid(span_ms) != max_t.div_euclid(span_ms) {
+                            return false;
+                        }
+                    }
+                    true
+                };
+
+                // Deduplicate `segment_id` between `hot_catalog` and `snap.segments` on hybrid
+                // nodes (zero allocation on pure search pods where `snap.segments.is_empty()` or
+                // Single-VM), matching `build_lazy_live_segments_from_pinned_view` (CRE RC5 P1-3).
+                let track_seen_ids = self.multi_vm.is_some() && !snap.segments.is_empty();
+                let mut seen_hot_ids: HashSet<String> = if track_seen_ids {
+                    HashSet::new()
+                } else {
+                    HashSet::new()
+                };
+
+                if self.multi_vm.is_some() {
+                    let hot_catalog = self.multi_vm_hot_catalog();
+                    if track_seen_ids {
+                        seen_hot_ids.reserve(hot_catalog.len());
+                    }
+                    for rec in hot_catalog.iter() {
+                        if track_seen_ids {
+                            seen_hot_ids.insert(rec.segment_id.clone());
+                        }
+                        let tid = rec
+                            .tenant_ids
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or("default");
+                        if !seg_survives(
+                            tid,
+                            &rec.tenant_ids,
+                            &rec.source_type_ids,
+                            rec.class_uid,
+                            rec.min_event_time_ms,
+                            rec.max_event_time_ms,
+                        ) {
+                            continue;
+                        }
+                        if !allowed_sources_may_match(&rec.source_type_ids, &rec.source_type_names) {
+                            continue;
+                        }
+                        if rec.tier == CatalogTier::Cold {
+                            return InteractiveFastClass::Standard;
+                        }
+                        if rec.row_count == 0 {
+                            continue;
+                        }
+                        if (rec.class_uid == 2004 && restrict_2004)
+                            || rec.min_event_time_ms > rec.max_event_time_ms
+                        {
+                            return InteractiveFastClass::Standard;
+                        }
+                        let mut seg_zero_io =
+                            common_zero_io_ok(rec.min_event_time_ms, rec.max_event_time_ms);
+                        if seg_zero_io && needs_time_extrema && rec.source_type_ids.len() != 1 {
+                            seg_zero_io = false;
+                        }
+                        if seg_zero_io && needs_per_stid {
+                            if rec.source_type_ids.len() != 1 {
+                                seg_zero_io = false;
+                            } else {
+                                let stid = rec.source_type_ids[0];
+                                if rbac.allows(stid)
+                                    && needs_source_type_name
+                                    && (stid == 0 || !rec.source_type_names.contains_key(&stid))
+                                {
+                                    seg_zero_io = false;
+                                }
+                            }
+                        }
+                        if seg_zero_io {
+                            enclosed_segs += 1;
+                        } else {
+                            if timechart_span_ms.is_some() {
+                                return InteractiveFastClass::Standard;
+                            }
+                            remainder_segs += 1;
+                            remainder_rows = remainder_rows.saturating_add(rec.row_count);
+                            if remainder_segs > TIER_A_HYBRID_FAST_WAVE_MAX_REMAINDER_SEGS
+                                || remainder_rows > TIER_A_HYBRID_FAST_WAVE_MAX_REMAINDER_ROWS
+                            {
+                                return InteractiveFastClass::Standard;
+                            }
+                        }
+                    }
+                }
+
+                // Always inspect local `snap.segments` directly (zero `filter_snapshot_for_tenant`
+                // clone) so single-VM segments AND local un-uploaded Multi-VM segments are both
+                // cost-faithfully verified without double-counting `hot_catalog` entries.
+                for seg in &snap.segments {
+                    let m = seg.meta();
+                    if track_seen_ids && seen_hot_ids.contains(&m.segment_id) {
+                        continue;
+                    }
+                    if !seg_survives(
+                        &m.tenant_id,
+                        &[],
+                        &m.source_type_ids,
+                        m.class_uid,
+                        m.min_event_time_ms,
+                        m.max_event_time_ms,
+                    ) {
+                        continue;
+                    }
+                    if !allowed_sources_may_match(&m.source_type_ids, &m.source_type_names) {
+                        continue;
+                    }
+                    if seg.is_cold() {
+                        return InteractiveFastClass::Standard;
+                    }
+                    if m.row_count == 0 {
+                        continue;
+                    }
+                    if (m.class_uid == 2004 && restrict_2004)
+                        || m.min_event_time_ms > m.max_event_time_ms
+                    {
+                        return InteractiveFastClass::Standard;
+                    }
+                    let mut seg_zero_io =
+                        common_zero_io_ok(m.min_event_time_ms, m.max_event_time_ms);
+                    let distinct_sources = if !m.source_type_counts.is_empty() {
+                        m.source_type_counts.len()
+                    } else {
+                        m.source_type_ids.len()
+                    };
+                    if seg_zero_io && needs_time_extrema && distinct_sources != 1 {
+                        seg_zero_io = false;
+                    }
+                    if seg_zero_io && needs_per_stid {
+                        let counts_sum: u64 = m.source_type_counts.values().copied().sum();
+                        if m.source_type_counts.is_empty() || counts_sum != m.row_count {
+                            seg_zero_io = false;
+                        } else {
+                            for (&stid, &cnt) in &m.source_type_counts {
+                                if cnt == 0 || !rbac.allows(stid) {
+                                    continue;
+                                }
+                                if needs_source_type_name
+                                    && (stid == 0 || !m.source_type_names.contains_key(&stid))
+                                {
+                                    seg_zero_io = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if seg_zero_io {
+                        enclosed_segs += 1;
+                    } else {
+                        if timechart_span_ms.is_some() {
+                            return InteractiveFastClass::Standard;
+                        }
+                        remainder_segs += 1;
+                        remainder_rows = remainder_rows.saturating_add(m.row_count);
+                        if remainder_segs > TIER_A_HYBRID_FAST_WAVE_MAX_REMAINDER_SEGS
+                            || remainder_rows > TIER_A_HYBRID_FAST_WAVE_MAX_REMAINDER_ROWS
+                        {
+                            return InteractiveFastClass::Standard;
+                        }
+                    }
+                }
+
+                if remainder_segs == 0 {
+                    InteractiveFastClass::TierAMetadata
+                } else if enclosed_segs > 0
+                    && timechart_span_ms.is_none()
+                    && compiled.plan.gear == ExecutionGear::Gear1PureRust
+                {
+                    InteractiveFastClass::FastWave
+                } else {
+                    InteractiveFastClass::Standard
+                }
+            }
+        }
+    }
+
     /// Build an `RbacScope` combining `ScopeSet` deny rules with any explicit caller
     /// `tenant_override` or backend `tenant_filter`.
     pub(crate) fn rbac_for_scope_and_tenant(
@@ -4534,50 +5795,57 @@ impl NanoOcsfBackend {
         self.scope_set_to_rbac_for_snapshot_and_tenant(scope, snap, tenant_override)
     }
 
-    /// Build an [`OwnedPostPipeRuntime`] capturing live AI client, identity resolver,
-    /// configured prevalence rarity threshold, and actor user ID for post-pipeline execution.
+    /// Build an [`OwnedPostPipeRuntime`] capturing live AI client, identity resolver (ONLY when
+    /// `allow_identity_enrichment == true`, fail-closed — Fable R1 P1-2), configured prevalence
+    /// rarity threshold, and actor user ID for post-pipeline execution.
     pub(crate) fn build_post_pipe_runtime(
         &self,
         scope: &ScopeSet,
         tenant_id: Option<&str>,
+        allow_identity_enrichment: bool,
     ) -> OwnedPostPipeRuntime {
-        let backend_clone = self.clone();
-        let scope_clone = scope.clone();
-        let tenant_owned = tenant_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(self.tenant_filter.as_deref())
-            .map(str::to_string);
-        let backend_batch = self.clone();
-        let scope_batch = scope.clone();
-        let tenant_batch = tenant_owned.clone();
-        let resolver: SharedIdentityResolver = Arc::new(move |kind, value, ts_ms, max_age| {
-            backend_clone.resolve_identity_value_for_pipe_sync(
-                kind,
-                value,
-                ts_ms,
-                max_age,
-                &scope_clone,
-                tenant_owned.as_deref(),
-            )
-        });
-        let batch_resolver: super::pipes::SharedBatchIdentityResolver =
-            Arc::new(move |kind, values, min_ts_ms, max_ts_ms, max_age| {
-                backend_batch.resolve_identities_batch_for_pipe_sync(
+        let (identity_resolver, batch_identity_resolver) = if allow_identity_enrichment {
+            let backend_clone = self.clone();
+            let scope_clone = scope.clone();
+            let tenant_owned = tenant_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(self.tenant_filter.as_deref())
+                .map(str::to_string);
+            let backend_batch = self.clone();
+            let scope_batch = scope.clone();
+            let tenant_batch = tenant_owned.clone();
+            let resolver: SharedIdentityResolver = Arc::new(move |kind, value, ts_ms, max_age| {
+                backend_clone.resolve_identity_value_for_pipe_sync(
                     kind,
-                    values,
-                    min_ts_ms,
-                    max_ts_ms,
+                    value,
+                    ts_ms,
                     max_age,
-                    &scope_batch,
-                    tenant_batch.as_deref(),
+                    &scope_clone,
+                    tenant_owned.as_deref(),
                 )
             });
+            let batch_resolver: super::pipes::SharedBatchIdentityResolver =
+                Arc::new(move |kind, values, min_ts_ms, max_ts_ms, max_age| {
+                    backend_batch.resolve_identities_batch_for_pipe_sync(
+                        kind,
+                        values,
+                        min_ts_ms,
+                        max_ts_ms,
+                        max_age,
+                        &scope_batch,
+                        tenant_batch.as_deref(),
+                    )
+                });
+            (Some(resolver), Some(batch_resolver))
+        } else {
+            (None, None)
+        };
         OwnedPostPipeRuntime {
             ai_client: self.ai_client(),
             runtime_handle: self.runtime_handle(),
-            identity_resolver: Some(resolver),
-            batch_identity_resolver: Some(batch_resolver),
+            identity_resolver,
+            batch_identity_resolver,
             rarity_threshold: self.rarity_threshold(),
             sample_seed: None,
             actor_user_id: nanosiem_core::search::request_actor::current_request_actor(),
@@ -4585,6 +5853,7 @@ impl NanoOcsfBackend {
             max_group_array_size: self.max_group_array_size(),
             max_mvexpand_rows: self.max_mvexpand_rows(),
             max_post_processing_groups: self.max_post_processing_groups(),
+            gdpr_redaction: super::pipes::active_post_pipe_gdpr_redaction(),
         }
     }
 
@@ -5234,6 +6503,7 @@ impl NanoOcsfBackend {
         (self.filter_snapshot_for_tenant(snap), pinned_hot)
     }
 
+    #[cfg(test)]
     pub(crate) fn force_refresh_metadata_snapshot(&self) -> Arc<LiveStoreSnapshot> {
         self.force_refresh_metadata_snapshot_pinned().0
     }
@@ -5778,6 +7048,94 @@ impl NanoOcsfBackend {
         .segments
     }
 
+    /// Unified Single-VM + Multi-VM lazy `LiveSegment` resolver (`0` remote opens until a wave
+    /// reads a segment). Prunes by `(tenant_id, source_type_ids, class_uid_set, source_type_hint,
+    /// time_range, pre_open_filters)` purely against in-memory metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+        &self,
+        pinned_hot: Option<&PinnedMultiVmCatalogView>,
+        meta_snap: &LiveStoreSnapshot,
+        rbac: &RbacScope,
+        class_uid_set: Option<&ClassUidSet>,
+        source_type_hint: Option<&[String]>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        pre_open_filters: &[CiCompiledFilter],
+        cancel: Option<&AgentLaneCancelToken>,
+        cancel_ctx: Option<&QueryCancelContext>,
+    ) -> Result<Vec<Arc<LiveSegment>>, SearchError> {
+        if let Some(ref mvm) = self.multi_vm {
+            let owned_rbac;
+            let effective_rbac = if let Some(ref tid) = self.tenant_filter {
+                if rbac.tenant_id.as_deref() != Some(tid.as_str()) {
+                    let mut cloned = rbac.clone();
+                    cloned.tenant_id = Some(tid.clone());
+                    owned_rbac = cloned;
+                    &owned_rbac
+                } else {
+                    rbac
+                }
+            } else {
+                rbac
+            };
+            mvm.build_lazy_live_segments_from_pinned_view(
+                pinned_hot,
+                meta_snap,
+                effective_rbac,
+                class_uid_set,
+                source_type_hint,
+                start_ms,
+                end_ms,
+                pre_open_filters,
+                cancel,
+                cancel_ctx,
+            )
+        } else {
+            Ok(self.filter_live_segments_for_query_with_class_set(
+                meta_snap,
+                rbac,
+                class_uid_set,
+                source_type_hint,
+                start_ms,
+                end_ms,
+                pre_open_filters,
+            ))
+        }
+    }
+
+    /// Zero-open check whether any hot/live segment (Single-VM or Multi-VM) overlaps the requested
+    /// RBAC scope, class set, and `[start_ms, end_ms]` window without opening any remote `.seg`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn has_overlapping_live_segments_zero_open(
+        &self,
+        pinned_hot: Option<&PinnedMultiVmCatalogView>,
+        meta_snap: &LiveStoreSnapshot,
+        rbac: &RbacScope,
+        class_uid_set: Option<&ClassUidSet>,
+        source_type_hint: Option<&[String]>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        pre_open_filters: &[CiCompiledFilter],
+        cancel: Option<&AgentLaneCancelToken>,
+        cancel_ctx: Option<&QueryCancelContext>,
+    ) -> Result<bool, SearchError> {
+        Ok(!self
+            .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                pinned_hot,
+                meta_snap,
+                rbac,
+                class_uid_set,
+                source_type_hint,
+                start_ms,
+                end_ms,
+                pre_open_filters,
+                cancel,
+                cancel_ctx,
+            )?
+            .is_empty())
+    }
+
     /// Lock-free health summary reading the already-published snapshot without running synchronous
     /// `refresh_if_changed()` disk/manifest I/O on Tokio async workers or downloading remote `.seg`s.
     pub fn health_summary(&self) -> NanoOcsfHealthSummary {
@@ -5964,6 +7322,10 @@ impl NanoOcsfBackend {
         lane: SearchLane,
         progress: Option<Arc<SearchProgressTracker>>,
     ) -> Result<SearchResponse, SearchError> {
+        let already_classified = matches!(
+            query_lane,
+            QueryLane::InteractiveTierA | QueryLane::InteractiveFastWave
+        );
         self.execute_search_with_cancel_tenant_lanes_progress_inner(
             req,
             scope,
@@ -5974,6 +7336,7 @@ impl NanoOcsfBackend {
             progress,
             true,
             None,
+            already_classified,
         )
         .await
     }
@@ -5983,6 +7346,40 @@ impl NanoOcsfBackend {
     /// `accept_async == false` so DuckDB interrupts at `sync_timeout` inside `InFlight::run_with_meta`).
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_search_with_cancel_tenant_lanes_progress_and_timeout(
+        self: &Arc<Self>,
+        req: &SearchRequest,
+        scope: &ScopeSet,
+        cancel: Option<Arc<AgentLaneCancelToken>>,
+        tenant_id: Option<&str>,
+        query_lane: QueryLane,
+        lane: SearchLane,
+        progress: Option<Arc<SearchProgressTracker>>,
+        effective_timeout_override: Option<StdDuration>,
+    ) -> Result<SearchResponse, SearchError> {
+        let already_classified = matches!(
+            query_lane,
+            QueryLane::InteractiveTierA | QueryLane::InteractiveFastWave
+        );
+        self.execute_search_with_cancel_tenant_lanes_progress_inner(
+            req,
+            scope,
+            cancel,
+            tenant_id,
+            query_lane,
+            lane,
+            progress,
+            true,
+            effective_timeout_override,
+            already_classified,
+        )
+        .await
+    }
+
+    /// Execute an nPL search whose `query_lane` has ALREADY been classified by the caller
+    /// (e.g. via [`Self::resolve_interactive_admission_and_query_lane`]), skipping redundant
+    /// `classify_interactive_fast_class` re-evaluation inside the backend (`Fable P2-5` / `CRE P2-15`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_search_with_preclassified_lane(
         self: &Arc<Self>,
         req: &SearchRequest,
         scope: &ScopeSet,
@@ -6003,6 +7400,7 @@ impl NanoOcsfBackend {
             progress,
             true,
             effective_timeout_override,
+            true,
         )
         .await
     }
@@ -6019,6 +7417,7 @@ impl NanoOcsfBackend {
         progress: Option<Arc<SearchProgressTracker>>,
         charge_view_memory: bool,
         effective_timeout_override: Option<StdDuration>,
+        already_classified: bool,
     ) -> Result<SearchResponse, SearchError> {
         req.time_range.validate().map_err(SearchError::from)?;
         // Carbon #480 #3: always allocate a concrete cooperative cancellation token so
@@ -6035,26 +7434,42 @@ impl NanoOcsfBackend {
         // Capture any active product-view memory ledger BEFORE `tokio::spawn` / `spawn_blocking`
         // so `ViewMemoryLedger` task-local accounting survives across spawned workers (#483 #9).
         let view_ledger = nanosiem_core::search::view_memory::current();
-        // Priority 0 detections/scorers and durable `NanoBackgroundJobs` (`HeavyLongHaul`)
-        // queue fairly in FIFO order with cooperative cancellation rather than timing out at 30s.
-        let lane_permit = if matches!(lane, SearchLane::Priority0 | SearchLane::HeavyLongHaul) {
-            self.lane_controller
-                .acquire_with_timeout(query_lane, None, cancel.as_deref())
-                .await?
-        } else {
-            self.lane_controller
-                .acquire(query_lane, cancel.as_deref())
-                .await?
-        };
-        let inflight_guard = self.workload_monitor.track_inflight_query();
         let effective_tenant = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or(self.tenant_filter.as_deref());
         let now_ms = Utc::now().timestamp_millis();
-        if let Ok((parsed, earliest_ms, latest_ms, _resolved_ds, _meta)) =
-            preprocess_and_parse_query(&req.query, req.dataset.as_deref(), now_ms)
+        let parsed_pre = preprocess_and_parse_query(&req.query, req.dataset.as_deref(), now_ms).ok();
+        let effective_query_lane = if !already_classified
+            && query_lane == QueryLane::Interactive
+            && !req.priority.as_deref().is_some_and(is_background_priority)
         {
+            if let Some((ref parsed_ast, _, _, _, _)) = parsed_pre {
+                match self.classify_interactive_fast_class(req, parsed_ast, scope, effective_tenant)
+                {
+                    InteractiveFastClass::TierAMetadata => QueryLane::InteractiveTierA,
+                    InteractiveFastClass::FastWave => QueryLane::InteractiveFastWave,
+                    InteractiveFastClass::Standard => QueryLane::Interactive,
+                }
+            } else {
+                QueryLane::Interactive
+            }
+        } else {
+            query_lane
+        };
+        // Priority 0 detections/scorers and durable `NanoBackgroundJobs` (`HeavyLongHaul`)
+        // queue fairly in FIFO order with cooperative cancellation rather than timing out at 30s.
+        let lane_permit = if matches!(lane, SearchLane::Priority0 | SearchLane::HeavyLongHaul) {
+            self.lane_controller
+                .acquire_with_timeout(effective_query_lane, None, cancel.as_deref())
+                .await?
+        } else {
+            self.lane_controller
+                .acquire(effective_query_lane, cancel.as_deref())
+                .await?
+        };
+        let inflight_guard = self.workload_monitor.track_inflight_query();
+        if let Some((parsed, earliest_ms, latest_ms, _resolved_ds, _meta)) = parsed_pre {
             let mut view_req = req.clone();
             if let Some(s) = earliest_ms.and_then(DateTime::<Utc>::from_timestamp_millis) {
                 view_req.time_range.start = s;
@@ -6081,7 +7496,10 @@ impl NanoOcsfBackend {
                 nanosiem_core::search::query_processing::extract_asset_command(&parsed)
             {
                 let cancel_task = cancel.clone();
-                let view_backend = self.for_search_lane_and_cancel(lane, cancel_task.clone());
+                let allow_identity = self.allows_identity_enrichment();
+                let view_backend = self
+                    .for_search_lane_and_cancel(lane, cancel_task.clone())
+                    .with_identity_enrichment(allow_identity);
                 let scope_owned = scope.clone();
                 let tenant_owned = effective_tenant.map(str::to_string);
                 let mut drop_cancel = CancelTokenDropGuard::new(cancel);
@@ -6361,6 +7779,10 @@ impl NanoOcsfBackend {
         let scope = scope.clone();
         let tenant_owned = effective_tenant.map(str::to_string);
         let actor_id = nanosiem_core::search::request_actor::current_request_actor();
+        let allow_identity_enrichment = self.allows_identity_enrichment();
+        let gdpr_redaction = crate::load_gdpr_redaction_context(effective_tenant)
+            .await
+            .map(|(_, tombstones, salt)| (tombstones, salt));
         // Cancel the underlying blocking Gear-1 / DuckDB worker if this async future is dropped
         // early (e.g., HTTP client disconnect, interactive timeout, or SSE abort). Move
         // `lane_permit` + `inflight_guard` into the blocking worker so the lane slot remains
@@ -6370,7 +7792,12 @@ impl NanoOcsfBackend {
         let outcome = tokio::task::spawn_blocking(move || {
             let _lane_permit = lane_permit;
             let _inflight_guard = inflight_guard;
-            let mut runtime = this.build_post_pipe_runtime(&scope, tenant_owned.as_deref());
+            let mut runtime = this.build_post_pipe_runtime(
+                &scope,
+                tenant_owned.as_deref(),
+                allow_identity_enrichment,
+            );
+            runtime.gdpr_redaction = gdpr_redaction;
             if runtime.actor_user_id.is_none() {
                 runtime.actor_user_id = actor_id;
             }
@@ -7258,10 +8685,11 @@ impl NanoOcsfBackend {
             .map(std::slice::from_ref)
             .unwrap_or(&[]);
 
-        if self.multi_vm.is_none() && compiled.duckdb_stages.is_empty() {
+        if compiled.duckdb_stages.is_empty() {
             match self.try_execute_wave_search_sync(
                 req,
                 &mut snap,
+                &mut pinned_hot,
                 &compiled,
                 &mut rbac,
                 effective_tenant_override,
@@ -7499,8 +8927,18 @@ impl NanoOcsfBackend {
                     .map(|l| l.min(max_lane_limit))
                     .unwrap_or(DEFAULT_RAW_LIMIT),
             );
+            let post_scan_cap = configured_post_pipeline_scan_cap();
+            let hoisted_post_head = has_post
+                .then(|| {
+                    duckdb_stages_safe_for_post_head_cap(&compiled.duckdb_stages)
+                        .then(|| find_hoistable_post_head_limit(&compiled.post_stages))
+                        .flatten()
+                })
+                .flatten();
             let push_limit = if has_post {
-                POST_PIPELINE_SCAN_CAP
+                hoisted_post_head
+                    .map(|h| h.min(post_scan_cap))
+                    .unwrap_or(post_scan_cap)
             } else if compiled.is_aggregation || compiled.has_explicit_limit {
                 max_lane_limit
             } else if req.skip_histogram {
@@ -7539,10 +8977,15 @@ impl NanoOcsfBackend {
             // own lease, and holding ours across them self-deadlocks on a full budget.
             drop(spill_guard);
 
-            let lane_capped_push = has_post
-                || compiled.is_aggregation
-                || compiled.has_explicit_limit
-                || req.limit.is_some_and(|l| l > max_lane_limit);
+            let capped_by_explicit_post_head =
+                hoisted_post_head.is_some_and(|h| h <= post_scan_cap);
+            let lane_capped_push = if has_post {
+                !capped_by_explicit_post_head
+            } else {
+                compiled.is_aggregation
+                    || compiled.has_explicit_limit
+                    || req.limit.is_some_and(|l| l > max_lane_limit)
+            };
             if push_res.bytes_truncated {
                 push_truncation_warning(
                     &mut response_warnings,
@@ -7726,7 +9169,7 @@ impl NanoOcsfBackend {
                     build_post_pipeline_prefix_plan(
                         &plan,
                         &compiled.post_stages,
-                        POST_PIPELINE_SCAN_CAP,
+                        configured_post_pipeline_scan_cap(),
                     );
                 let (mut qres, _) = self
                     .engine_for_lane(lane)
@@ -8148,8 +9591,9 @@ impl NanoOcsfBackend {
                 } else {
                     None
                 };
-            let skip_count_for_explicit_head =
-                explicit_head_cap.is_some_and(|cap| cap <= fetch_k as u64);
+            let lane_engine = self.engine_for_lane(lane);
+            let skip_count_for_explicit_head = explicit_head_cap
+                .is_some_and(|cap| cap <= lane_engine.result_limit() as u64);
 
             let count_plan = if !has_post_filter_stage
                 && !can_reuse_hist_total
@@ -8180,7 +9624,6 @@ impl NanoOcsfBackend {
                 && matches!(exec_plan.stages.first(), Some(PipeStage::Sort(_)));
 
             let cancel_ctx_ref = query_cancel_ctx.as_ref();
-            let lane_engine = self.engine_for_lane(lane);
             let (col_res, fast_total_count, hist_opt) = if can_fuse_sort_hist {
                 let hist_span_ms = choose_histogram_span_ms(&active_segs, start_ms, end_ms);
                 let (mut cres, _stats) = lane_engine
@@ -8194,12 +9637,16 @@ impl NanoOcsfBackend {
                             start_ms,
                             end_ms,
                             span_ms: hist_span_ms,
+                            post_cutoff_deadline: None,
                         }),
                     )
                     .map_err(|e| map_nano_execution_error(e, cancel))?;
                 if let Some(fh) = cres.histogram.take() {
                     #[cfg(test)]
                     TEST_BACKEND_FUSED_SORT_HIST_HITS.fetch_add(1, Ordering::Relaxed);
+                    if fh.partial {
+                        push_partial_histogram_warning(&mut response_warnings);
+                    }
                     let (buckets, total) = fused_histogram_to_ui_buckets(fh, start_ms, end_ms);
                     (cres, Some(total), Some(buckets))
                 } else {
@@ -8322,7 +9769,7 @@ impl NanoOcsfBackend {
                 })?
             };
 
-            // If we skipped the upfront full-corpus count scan for `| head N` (`N <= fetch_k`)
+            // If we skipped the upfront full-corpus count scan for `| head N` (`N <= engine limit`)
             // and the engine unexpectedly truncated `col_res` below `N`, fall back to exact count.
             let fast_total_count = if fast_total_count.is_none()
                 && skip_count_for_explicit_head
@@ -8462,6 +9909,8 @@ impl NanoOcsfBackend {
                     );
                 }
 
+                let is_table_projection = compiled.display_type == DisplayType::Table
+                    && plan.stages.iter().any(|s| matches!(s, PipeStage::Table(_)));
                 let col_order = if compiled.display_type == DisplayType::Table
                     && !col_res.table.columns.is_empty()
                 {
@@ -8471,12 +9920,13 @@ impl NanoOcsfBackend {
                 } else {
                     None
                 };
-                let (page_rows, byte_truncated) = format_columnar_table_for_ui_bounded(
+                let (page_rows, byte_truncated) = format_columnar_table_for_ui_impl(
                     col_res.table,
                     offset,
                     Some(requested_limit),
-                    true,
+                    !is_table_projection,
                     false,
+                    is_table_projection,
                     result_byte_cap,
                 );
                 if byte_truncated {
@@ -9039,7 +10489,7 @@ impl NanoOcsfBackend {
                 .unwrap_or(DEFAULT_RAW_LIMIT),
         );
         let push_limit = if has_post {
-            POST_PIPELINE_SCAN_CAP
+            configured_post_pipeline_scan_cap()
         } else if compiled.is_aggregation || compiled.has_explicit_limit {
             max_lane_limit
         } else if req.skip_histogram {
@@ -9481,6 +10931,10 @@ impl NanoOcsfBackend {
                     stats: _,
                     open_failures: f,
                 } => {
+                    if let Some(c) = cancel_ctx {
+                        c.check()
+                            .map_err(|e| map_nano_execution_error(e, cancel_token))?;
+                    }
                     open_failures.merge(&f);
                     return Ok(result);
                 }
@@ -9495,6 +10949,10 @@ impl NanoOcsfBackend {
                 plan, wave_live, rbac, telemetry, cancel_ctx,
             )
             .map_err(|e| map_nano_execution_error(e, cancel_token))?;
+        if let Some(c) = cancel_ctx {
+            c.check()
+                .map_err(|e| map_nano_execution_error(e, cancel_token))?;
+        }
         open_failures.merge(&gf);
         Ok(qres)
     }
@@ -9529,6 +10987,10 @@ impl NanoOcsfBackend {
                     stats: _,
                     open_failures: f,
                 } => {
+                    if let Some(c) = cancel_ctx {
+                        c.check()
+                            .map_err(|e| map_nano_execution_error(e, cancel_token))?;
+                    }
                     open_failures.merge(&f);
                     return Ok(result);
                 }
@@ -9542,6 +11004,10 @@ impl NanoOcsfBackend {
                 plan, wave_live, rbac, telemetry, cancel_ctx,
             )
             .map_err(|e| map_nano_execution_error(e, cancel_token))?;
+        if let Some(c) = cancel_ctx {
+            c.check()
+                .map_err(|e| map_nano_execution_error(e, cancel_token))?;
+        }
         open_failures.merge(&gf);
         Ok(ColumnarQueryResult::from_query_result(qres))
     }
@@ -9551,6 +11017,7 @@ impl NanoOcsfBackend {
         &self,
         req: &SearchRequest,
         snap: &mut Arc<LiveStoreSnapshot>,
+        pinned_hot: &mut Option<PinnedMultiVmCatalogView>,
         compiled: &CompiledUiQuery,
         rbac: &mut RbacScope,
         effective_tenant_override: Option<&str>,
@@ -9571,6 +11038,7 @@ impl NanoOcsfBackend {
         effective_timeout_override: Option<StdDuration>,
         response_warnings: &mut Vec<QueryWarningOutput>,
     ) -> Result<WaveSearchOutcome, SearchError> {
+        let cancel = cancel.or(self.default_cancel_token.as_deref());
         let query_cancel_ctx = make_query_cancel_ctx_for_lane(
             cancel,
             lane,
@@ -9585,16 +11053,52 @@ impl NanoOcsfBackend {
             .unwrap_or(&[]);
 
         for attempt in 0..2 {
-            let candidate_live = self.filter_live_segments_for_query_with_class_set(
-                snap,
-                rbac,
-                class_uid_set,
-                source_hint,
-                start_ms,
-                end_ms,
-                filter_slice,
-            );
-            if candidate_live.len() <= LIVE_SEGMENT_WAVE_THRESHOLD {
+            let candidate_live = if let Some(ref mvm) = self.multi_vm {
+                let owned_rbac;
+                let effective_rbac = if let Some(ref tid) = self.tenant_filter {
+                    if rbac.tenant_id.as_deref() != Some(tid.as_str()) {
+                        let mut cloned = rbac.clone();
+                        cloned.tenant_id = Some(tid.clone());
+                        owned_rbac = cloned;
+                        &owned_rbac
+                    } else {
+                        &*rbac
+                    }
+                } else {
+                    &*rbac
+                };
+                mvm.build_lazy_live_segments_from_pinned_view(
+                    pinned_hot.as_ref(),
+                    snap,
+                    effective_rbac,
+                    class_uid_set,
+                    source_hint,
+                    start_ms,
+                    end_ms,
+                    filter_slice,
+                    cancel,
+                    query_cancel_ctx.as_ref(),
+                )?
+            } else {
+                self.filter_live_segments_for_query_with_class_set(
+                    snap,
+                    rbac,
+                    class_uid_set,
+                    source_hint,
+                    start_ms,
+                    end_ms,
+                    filter_slice,
+                )
+            };
+            // On Multi-VM, run lazy wave mode whenever any remote/local segment survives so even
+            // small remote catalogs hit Tier-A header-only (0 remote opens) and ramping early-exit
+            // waves (<= 4 opens for `| head 1` / `| sort -event_time_ms | head 5`).
+            let use_wave = if self.multi_vm.is_some() {
+                !candidate_live.is_empty()
+            } else {
+                candidate_live.len() > LIVE_SEGMENT_WAVE_THRESHOLD
+            };
+            if !use_wave {
                 return Ok(WaveSearchOutcome::FallThrough);
             }
 
@@ -9682,7 +11186,7 @@ impl NanoOcsfBackend {
                         build_post_pipeline_prefix_plan(
                             &plan,
                             &compiled.post_stages,
-                            POST_PIPELINE_SCAN_CAP,
+                            configured_post_pipeline_scan_cap(),
                         );
                     let mut qres = self.execute_plan_over_live_with_gear2_fallback(
                         lane_engine,
@@ -9806,15 +11310,21 @@ impl NanoOcsfBackend {
                     && (open_failures.failed > 0 || scope_2004_failures.failed > 0)
                     && !cancel.is_some_and(AgentLaneCancelToken::is_cancelled)
                 {
-                    let fresh_snap = self.force_refresh_metadata_snapshot();
-                    if fresh_snap.generation != snap.generation {
+                    let (fresh_snap, fresh_pinned_hot) =
+                        self.force_refresh_metadata_snapshot_pinned();
+                    let view_moved = fresh_snap.generation != snap.generation
+                        || fresh_pinned_hot.as_ref().map(|p| p.view_version)
+                            != pinned_hot.as_ref().map(|p| p.view_version);
+                    if view_moved {
                         tracing::info!(
+                            multi_vm = self.multi_vm.is_some(),
                             old_generation = snap.generation,
                             new_generation = fresh_snap.generation,
                             skipped = open_failures.failed + scope_2004_failures.failed,
-                            "Refreshing snapshot after wave prefix segment open miss before post-pipeline"
+                            "Refreshing snapshot/catalog after wave prefix segment open miss before post-pipeline"
                         );
                         *snap = fresh_snap;
+                        *pinned_hot = fresh_pinned_hot;
                         *rbac = self.scope_set_to_rbac_for_snapshot(scope, snap);
                         if let Some(tid) = effective_tenant_override {
                             rbac.tenant_id = Some(tid.to_string());
@@ -10021,21 +11531,71 @@ impl NanoOcsfBackend {
                     false
                 };
 
+                let explicit_head_cap: Option<u64> =
+                    if compiled.has_explicit_limit && !has_post_filter_stage {
+                        plan.stages
+                            .iter()
+                            .filter_map(|s| match s {
+                                PipeStage::Head(n) => Some(*n as u64),
+                                _ => None,
+                            })
+                            .min()
+                    } else {
+                        None
+                    };
+
+                let is_lazy_wave_corpus =
+                    self.multi_vm.is_some() || wave_live.len() > LIVE_SEGMENT_WAVE_THRESHOLD;
+                let is_pure_meta_hist = hist_base_filter
+                    .as_ref()
+                    .is_some_and(|hf| analyze_pure_meta_filter(hf).is_some());
+
+                // Explicit `| head N` with a non-pure-meta filter on a lazy wave corpus:
+                // preserve the `<= 4` segment lazy-wave cutoff! Do NOT set `fused_hist_spec` and
+                // do NOT run a full-corpus Pass 2 histogram scan — compute the histogram directly
+                // from the returned `<= N` rows (matching post-pipeline / DuckDB behavior).
+                let explicit_head_hist_from_rows = want_histogram
+                    && explicit_head_cap.is_some()
+                    && is_lazy_wave_corpus
+                    && !is_pure_meta_hist;
+
+                // Pure-meta UI searches on a lazy wave corpus: keep `can_fuse_sort_hist = false`
+                // so Pass 1 (`Sort + Head(fetch_k)`) early-exits in `<= 4` segments (~100ms) and
+                // Pass 2 (`compute_histogram_over_live_segments_with_total_and_cancel`) hits
+                // Tier-A header-only `Timechart` (<100ms, 0 remote opens)!
                 let can_fuse_sort_hist = want_histogram
                     && can_reuse_hist_total
                     && fetch_k > 0
                     && exec_plan.gear == ExecutionGear::Gear1PureRust
-                    && matches!(exec_plan.stages.first(), Some(PipeStage::Sort(_)));
-                let fused_hist_spec = can_fuse_sort_hist.then(|| {
-                    let span_ms = choose_histogram_span_ms_from_metas(
+                    && matches!(exec_plan.stages.first(), Some(PipeStage::Sort(_)))
+                    && !explicit_head_hist_from_rows
+                    && !(is_lazy_wave_corpus && is_pure_meta_hist);
+
+                let wave_hist_span_ms = want_histogram.then(|| {
+                    choose_histogram_span_ms_from_metas(
                         wave_live.iter().map(|s| s.meta()),
                         start_ms,
                         end_ms,
-                    );
+                    )
+                });
+                let fused_hist_spec = can_fuse_sort_hist.then(|| {
+                    let span_ms = wave_hist_span_ms.unwrap_or(60_000);
+                    let post_cutoff_deadline = if !compiled.has_explicit_limit
+                        && is_lazy_wave_corpus
+                        && !is_pure_meta_hist
+                    {
+                        Some(
+                            Instant::now()
+                                + StdDuration::from_millis(configured_histogram_budget_ms()),
+                        )
+                    } else {
+                        None
+                    };
                     HistogramSpec {
                         start_ms,
                         end_ms,
                         span_ms,
+                        post_cutoff_deadline,
                     }
                 });
 
@@ -10051,12 +11611,64 @@ impl NanoOcsfBackend {
                     &mut open_failures,
                 )?;
 
+                // Pass 1 scanned 100% of surviving segments without hitting its row/byte cap:
+                // build the exact histogram directly in memory from `col_res.table.rows` (0 rows ->
+                // empty gap-filled buckets, total = 0) with 0 extra segment opens!
+                let can_build_exact_hist_from_pass1 = col_res.histogram.is_none()
+                    && hist_base_filter.is_some()
+                    && can_reuse_hist_total
+                    && !has_post_filter_stage
+                    && !col_res.truncated
+                    && (col_res.table.rows.is_empty()
+                        || columnar_table_has_timestamp_col(&col_res.table))
+                    && match explicit_head_cap {
+                        Some(cap) => cap > 0 && (col_res.table.rows.len() as u64) < cap,
+                        None => {
+                            !compiled.has_explicit_limit
+                                && fetch_k > 0
+                                && col_res.table.rows.len() < fetch_k
+                        }
+                    };
+
                 // When fused single-pass `(SortHead + Histogram + TotalCount)` populated
                 // `col_res.histogram`, skip the redundant 2nd full wave pass completely!
+                // When explicit `| head N` preserved lazy-wave cutoff (with non-truncated rows
+                // carrying valid timestamps) or Pass 1 exhausted the corpus under limit, compute
+                // the histogram in memory from `col_res.table`; if 0 valid timestamps can be
+                // extracted from a non-empty table, fall back cleanly to `hist_base_filter`.
+                let can_build_explicit_head_hist_from_rows =
+                    can_build_explicit_head_hist_from_table(
+                        explicit_head_hist_from_rows,
+                        col_res.truncated,
+                        &col_res.table,
+                    );
+                let in_mem_hist = if col_res.histogram.is_none()
+                    && (can_build_explicit_head_hist_from_rows || can_build_exact_hist_from_pass1)
+                {
+                    compute_histogram_from_columnar_table(
+                        &col_res.table,
+                        start_ms,
+                        end_ms,
+                        wave_hist_span_ms,
+                    )
+                } else {
+                    None
+                };
                 let hist_res = if let Some(fh) = col_res.histogram.take() {
                     #[cfg(test)]
                     TEST_BACKEND_FUSED_SORT_HIST_HITS.fetch_add(1, Ordering::Relaxed);
+                    if fh.partial {
+                        tracing::info!(
+                            total_count_lower_bound = fh.total_count,
+                            buckets = fh.buckets.len(),
+                            budget_ms = configured_histogram_budget_ms(),
+                            "Fused wave histogram hit post-cutoff budget; returning exact newest rows with partial histogram"
+                        );
+                        push_partial_histogram_warning(&mut local_warnings);
+                    }
                     Some(fused_histogram_to_ui_buckets(fh, start_ms, end_ms))
+                } else if let Some(in_mem) = in_mem_hist {
+                    Some(in_mem)
                 } else {
                     match hist_base_filter {
                         Some(hf) => {
@@ -10078,20 +11690,8 @@ impl NanoOcsfBackend {
                     }
                 };
 
-                let explicit_head_cap: Option<u64> =
-                    if compiled.has_explicit_limit && !has_post_filter_stage {
-                        plan.stages
-                            .iter()
-                            .filter_map(|s| match s {
-                                PipeStage::Head(n) => Some(*n as u64),
-                                _ => None,
-                            })
-                            .min()
-                    } else {
-                        None
-                    };
                 let skip_count_for_explicit_head = explicit_head_cap
-                    .is_some_and(|cap| cap <= fetch_k as u64)
+                    .is_some_and(|cap| cap <= lane_engine.result_limit() as u64)
                     && !col_res.truncated;
 
                 let fast_total_count = if !has_post_filter_stage
@@ -10166,75 +11766,49 @@ impl NanoOcsfBackend {
                             hist_res.map(|(b, _)| b),
                         )
                     } else {
-                        let mut opened_segs = Vec::with_capacity(wave_live.len());
-                        for live in &wave_live {
-                            if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
-                                return Err(SearchError::Cancelled);
-                            }
-                            match live.open_uncached() {
-                                Ok(r) => {
-                                    open_failures.record_opened();
-                                    opened_segs.push(r);
-                                }
-                                Err(_) => {
-                                    open_failures.record_failure(live.meta().segment_id.clone());
-                                }
-                            }
+                        let (duck_cfg, _spill_guard) =
+                            self.try_duckdb_config_for_lane_with_cancel(lane, cancel)?;
+                        let push_res = execute_duckdb_deep_page_raw_over_live(
+                            &plan.scan_filter,
+                            &wave_live,
+                            rbac,
+                            duck_cfg,
+                            now_ms,
+                            start_ms,
+                            end_ms,
+                            compiled.class_uid_hint.or(plan.class_uid_hint),
+                            offset,
+                            requested_limit,
+                            query_cancel_ctx.as_ref(),
+                            cancel,
+                            lane,
+                            progress.map(|p| Arc::clone(&p.query_telemetry)),
+                            &mut open_failures,
+                        )
+                        .map_err(|err| map_nano_execution_error(err, cancel))?;
+                        let mut page_rows = push_res.rows;
+                        page_rows.truncate(requested_limit);
+                        if push_res.truncated && page_rows.len() < requested_limit {
+                            push_truncation_warning(
+                                &mut local_warnings,
+                                "RESULT_BYTES_TRUNCATED",
+                                page_rows.len(),
+                                format!(
+                                    "Query results exceeded the engine result byte cap and were truncated to {} rows",
+                                    page_rows.len()
+                                ),
+                                "Use a smaller page limit, project fewer columns with `| table`, or run a background job",
+                            );
                         }
-                        if opened_segs.is_empty() && !wave_live.is_empty() {
-                            (
-                                Vec::new(),
-                                total_rows_before_page,
-                                None,
-                                "wave_open_failed".to_string(),
-                                fallback_scanned,
-                                None,
-                                hist_res.map(|(b, _)| b),
-                            )
-                        } else {
-                            let (duck_cfg, _spill_guard) =
-                                self.try_duckdb_config_for_lane_with_cancel(lane, cancel)?;
-                            let push_res = execute_duckdb_deep_page_raw(
-                                &plan.scan_filter,
-                                &opened_segs,
-                                rbac,
-                                scope,
-                                duck_cfg,
-                                now_ms,
-                                start_ms,
-                                end_ms,
-                                compiled.class_uid_hint.or(plan.class_uid_hint),
-                                offset,
-                                requested_limit,
-                                cancel,
-                                lane,
-                                progress.map(|p| Arc::clone(&p.query_telemetry)),
-                            )
-                            .map_err(|err| map_nano_execution_error(err, cancel))?;
-                            let mut page_rows = push_res.rows;
-                            page_rows.truncate(requested_limit);
-                            if push_res.truncated && page_rows.len() < requested_limit {
-                                push_truncation_warning(
-                                    &mut local_warnings,
-                                    "RESULT_BYTES_TRUNCATED",
-                                    page_rows.len(),
-                                    format!(
-                                        "Query results exceeded the engine result byte cap and were truncated to {} rows",
-                                        page_rows.len()
-                                    ),
-                                    "Use a smaller page limit, project fewer columns with `| table`, or run a background job",
-                                );
-                            }
-                            (
-                                page_rows,
-                                total_rows_before_page,
-                                None,
-                                format!("{}+deep_offset_fallback", push_res.executed_gear),
-                                push_res.rows_scanned,
-                                Some(push_res.generated_sql),
-                                hist_res.map(|(b, _)| b),
-                            )
-                        }
+                        (
+                            page_rows,
+                            total_rows_before_page,
+                            None,
+                            format!("{}+deep_offset_fallback", push_res.executed_gear),
+                            push_res.rows_scanned,
+                            Some(push_res.generated_sql),
+                            hist_res.map(|(b, _)| b),
+                        )
                     }
                 } else {
                     if col_res.truncated {
@@ -10262,6 +11836,8 @@ impl NanoOcsfBackend {
                         );
                     }
 
+                    let is_table_projection = compiled.display_type == DisplayType::Table
+                        && plan.stages.iter().any(|s| matches!(s, PipeStage::Table(_)));
                     let col_order = if compiled.display_type == DisplayType::Table
                         && !col_res.table.columns.is_empty()
                     {
@@ -10271,12 +11847,13 @@ impl NanoOcsfBackend {
                     } else {
                         None
                     };
-                    let (page_rows, byte_truncated) = format_columnar_table_for_ui_bounded(
+                    let (page_rows, byte_truncated) = format_columnar_table_for_ui_impl(
                         col_res.table,
                         offset,
                         Some(requested_limit),
-                        true,
+                        !is_table_projection,
                         false,
+                        is_table_projection,
                         result_byte_cap,
                     );
                     if byte_truncated {
@@ -10391,20 +11968,30 @@ impl NanoOcsfBackend {
                 )
             };
 
+            if let Some(ref c) = query_cancel_ctx {
+                c.check().map_err(|e| map_nano_execution_error(e, cancel))?;
+            }
+
             if attempt == 0
                 && compiled.post_stages.is_empty()
                 && (open_failures.failed > 0 || scope_2004_failures.failed > 0)
                 && !cancel.is_some_and(AgentLaneCancelToken::is_cancelled)
             {
-                let fresh_snap = self.force_refresh_metadata_snapshot();
-                if fresh_snap.generation != snap.generation {
+                let (fresh_snap, fresh_pinned_hot) =
+                    self.force_refresh_metadata_snapshot_pinned();
+                let view_moved = fresh_snap.generation != snap.generation
+                    || fresh_pinned_hot.as_ref().map(|p| p.view_version)
+                        != pinned_hot.as_ref().map(|p| p.view_version);
+                if view_moved {
                     tracing::info!(
+                        multi_vm = self.multi_vm.is_some(),
                         old_generation = snap.generation,
                         new_generation = fresh_snap.generation,
                         skipped = open_failures.failed + scope_2004_failures.failed,
-                        "Refreshing snapshot after wave segment open miss during compaction"
+                        "Refreshing snapshot/catalog after wave segment open miss during compaction/GC"
                     );
                     *snap = fresh_snap;
+                    *pinned_hot = fresh_pinned_hot;
                     *rbac = self.scope_set_to_rbac_for_snapshot(scope, snap);
                     if let Some(tid) = effective_tenant_override {
                         rbac.tenant_id = Some(tid.to_string());
@@ -10546,6 +12133,8 @@ impl NanoOcsfBackend {
         cancel_ctx: Option<&QueryCancelContext>,
         cancel_token: Option<&AgentLaneCancelToken>,
     ) -> Result<(Vec<HistogramBucket>, u64, LiveSegmentOpenFailures), SearchError> {
+        #[cfg(test)]
+        TEST_BACKEND_WAVE_HIST_PASS2_SCANS.fetch_add(1, Ordering::Relaxed);
         let span_ms = choose_histogram_span_ms_from_metas(
             wave_live.iter().map(|s| s.meta()),
             start_ms,
@@ -15469,6 +17058,11 @@ fn compile_with_runtime_post_stages(
         }
     }
 
+    // Hoist any trailing `| head N` past leading 1:1 runtime post-stages (such as
+    // `| resolve_identity src_endpoint.ip | head 20`) into the native prefix plan now that
+    // `compiled.post_stages` is populated!
+    hoist_post_head_limit_into_compiled(&mut compiled);
+
     Ok(compiled)
 }
 
@@ -15678,7 +17272,9 @@ fn map_nano_search_error_for_lane(
         SearchError::InternalError(msg) => nanosiem_core::SearchError::Unavailable(msg),
         SearchError::AdmissionDenied(msg) => nanosiem_core::SearchError::AdmissionDenied(msg),
         SearchError::Cancelled => nanosiem_core::SearchError::Cancelled,
-        SearchError::JobNotReady(msg) => nanosiem_core::SearchError::JobResultsUnavailable(msg),
+        SearchError::JobNotReady(msg) | SearchError::JobResultsInvalidated(msg) => {
+            nanosiem_core::SearchError::JobResultsUnavailable(msg)
+        }
         // Carbon #483 #9: preserve 1:1 `ViewTooLarge` (HTTP 413 `VIEW_TOO_LARGE`) and
         // `ViewMemoryBusy` (HTTP 503 `Retry-After: 2`) instead of downgrading to generic errors.
         SearchError::ViewTooLarge(msg) => nanosiem_core::SearchError::ViewTooLarge {
@@ -15776,6 +17372,7 @@ impl ExternalSearchExecutor for NanoOcsfCoreSearchExecutor {
                     progress,
                     false,
                     None,
+                    false,
                 )
                 .await
                 .map_err(|e| map_nano_search_error_for_lane(e, search_lane));
@@ -16091,13 +17688,17 @@ impl ExternalSearchExecutor for NanoOcsfCoreSearchExecutor {
                 limit: Some(fetch_limit),
             };
             let backend = self.effective_backend();
+            let allow_enrichment_views =
+                nanosiem_core::reports::service::current_enrichment_views_access();
             let sql_resp = self
                 .sql_executor
-                .execute_sql(
+                .execute_sql_with_quota_and_enrichment_access(
                     &backend,
                     "internal:search_service",
                     &sql_req,
                     &effective_scope,
+                    None,
+                    allow_enrichment_views,
                 )
                 .await
                 .map_err(map_agentlane_error)?;
@@ -16244,14 +17845,122 @@ pub struct NanoJobResultManifest {
     pub parts: Vec<NanoJobPartMeta>,
 }
 
+/// Recursively inspect an nPL [`EvalExpression`] for identity-directory functions
+/// (`resolve_identity(...)`).
+fn eval_uses_identity_enrichment(expr: &nanosiem_core::query::EvalExpression) -> bool {
+    use nanosiem_core::query::EvalExpression;
+    match expr {
+        EvalExpression::FunctionCall { name, args } => {
+            name.eq_ignore_ascii_case("resolve_identity")
+                || args.iter().any(eval_uses_identity_enrichment)
+        }
+        EvalExpression::BinaryOp { left, right, .. } => {
+            eval_uses_identity_enrichment(left) || eval_uses_identity_enrichment(right)
+        }
+        EvalExpression::Field(_) | EvalExpression::Literal(_) => false,
+    }
+}
+
+/// Recursively inspect an nPL [`SearchExpr`] for identity-enrichment subsearches or
+/// function filters (`field IN [search ... | resolve_identity ...]`, `| where ...`).
+fn search_expr_uses_identity_enrichment(expr: &nanosiem_core::query::SearchExpr) -> bool {
+    use nanosiem_core::query::SearchExpr;
+    match expr {
+        SearchExpr::And(l, r) | SearchExpr::Or(l, r) => {
+            search_expr_uses_identity_enrichment(l) || search_expr_uses_identity_enrichment(r)
+        }
+        SearchExpr::Not(i) | SearchExpr::Group(i) => search_expr_uses_identity_enrichment(i),
+        SearchExpr::InSubsearch { subsearch, .. } => {
+            query_ast_uses_identity_enrichment(subsearch)
+        }
+        SearchExpr::FunctionFilter { function, .. }
+        | SearchExpr::FieldFunctionFilter { function, .. }
+        | SearchExpr::BooleanFunction(function)
+        | SearchExpr::EvalPredicate(function) => eval_uses_identity_enrichment(function),
+        _ => false,
+    }
+}
+
+/// Recursively inspect a parsed nPL [`Query`] AST for any identity-enrichment pipe or
+/// function (`| resolve_identity`, `| asset`, `resolve_identity(...)`) across outer
+/// pipelines, `| join`, `| append`, `field IN [search ...]`, `| where`, `| eval`,
+/// aggregations, `| transaction`, `| sequence`, `| funnel`, and `| risk`.
+pub(crate) fn query_ast_uses_identity_enrichment(q: &nanosiem_core::query::Query) -> bool {
+    use nanosiem_core::query::{Command, Query, RiskScoreExpr};
+    match q {
+        Query::Search(expr) => search_expr_uses_identity_enrichment(expr),
+        Query::Piped { source, command } => {
+            let cmd_uses = match command {
+                Command::ResolveIdentity { .. } | Command::Asset { .. } => true,
+                Command::Where { condition } => search_expr_uses_identity_enrichment(condition),
+                Command::Eval { assignments } => assignments
+                    .iter()
+                    .any(|a| eval_uses_identity_enrichment(&a.expression)),
+                Command::Stats { aggregations, .. }
+                | Command::EventStats { aggregations, .. }
+                | Command::StreamStats { aggregations, .. }
+                | Command::Chart { aggregations, .. }
+                | Command::Timechart { aggregations, .. } => aggregations.iter().any(|a| {
+                    a.field_expr
+                        .as_ref()
+                        .is_some_and(eval_uses_identity_enrichment)
+                        || a.condition
+                            .as_ref()
+                            .is_some_and(eval_uses_identity_enrichment)
+                }),
+                Command::Append { subsearch, .. } | Command::Join { subsearch, .. } => {
+                    query_ast_uses_identity_enrichment(subsearch)
+                }
+                Command::Transaction {
+                    startswith,
+                    endswith,
+                    ..
+                } => {
+                    startswith
+                        .as_ref()
+                        .is_some_and(search_expr_uses_identity_enrichment)
+                        || endswith
+                            .as_ref()
+                            .is_some_and(search_expr_uses_identity_enrichment)
+                }
+                Command::Sequence { conditions, .. } => {
+                    conditions.iter().any(search_expr_uses_identity_enrichment)
+                }
+                Command::Funnel { steps, .. } => steps
+                    .iter()
+                    .any(|(_, cond)| search_expr_uses_identity_enrichment(cond)),
+                Command::Risk { score, factor, .. } => {
+                    matches!(score, RiskScoreExpr::Dynamic(e) if eval_uses_identity_enrichment(e))
+                        || factor.as_ref().is_some_and(eval_uses_identity_enrichment)
+                }
+                _ => false,
+            };
+            cmd_uses || query_ast_uses_identity_enrichment(source)
+        }
+    }
+}
+
+/// Returns `true` when `query` uses `| resolve_identity`, `| asset`, or any nested
+/// identity-enrichment subsearch/function, OR fails to parse (fail-closed so unparseable
+/// queries are never shared via settled reuse or cross-user caches).
+pub(crate) fn query_uses_identity_enrichment(query: &str) -> bool {
+    match nanosiem_core::query::parse_query_cached(query) {
+        Ok(ast) => query_ast_uses_identity_enrichment(&ast),
+        Err(_) => true,
+    }
+}
+
 /// Small sidecar metadata persisted beside Zstd result parts (`search_jobs/_meta/{job_id}.json`)
 /// so multi-replica PG hydration restores exact tenant isolation, all 3 `ScopeSet` RBAC halves,
-/// team-wide `settled_reuse` keys, and the Zstd page manifest fail-closed.
+/// the `enrichments:view` grant bit, team-wide `settled_reuse` keys, and the Zstd page manifest
+/// fail-closed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NanoJobSidecarMeta {
     tenant_id: Option<String>,
     signals_denied: bool,
     artifact_deny_set: BTreeSet<String>,
+    #[serde(default)]
+    allow_identity_enrichment: bool,
     team_settled_key: String,
     result_manifest: Option<NanoJobResultManifest>,
 }
@@ -16263,8 +17972,16 @@ struct NanoJobEntry {
     /// and `settled_reuse` enforce `signals_denied` and `artifact_deny_set` fail-closed.
     signals_denied: bool,
     artifact_deny_set: BTreeSet<String>,
-    /// NAN-6092: team-wide `(tenant_id, ScopeSet)` reuse digest (excludes `owner_user_id`
-    /// while preserving all 3 `ScopeSet` halves, tenant, query, window, dataset, and flags).
+    /// Fable R2-2: caller's `enrichments:view` grant captured at job submission time so
+    /// background execution propagates it and lower-privilege callers can never attach to or
+    /// read an identity-enriched job.
+    allow_identity_enrichment: bool,
+    /// `true` when `allow_identity_enrichment` was captured locally or hydrated from a verified
+    /// sidecar; `false` when hydrated from PG without a sidecar (fail-closed on identity queries).
+    sidecar_verified: bool,
+    /// NAN-6092: team-wide `(tenant_id, ScopeSet, allow_identity_enrichment)` reuse digest
+    /// (excludes `owner_user_id` while preserving all 3 `ScopeSet` halves, identity-enrichment
+    /// grant, tenant, query, window, dataset, and flags).
     team_settled_key: String,
     /// NAN-6092: compact Zstd result-page manifest pointing into `ObjectStore` / disk spill.
     /// Result rows are NEVER kept in Rust heap RAM after completion.
@@ -17075,34 +18792,48 @@ impl NanoBackgroundJobs {
 
     fn entry_from_hydrated_pg_job(job: DurableSearchJob, store: &dyn ObjectStore) -> NanoJobEntry {
         // Hydrate sidecar metadata if available; otherwise FAIL CLOSED on `signals_denied`
-        // (`false` -> any caller with `signals_denied() == true` is denied) and `tenant_id` (`None`).
+        // (`false` -> any caller with `signals_denied() == true` is denied), `tenant_id` (`None`),
+        // and `sidecar_verified` (`false` -> identity-pipe jobs require `enrichments:view`).
         let sidecar = Self::load_sidecar_meta(store, job.id);
-        let (tenant_id, signals_denied, artifact_deny_set, team_settled_key, result_manifest) =
-            match sidecar {
-                Some(sc) => (
-                    sc.tenant_id,
-                    sc.signals_denied,
-                    sc.artifact_deny_set,
-                    sc.team_settled_key,
-                    sc.result_manifest,
-                ),
-                None => {
-                    let scope = job.scope();
-                    let tkey = Self::team_settled_key(&job.request, None, &scope);
-                    (
-                        None,
-                        false,
-                        job.scope_artifact_deny.clone(),
-                        tkey,
-                        None,
-                    )
-                }
-            };
+        let (
+            tenant_id,
+            signals_denied,
+            artifact_deny_set,
+            allow_identity_enrichment,
+            sidecar_verified,
+            team_settled_key,
+            result_manifest,
+        ) = match sidecar {
+            Some(sc) => (
+                sc.tenant_id,
+                sc.signals_denied,
+                sc.artifact_deny_set,
+                sc.allow_identity_enrichment,
+                true,
+                sc.team_settled_key,
+                sc.result_manifest,
+            ),
+            None => {
+                let scope = job.scope();
+                let tkey = Self::team_settled_key(&job.request, None, &scope, false);
+                (
+                    None,
+                    false,
+                    job.scope_artifact_deny.clone(),
+                    false,
+                    false,
+                    tkey,
+                    None,
+                )
+            }
+        };
         NanoJobEntry {
             job,
             tenant_id,
             signals_denied,
             artifact_deny_set,
+            allow_identity_enrichment,
+            sidecar_verified,
             team_settled_key,
             result_manifest,
             cancel_token: Arc::new(AgentLaneCancelToken::new()),
@@ -17137,13 +18868,54 @@ impl NanoBackgroundJobs {
         Self::entry_visible_under_scope(entry, scope)
     }
 
+    /// Fable R2-2: Return `true` iff the caller's current `enrichments:view` grant is
+    /// sufficient to read job `id`'s stored results. If the job ran with identity enrichment
+    /// enabled (or hydrated without a verified sidecar for an identity-pipe query), callers
+    /// without `enrichments:view` are denied fail-closed.
+    pub fn is_identity_enrichment_visible(
+        &self,
+        id: uuid::Uuid,
+        caller_allow_identity_enrichment: bool,
+    ) -> bool {
+        let Ok(guard) = self.jobs.read() else {
+            return false;
+        };
+        let Some(entry) = guard.get(&id) else {
+            return false;
+        };
+        if entry.job.expires_at <= Utc::now() {
+            return false;
+        }
+        if caller_allow_identity_enrichment {
+            return true;
+        }
+        let uses_identity = query_uses_identity_enrichment(&entry.job.request.query);
+        !entry.allow_identity_enrichment && (entry.sidecar_verified || !uses_identity)
+    }
+
     /// Return `true` when `id` is a completed, unexpired, non-empty, settled job that may be
     /// read by a team member in the same `(tenant_id, ScopeSet)` (NAN-6092 team-wide `settled_reuse`).
+    ///
+    /// Fails closed on `enrichments:view` (`caller_allow_identity_enrichment = false`).
     pub fn is_team_readable_settled(
         &self,
         id: uuid::Uuid,
         caller_tenant: Option<&str>,
         scope: &ScopeSet,
+    ) -> bool {
+        self.is_team_readable_settled_with_enrichment(id, caller_tenant, scope, false)
+    }
+
+    /// Like [`Self::is_team_readable_settled`], enforcing exact `allow_identity_enrichment`
+    /// parity and unconditionally excluding queries that invoke identity-enrichment pipes
+    /// (`| resolve_identity`, `| asset`, or nested subsearches) from cross-user team reuse
+    /// (Fable R2-2).
+    pub fn is_team_readable_settled_with_enrichment(
+        &self,
+        id: uuid::Uuid,
+        caller_tenant: Option<&str>,
+        scope: &ScopeSet,
+        caller_allow_identity_enrichment: bool,
     ) -> bool {
         use nanosiem_core::search::settled_reuse::{
             is_settled_end, query_allows_settled_reuse, settled_after,
@@ -17160,9 +18932,12 @@ impl NanoBackgroundJobs {
             || entry.job.expires_at <= now
             || entry.job.row_count.unwrap_or(0) <= 0
             || entry.tenant_id.as_deref() != norm_tenant
+            || !entry.sidecar_verified
+            || entry.allow_identity_enrichment != caller_allow_identity_enrichment
             || !Self::entry_visible_under_scope(entry, scope)
             || !is_settled_end(entry.job.request.time_range.end, now)
             || !query_allows_settled_reuse(&entry.job.request.query)
+            || query_uses_identity_enrichment(&entry.job.request.query)
         {
             return false;
         }
@@ -17174,12 +18949,13 @@ impl NanoBackgroundJobs {
     }
 
     /// Length-prefixed SHA-256 per-owner attach identity hash (collision-resistant across arbitrary
-    /// `|` pipes in nPL queries, tenant IDs, and scope sets).
+    /// `|` pipes in nPL queries, tenant IDs, scope sets, and `allow_identity_enrichment`).
     fn identity_hash(
         request: &SearchRequest,
         owner_user_id: uuid::Uuid,
         tenant_id: Option<&str>,
         scope: &ScopeSet,
+        allow_identity_enrichment: bool,
     ) -> String {
         use sha2::{Digest, Sha256};
         fn lp(h: &mut Sha256, bytes: &[u8]) {
@@ -17197,7 +18973,7 @@ impl NanoBackgroundJobs {
 
         let norm_query = crate::cache::normalize_query(&request.query);
         let mut h = Sha256::new();
-        lp(&mut h, b"nano-bgjob-v2");
+        lp(&mut h, b"nano-bgjob-v3");
         lp(&mut h, owner_user_id.as_bytes());
         lp(&mut h, tenant_id.unwrap_or("").as_bytes());
         lp(&mut h, norm_query.as_bytes());
@@ -17210,16 +18986,19 @@ impl NanoBackgroundJobs {
         lp_set(&mut h, scope.deny_set());
         lp_set(&mut h, scope.artifact_deny_set());
         lp(&mut h, &[scope.signals_denied() as u8]);
+        lp(&mut h, &[allow_identity_enrichment as u8]);
         hex::encode(h.finalize())
     }
 
-    /// Length-prefixed SHA-256 team-wide `(tenant_id, ScopeSet)` reuse digest (NAN-6092).
-    /// Excludes `owner_user_id` so teammates in the same tenant with the exact same 3-half
-    /// `ScopeSet` reuse settled completed jobs, while strictly isolating tenants & scopes.
+    /// Length-prefixed SHA-256 team-wide `(tenant_id, ScopeSet, allow_identity_enrichment)` reuse
+    /// digest (NAN-6092 + Fable R2-2). Excludes `owner_user_id` so teammates in the same tenant
+    /// with the exact same 3-half `ScopeSet` and `enrichments:view` bit reuse settled completed
+    /// jobs, while strictly isolating tenants, scopes, and identity-enrichment grants.
     pub(crate) fn team_settled_key(
         request: &SearchRequest,
         tenant_id: Option<&str>,
         scope: &ScopeSet,
+        allow_identity_enrichment: bool,
     ) -> String {
         use sha2::{Digest, Sha256};
         fn lp(h: &mut Sha256, bytes: &[u8]) {
@@ -17237,7 +19016,7 @@ impl NanoBackgroundJobs {
 
         let norm_query = crate::cache::normalize_query(&request.query);
         let mut h = Sha256::new();
-        lp(&mut h, b"nano-bgjob-settled-v1");
+        lp(&mut h, b"nano-bgjob-settled-v2");
         lp(&mut h, tenant_id.unwrap_or("").as_bytes());
         lp(&mut h, norm_query.as_bytes());
         lp(&mut h, &request.time_range.start.timestamp_micros().to_le_bytes());
@@ -17249,23 +19028,40 @@ impl NanoBackgroundJobs {
         lp_set(&mut h, scope.deny_set());
         lp_set(&mut h, scope.artifact_deny_set());
         lp(&mut h, &[scope.signals_denied() as u8]);
+        lp(&mut h, &[allow_identity_enrichment as u8]);
         hex::encode(h.finalize())
     }
 
     /// Reuse an identical settled completed job team-wide within `(tenant_id, ScopeSet)` when:
     /// - `request.time_range` is valid and settled (`is_settled_end(end, now)`),
-    /// - `query_allows_settled_reuse(&request.query)` holds (no lookups/IOC/now()/subsearches),
+    /// - `query_allows_settled_reuse(&request.query)` holds AND `!query_uses_identity_enrichment`,
     /// - the stored job is non-empty (`row_count > 0`, never caching false "0 hits"!),
-    /// - the job finished at or after `settled_after(end)` (`end + 5m`, ensuring late-arriving
-    ///   events had already landed before the reused job ran), and
-    /// - exact tenant isolation + full 3-half RBAC visibility (`deny_set`, `artifact_deny_set`,
-    ///   `signals_denied`) hold!
+    /// - the job finished at or after `settled_after(end)` (`end + 5m`), and
+    /// - exact tenant isolation, `allow_identity_enrichment` parity, and full 3-half RBAC
+    ///   visibility (`deny_set`, `artifact_deny_set`, `signals_denied`) hold.
+    ///
+    /// Fails closed on `enrichments:view` (`allow_identity_enrichment = false`).
     pub fn settled_reuse(
+        &self,
+        request: &SearchRequest,
+        owner_user_id: uuid::Uuid,
+        tenant_id: Option<&str>,
+        scope: &ScopeSet,
+        now: DateTime<Utc>,
+    ) -> Option<DurableSearchJob> {
+        self.settled_reuse_with_enrichment(request, owner_user_id, tenant_id, scope, false, now)
+    }
+
+    /// Like [`Self::settled_reuse`], explicitly keyed by `allow_identity_enrichment` and
+    /// unconditionally refusing any query invoking identity-enrichment pipes/subsearches
+    /// (Fable R2-2).
+    pub fn settled_reuse_with_enrichment(
         &self,
         request: &SearchRequest,
         _owner_user_id: uuid::Uuid,
         tenant_id: Option<&str>,
         scope: &ScopeSet,
+        allow_identity_enrichment: bool,
         now: DateTime<Utc>,
     ) -> Option<DurableSearchJob> {
         use nanosiem_core::search::settled_reuse::{
@@ -17274,19 +19070,24 @@ impl NanoBackgroundJobs {
         if request.time_range.validate().is_err()
             || !is_settled_end(request.time_range.end, now)
             || !query_allows_settled_reuse(&request.query)
+            || query_uses_identity_enrichment(&request.query)
         {
             return None;
         }
         let norm_tenant = tenant_id.map(str::trim).filter(|s| !s.is_empty());
         let min_finished_at = settled_after(request.time_range.end);
-        let team_key = Self::team_settled_key(request, norm_tenant, scope);
+        let team_key =
+            Self::team_settled_key(request, norm_tenant, scope, allow_identity_enrichment);
         let guard = self.jobs.read().ok()?;
         guard
             .values()
             .filter(|e| {
                 e.job.state == SearchJobStatus::Completed
                     && e.tenant_id.as_deref() == norm_tenant
+                    && e.sidecar_verified
+                    && e.allow_identity_enrichment == allow_identity_enrichment
                     && e.team_settled_key == team_key
+                    && !query_uses_identity_enrichment(&e.job.request.query)
                     && e.job.expires_at > now
                     && e.job.row_count.unwrap_or(0) > 0
                     && e.job
@@ -17326,9 +19127,20 @@ impl NanoBackgroundJobs {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| backend.tenant_filter().map(str::to_string));
-        let id_hash =
-            Self::identity_hash(&frozen, owner_user_id, norm_tenant.as_deref(), scope);
-        let team_key = Self::team_settled_key(&frozen, norm_tenant.as_deref(), scope);
+        let allow_identity_enrichment = backend.allows_identity_enrichment();
+        let id_hash = Self::identity_hash(
+            &frozen,
+            owner_user_id,
+            norm_tenant.as_deref(),
+            scope,
+            allow_identity_enrichment,
+        );
+        let team_key = Self::team_settled_key(
+            &frozen,
+            norm_tenant.as_deref(),
+            scope,
+            allow_identity_enrichment,
+        );
 
         let job_id = uuid::Uuid::now_v7();
         let page_limit = frozen.limit.map(|l| l.clamp(1, 10_000) as i32);
@@ -17380,6 +19192,7 @@ impl NanoBackgroundJobs {
                 matches!(e.job.state, SearchJobStatus::Queued | SearchJobStatus::Running)
                     && e.job.owner_user_id == owner_user_id
                     && e.tenant_id == norm_tenant
+                    && e.allow_identity_enrichment == allow_identity_enrichment
                     && e.job.identity_hash == id_hash
                     && Self::entry_visible_under_scope(e, scope)
             }) {
@@ -17406,7 +19219,8 @@ impl NanoBackgroundJobs {
 
             // Evict expired or oldest terminal jobs if at capacity, collecting their ObjectStore /
             // local scratch artifacts so evicted chunks, manifests, and sidecars are purged cleanly.
-            if guard.len() >= MAX_STORED_NANO_JOBS {
+            let max_stored_jobs = configured_max_stored_nano_jobs();
+            if guard.len() >= max_stored_jobs {
                 let cutoff = Utc::now();
                 let expired_keys: Vec<uuid::Uuid> = guard
                     .iter()
@@ -17423,7 +19237,7 @@ impl NanoBackgroundJobs {
                         ));
                     }
                 }
-                while guard.len() >= MAX_STORED_NANO_JOBS {
+                while guard.len() >= max_stored_jobs {
                     let oldest = guard
                         .iter()
                         .filter(|(_, e)| e.job.is_terminal())
@@ -17451,6 +19265,8 @@ impl NanoBackgroundJobs {
                     tenant_id: norm_tenant.clone(),
                     signals_denied: scope.signals_denied(),
                     artifact_deny_set: scope.artifact_deny_set().clone(),
+                    allow_identity_enrichment,
+                    sidecar_verified: true,
                     team_settled_key: team_key.clone(),
                     result_manifest: None,
                     cancel_token: Arc::clone(&cancel_token),
@@ -17542,16 +19358,18 @@ impl NanoBackgroundJobs {
                 tenant_id: norm_tenant.clone(),
                 signals_denied: scope.signals_denied(),
                 artifact_deny_set: scope.artifact_deny_set().clone(),
+                allow_identity_enrichment,
                 team_settled_key: team_key.clone(),
                 result_manifest: None,
             },
         );
 
-        // Prepare execution request capturing up to `NANO_JOB_MAX_STORED_ROWS` from offset 0.
+        // Prepare execution request capturing up to `configured_nano_job_max_stored_rows()` from offset 0.
         // Clear any interactive `request_id` so late interactive cancellation can never collide
         // with the freshly spawned Heavy Long-Haul background job.
+        let job_max_stored_rows = configured_nano_job_max_stored_rows();
         frozen.offset = Some(0);
-        frozen.limit = Some(NANO_JOB_MAX_STORED_ROWS);
+        frozen.limit = Some(job_max_stored_rows);
         frozen.async_mode = false;
         frozen.request_id = None;
         let jobs_map = Arc::clone(&self.jobs);
@@ -17665,10 +19483,12 @@ impl NanoBackgroundJobs {
                 }
             });
 
-            // NAN-6090 + NAN-6092: execute background & escalated jobs on the isolated Heavy
-            // Long-Haul Lane (`2GB` DuckDB RAM + `25GB` NVMe spill + `heavy_duckdb_concurrency_gate`)
-            // wired to live `SearchProgressTracker`.
-            let res = backend
+            // NAN-6090 + NAN-6092 + Fable R2-2: execute background & escalated jobs on the
+            // isolated Heavy Long-Haul Lane (`2GB` DuckDB RAM + `25GB` NVMe spill +
+            // `heavy_duckdb_concurrency_gate`) wired to live `SearchProgressTracker`, propagating
+            // the job's captured `allow_identity_enrichment` bit explicitly.
+            let exec_backend = backend.with_identity_enrichment(allow_identity_enrichment);
+            let res = exec_backend
                 .execute_search_with_cancel_tenant_lane_and_progress(
                     &frozen,
                     &scope_owned,
@@ -17799,7 +19619,7 @@ impl NanoBackgroundJobs {
                     }
 
                     let truncated = byte_capped
-                        || (original_rows_len >= NANO_JOB_MAX_STORED_ROWS
+                        || (original_rows_len >= job_max_stored_rows
                             && resp.total_count > stored_row_count)
                         || resp.warnings.as_ref().is_some_and(|ws| {
                             ws.iter().any(|w| w.code.ends_with("_TRUNCATED"))
@@ -17839,6 +19659,7 @@ impl NanoBackgroundJobs {
                                 tenant_id: norm_tenant.clone(),
                                 signals_denied: scope_owned.signals_denied(),
                                 artifact_deny_set: scope_owned.artifact_deny_set().clone(),
+                                allow_identity_enrichment,
                                 team_settled_key: team_key.clone(),
                                 result_manifest: Some(manifest.clone()),
                             };
@@ -18447,9 +20268,297 @@ fn ensure_uuid_id_str_on_ui_row(raw_id: &str, ui_val: &mut Value) {
 static TEST_BACKEND_FUSED_SORT_HIST_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_BACKEND_WAVE_SEARCH_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_BACKEND_WAVE_HIST_PASS2_SCANS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_CLASSIFY_SNAPSHOT_TOUCHES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn is_header_only_field_name(f: &str) -> bool {
+    matches!(
+        f.trim(),
+        "class_uid" | "_class_uid" | "source_type" | "_source_type"
+    )
+}
+
+#[inline]
+fn is_time_sort_field_name(f: &str) -> bool {
+    matches!(f.trim(), "event_time_ms" | "_time" | "timestamp" | "time")
+}
+
+/// Pure AST shape-first fast bailout (`<5us`, ZERO compile, ZERO snapshot, ZERO catalog walk):
+/// returns `false` immediately whenever the parsed query AST cannot possibly qualify for
+/// `InteractiveFastClass::TierAMetadata` or `InteractiveFastClass::FastWave` (`Fable P2-5`).
+fn ast_may_qualify_for_interactive_fast_class(
+    ast: &nanosiem_core::Query,
+    req: &SearchRequest,
+) -> bool {
+    use nanosiem_core::query::{AggFunc as CoreAggFunc, Command, Query};
+
+    let mut cmds: Vec<&Command> = Vec::new();
+    let mut cur = ast;
+    while let Query::Piped { source, command } = cur {
+        cmds.push(command);
+        cur = source;
+    }
+    cmds.reverse();
+
+    if let Some(first) = cmds.first() {
+        match first {
+            Command::Stats {
+                aggregations,
+                group_by,
+            } => {
+                if aggregations.is_empty() {
+                    return false;
+                }
+                let aggs_ok = aggregations.iter().all(|a| {
+                    a.condition.is_none()
+                        && a.field_expr.is_none()
+                        && match a.func {
+                            CoreAggFunc::Count => a.field.is_none(),
+                            CoreAggFunc::Min | CoreAggFunc::Max => a
+                                .field
+                                .as_deref()
+                                .is_some_and(is_time_sort_field_name),
+                            _ => false,
+                        }
+                });
+                let by_ok = group_by
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .all(|f| is_header_only_field_name(f));
+                let tail_ok = cmds[1..].iter().all(|c| {
+                    matches!(
+                        c,
+                        Command::Sort { .. }
+                            | Command::Head { .. }
+                            | Command::Table { .. }
+                            | Command::Rename { .. }
+                            | Command::Where { .. }
+                            | Command::Eval { .. }
+                    )
+                });
+                return aggs_ok && by_ok && tail_ok;
+            }
+            Command::Top {
+                field,
+                by_fields,
+                inject_bounds,
+                ..
+            }
+            | Command::Rare {
+                field,
+                by_fields,
+                inject_bounds,
+                ..
+            } => {
+                let fields_ok = !inject_bounds
+                    && is_header_only_field_name(field)
+                    && by_fields.iter().all(|f| is_header_only_field_name(f));
+                let tail_ok = cmds[1..].iter().all(|c| {
+                    matches!(
+                        c,
+                        Command::Sort { .. }
+                            | Command::Head { .. }
+                            | Command::Table { .. }
+                            | Command::Rename { .. }
+                            | Command::Where { .. }
+                            | Command::Eval { .. }
+                    )
+                });
+                return fields_ok && tail_ok;
+            }
+            Command::Timechart {
+                aggregations,
+                split_by,
+                ..
+            } => {
+                return cmds.len() == 1
+                    && split_by.is_empty()
+                    && aggregations.len() == 1
+                    && aggregations[0].condition.is_none()
+                    && aggregations[0].field_expr.is_none()
+                    && aggregations[0].func == CoreAggFunc::Count
+                    && aggregations[0].field.is_none();
+            }
+            _ => {}
+        }
+    }
+
+    let mut min_head: Option<usize> = None;
+    for cmd in &cmds {
+        match cmd {
+            Command::Head { count } => {
+                min_head = Some(min_head.map_or(*count, |m| m.min(*count)));
+            }
+            Command::Sort { fields, limit } => {
+                if !fields
+                    .first()
+                    .is_some_and(|f| f.descending && is_time_sort_field_name(&f.field))
+                {
+                    return false;
+                }
+                if let Some(n) = limit {
+                    min_head = Some(min_head.map_or(*n, |m| m.min(*n)));
+                }
+            }
+            Command::Prevalence { conditions, .. } => {
+                if !conditions.is_empty() {
+                    return false;
+                }
+            }
+            Command::Table { .. }
+            | Command::Rename { .. }
+            | Command::Fields { .. }
+            | Command::Eval { .. }
+            | Command::Fillnull { .. }
+            | Command::ResolveIdentity { .. } => {}
+            _ => return false,
+        }
+    }
+    let offset = req.offset.unwrap_or(0);
+    if let Some(cap) = min_head {
+        offset.saturating_add(cap) <= FAST_WAVE_MAX_HEAD
+    } else {
+        req.skip_histogram
+            && offset.saturating_add(req.limit.unwrap_or(DEFAULT_RAW_LIMIT)) <= FAST_WAVE_MAX_HEAD
+    }
+}
+
+fn columnar_table_has_timestamp_col(table: &ColumnarResultTable) -> bool {
+    table.columns.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "event_time_ms" | "time" | "timestamp" | "_time"
+        )
+    })
+}
+
+/// Guard for computing an explicit-`head` wave histogram directly from `col_res.table`
+/// (`CRE P1-5` + `Fable P3`): skip whenever Pass 1 was truncated or `| table` dropped all
+/// timestamp columns on a non-empty result table.
+fn can_build_explicit_head_hist_from_table(
+    explicit_head_hist_from_rows: bool,
+    truncated: bool,
+    table: &ColumnarResultTable,
+) -> bool {
+    explicit_head_hist_from_rows
+        && !truncated
+        && (table.rows.is_empty() || columnar_table_has_timestamp_col(table))
+}
+
+/// Build gap-filled UI [`HistogramBucket`]s directly from an in-memory [`ColumnarResultTable`]
+/// without opening additional segments or allocating intermediate JSON rows.
+///
+/// Returns `None` when `table.rows` is non-empty yet `0` valid timestamps could be extracted,
+/// allowing the caller to fall back cleanly instead of emitting an all-zero timeline alongside
+/// `total_count > 0` (`CRE P1-5` + `Fable P3`).
+fn compute_histogram_from_columnar_table(
+    table: &ColumnarResultTable,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    span_ms_override: Option<i64>,
+) -> Option<(Vec<HistogramBucket>, u64)> {
+    let cols = &table.columns;
+    let idx_event_time_ms = cols.iter().rposition(|c| c == "event_time_ms");
+    let idx_time = cols.iter().rposition(|c| c == "time");
+    let idx_timestamp = cols.iter().rposition(|c| c == "timestamp");
+    let idx_underscore_time = cols.iter().rposition(|c| c == "_time");
+
+    let mut min_ts: Option<i64> = None;
+    let mut max_ts: Option<i64> = None;
+    let mut timestamps = Vec::with_capacity(table.rows.len());
+    for row in &table.rows {
+        let ts = idx_event_time_ms
+            .and_then(|i| row.get(i))
+            .and_then(cell_as_i64)
+            .or_else(|| idx_time.and_then(|i| row.get(i)).and_then(cell_as_i64))
+            .or_else(|| {
+                [idx_timestamp, idx_underscore_time]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|i| {
+                        let cell = row.get(i)?;
+                        cell_as_i64(cell).or_else(|| {
+                            cell_non_empty_str(cell).and_then(|s| {
+                                DateTime::parse_from_rfc3339(s)
+                                    .ok()
+                                    .map(|dt| dt.timestamp_millis())
+                            })
+                        })
+                    })
+            });
+        if let Some(t) = ts {
+            min_ts = Some(min_ts.map_or(t, |m| m.min(t)));
+            max_ts = Some(max_ts.map_or(t, |m| m.max(t)));
+            timestamps.push(t);
+        }
+    }
+
+    if !table.rows.is_empty() && timestamps.is_empty() {
+        return None;
+    }
+
+    const ONE_DAY_MS: i64 = 86_400_000;
+    let span_ms = span_ms_override.filter(|&s| s > 0).unwrap_or_else(|| {
+        let req_span = match (start_ms, end_ms) {
+            (Some(s), Some(e)) if e > s => Some(e - s),
+            _ => None,
+        };
+        let data_span = match (min_ts, max_ts) {
+            (Some(s), Some(e)) if e >= s => Some((e - s).max(60_000)),
+            _ => None,
+        };
+        let effective_span = match (req_span, data_span) {
+            (Some(r), Some(d)) if r > 30 * ONE_DAY_MS => d,
+            (Some(r), _) => r,
+            (None, Some(d)) => d,
+            (None, None) => 3_600_000,
+        };
+        if effective_span <= 3_600_000 {
+            60_000
+        } else if effective_span <= 6 * 3_600_000 {
+            300_000
+        } else if effective_span <= ONE_DAY_MS {
+            900_000
+        } else if effective_span <= 7 * ONE_DAY_MS {
+            3_600_000
+        } else {
+            ONE_DAY_MS
+        }
+    });
+
+    if timestamps.is_empty() {
+        return Some((
+            fill_histogram_gaps_ms(Vec::new(), start_ms, end_ms, span_ms),
+            0,
+        ));
+    }
+
+    let mut counts: BTreeMap<i64, u64> = BTreeMap::new();
+    for ts in timestamps {
+        let bucket = ts.div_euclid(span_ms) * span_ms;
+        *counts.entry(bucket).or_insert(0) += 1;
+    }
+    let raw: Vec<HistogramBucket> = counts
+        .into_iter()
+        .filter_map(|(ms, count)| {
+            DateTime::<Utc>::from_timestamp_millis(ms).map(|time| HistogramBucket { time, count })
+        })
+        .collect();
+    Some((
+        fill_histogram_gaps_ms(raw, start_ms, end_ms, span_ms),
+        table.rows.len() as u64,
+    ))
+}
 
 /// Convert a Gear-1 [`FusedHistogram`] directly into gap-filled UI [`HistogramBucket`]s + total
 /// matched row count (zero redundant second scan!).
+///
+/// When `fh.partial == true`, gap-fills strictly from the oldest scanned bucket through `end_ms`
+/// (NEVER fabricating zero-activity buckets for unscanned older hours, `Fable P1-4` / `CRE P1-4`).
 pub(crate) fn fused_histogram_to_ui_buckets(
     fh: FusedHistogram,
     start_ms: Option<i64>,
@@ -18461,7 +20570,16 @@ pub(crate) fn fused_histogram_to_ui_buckets(
             buckets.push(HistogramBucket { time: dt, count });
         }
     }
-    let buckets = fill_histogram_gaps_ms(buckets, start_ms, end_ms, fh.span_ms);
+    let effective_start_ms = if fh.partial {
+        buckets
+            .iter()
+            .map(|b| b.time.timestamp_millis())
+            .min()
+            .map(|oldest| start_ms.map_or(oldest, |s| s.max(oldest)))
+    } else {
+        start_ms
+    };
+    let buckets = fill_histogram_gaps_ms(buckets, effective_start_ms, end_ms, fh.span_ms);
     (buckets, fh.total_count)
 }
 
@@ -18534,6 +20652,26 @@ pub(crate) fn format_columnar_table_for_ui_bounded(
     is_timechart: bool,
     max_json_bytes: Option<usize>,
 ) -> (Vec<Value>, bool) {
+    format_columnar_table_for_ui_impl(
+        table,
+        offset,
+        limit,
+        is_raw_events,
+        is_timechart,
+        false,
+        max_json_bytes,
+    )
+}
+
+fn format_columnar_table_for_ui_impl(
+    table: ColumnarResultTable,
+    offset: usize,
+    limit: Option<usize>,
+    is_raw_events: bool,
+    is_timechart: bool,
+    normalize_table_time: bool,
+    max_json_bytes: Option<usize>,
+) -> (Vec<Value>, bool) {
     let cols = table.columns;
     let take_n = limit.unwrap_or(usize::MAX);
     let est_out = table
@@ -18547,6 +20685,7 @@ pub(crate) fn format_columnar_table_for_ui_bounded(
             .iter()
             .map(|c| !c.starts_with("__nano_pred_"))
             .collect();
+        let has_timestamp_col = cols.iter().any(|c| c == "timestamp");
         let bucket_idx = cols.iter().rposition(|c| c == "_time_bucket_ms");
         let mut out = Vec::with_capacity(est_out.min(4_096));
         let mut cum_bytes: usize = 0;
@@ -18556,6 +20695,15 @@ pub(crate) fn format_columnar_table_for_ui_bounded(
             let mut obj = serde_json::Map::with_capacity(cols.len() + 2);
             for (idx, cell) in row.into_iter().enumerate() {
                 if idx < cols.len() && keep_col[idx] && !matches!(cell, TypedCell::Absent) {
+                    if normalize_table_time && !has_timestamp_col && cols[idx] == "event_time_ms" {
+                        if let Some(ms) = cell_as_i64(&cell) {
+                            obj.insert(
+                                "timestamp".to_string(),
+                                Value::String(format_epoch_ms_rfc3339(ms)),
+                            );
+                            continue;
+                        }
+                    }
                     obj.insert(cols[idx].clone(), cell.into_json_value());
                 }
             }
@@ -22362,8 +24510,8 @@ mod tests {
             dataset: None,
         };
         assert_ne!(
-            NanoBackgroundJobs::identity_hash(&mk_req("c"), owner, Some("a|b"), &scope_open),
-            NanoBackgroundJobs::identity_hash(&mk_req("b|c"), owner, Some("a"), &scope_open),
+            NanoBackgroundJobs::identity_hash(&mk_req("c"), owner, Some("a|b"), &scope_open, false),
+            NanoBackgroundJobs::identity_hash(&mk_req("b|c"), owner, Some("a"), &scope_open, false),
             "length-prefixed identity_hash must prevent pipe-delimiter collisions"
         );
         assert_ne!(
@@ -22371,13 +24519,15 @@ mod tests {
                 &mk_req("*"),
                 owner,
                 Some("t1"),
-                &ScopeSet::unrestricted().with_signals_denied(false)
+                &ScopeSet::unrestricted().with_signals_denied(false),
+                false,
             ),
             NanoBackgroundJobs::identity_hash(
                 &mk_req("*"),
                 owner,
                 Some("t1"),
-                &ScopeSet::unrestricted().with_signals_denied(true)
+                &ScopeSet::unrestricted().with_signals_denied(true),
+                false,
             ),
             "signals_denied must separate background job identities"
         );
@@ -22391,7 +24541,7 @@ mod tests {
                                 row_count: i64,
                                 finished_at: DateTime<Utc>| {
             let id = uuid::Uuid::now_v7();
-            let id_hash = NanoBackgroundJobs::identity_hash(req, owner, tenant, scope);
+            let id_hash = NanoBackgroundJobs::identity_hash(req, owner, tenant, scope, false);
             let job = DurableSearchJob {
                 id,
                 owner_user_id: owner,
@@ -22434,7 +24584,7 @@ mod tests {
                 100,
             )
             .unwrap();
-            let team_key = NanoBackgroundJobs::team_settled_key(req, tenant, scope);
+            let team_key = NanoBackgroundJobs::team_settled_key(req, tenant, scope, false);
             bg.jobs.write().unwrap().insert(
                 id,
                 NanoJobEntry {
@@ -22442,6 +24592,8 @@ mod tests {
                     tenant_id: tenant.map(str::to_string),
                     signals_denied: scope.signals_denied(),
                     artifact_deny_set: scope.artifact_deny_set().clone(),
+                    allow_identity_enrichment: false,
+                    sidecar_verified: true,
                     team_settled_key: team_key,
                     result_manifest: Some(manifest),
                     cancel_token: Arc::new(AgentLaneCancelToken::new()),
@@ -22842,10 +24994,19 @@ mod tests {
 
         let req_settled = mk_req("class_uid=1007 | stats count by device.hostname");
         let finished_at = end + Duration::minutes(10);
-        let id_hash =
-            NanoBackgroundJobs::identity_hash(&req_settled, analyst_a, Some("tenant-alpha"), &scope_open);
-        let team_key =
-            NanoBackgroundJobs::team_settled_key(&req_settled, Some("tenant-alpha"), &scope_open);
+        let id_hash = NanoBackgroundJobs::identity_hash(
+            &req_settled,
+            analyst_a,
+            Some("tenant-alpha"),
+            &scope_open,
+            false,
+        );
+        let team_key = NanoBackgroundJobs::team_settled_key(
+            &req_settled,
+            Some("tenant-alpha"),
+            &scope_open,
+            false,
+        );
         let mut meta_resp = SearchResponse::empty();
         meta_resp.total_count = total_rows as u64;
         let job = DurableSearchJob {
@@ -22884,6 +25045,8 @@ mod tests {
                 tenant_id: Some("tenant-alpha".to_string()),
                 signals_denied: false,
                 artifact_deny_set: BTreeSet::new(),
+                allow_identity_enrichment: false,
+                sidecar_verified: true,
                 team_settled_key: team_key.clone(),
                 result_manifest: Some(manifest.clone()),
                 cancel_token: Arc::new(AgentLaneCancelToken::new()),
@@ -22918,6 +25081,7 @@ mod tests {
                 tenant_id: Some("tenant-alpha".to_string()),
                 signals_denied: true,
                 artifact_deny_set: BTreeSet::from(["restricted_src".to_string()]),
+                allow_identity_enrichment: false,
                 team_settled_key: team_key.clone(),
                 result_manifest: Some(manifest.clone()),
             },
@@ -22970,8 +25134,19 @@ mod tests {
         for idx in 0..DEFAULT_MAX_LIVE_JOBS_PER_OWNER {
             let lid = uuid::Uuid::now_v7();
             let lreq = mk_req(&format!("class_uid=1007 host=h{idx}"));
-            let lh = NanoBackgroundJobs::identity_hash(&lreq, cap_owner, Some("tenant-alpha"), &scope_open);
-            let ltk = NanoBackgroundJobs::team_settled_key(&lreq, Some("tenant-alpha"), &scope_open);
+            let lh = NanoBackgroundJobs::identity_hash(
+                &lreq,
+                cap_owner,
+                Some("tenant-alpha"),
+                &scope_open,
+                false,
+            );
+            let ltk = NanoBackgroundJobs::team_settled_key(
+                &lreq,
+                Some("tenant-alpha"),
+                &scope_open,
+                false,
+            );
             let ljob = DurableSearchJob {
                 id: lid,
                 owner_user_id: cap_owner,
@@ -23008,6 +25183,8 @@ mod tests {
                     tenant_id: Some("tenant-alpha".into()),
                     signals_denied: false,
                     artifact_deny_set: BTreeSet::new(),
+                    allow_identity_enrichment: false,
+                    sidecar_verified: true,
                     team_settled_key: ltk,
                     result_manifest: None,
                     cancel_token: Arc::new(AgentLaneCancelToken::new()),
@@ -23204,9 +25381,25 @@ mod tests {
             0,
             "refresh_snapshot must open 0 remote readers eagerly"
         );
+        let seg_range_reads: Vec<String> = spy
+            .range_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.ends_with(".seg") || k.contains("/segments/"))
+            .cloned()
+            .collect();
+        let seg_full_reads: Vec<String> = spy
+            .full_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.ends_with(".seg") || k.contains("/segments/"))
+            .cloned()
+            .collect();
         assert!(
-            spy.range_reads.lock().unwrap().is_empty() && spy.full_reads.lock().unwrap().is_empty(),
-            "refresh_snapshot must issue 0 object reads for hot catalog segments"
+            seg_range_reads.is_empty() && seg_full_reads.is_empty(),
+            "refresh_snapshot must issue 0 object reads for hot catalog segments (range={seg_range_reads:?}, full={seg_full_reads:?})"
         );
 
         // 2. Querying 4 distinct day windows lazily opens ONLY the targeted segment and NEVER
@@ -23350,10 +25543,12 @@ mod tests {
                     tenant_id: Some(tenant.to_string()),
                     signals_denied: false,
                     artifact_deny_set: BTreeSet::new(),
+                    allow_identity_enrichment: false,
                     team_settled_key: NanoBackgroundJobs::team_settled_key(
                         &req,
                         Some(tenant),
                         &scope,
+                        false,
                     ),
                     result_manifest: Some(manifest.clone()),
                 };
@@ -23366,6 +25561,7 @@ mod tests {
                         owner,
                         Some(tenant),
                         &scope,
+                        false,
                     ),
                     query: req.query.clone(),
                     request: req.clone(),
@@ -23399,6 +25595,8 @@ mod tests {
                         tenant_id: Some(tenant.to_string()),
                         signals_denied: false,
                         artifact_deny_set: BTreeSet::new(),
+                        allow_identity_enrichment: false,
+                        sidecar_verified: true,
                         team_settled_key: sidecar.team_settled_key,
                         result_manifest: Some(manifest),
                         cancel_token: Arc::new(AgentLaneCancelToken::new()),
@@ -23517,7 +25715,10 @@ mod tests {
         use nano_spool::types::{mint_uuidv8, OcsfRecord};
 
         assert_eq!(max_limit_for_lane(SearchLane::Interactive), 10_000);
-        assert_eq!(max_limit_for_lane(SearchLane::HeavyLongHaul), 50_000);
+        assert!(
+            max_limit_for_lane(SearchLane::HeavyLongHaul) >= 50_000,
+            "HeavyLongHaul limit must allow at least 50k rows (scaled dynamically via nano-budget)"
+        );
 
         let dir = std::env::temp_dir().join(format!(
             "wave1c_a3_4_heavy_limit_{}",
@@ -28087,8 +30288,10 @@ mod ws3_multivm_cold_tier_tests {
             "paginated explicit `| head 50` with `offset+limit >= 50` must NOT run fast_total_count"
         );
 
-        // 4. Negative control: when `offset + limit < head 50` (e.g. `offset = 0, limit = 10`),
-        //    we only fetched 10 rows so we MUST still compute exact `total_count == 50`!
+        // 4. Paginated explicit `| head 50` with `offset = 0, limit = 10` (`fetch_k = 10 < 50`,
+        //    but `50 <= lane_engine.result_limit()`): `exec_plan` runs `Head(50)` and already
+        //    holds all 50 rows (`!col_res.truncated`), so we MUST skip the redundant full-corpus
+        //    `SELECT count(*)` while slicing page 1 (`results.len() == 10, total_count == 50`)!
         let req_small_page = SearchRequest {
             offset: Some(0),
             limit: Some(10),
@@ -28099,8 +30302,23 @@ mod ws3_multivm_cold_tier_tests {
         assert_eq!(resp_small_page.total_count, 50);
         assert_eq!(
             backend.test_fast_total_count_scans.load(Ordering::Relaxed),
-            count_scans_before + 1,
-            "when `fetch_k < explicit_head_cap`, exact total count scan must still run"
+            count_scans_before,
+            "explicit `| head 50` within `lane_engine.result_limit()` must NOT run redundant full-corpus count scan even when page `limit < 50`"
+        );
+
+        // 5. True negative control: when `explicit_head_cap > engine.result_limit()` (e.g.
+        //    `head 50` on an engine capped at `20`), Pass 1 truncates at 20 so `fast_total_count`
+        //    MUST run to preserve exact `total_count == 50`!
+        let capped_backend =
+            Arc::new(NanoOcsfBackend::open(dir.path()).unwrap().with_engine_result_limit_for_test(20));
+        let capped_before = capped_backend.test_fast_total_count_scans.load(Ordering::Relaxed);
+        let resp_capped = capped_backend.execute_search(&req_small_page, &scope).await.unwrap();
+        assert_eq!(resp_capped.results.len(), 10);
+        assert_eq!(resp_capped.total_count, 50);
+        assert_eq!(
+            capped_backend.test_fast_total_count_scans.load(Ordering::Relaxed),
+            capped_before + 1,
+            "when `explicit_head_cap > engine.result_limit()`, exact count scan must still run"
         );
     }
 
@@ -30791,5 +33009,2110 @@ mod ws3_multivm_cold_tier_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gear1_table_projection_omits_synthetic_raw_event_fields_and_formats_explicit_timestamp() {
+        let dir = std::env::temp_dir().join(format!(
+            "nano_gear1_table_clean_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts_ms = 1_770_000_000_000i64;
+        let recs = vec![OcsfRecord {
+            id: nano_spool::types::mint_uuidv8(ts_ms, 1007, 1, 1),
+            event_time_ms: ts_ms,
+            ingest_time_ms: ts_ms,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "windows_sysmon".to_string(),
+            wire_bytes: 128,
+            payload: json!({
+                "class_uid": 1007,
+                "device": { "hostname": "wkstn-01" },
+                "process": { "name": "powershell.exe" }
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            dir.join("seg_tbl_1007.seg"),
+            recs,
+            WriterConfig {
+                segment_id: "seg_tbl_1007".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_tbl_1007.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(ts_ms - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(ts_ms + 60_000).unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        // 1. `| eval b64=... | table b64` MUST output ONLY `b64` — zero synthetic `timestamp: 1970-01-01`,
+        //    `class_uid: 0`, `id: ""`, or `source_type: ""`!
+        let req_b64 = SearchRequest {
+            query: r#"class_uid=1007 | eval b64=base64_encode(process.name) | table b64 | head 5"#
+                .to_string(),
+            time_range: tr.clone(),
+            limit: Some(10),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: true,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let resp_b64 = backend.execute_search(&req_b64, &scope).await.unwrap();
+        assert_eq!(resp_b64.results.len(), 1);
+        let row_obj = resp_b64.results[0].as_object().unwrap();
+        assert_eq!(
+            row_obj.len(),
+            1,
+            "Gear-1 | table b64 must NOT inject synthetic timestamp/class_uid/id/source_type: {row_obj:?}"
+        );
+        assert_eq!(
+            row_obj.get("b64").and_then(Value::as_str),
+            Some("cG93ZXJzaGVsbC5leGU=")
+        );
+        assert!(!row_obj.contains_key("timestamp"));
+        assert!(!row_obj.contains_key("class_uid"));
+        assert!(!row_obj.contains_key("id"));
+        assert!(!row_obj.contains_key("source_type"));
+
+        // 2. Explicit `| table timestamp, device.hostname` formats `timestamp` as RFC3339 matching
+        //    `column_order`, still without synthetic `class_uid: 0`, `id: ""`, or `source_type: ""`.
+        let req_ts = SearchRequest {
+            query: r#"class_uid=1007 | table timestamp, device.hostname | head 5"#.to_string(),
+            ..req_b64
+        };
+        let resp_ts = backend.execute_search(&req_ts, &scope).await.unwrap();
+        assert_eq!(resp_ts.results.len(), 1);
+        assert_eq!(
+            resp_ts.column_order.as_deref(),
+            Some(&["timestamp".to_string(), "device.hostname".to_string()][..])
+        );
+        let ts_obj = resp_ts.results[0].as_object().unwrap();
+        assert_eq!(ts_obj.len(), 2, "unexpected extra columns: {ts_obj:?}");
+        assert_eq!(
+            ts_obj.get("timestamp").and_then(Value::as_str),
+            Some(crate::nano_ocsf::fields::format_epoch_ms_rfc3339(ts_ms).as_str())
+        );
+        assert_eq!(
+            ts_obj.get("device.hostname").and_then(Value::as_str),
+            Some("wkstn-01")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fable_p1_2_p2_1_p2_10c_identity_pipes_rbac_auto_cache_and_erasure_marker() {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::entity_directory::{
+            encode_entity_directory_snapshot_bytes, entity_dir_gen_marker_key,
+            entity_dir_object_key, save_entity_directory_snapshot, EntityDirectoryBuilder,
+            IdentityIpIntervalObservation, SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_DHCP,
+        };
+
+        // 1. P2-1: `auto` and unset `NANO_CACHE_MAX_BYTES` size to 75% of cache FS via nano_budget::DiskBudget.
+        let disk_40g = nano_budget::DiskBudget {
+            total_bytes: 40 * 1024 * 1024 * 1024,
+            available_bytes: 38 * 1024 * 1024 * 1024,
+        };
+        assert_eq!(
+            resolve_cache_max_bytes_with_disk(|_| None, Some(disk_40g)),
+            30 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_cache_max_bytes_with_disk(
+                |k| (k == "NANO_CACHE_MAX_BYTES").then(|| "auto".to_string()),
+                Some(disk_40g),
+            ),
+            30 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            resolve_cache_max_bytes_with_disk(
+                |k| (k == "NANO_CACHE_MAX_BYTES").then(|| "2GiB".to_string()),
+                Some(disk_40g),
+            ),
+            2 * 1024 * 1024 * 1024
+        );
+
+        // 2. P1-2: `| resolve_identity` and `| asset` fail closed without `with_identity_enrichment(true)`!
+        let dir = std::env::temp_dir().join(format!(
+            "fable_p1_2_pipes_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let dhcp_id = deterministic_source_type_id("dhcp");
+        let mut builder = EntityDirectoryBuilder::new(90);
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: "default".to_string(),
+            source_type_names: BTreeMap::from([(dhcp_id, "dhcp".to_string())]),
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: "10.42.0.50".parse().unwrap(),
+                hostname: Some("secret-exec-laptop".to_string()),
+                user: Some("cfo.jane".to_string()),
+                source_type_id: dhcp_id,
+                priority: ENTITY_DIR_PRIORITY_DHCP,
+                valid_from_ms: now_ms - 60_000,
+                valid_to_ms: now_ms,
+            }],
+            ..Default::default()
+        });
+        let snap = builder.build_snapshot(now_ms, 0, "rev1".to_string());
+        save_entity_directory_snapshot(&dir, &snap).unwrap();
+
+        let seg_path = dir.join("ev.seg");
+        let fw_id = deterministic_source_type_id("firewall");
+        let payload = json!({
+            "class_uid": 4001,
+            "src_endpoint": { "ip": "10.42.0.50" }
+        });
+        let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &seg_path,
+            vec![OcsfRecord {
+                id: mint_uuidv8(now_ms - 10_000, 4001, 1, 1),
+                event_time_ms: now_ms - 10_000,
+                ingest_time_ms: now_ms,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: fw_id,
+                source_type: "firewall".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }],
+            WriterConfig {
+                segment_id: "ev".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ManifestCoordinator::open(&dir)
+            .unwrap()
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, "ev.seg".into(), "l0"), None)
+            .unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(now_ms - 3_600_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(now_ms + 60_000).unwrap(),
+        );
+        let resolve_req = SearchRequest {
+            query: r#"class_uid=4001 | resolve_identity src_endpoint.ip"#.to_string(),
+            time_range: tr.clone(),
+            limit: Some(10),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+
+        // Default (ReadOnly / nal_* without enrichments:view): RESOLVE_IDENTITY_UNAVAILABLE, no directory data!
+        let denied_resp = backend
+            .execute_search(&resolve_req, &ScopeSet::unrestricted())
+            .await
+            .unwrap();
+        assert!(
+            denied_resp
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "RESOLVE_IDENTITY_UNAVAILABLE"),
+            "expected RESOLVE_IDENTITY_UNAVAILABLE warning, got {:?}",
+            denied_resp.warnings
+        );
+        assert!(denied_resp.results[0].get("src_host").is_none());
+        assert!(denied_resp.results[0].get("user").is_none());
+
+        // Authorized (`with_identity_enrichment(true)`): resolves hostname + user!
+        let allowed_backend = backend.with_identity_enrichment(true);
+        let allowed_resp = allowed_backend
+            .execute_search(&resolve_req, &ScopeSet::unrestricted())
+            .await
+            .unwrap();
+        assert_eq!(
+            allowed_resp.results[0].get("src_host").and_then(Value::as_str),
+            Some("secret-exec-laptop")
+        );
+        assert_eq!(
+            allowed_resp.results[0].get("user").and_then(Value::as_str),
+            Some("cfo.jane")
+        );
+
+        // `| asset` also skips directory enrichment without `enrichments:view` and includes it with!
+        let asset_req = SearchRequest {
+            query: r#"src_endpoint.ip="10.42.0.50" | asset"#.to_string(),
+            ..resolve_req
+        };
+        let asset_denied = backend
+            .execute_search(&asset_req, &ScopeSet::unrestricted())
+            .await
+            .unwrap();
+        let denied_idents = asset_denied.results[0]["_asset_profile"]["identities"]
+            .as_array()
+            .unwrap();
+        assert!(
+            denied_idents.iter().all(|i| i.get("identity_source").is_none()),
+            "unauthorized | asset must not include directory identity_source: {denied_idents:?}"
+        );
+
+        let asset_allowed = allowed_backend
+            .execute_search(&asset_req, &ScopeSet::unrestricted())
+            .await
+            .unwrap();
+        let allowed_idents = asset_allowed.results[0]["_asset_profile"]["identities"]
+            .as_array()
+            .unwrap();
+        assert!(
+            allowed_idents
+                .iter()
+                .any(|i| i.get("identity_source").and_then(Value::as_str) == Some("dhcp")),
+            "authorized | asset must enrich identity_source from EntityDirectorySnapshot: {allowed_idents:?}"
+        );
+
+        // 3. P2-10c: `sync_remote_entity_directory_throttled` discards stale pre-erasure snapshot
+        // when `entity_dir.gen` advances and remote decode fails!
+        let obj_store = Arc::new(InMemoryObjectStore::new());
+        let ed_key = entity_dir_object_key("p210c");
+        let gen_key = entity_dir_gen_marker_key("p210c");
+        let snap_bytes = encode_entity_directory_snapshot_bytes(&snap).unwrap();
+        obj_store.put(&ed_key, &snap_bytes).unwrap();
+        obj_store.put(&gen_key, b"0").unwrap();
+
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let mut cold_cfg = ColdTierConfig::default();
+        cold_cfg.prefix = "p210c".to_string();
+        let mvm = MultiVmCatalogState::from_parts_with_max_readers(
+            catalog,
+            Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
+            cold_cfg,
+            &dir,
+            StdDuration::ZERO,
+            4,
+        )
+        .unwrap();
+
+        let first = mvm.sync_remote_entity_directory_throttled();
+        assert!(first.is_some(), "initial gen-0 snapshot should load");
+
+        // Advance GDPR erasure marker to gen 1 AND corrupt the snapshot object (simulating decode failure):
+        // stale pre-erasure gen-0 snapshot MUST be discarded immediately!
+        obj_store.put(&gen_key, b"1").unwrap();
+        obj_store.put(&ed_key, b"corrupt-zstd-payload").unwrap();
+        let after_erasure_decode_fail = mvm.sync_remote_entity_directory_throttled();
+        assert!(
+            after_erasure_decode_fail.is_none(),
+            "stale pre-erasure snapshot must be discarded on erasure marker bump + decode failure"
+        );
+
+        // Even if remote still serves a valid gen-0 snapshot while marker is gen 1, refuse it!
+        obj_store.put(&ed_key, &snap_bytes).unwrap();
+        let stale_remote = mvm.sync_remote_entity_directory_throttled();
+        assert!(
+            stale_remote.is_none(),
+            "remote snapshot with erasure_generation < entity_dir.gen must be refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fable_r2_5_and_p2_7_entity_dir_retention_on_transient_errors_and_shared_disk_caps() {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::entity_directory::{
+            configured_entity_dir_snapshot_max_bytes, encode_entity_directory_snapshot_bytes,
+            entity_dir_gen_marker_key, entity_dir_object_key,
+            entity_dir_snapshot_oversize_skips_total, EntityDirectoryBuilder,
+            IdentityIpIntervalObservation, SegmentIdentitySidecar,
+            ENTITY_DIR_MAX_SNAPSHOT_BYTES_ENV, ENTITY_DIR_PRIORITY_DHCP,
+        };
+        use nano_spool::storage::object_store::{ObjectMeta, ObjectStore};
+        use nano_spool::storage::StorageError;
+        use std::sync::atomic::AtomicBool;
+
+        struct FaultyGetStore {
+            inner: Arc<InMemoryObjectStore>,
+            fail_get_key: String,
+            fail_get: Arc<AtomicBool>,
+        }
+
+        impl ObjectStore for FaultyGetStore {
+            fn put(&self, key: &str, bytes: &[u8]) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put(key, bytes)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                bytes: &[u8],
+                expected_etag: Option<&str>,
+            ) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, bytes, expected_etag)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> nano_spool::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> nano_spool::storage::Result<Vec<u8>> {
+                if key == self.fail_get_key && self.fail_get.load(Ordering::SeqCst) {
+                    return Err(StorageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "simulated transient S3 GET failure",
+                    )));
+                }
+                self.inner.get_all(key)
+            }
+            fn head(&self, key: &str) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> nano_spool::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+            fn delete(&self, key: &str) -> nano_spool::storage::Result<()> {
+                self.inner.delete(key)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("fable_r2_5_ed_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let dhcp_id = deterministic_source_type_id("dhcp");
+        let mut builder = EntityDirectoryBuilder::new(90);
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: "default".to_string(),
+            source_type_names: BTreeMap::from([(dhcp_id, "dhcp".to_string())]),
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: "10.99.0.1".parse().unwrap(),
+                hostname: Some("steady-host".to_string()),
+                user: Some("steady.user".to_string()),
+                source_type_id: dhcp_id,
+                priority: ENTITY_DIR_PRIORITY_DHCP,
+                valid_from_ms: now_ms - 60_000,
+                valid_to_ms: now_ms,
+            }],
+            ..Default::default()
+        });
+        let snap = builder.build_snapshot(now_ms, 0, "rev-r25".to_string());
+        let snap_bytes = encode_entity_directory_snapshot_bytes(&snap).unwrap();
+
+        let inner_store = Arc::new(InMemoryObjectStore::new());
+        let ed_key = entity_dir_object_key("r25");
+        let gen_key = entity_dir_gen_marker_key("r25");
+        inner_store.put(&ed_key, &snap_bytes).unwrap();
+        // Deliberately NO `entity_dir.gen` erasure marker (`marker_gen == None`, `!marker_read_failed`).
+
+        let fail_get = Arc::new(AtomicBool::new(false));
+        let faulty_store: Arc<dyn ObjectStore> = Arc::new(FaultyGetStore {
+            inner: Arc::clone(&inner_store),
+            fail_get_key: ed_key.clone(),
+            fail_get: Arc::clone(&fail_get),
+        });
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let mut cold_cfg = ColdTierConfig::default();
+        cold_cfg.prefix = "r25".to_string();
+        let mvm = MultiVmCatalogState::from_parts_with_max_readers(
+            catalog,
+            faulty_store,
+            cold_cfg,
+            &dir,
+            StdDuration::ZERO,
+            4,
+        )
+        .unwrap();
+
+        // Initial load succeeds.
+        let loaded = mvm
+            .sync_remote_entity_directory_throttled_with_cap(64 * 1024 * 1024)
+            .expect("initial snapshot must load");
+        assert_eq!(loaded.erasure_generation(), 0);
+
+        // 1. Transient GET failure with NO erasure marker MUST retain last good snapshot!
+        // Put a new ETag so `snap_unchanged` is false and GET is attempted.
+        inner_store.put(&ed_key, b"new-etag-bytes-to-trigger-get").unwrap();
+        fail_get.store(true, Ordering::SeqCst);
+        let after_transient_get = mvm.sync_remote_entity_directory_throttled_with_cap(64 * 1024 * 1024);
+        assert!(
+            after_transient_get.is_some(),
+            "R2-5: transient GET error with no erasure marker must retain last good snapshot"
+        );
+        fail_get.store(false, Ordering::SeqCst);
+
+        // 2. Corrupt decode failure with NO erasure marker MUST retain last good snapshot!
+        inner_store.put(&ed_key, b"not-valid-zstd-payload").unwrap();
+        let after_decode_err = mvm.sync_remote_entity_directory_throttled_with_cap(64 * 1024 * 1024);
+        assert!(
+            after_decode_err.is_some(),
+            "R2-5: decode failure with no erasure marker must retain last good snapshot"
+        );
+
+        // 3. Oversize snapshot with NO erasure marker MUST retain last good snapshot AND bump skip counter!
+        // Use distinct bytes so ETag changes (`!snap_unchanged`) and triggers the size cap check.
+        let mut oversize_payload = snap_bytes.clone();
+        oversize_payload.push(0x42);
+        inner_store.put(&ed_key, &oversize_payload).unwrap();
+        let skips_before = entity_dir_snapshot_oversize_skips_total();
+        let tiny_cap = snap_bytes.len().saturating_sub(1).max(1);
+        let after_oversize = mvm.sync_remote_entity_directory_throttled_with_cap(tiny_cap);
+        assert!(
+            after_oversize.is_some(),
+            "R2-5: oversize snapshot with no erasure marker must retain last good snapshot"
+        );
+        assert!(
+            entity_dir_snapshot_oversize_skips_total() > skips_before,
+            "R2-5: oversize skip must increment entity_dir_snapshot_oversize_skips_total"
+        );
+
+        // 4. Erasure marker ahead of cached snapshot MUST still drop the stale snapshot fail-closed!
+        inner_store.put(&gen_key, b"1").unwrap();
+        let after_erasure_marker = mvm.sync_remote_entity_directory_throttled_with_cap(tiny_cap);
+        assert!(
+            after_erasure_marker.is_none(),
+            "R2-5: erasure marker ahead of cached snapshot must still drop stale snapshot fail-closed"
+        );
+
+        // 5. `configured_entity_dir_snapshot_max_bytes()` respects `NANO_ENTITY_DIR_MAX_SNAPSHOT_BYTES`!
+        static ENTITY_DIR_ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _env_guard = ENTITY_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var(ENTITY_DIR_MAX_SNAPSHOT_BYTES_ENV).ok();
+        std::env::set_var(ENTITY_DIR_MAX_SNAPSHOT_BYTES_ENV, "256MiB");
+        assert_eq!(
+            configured_entity_dir_snapshot_max_bytes(),
+            256 * 1024 * 1024,
+            "search reader must honor NANO_ENTITY_DIR_MAX_SNAPSHOT_BYTES"
+        );
+        match prev {
+            Some(v) => std::env::set_var(ENTITY_DIR_MAX_SNAPSHOT_BYTES_ENV, v),
+            None => std::env::remove_var(ENTITY_DIR_MAX_SNAPSHOT_BYTES_ENV),
+        }
+        drop(_env_guard);
+
+        // 6. P2-7: `resolve_shared_cache_and_scratch_caps_with` partitions co-located cache +
+        //    scratch directories on the same filesystem (`st_dev`) cleanly under `<= 85%`.
+        let cache_sub = dir.join("cache");
+        let spill_sub = dir.join("duckdb_spill");
+        let (cache_cap, scratch_cap) =
+            resolve_shared_cache_and_scratch_caps_with(&cache_sub, &spill_sub, |_| None);
+        if let Some(budget) = nano_budget::disk_budget(&cache_sub) {
+            let max_shared = ((budget.total_bytes as u128 * nano_budget::SHARED_VOLUME_MAX_PCT as u128)
+                / 100) as u64;
+            let combined_cap = cache_cap.saturating_add(scratch_cap);
+            assert!(
+                combined_cap <= max_shared.min(budget.available_bytes),
+                "P2-7: co-located cache ({cache_cap}) + scratch ({scratch_cap}) = {combined_cap} must stay <= 85% shared budget ({max_shared}) and available ({})",
+                budget.available_bytes
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v262_rc3_dynamic_max_open_readers_env_override_vs_budget() {
+        use nano_budget::{RuntimeResourceBudget, GIB};
+
+        // 1. Dynamic budget scaling when env is unset / empty / "auto" / "0" / invalid.
+        let cases = [
+            (2u64, 1_024usize),
+            (4, 1_024),
+            (8, 2_048),
+            (16, 4_096),
+            (32, 8_192),
+            (64, 16_384),
+            (128, 16_384),
+        ];
+        for (ram_gib, expected) in cases {
+            let b = RuntimeResourceBudget::for_testing(ram_gib * GIB, 8);
+            for raw in [None, Some(""), Some("   "), Some("auto"), Some("AUTO"), Some("0"), Some("bad")] {
+                assert_eq!(
+                    resolve_max_open_readers(&b, |_| raw.map(str::to_string)),
+                    expected,
+                    "ram={ram_gib}GiB raw={raw:?} must resolve dynamically from nano-budget"
+                );
+            }
+        }
+
+        // 2. Explicit positive numeric override takes precedence over dynamic budget.
+        let b32 = RuntimeResourceBudget::for_testing(32 * GIB, 8);
+        assert_eq!(
+            resolve_max_open_readers(&b32, |_| Some("256".to_string())),
+            256
+        );
+        assert_eq!(
+            resolve_max_open_readers(&b32, |_| Some(" 4096 ".to_string())),
+            4_096
+        );
+        assert_eq!(
+            resolve_max_open_readers(&b32, |_| Some("20000".to_string())),
+            20_000
+        );
+
+        // 3. Process-wide `configured_max_open_readers()` agrees with `multi_vm_cached_reader_capacity()`
+        //    on a default backend.
+        let dir = std::env::temp_dir().join(format!("v262_rc3_max_readers_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = NanoOcsfBackend::open(&dir).unwrap();
+        assert_eq!(
+            backend.multi_vm_cached_reader_capacity(),
+            configured_max_open_readers()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v262_rc3_open_inflight_singleflight_deduplicates_bypass_reader_cache_opens() {
+        use nano_spool::storage::catalog::InMemorySegmentCatalog;
+        use nano_spool::storage::object_store::{InMemoryObjectStore, ObjectMeta, ObjectStore};
+        use nano_spool::types::{mint_uuidv8, OcsfRecord};
+        use serde_json::json;
+
+        struct CountingDelayStore {
+            inner: InMemoryObjectStore,
+            get_range_calls: Arc<AtomicUsize>,
+            get_all_calls: Arc<AtomicUsize>,
+            threads_entered: Arc<AtomicUsize>,
+            expected_threads: usize,
+        }
+
+        impl ObjectStore for CountingDelayStore {
+            fn head(&self, key: &str) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                offset: u64,
+                len: usize,
+            ) -> nano_spool::storage::Result<Vec<u8>> {
+                if key.starts_with("segments/") {
+                    let call_idx = self.get_range_calls.fetch_add(1, Ordering::SeqCst);
+                    if call_idx == 0 {
+                        // Hold the leader's first range fetch briefly until all 16 threads are queued
+                        // on `open_inflight`, making singleflight contention deterministic.
+                        let deadline = Instant::now() + StdDuration::from_millis(500);
+                        while self.threads_entered.load(Ordering::Acquire) < self.expected_threads
+                            && Instant::now() < deadline
+                        {
+                            std::thread::sleep(StdDuration::from_millis(2));
+                        }
+                        std::thread::sleep(StdDuration::from_millis(25));
+                    }
+                }
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> nano_spool::storage::Result<Vec<u8>> {
+                if key.starts_with("segments/") {
+                    self.get_all_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn delete(&self, key: &str) -> nano_spool::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> nano_spool::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "v262_rc3_bypass_singleflight_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now_ms = Utc::now().timestamp_millis();
+        let rec = OcsfRecord {
+            id: mint_uuidv8(now_ms, 4001, 1, 1),
+            event_time_ms: now_ms,
+            ingest_time_ms: now_ms,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "firewall".into(),
+            wire_bytes: 96,
+            payload: json!({"class_uid": 4001, "src_endpoint": {"ip": "10.0.0.1"}}),
+            matched_rule_ids: Vec::new(),
+        };
+        let (seg_bytes, meta) = nano_spool::storage::SegmentWriter::write_to_vec(
+            vec![rec],
+            nano_spool::storage::WriterConfig {
+                segment_id: "seg-bypass-sf".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let key = "segments/seg_bypass_sf.seg".to_string();
+        let sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&seg_bytes));
+
+        let get_range_calls = Arc::new(AtomicUsize::new(0));
+        let get_all_calls = Arc::new(AtomicUsize::new(0));
+        let threads_entered = Arc::new(AtomicUsize::new(0));
+        let inner = InMemoryObjectStore::default();
+        inner.put(&key, &seg_bytes).unwrap();
+        let store = Arc::new(CountingDelayStore {
+            inner,
+            get_range_calls: Arc::clone(&get_range_calls),
+            get_all_calls: Arc::clone(&get_all_calls),
+            threads_entered: Arc::clone(&threads_entered),
+            expected_threads: 16,
+        });
+
+        let catalog = Arc::new(InMemorySegmentCatalog::default());
+        let cat_rec = CatalogSegmentRecord {
+            segment_id: "seg-bypass-sf".into(),
+            node_id: "ingest-0".into(),
+            object_key: key.clone(),
+            object_uri: format!("mem://{key}"),
+            format: SegmentFormat::Seg,
+            sha256: sha,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            min_event_time_ms: meta.min_event_time_ms,
+            max_event_time_ms: meta.max_event_time_ms,
+            row_count: 1,
+            bytes: seg_bytes.len() as u64,
+            raw_wire_bytes: meta.raw_wire_bytes,
+            source_type_ids: vec![1],
+            source_type_names: BTreeMap::from([(1u16, "firewall".into())]),
+            tenant_ids: vec!["default".into()],
+            tier: nano_spool::storage::CatalogTier::Hot,
+            compaction_level: 1,
+            created_at_ms: now_ms,
+            tombstoned_at_ms: None,
+        };
+        catalog.register_segment(cat_rec.clone()).await.unwrap();
+
+        let mvm = Arc::new(
+            MultiVmCatalogState::from_parts_with_max_readers(
+                catalog,
+                store,
+                ColdTierConfig::default(),
+                &dir,
+                StdDuration::ZERO,
+                8,
+            )
+            .unwrap(),
+        );
+        let _ = mvm.refresh_remote_metadata_once().unwrap();
+        let pinned = mvm.snapshot_pinned_hot_view();
+
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let mvm_c = Arc::clone(&mvm);
+            let rec_c = cat_rec.clone();
+            let bar_c = Arc::clone(&barrier);
+            let entered_c = Arc::clone(&threads_entered);
+            let re = Some(pinned.selection_range_epoch);
+            let rde = Some(pinned.selection_reader_epoch);
+            handles.push(std::thread::spawn(move || {
+                bar_c.wait();
+                entered_c.fetch_add(1, Ordering::Release);
+                mvm_c
+                    .open_remote_segment_range_cached_with_epochs(&rec_c, None, true, re, rde)
+                    .unwrap()
+            }));
+        }
+
+        let readers: Vec<Arc<SegmentReader>> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        assert_eq!(readers.len(), 16);
+        for r in &readers[1..] {
+            assert!(
+                Arc::ptr_eq(&readers[0], r),
+                "all 16 concurrent bypass_reader_cache opens must share one singleflight leader Arc"
+            );
+        }
+        assert_eq!(
+            get_range_calls.load(Ordering::SeqCst),
+            1,
+            "16 concurrent bypass_reader_cache opens of a single segment must issue only 1 ObjectStore fetch"
+        );
+        assert_eq!(
+            get_all_calls.load(Ordering::SeqCst),
+            0,
+            "bypass_reader_cache=true must never inline via get_all / MemoryByteReader"
+        );
+        assert_eq!(
+            mvm.cached_readers.lock().unwrap().len(),
+            0,
+            "bypass_reader_cache=true must insert 0 entries into cached_readers"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v262_rc3_multivm_lazy_wave_tier_a_head_sort_and_stale_retry() {
+        use nano_spool::storage::catalog::InMemorySegmentCatalog;
+        use nano_spool::storage::object_store::{InMemoryObjectStore, ObjectMeta, ObjectStore};
+        use nano_spool::types::{mint_uuidv8, OcsfRecord};
+        use serde_json::json;
+
+        struct CountingObjectStore {
+            inner: InMemoryObjectStore,
+            get_range_calls: Arc<AtomicUsize>,
+            get_all_calls: Arc<AtomicUsize>,
+            opened_keys: Arc<Mutex<HashSet<String>>>,
+        }
+
+        impl CountingObjectStore {
+            fn reset_counts(&self) {
+                self.get_range_calls.store(0, Ordering::SeqCst);
+                self.get_all_calls.store(0, Ordering::SeqCst);
+                self.opened_keys.lock().unwrap().clear();
+            }
+            fn distinct_opened_segments(&self) -> usize {
+                self.opened_keys.lock().unwrap().len()
+            }
+        }
+
+        impl ObjectStore for CountingObjectStore {
+            fn head(&self, key: &str) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                offset: u64,
+                len: usize,
+            ) -> nano_spool::storage::Result<Vec<u8>> {
+                if key.starts_with("segments/") {
+                    self.get_range_calls.fetch_add(1, Ordering::SeqCst);
+                    self.opened_keys.lock().unwrap().insert(key.to_string());
+                }
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> nano_spool::storage::Result<Vec<u8>> {
+                if key.starts_with("segments/") {
+                    self.get_all_calls.fetch_add(1, Ordering::SeqCst);
+                    self.opened_keys.lock().unwrap().insert(key.to_string());
+                }
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn delete(&self, key: &str) -> nano_spool::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> nano_spool::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "v262_rc3_multivm_wave_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = Arc::new(CountingObjectStore {
+            inner: InMemoryObjectStore::default(),
+            get_range_calls: Arc::new(AtomicUsize::new(0)),
+            get_all_calls: Arc::new(AtomicUsize::new(0)),
+            opened_keys: Arc::new(Mutex::new(HashSet::new())),
+        });
+        let catalog = Arc::new(InMemorySegmentCatalog::default());
+
+        let base_ts: i64 = 1_770_000_000_000;
+        let mut all_cat_recs = Vec::with_capacity(100);
+        // 50 class_uid=4001 segments (3 rows each = 150 rows) + 50 class_uid=3002 segments
+        // (2 rows each = 100 rows) = 100 remote segments total.
+        for i in 0..50usize {
+            let seg_id = format!("seg-mvm-4001-{i:03}");
+            let mut recs = Vec::with_capacity(3);
+            for r in 0..3usize {
+                let ts = base_ts + (i as i64) * 10_000 + (r as i64) * 100;
+                recs.push(OcsfRecord {
+                    id: mint_uuidv8(ts, 4001, 1, (i * 10 + r + 1) as u64),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "firewall".into(),
+                    wire_bytes: 128,
+                    payload: json!({
+                        "class_uid": 4001,
+                        "activity_id": 1,
+                        "src_endpoint": { "ip": format!("10.40.{}.{}", i / 10, i % 10), "port": (30_000 + i * 10 + r) as i64 },
+                        "device": { "hostname": format!("mvm-fw-{i:03}") },
+                    }),
+                    matched_rule_ids: Vec::new(),
+                });
+            }
+            let (seg_bytes, meta) = nano_spool::storage::SegmentWriter::write_to_vec(
+                recs,
+                nano_spool::storage::WriterConfig {
+                    segment_id: seg_id.clone(),
+                    tenant_id: "default".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let key = format!("segments/{seg_id}.seg");
+            let sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&seg_bytes));
+            store.put(&key, &seg_bytes).unwrap();
+            all_cat_recs.push(CatalogSegmentRecord {
+                segment_id: seg_id,
+                node_id: "ingest-0".into(),
+                object_key: key.clone(),
+                object_uri: format!("mem://{key}"),
+                format: SegmentFormat::Seg,
+                sha256: sha,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: meta.row_count,
+                bytes: seg_bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: vec![1],
+                source_type_names: BTreeMap::from([(1u16, "firewall".into())]),
+                tenant_ids: vec!["default".into()],
+                tier: nano_spool::storage::CatalogTier::Hot,
+                compaction_level: 1,
+                created_at_ms: meta.max_event_time_ms,
+                tombstoned_at_ms: None,
+            });
+        }
+        for i in 0..50usize {
+            let seg_id = format!("seg-mvm-3002-{i:03}");
+            let mut recs = Vec::with_capacity(2);
+            for r in 0..2usize {
+                let ts = base_ts + (i as i64) * 10_000 + (r as i64) * 100 + 50;
+                recs.push(OcsfRecord {
+                    id: mint_uuidv8(ts, 3002, 2, (i * 10 + r + 1) as u64),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts,
+                    class_uid: 3002,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 2,
+                    source_type: "okta".into(),
+                    wire_bytes: 128,
+                    payload: json!({
+                        "class_uid": 3002,
+                        "activity_id": 1,
+                        "user": { "name": format!("user-{i:03}") },
+                    }),
+                    matched_rule_ids: Vec::new(),
+                });
+            }
+            let (seg_bytes, meta) = nano_spool::storage::SegmentWriter::write_to_vec(
+                recs,
+                nano_spool::storage::WriterConfig {
+                    segment_id: seg_id.clone(),
+                    tenant_id: "default".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let key = format!("segments/{seg_id}.seg");
+            let sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&seg_bytes));
+            store.put(&key, &seg_bytes).unwrap();
+            all_cat_recs.push(CatalogSegmentRecord {
+                segment_id: seg_id,
+                node_id: "ingest-0".into(),
+                object_key: key.clone(),
+                object_uri: format!("mem://{key}"),
+                format: SegmentFormat::Seg,
+                sha256: sha,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: meta.row_count,
+                bytes: seg_bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: vec![2],
+                source_type_names: BTreeMap::from([(2u16, "okta".into())]),
+                tenant_ids: vec!["default".into()],
+                tier: nano_spool::storage::CatalogTier::Hot,
+                compaction_level: 1,
+                created_at_ms: meta.max_event_time_ms,
+                tombstoned_at_ms: None,
+            });
+        }
+        // Register in non-chronological interleaved order so sort must rely on metadata bounds!
+        all_cat_recs.sort_by_key(|r| (r.min_event_time_ms % 13, r.segment_id.clone()));
+        for rec in all_cat_recs {
+            catalog.register_segment(rec).await.unwrap();
+        }
+
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(base_ts - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(base_ts + 60 * 10_000 + 60_000).unwrap(),
+        );
+        let mk_req = |q: &str| SearchRequest {
+            query: q.to_string(),
+            time_range: tr.clone(),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(true),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let scope = ScopeSet::unrestricted();
+
+        // Helper to build a fresh backend with cold reader cache (and optional TTL for stale-retry test).
+        let open_backend = |sub: &str, ttl: StdDuration| {
+            let sub_dir = dir.join(sub);
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            let mvm = MultiVmCatalogState::from_parts_with_max_readers(
+                catalog.clone(),
+                store.clone(),
+                ColdTierConfig::default(),
+                &sub_dir,
+                ttl,
+                4_096,
+            )
+            .unwrap();
+            let local_store = Arc::new(LiveOcsfStore::open(&sub_dir).unwrap());
+            Arc::new(NanoOcsfBackend::from_store_internal(
+                local_store,
+                sub_dir,
+                Some(mvm),
+            ))
+        };
+
+        // 1. Tier-A Header-Only `* | stats count() by class_uid` over 100 remote segments:
+        //    MUST trigger 0 ObjectStore range GETs and return exact counts!
+        let backend_tier_a = open_backend("tier_a", StdDuration::ZERO);
+        store.reset_counts();
+        let res_stats = backend_tier_a
+            .execute_search(&mk_req("* | stats count() by class_uid"), &scope)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_range_calls.load(Ordering::SeqCst),
+            0,
+            "Tier-A `* | stats count() by class_uid` in Multi-VM must perform 0 ObjectStore get_range calls"
+        );
+        assert_eq!(
+            store.get_all_calls.load(Ordering::SeqCst),
+            0,
+            "Tier-A `* | stats count() by class_uid` in Multi-VM must perform 0 ObjectStore get_all calls"
+        );
+        let mut counts_by_class: BTreeMap<i64, u64> = BTreeMap::new();
+        for row in &res_stats.results {
+            let cls = row["class_uid"].as_i64().unwrap();
+            let cnt = row["count"].as_u64().unwrap();
+            counts_by_class.insert(cls, cnt);
+        }
+        assert_eq!(counts_by_class.get(&4001), Some(&150));
+        assert_eq!(counts_by_class.get(&3002), Some(&100));
+
+        // 2. `class_uid=4001 | head 1` over 100 remote segments:
+        //    MUST open <= 4 segments (ramping wave, NOT 50, NOT 48!) and return 1 row.
+        let backend_head = open_backend("head1", StdDuration::ZERO);
+        store.reset_counts();
+        let res_head = backend_head
+            .execute_search(&mk_req("class_uid=4001 | head 1"), &scope)
+            .await
+            .unwrap();
+        assert_eq!(res_head.results.len(), 1);
+        assert_eq!(res_head.total_count, 1);
+        let opened_head = store.distinct_opened_segments();
+        assert!(
+            opened_head > 0 && opened_head <= 4,
+            "`class_uid=4001 | head 1` in Multi-VM must open <= 4 segments (got {opened_head})"
+        );
+
+        // 3. `class_uid=4001 | sort -event_time_ms | head 5` over 100 remote segments:
+        //    MUST open only the newest wave (<= 4 segments) and return the exact 5 newest rows!
+        let backend_sort = open_backend("sort5", StdDuration::ZERO);
+        store.reset_counts();
+        let res_sort = backend_sort
+            .execute_search(
+                &mk_req("class_uid=4001 | sort -event_time_ms | head 5"),
+                &scope,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_sort.results.len(), 5);
+        assert_eq!(res_sort.total_count, 5);
+        let opened_sort = store.distinct_opened_segments();
+        assert!(
+            opened_sort > 0 && opened_sort <= 4,
+            "`class_uid=4001 | sort -event_time_ms | head 5` in Multi-VM must open <= 4 segments (got {opened_sort})"
+        );
+        let expected_top5: Vec<i64> = vec![
+            base_ts + 49 * 10_000 + 200,
+            base_ts + 49 * 10_000 + 100,
+            base_ts + 49 * 10_000,
+            base_ts + 48 * 10_000 + 200,
+            base_ts + 48 * 10_000 + 100,
+        ];
+        let got_top5: Vec<i64> = res_sort
+            .results
+            .iter()
+            .map(|r| {
+                if let Some(ms) = r
+                    .get("event_time_ms")
+                    .or_else(|| r.get("time"))
+                    .and_then(|v| v.as_i64())
+                {
+                    ms
+                } else {
+                    let ts_str = r
+                        .get("timestamp")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_else(|| panic!("expected timestamp in row: {r:?}"));
+                    DateTime::parse_from_rfc3339(ts_str)
+                        .unwrap()
+                        .timestamp_millis()
+                }
+            })
+            .collect();
+        assert_eq!(got_top5, expected_top5);
+
+        // 4. Stale/deleted remote segment triggers 1 pinned-catalog force-refresh retry cleanly!
+        //    Prime a backend with a long 60s refresh TTL so the cached view still points to
+        //    `seg-mvm-4001-049`, then delete its object and replace it in the catalog with a
+        //    compacted successor. The search must fail attempt 0, force-refresh pinned catalog
+        //    (bypassing the 60s TTL), and return the exact newest rows with 0 degraded warnings!
+        let backend_retry = open_backend("stale_retry", StdDuration::from_secs(60));
+        // Prime metadata snapshot (0 segment opens).
+        let _ = backend_retry.refresh_metadata_snapshot_checked_pinned().unwrap();
+
+        let stale_id = "seg-mvm-4001-049".to_string();
+        let stale_key = format!("segments/{stale_id}.seg");
+        store.delete(&stale_key).unwrap();
+        let repl_ts = base_ts + 49 * 10_000 + 500;
+        let repl_rec = OcsfRecord {
+            id: mint_uuidv8(repl_ts, 4001, 1, 99_999),
+            event_time_ms: repl_ts,
+            ingest_time_ms: repl_ts,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "firewall".into(),
+            wire_bytes: 128,
+            payload: json!({
+                "class_uid": 4001,
+                "activity_id": 1,
+                "src_endpoint": { "ip": "10.40.99.99", "port": 49_999i64 },
+                "device": { "hostname": "mvm-fw-compacted-049" },
+            }),
+            matched_rule_ids: Vec::new(),
+        };
+        let (repl_bytes, repl_meta) = nano_spool::storage::SegmentWriter::write_to_vec(
+            vec![repl_rec],
+            nano_spool::storage::WriterConfig {
+                segment_id: "seg-mvm-4001-049-compacted".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let repl_key = "segments/seg-mvm-4001-049-compacted.seg".to_string();
+        let repl_sha =
+            nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&repl_bytes));
+        store.put(&repl_key, &repl_bytes).unwrap();
+        catalog
+            .commit_compaction(
+                &[stale_id],
+                CatalogSegmentRecord {
+                    segment_id: "seg-mvm-4001-049-compacted".into(),
+                    node_id: "compactor-0".into(),
+                    object_key: repl_key.clone(),
+                    object_uri: format!("mem://{repl_key}"),
+                    format: SegmentFormat::Seg,
+                    sha256: repl_sha,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_10,
+                    min_event_time_ms: repl_meta.min_event_time_ms,
+                    max_event_time_ms: repl_meta.max_event_time_ms,
+                    row_count: repl_meta.row_count,
+                    bytes: repl_bytes.len() as u64,
+                    raw_wire_bytes: repl_meta.raw_wire_bytes,
+                    source_type_ids: vec![1],
+                    source_type_names: BTreeMap::from([(1u16, "firewall".into())]),
+                    tenant_ids: vec!["default".into()],
+                    tier: nano_spool::storage::CatalogTier::Hot,
+                    compaction_level: 2,
+                    created_at_ms: repl_ts,
+                    tombstoned_at_ms: None,
+                },
+                repl_ts,
+            )
+            .await
+            .unwrap();
+
+        let res_retry = backend_retry
+            .execute_search(
+                &mk_req("class_uid=4001 | sort -event_time_ms | head 5"),
+                &scope,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_retry.results.len(), 5);
+        assert!(
+            res_retry
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .all(|w| w.code != "PARTIAL_RESULTS_DEGRADED"),
+            "stale remote segment retry must succeed without PARTIAL_RESULTS_DEGRADED warning: {:?}",
+            res_retry.warnings
+        );
+        assert_eq!(
+            res_retry.results[0].get("device.hostname").and_then(|v| v.as_str()),
+            Some("mvm-fw-compacted-049"),
+            "after pinned-catalog force-refresh retry, newest row must come from replacement compacted segment"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v262_rc3_p3_singleflight_deadline_poison_and_object_identity() {
+        use nano_spool::storage::{
+            CatalogSegmentRecord, ColdTierConfig, InMemoryObjectStore, InMemorySegmentCatalog,
+            ObjectMeta, ObjectStore, SegmentCatalog, SegmentFormat,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+
+        // 1. P3-2: `OpenInflightKey` distinguishes distinct `object_key` and distinct `sha256`
+        //    even when `segment_id` and epochs are identical.
+        let k_base = OpenInflightKey {
+            segment_id: "seg-1".into(),
+            object_key: "segments/a.seg".into(),
+            sha256: "aaa".into(),
+            bypass_reader_cache: false,
+            effective_range_epoch: 1,
+            effective_reader_epoch: 1,
+            retired: false,
+        };
+        let k_diff_key = OpenInflightKey {
+            object_key: "segments/b.seg".into(),
+            ..k_base.clone()
+        };
+        let k_diff_sha = OpenInflightKey {
+            sha256: "bbb".into(),
+            ..k_base.clone()
+        };
+        assert_ne!(k_base, k_diff_key);
+        assert_ne!(k_base, k_diff_sha);
+
+        // 2. P3-1: Singleflight waiter MUST respect the caller's query deadline (exiting in < 500ms,
+        //    never waiting 30s behind a stalled leader!) AND recover cleanly from a poisoned
+        //    `open_inflight` mutex without leaving a wedged slot.
+        struct BlockingStore {
+            inner: InMemoryObjectStore,
+            leader_entered: Arc<(Mutex<bool>, Condvar)>,
+            release_leader: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl ObjectStore for BlockingStore {
+            fn head(&self, key: &str) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                offset: u64,
+                len: usize,
+            ) -> nano_spool::storage::Result<Vec<u8>> {
+                if key.starts_with("segments/") {
+                    {
+                        let (l, cv) = &*self.leader_entered;
+                        *l.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (l, cv) = &*self.release_leader;
+                    let mut g = l.lock().unwrap();
+                    while !*g {
+                        let (ng, _) = cv.wait_timeout(g, StdDuration::from_millis(20)).unwrap();
+                        g = ng;
+                    }
+                }
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> nano_spool::storage::Result<Vec<u8>> {
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn delete(&self, key: &str) -> nano_spool::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> nano_spool::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "v262_rc3_p3_sf_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let rec = OcsfRecord {
+            id: mint_uuidv8(now_ms, 4001, 1, 1),
+            event_time_ms: now_ms,
+            ingest_time_ms: now_ms,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "firewall".into(),
+            wire_bytes: 96,
+            payload: json!({"class_uid": 4001, "src_endpoint": {"ip": "10.0.0.9"}}),
+            matched_rule_ids: Vec::new(),
+        };
+        let (seg_bytes, meta) = nano_spool::storage::SegmentWriter::write_to_vec(
+            vec![rec],
+            nano_spool::storage::WriterConfig {
+                segment_id: "seg-p3-sf".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let key = "segments/seg_p3_sf.seg".to_string();
+        let sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&seg_bytes));
+        let inner = InMemoryObjectStore::default();
+        inner.put(&key, &seg_bytes).unwrap();
+        let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_leader = Arc::new((Mutex::new(false), Condvar::new()));
+        let store = Arc::new(BlockingStore {
+            inner,
+            leader_entered: Arc::clone(&leader_entered),
+            release_leader: Arc::clone(&release_leader),
+        });
+        let catalog = Arc::new(InMemorySegmentCatalog::default());
+        let cat_rec = CatalogSegmentRecord {
+            segment_id: "seg-p3-sf".into(),
+            node_id: "ingest-0".into(),
+            object_key: key.clone(),
+            object_uri: format!("mem://{key}"),
+            format: SegmentFormat::Seg,
+            sha256: sha,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            min_event_time_ms: meta.min_event_time_ms,
+            max_event_time_ms: meta.max_event_time_ms,
+            row_count: 1,
+            bytes: seg_bytes.len() as u64,
+            raw_wire_bytes: meta.raw_wire_bytes,
+            source_type_ids: vec![1],
+            source_type_names: BTreeMap::from([(1u16, "firewall".into())]),
+            tenant_ids: vec!["default".into()],
+            tier: nano_spool::storage::CatalogTier::Hot,
+            compaction_level: 1,
+            created_at_ms: now_ms,
+            tombstoned_at_ms: None,
+        };
+        catalog.register_segment(cat_rec.clone()).await.unwrap();
+        let mvm = Arc::new(
+            MultiVmCatalogState::from_parts_with_max_readers(
+                catalog,
+                store,
+                ColdTierConfig::default(),
+                &dir,
+                StdDuration::ZERO,
+                8,
+            )
+            .unwrap(),
+        );
+        let _ = mvm.refresh_remote_metadata_once().unwrap();
+        let pinned = mvm.snapshot_pinned_hot_view();
+
+        // Poison `open_inflight` deliberately to verify leader/waiter recover via `into_inner()`.
+        let mvm_poison = Arc::clone(&mvm);
+        let _ = std::thread::spawn(move || {
+            let _g = mvm_poison.open_inflight.lock().unwrap();
+            panic!("intentional poison for P3-1 test");
+        })
+        .join();
+        assert!(mvm.open_inflight.is_poisoned());
+
+        let mvm_leader = Arc::clone(&mvm);
+        let rec_leader = cat_rec.clone();
+        let re = Some(pinned.selection_range_epoch);
+        let rde = Some(pinned.selection_reader_epoch);
+        let leader = std::thread::spawn(move || {
+            mvm_leader.open_remote_segment_range_cached_with_epochs_and_flag(
+                &rec_leader,
+                None,
+                None,
+                None,
+                true,
+                re,
+                rde,
+            )
+        });
+
+        // Wait until leader has claimed singleflight and is blocked inside `get_range`.
+        {
+            let (l, cv) = &*leader_entered;
+            let mut g = l.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        // Waiter with a tight 60ms `QueryCancelContext` deadline MUST exit well before 30s!
+        let waiter_ctx = QueryCancelContext::new().with_timeout(StdDuration::from_millis(60));
+        let wait_start = Instant::now();
+        let waiter_err = match mvm.open_remote_segment_range_cached_with_epochs_and_flag(
+            &cat_rec,
+            None,
+            Some(&waiter_ctx),
+            None,
+            true,
+            re,
+            rde,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("singleflight waiter must time out at caller query deadline"),
+        };
+        let waited = wait_start.elapsed();
+        assert!(
+            waited < StdDuration::from_secs(2),
+            "singleflight waiter ignored caller deadline (waited {waited:?})"
+        );
+        assert!(
+            waiter_err.to_ascii_lowercase().contains("timed out")
+                || waiter_err.to_ascii_lowercase().contains("deadline"),
+            "expected deadline timeout error, got: {waiter_err}"
+        );
+
+        // Release leader and verify it succeeds AND removes the slot even though the mutex was poisoned!
+        {
+            let (l, cv) = &*release_leader;
+            *l.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        leader.join().unwrap().expect("leader open should succeed");
+        let remaining = mvm
+            .open_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert_eq!(
+            remaining, 0,
+            "leader must clean up open_inflight slot even after mutex poisoning"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_interactive_fast_class_routes_tier_a_fast_wave_and_standard() {
+        let dir = std::env::temp_dir().join(format!(
+            "nano_fast_class_test_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let stid = deterministic_source_type_id("zeek_conn");
+        let payload = serde_json::json!({
+            "class_uid": 4001,
+            "category_uid": 4,
+            "activity_id": 1,
+            "type_uid": 400101,
+            "severity_id": 1,
+            "time": now_ms - 1_000,
+            "src_endpoint": { "ip": "10.0.0.1" },
+            "dst_endpoint": { "ip": "45.33.10.10" },
+            "traffic": { "bytes_out": 512 },
+            "metadata": { "version": "1.10.0", "log_source": "zeek_conn" }
+        });
+        let rec = OcsfRecord {
+            id: nano_spool::types::mint_uuidv8(now_ms - 1_000, 4001, stid, 1),
+            event_time_ms: now_ms - 1_000,
+            ingest_time_ms: now_ms - 990,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: stid,
+            source_type: "zeek_conn".to_string(),
+            wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+            payload,
+            matched_rule_ids: Vec::new(),
+        };
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            dir.join("fast_class_seg.seg"),
+            vec![rec],
+            WriterConfig {
+                segment_id: "fast_class_seg".to_string(),
+                tenant_id: "default".to_string(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "fast_class_seg.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = NanoOcsfBackend::open(&dir).unwrap();
+        let scope = ScopeSet::unrestricted();
+        let tr = TimeRangeInput::new(now - Duration::hours(1), now + Duration::minutes(5));
+        let classify = |q: &str, skip_hist: bool, limit: Option<usize>| {
+            let req = SearchRequest {
+                query: q.to_string(),
+                time_range: tr.clone(),
+                limit,
+                offset: Some(0),
+                include_sql: Some(false),
+                skip_histogram: skip_hist,
+                skip_field_stats: true,
+                use_cache: false,
+                table_view: false,
+                request_id: None,
+                async_mode: false,
+                priority: None,
+                dataset: None,
+            };
+            let parsed = nanosiem_core::query::parse_query(q).expect("parse query");
+            backend.classify_interactive_fast_class(&req, &parsed, &scope, None)
+        };
+
+        assert_eq!(
+            classify("* | stats count() by class_uid", false, Some(100)),
+            InteractiveFastClass::TierAMetadata
+        );
+        assert_eq!(
+            classify("* | stats count() by source_type", false, Some(100)),
+            InteractiveFastClass::TierAMetadata
+        );
+        assert_eq!(
+            classify("* | top 10 class_uid", false, Some(100)),
+            InteractiveFastClass::TierAMetadata
+        );
+        assert_eq!(
+            classify(
+                r#"class_uid=4001 dst_endpoint.ip="45.33.10.10" | head 10"#,
+                false,
+                Some(100)
+            ),
+            InteractiveFastClass::FastWave
+        );
+        assert_eq!(
+            classify(
+                r#"class_uid=4001 | resolve_identity src_endpoint.ip | head 20"#,
+                false,
+                Some(100)
+            ),
+            InteractiveFastClass::FastWave
+        );
+        assert_eq!(
+            classify(
+                "class_uid=4001 | stats count(), dc(dst_endpoint.ip) by src_endpoint.ip",
+                false,
+                Some(100)
+            ),
+            InteractiveFastClass::Standard
+        );
+        assert_eq!(
+            classify("class_uid=4001 | sort -traffic.bytes_out | head 20", false, Some(100)),
+            InteractiveFastClass::Standard
+        );
+        assert_eq!(
+            classify("class_uid=4001 | head 1000", false, Some(100)),
+            InteractiveFastClass::Standard
+        );
+        assert_eq!(
+            classify(r#"ioc="198.51.100.77" | retro"#, true, Some(10)),
+            InteractiveFastClass::Standard
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wave_explicit_head_non_pure_meta_skips_pass2_histogram_and_hoists_resolve_identity() {
+        let dir = std::env::temp_dir().join(format!(
+            "nano_wave_hist_head_test_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let stid = deterministic_source_type_id("zeek_conn");
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+
+        // Write 70 segments (> LIVE_SEGMENT_WAVE_THRESHOLD = 64) with 1 matching + 1 non-matching
+        // event per segment (70 matching events total across 70 distinct timestamps).
+        let seg_count = LIVE_SEGMENT_WAVE_THRESHOLD + 6;
+        for seg_i in 0..seg_count {
+            let base_ts = now_ms - ((seg_count - seg_i) as i64) * 10_000;
+            let mut recs = Vec::with_capacity(2);
+            for (j, dst_ip) in ["45.33.10.10", "192.0.2.99"].iter().enumerate() {
+                let ts = base_ts + (j as i64) * 500;
+                let payload = serde_json::json!({
+                    "class_uid": 4001,
+                    "category_uid": 4,
+                    "activity_id": 1,
+                    "type_uid": 400101,
+                    "severity_id": 1,
+                    "time": ts,
+                    "src_endpoint": { "ip": format!("10.0.0.{}", (seg_i % 200) + 1) },
+                    "dst_endpoint": { "ip": dst_ip },
+                    "metadata": { "version": "1.10.0", "log_source": "zeek_conn" }
+                });
+                recs.push(OcsfRecord {
+                    id: nano_spool::types::mint_uuidv8(ts, 4001, stid, (seg_i * 2 + j + 1) as u64),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts + 5,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: stid,
+                    source_type: "zeek_conn".to_string(),
+                    wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+                    payload,
+                    matched_rule_ids: Vec::new(),
+                });
+            }
+            let fname = format!("wave_hist_{seg_i:03}.seg");
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                dir.join(&fname),
+                recs,
+                WriterConfig {
+                    segment_id: format!("wave_hist_{seg_i:03}"),
+                    tenant_id: "default".to_string(),
+                    stripe_rows: 16,
+                    ..WriterConfig::default()
+                },
+            )
+            .unwrap();
+            coord
+                .commit_segment(ManifestSegmentEntry::from_meta(&meta, fname, "l0"), None)
+                .unwrap();
+        }
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(now - Duration::hours(1), now + Duration::minutes(5));
+        let scope = ScopeSet::unrestricted();
+
+        // 1. Explicit `| head 50` with non-pure-meta filter and `skip_histogram = false`:
+        //    MUST execute in wave mode, MUST NOT run Pass 2 full histogram scan or fuse full
+        //    corpus histogram into Pass 1, and MUST return histogram computed from the 50 rows!
+        let waves_before = TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed);
+        let pass2_before = TEST_BACKEND_WAVE_HIST_PASS2_SCANS.load(Ordering::Relaxed);
+        let fused_before = TEST_BACKEND_FUSED_SORT_HIST_HITS.load(Ordering::Relaxed);
+        let head_req = SearchRequest {
+            query: r#"class_uid=4001 dst_endpoint.ip="45.33.10.10" | head 50"#.to_string(),
+            time_range: tr.clone(),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: false,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let head_resp = backend.execute_search(&head_req, &scope).await.unwrap();
+        assert!(
+            TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed) > waves_before,
+            "explicit head query over >64 segments must execute in wave path"
+        );
+        assert_eq!(
+            TEST_BACKEND_WAVE_HIST_PASS2_SCANS.load(Ordering::Relaxed),
+            pass2_before,
+            "explicit `| head 50` non-pure-meta query must NOT run full-corpus Pass 2 histogram scan"
+        );
+        assert_eq!(
+            TEST_BACKEND_FUSED_SORT_HIST_HITS.load(Ordering::Relaxed),
+            fused_before,
+            "explicit `| head 50` non-pure-meta query must NOT fuse full-corpus histogram into Pass 1"
+        );
+        assert_eq!(head_resp.results.len(), 50);
+        assert_eq!(head_resp.total_count, 50);
+        let head_hist = head_resp
+            .histogram
+            .as_ref()
+            .expect("histogram must be present when skip_histogram=false");
+        let head_hist_sum: u64 = head_hist.iter().map(|b| b.count).sum();
+        assert_eq!(
+            head_hist_sum, 50,
+            "histogram for explicit `| head 50` must be computed from the returned <= 50 rows"
+        );
+
+        // 2. Zero-match scan with `skip_histogram = false` must NOT trigger Pass 2 histogram scan!
+        let pass2_before_zero = TEST_BACKEND_WAVE_HIST_PASS2_SCANS.load(Ordering::Relaxed);
+        let zero_req = SearchRequest {
+            query: r#"class_uid=4001 dst_endpoint.ip="198.51.100.254""#.to_string(),
+            limit: Some(50),
+            ..head_req.clone()
+        };
+        let zero_resp = backend.execute_search(&zero_req, &scope).await.unwrap();
+        assert!(zero_resp.results.is_empty());
+        assert_eq!(zero_resp.total_count, 0);
+        let zero_hist = zero_resp
+            .histogram
+            .as_ref()
+            .expect("empty gap-filled histogram must still be returned");
+        assert_eq!(zero_hist.iter().map(|b| b.count).sum::<u64>(), 0);
+        assert_eq!(
+            TEST_BACKEND_WAVE_HIST_PASS2_SCANS.load(Ordering::Relaxed),
+            pass2_before_zero,
+            "zero-match wave scan must skip redundant Pass 2 histogram scan"
+        );
+
+        // 3. `| resolve_identity ... | head 20` hoists `Sort + Head(20)` via
+        //    `compile_with_runtime_post_stages` and executes cleanly in wave mode!
+        let waves_before_ri = TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed);
+        let ri_req = SearchRequest {
+            query: "class_uid=4001 | resolve_identity src_endpoint.ip | head 20".to_string(),
+            limit: Some(50),
+            ..head_req.clone()
+        };
+        let ri_resp = backend.execute_search(&ri_req, &scope).await.unwrap();
+        assert!(
+            TEST_BACKEND_WAVE_SEARCH_HITS.load(Ordering::Relaxed) > waves_before_ri,
+            "`| resolve_identity ... | head 20` must execute cleanly in lazy wave mode"
+        );
+        assert_eq!(ri_resp.results.len(), 20);
+        assert_eq!(ri_resp.total_count, 20);
+        assert!(
+            ri_resp
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .all(|w| w.code != "POST_PIPELINE_SCAN_TRUNCATED"),
+            "hoisted `| resolve_identity ... | head 20` must not emit POST_PIPELINE_SCAN_TRUNCATED"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tier_a_classifier_is_cost_faithful_and_shape_first_bails_before_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "nano_tier_a_cost_faithful_test_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Anchor timestamps inside the middle of a clean UTC hour so `span=1h` is guaranteed
+        // single-bucket while `span=1ms` spans thousands of buckets!
+        let hour_base_ms = (Utc::now().timestamp_millis() / 3_600_000) * 3_600_000;
+        let ts_old = hour_base_ms + 10_000; // +10s
+        let ts_new = hour_base_ms + 25_000; // +25s (15s span inside same UTC hour)
+        let stid = deterministic_source_type_id("zeek_conn");
+
+        let make_rec = |class_uid: u32, ts: i64, seq: u64, st_name: &str, st_id: u16| {
+            let payload = serde_json::json!({
+                "class_uid": class_uid,
+                "category_uid": class_uid / 1000,
+                "activity_id": 1,
+                "type_uid": class_uid * 100 + 1,
+                "severity_id": 1,
+                "time": ts,
+                "src_endpoint": { "ip": "10.0.0.1" },
+                "dst_endpoint": { "ip": "45.33.10.10" },
+                "metadata": { "version": "1.10.0", "log_source": st_name }
+            });
+            OcsfRecord {
+                id: nano_spool::types::mint_uuidv8(ts, class_uid, st_id, seq),
+                event_time_ms: ts,
+                ingest_time_ms: ts + 5,
+                class_uid,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: st_id,
+                source_type: st_name.to_string(),
+                wire_bytes: serde_json::to_vec(&payload).unwrap().len(),
+                payload,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta_4001, _) = write_segment_atomic_with_sidecar(
+            dir.join("multi_sec_4001.seg"),
+            vec![
+                make_rec(4001, ts_old, 1, "zeek_conn", stid),
+                make_rec(4001, ts_new, 2, "zeek_conn", stid),
+            ],
+            WriterConfig {
+                segment_id: "multi_sec_4001".to_string(),
+                tenant_id: "default".to_string(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta_4001, "multi_sec_4001.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let (meta_2004, _) = write_segment_atomic_with_sidecar(
+            dir.join("sig_2004.seg"),
+            vec![make_rec(2004, ts_new, 3, "zeek_conn", stid)],
+            WriterConfig {
+                segment_id: "sig_2004".to_string(),
+                tenant_id: "default".to_string(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta_2004, "sig_2004.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = NanoOcsfBackend::open(&dir).unwrap();
+        let unrestricted = ScopeSet::unrestricted();
+        let signals_denied = ScopeSet::unrestricted().with_signals_denied(true);
+        let full_tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(hour_base_ms).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(hour_base_ms + 3_600_000).unwrap(),
+        );
+        let straddling_tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(ts_old + 5_000).unwrap(), // straddles [ts_old, ts_new]!
+            DateTime::<Utc>::from_timestamp_millis(hour_base_ms + 3_600_000).unwrap(),
+        );
+
+        let make_req = |q: &str, tr: &TimeRangeInput| SearchRequest {
+            query: q.to_string(),
+            time_range: tr.clone(),
+            limit: Some(100),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: false,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+
+        // 1. Multi-bucket `* | timechart span=1s count` (and sub-second `span=1ms`) over a
+        //    15-second segment MUST classify `Standard` (NOT `TierAMetadata`)!
+        let tc_1s = make_req("* | timechart span=1s count", &full_tr);
+        let tc_1s_ast = nanosiem_core::query::parse_query(&tc_1s.query).unwrap();
+        assert_eq!(
+            backend.classify_interactive_fast_class(&tc_1s, &tc_1s_ast, &unrestricted, None),
+            InteractiveFastClass::Standard,
+            "multi-bucket `timechart span=1s` must NEVER be misclassified as TierAMetadata"
+        );
+        // Also test a `Timechart` AST with `span = 1ms` (`StdDuration::from_millis(1)`).
+        let mut tc_1ms_ast = tc_1s_ast.clone();
+        if let nanosiem_core::Query::Piped {
+            command: nanosiem_core::query::Command::Timechart { ref mut span, .. },
+            ..
+        } = tc_1ms_ast
+        {
+            *span = StdDuration::from_millis(1);
+        } else {
+            panic!("expected Timechart AST");
+        }
+        assert_eq!(
+            backend.classify_interactive_fast_class(&tc_1s, &tc_1ms_ast, &unrestricted, None),
+            InteractiveFastClass::Standard,
+            "multi-bucket `timechart span=1ms` must NEVER be misclassified as TierAMetadata"
+        );
+
+        // 2. Single-bucket `* | timechart span=1h count` (segment strictly within 1h bucket) IS `TierAMetadata`!
+        let tc_1h = make_req("* | timechart span=1h count", &full_tr);
+        let tc_1h_ast = nanosiem_core::query::parse_query(&tc_1h.query).unwrap();
+        assert_eq!(
+            backend.classify_interactive_fast_class(&tc_1h, &tc_1h_ast, &unrestricted, None),
+            InteractiveFastClass::TierAMetadata
+        );
+
+        // 3. Hybrid Tier-A (`* | stats count() by class_uid` on `straddling_tr`: 1 enclosed
+        //    0-open segment `sig_2004` + 1 boundary-straddling segment `multi_sec_4001` <= 8)
+        //    classifies as `FastWave` (NOT `TierAMetadata`), so real-world `now - 2h` / `now - 24h`
+        //    stats never HoL-starve behind heavy full-corpus `Standard` scans!
+        let stats_straddle = make_req("* | stats count() by class_uid", &straddling_tr);
+        let stats_ast = nanosiem_core::query::parse_query(&stats_straddle.query).unwrap();
+        assert_eq!(
+            backend.classify_interactive_fast_class(
+                &stats_straddle,
+                &stats_ast,
+                &unrestricted,
+                None
+            ),
+            InteractiveFastClass::FastWave,
+            "Hybrid Tier-A with >=1 enclosed segment and <=8 straddling segments must classify FastWave"
+        );
+        // 3b. Pure straddling (0 enclosed segments — `class_uid=4001` only sees `multi_sec_4001`
+        //     which straddles `straddling_tr`) -> `Standard`, NOT `TierAMetadata` or `FastWave`!
+        let stats_pure_straddle =
+            make_req("class_uid=4001 | stats count() by class_uid", &straddling_tr);
+        let stats_pure_straddle_ast =
+            nanosiem_core::query::parse_query(&stats_pure_straddle.query).unwrap();
+        assert_eq!(
+            backend.classify_interactive_fast_class(
+                &stats_pure_straddle,
+                &stats_pure_straddle_ast,
+                &unrestricted,
+                None
+            ),
+            InteractiveFastClass::Standard,
+            "straddling time range with 0 enclosed segments requires full Tier-B scan -> must classify Standard"
+        );
+
+        // 4. Surviving `class_uid == 2004` segment when `scope.signals_denied()` -> `Standard`!
+        let stats_full = make_req("* | stats count() by class_uid", &full_tr);
+        assert_eq!(
+            backend.classify_interactive_fast_class(
+                &stats_full,
+                &stats_ast,
+                &signals_denied,
+                None
+            ),
+            InteractiveFastClass::Standard,
+            "2004 segment under signals_denied needs row masks -> must classify Standard"
+        );
+        // Same query with `unrestricted` scope (no row masks needed) IS `TierAMetadata`!
+        assert_eq!(
+            backend.classify_interactive_fast_class(&stats_full, &stats_ast, &unrestricted, None),
+            InteractiveFastClass::TierAMetadata
+        );
+        // Verify handler helper routes `TierAMetadata` to `AdmissionLane::TierA` + `QueryLane::InteractiveTierA`!
+        assert_eq!(
+            backend.resolve_interactive_admission_and_query_lane(
+                &stats_full,
+                Some(&stats_ast),
+                &unrestricted,
+                None,
+                QueryLane::Interactive,
+                nanosiem_core::search::QueryPriority::Interactive,
+            ),
+            (
+                nanosiem_core::search::AdmissionLane::TierA,
+                QueryLane::InteractiveTierA
+            )
+        );
+
+        // 5. Shape-first `<5us` fast bailout: non-qualifying queries MUST return `Standard`
+        //    with ZERO snapshot/catalog touches!
+        let touches_before = TEST_CLASSIFY_SNAPSHOT_TOUCHES.load(Ordering::Relaxed);
+        for non_fast_q in [
+            "class_uid=4001 | stats count(), dc(dst_endpoint.ip) by src_endpoint.ip",
+            "class_uid=4001 | sort -traffic.bytes_out | head 20",
+            "class_uid=4001 | head 1000",
+            "class_uid=4001 dst_endpoint.ip=\"45.33.10.10\"",
+        ] {
+            let req = make_req(non_fast_q, &full_tr);
+            let ast = nanosiem_core::query::parse_query(non_fast_q).unwrap();
+            assert_eq!(
+                backend.classify_interactive_fast_class(&req, &ast, &unrestricted, None),
+                InteractiveFastClass::Standard,
+                "query `{non_fast_q}` must classify Standard"
+            );
+        }
+        assert_eq!(
+            TEST_CLASSIFY_SNAPSHOT_TOUCHES.load(Ordering::Relaxed),
+            touches_before,
+            "shape-first bailout must NOT touch snapshot or hot catalog for non-qualifying queries"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_fused_histogram_emits_uncacheable_warning_and_never_gap_fills_unscanned_history() {
+        let span_ms: i64 = 3_600_000; // 1h
+        let base_ms: i64 = 1_700_000_000_000_i64 / span_ms * span_ms;
+        let start_ms = Some(base_ms);
+        let end_ms = Some(base_ms + 6 * span_ms); // 6-hour window [h0..h6)
+
+        // Only hours h3 and h5 were scanned before the post-cutoff interactive budget elapsed.
+        let fh_partial = FusedHistogram {
+            span_ms,
+            buckets: vec![(base_ms + 3 * span_ms, 12), (base_ms + 5 * span_ms, 7)],
+            total_count: 19,
+            partial: true,
+        };
+        let (partial_buckets, partial_total) =
+            fused_histogram_to_ui_buckets(fh_partial, start_ms, end_ms);
+        assert_eq!(partial_total, 19);
+        let partial_times: Vec<(i64, u64)> = partial_buckets
+            .iter()
+            .map(|b| (b.time.timestamp_millis(), b.count))
+            .collect();
+        // Must ONLY gap-fill from oldest scanned bucket (h3) through h5 -> [h3=12, h4=0, h5=7].
+        // Unscanned older hours h0, h1, h2 MUST NOT appear as fake zero-activity buckets!
+        assert_eq!(
+            partial_times,
+            vec![
+                (base_ms + 3 * span_ms, 12),
+                (base_ms + 4 * span_ms, 0),
+                (base_ms + 5 * span_ms, 7),
+            ]
+        );
+
+        // Compare against exact (`partial == false`), which still gap-fills all 6 hours [h0..h5].
+        let fh_exact = FusedHistogram {
+            span_ms,
+            buckets: vec![(base_ms + 3 * span_ms, 12), (base_ms + 5 * span_ms, 7)],
+            total_count: 19,
+            partial: false,
+        };
+        let (exact_buckets, _) = fused_histogram_to_ui_buckets(fh_exact, start_ms, end_ms);
+        assert_eq!(exact_buckets.len(), 6);
+        assert_eq!(exact_buckets[0].time.timestamp_millis(), base_ms);
+
+        // Warning emission + Valkey uncacheability check.
+        let mut warnings = Vec::new();
+        push_partial_histogram_warning(&mut warnings);
+        push_partial_histogram_warning(&mut warnings); // idempotent
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "HISTOGRAM_PARTIAL");
+        assert_eq!(warnings[0].severity, "warning");
+        assert!(
+            crate::cache::response_has_uncacheable_warnings(Some(&warnings)),
+            "HISTOGRAM_PARTIAL must block Valkey caching"
+        );
+    }
+
+    #[test]
+    fn explicit_head_histogram_guards_skip_truncated_or_timestampless_tables() {
+        let ts_ms: i64 = 1_700_000_000_000;
+        let start_ms = Some(ts_ms - 60_000);
+        let end_ms = Some(ts_ms + 60_000);
+
+        // 1. Table where `| table src_endpoint.ip` dropped all timestamp columns:
+        let no_ts_table = ColumnarResultTable {
+            columns: vec!["src_endpoint.ip".to_string()],
+            rows: vec![vec![TypedCell::Str("10.0.0.1".to_string())]],
+        };
+        assert!(
+            !can_build_explicit_head_hist_from_table(true, false, &no_ts_table),
+            "must skip explicit_head_hist_from_rows when | table dropped timestamp columns"
+        );
+        assert!(
+            compute_histogram_from_columnar_table(&no_ts_table, start_ms, end_ms, Some(60_000))
+                .is_none(),
+            "compute_histogram_from_columnar_table must return None when 0 valid timestamps extracted from non-empty table"
+        );
+
+        // 2. Table with a timestamp column whose values are all Null/unparseable:
+        let null_ts_table = ColumnarResultTable {
+            columns: vec!["event_time_ms".to_string(), "src_endpoint.ip".to_string()],
+            rows: vec![vec![
+                TypedCell::Null,
+                TypedCell::Str("10.0.0.1".to_string()),
+            ]],
+        };
+        assert!(
+            compute_histogram_from_columnar_table(&null_ts_table, start_ms, end_ms, Some(60_000))
+                .is_none(),
+            "must return None instead of fabricating all-zero buckets alongside total_count > 0"
+        );
+
+        // 3. Valid table with timestamps, but `col_res.truncated == true`:
+        let valid_table = ColumnarResultTable {
+            columns: vec!["event_time_ms".to_string(), "src_endpoint.ip".to_string()],
+            rows: vec![vec![
+                TypedCell::I64(ts_ms),
+                TypedCell::Str("10.0.0.1".to_string()),
+            ]],
+        };
+        assert!(
+            !can_build_explicit_head_hist_from_table(true, true, &valid_table),
+            "must skip explicit_head_hist_from_rows when col_res.truncated == true"
+        );
+        assert!(can_build_explicit_head_hist_from_table(
+            true,
+            false,
+            &valid_table
+        ));
+        let (buckets, total) =
+            compute_histogram_from_columnar_table(&valid_table, start_ms, end_ms, Some(60_000))
+                .expect("valid timestamps produce histogram");
+        assert_eq!(total, 1);
+        assert_eq!(buckets.iter().map(|b| b.count).sum::<u64>(), 1);
+
+        // 4. Empty table legitimately returns Some((gap-filled zeros, 0)).
+        let empty_table = ColumnarResultTable::empty(vec!["src_endpoint.ip".to_string()]);
+        assert!(can_build_explicit_head_hist_from_table(
+            true,
+            false,
+            &empty_table
+        ));
+        let (empty_buckets, empty_total) =
+            compute_histogram_from_columnar_table(&empty_table, start_ms, end_ms, Some(60_000))
+                .expect("empty table returns Some(zero buckets, 0)");
+        assert_eq!(empty_total, 0);
+        assert_eq!(empty_buckets.iter().map(|b| b.count).sum::<u64>(), 0);
     }
 }

@@ -10,6 +10,7 @@
 
 pub mod control_plane_sync;
 pub mod enrich;
+pub mod fdr_lookups;
 pub mod fingerprint;
 pub mod forge_bridge;
 pub mod forge_control;
@@ -36,6 +37,11 @@ pub use enrich::{
     EnrichmentFeedWatcherHandle, EnrichmentGrant, EnrichmentSnapshot, FeedReloadOutcome, Hll64,
     IngestEnricher, IocEntry, IocMatcher, IpinfoRecord, IpinfoSource, PrevalenceBuilder,
     DEFAULT_ENRICH_ENDPOINTS, DEFAULT_PREVALENCE_MAX_ENTITIES, PREVALENCE_EXACT_LIMIT,
+};
+pub use fdr_lookups::{
+    parse_fdr_lookups_payload, FdrLookupTable, FdrLookupsEnvelope, FdrLookupsIngestHandler,
+    FdrLookupsIngestResponse, ParsedFdrLookupsBatch, MAX_FDR_LOOKUPS_DECOMPRESSED_BYTES,
+    MAX_FDR_LOOKUPS_RECORDS_PER_BATCH,
 };
 pub use fingerprint::{
     classify_raw, coalesce_multiline_text_events, is_direct_ocsf_json, split_json_batch_envelope,

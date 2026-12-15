@@ -21,8 +21,8 @@ use crate::query::compat::{
     ResolvedField, ValueTransform,
 };
 use crate::query::filter_eval::{
-    eval_stripe_pruning_with_schema, parse_finite_f64, split_array_bracket_path, CompiledOp,
-    PruningPlan, StripeColumnView,
+    eval_stripe_pruning_with_schema_for_segment, parse_finite_f64, split_array_bracket_path,
+    CompiledOp, PruningPlan, StripeColumnView,
 };
 use crate::query::gear1_dc::{
     CompactU32DistinctSet, Gear1ByteBudget, HllSketch, ShardedStringInterner, EMPTY_STR_INTERN_ID,
@@ -49,16 +49,18 @@ use crate::query::gear2_duckdb::{
 };
 use crate::query::npl::{
     add_prevalence_required_columns, analyze_pure_meta_filter, bounded_rex_sed_replace,
-    compile_cached_rex_regex, eval_compiled_op_ci_cidr, extract_rex_capture_names,
-    is_pre_agg_prefix_stage, is_single_key_time_sort, parse_and_optimize,
-    source_type_hint_matches_names, split_prevalence_array_field, AggFunc, AggSpec, BinSpec,
-    CiCompiledFilter, CiFilterNode, CiOp, CiStripeColumnView, CiStripePreparedEval, ClassUidSet,
-    EvalAggKind, EvalStringBudget, ExecutionGear, OptimizedNplPlan, PipeStage,
-    PrevalenceStageCondition, PrevalenceStageOp, PrevalenceStageThreshold, PureMetaFilter,
-    SortKey, TypedCellRef, GEAR1_MAX_GROUPS, GEAR1_MAX_TIME_TOPK_HEAD, GEAR1_MAX_TOPK_HEAD,
-    GEAR1_REX_MAX_MATCHES, MAX_EVAL_ROW_GROWTH_BYTES, MAX_EVAL_STRING_GROWTH_BYTES,
-    PREVALENCE_OUTPUT_COLS,
+    compile_cached_rex_regex, configured_gear1_max_groups, eval_compiled_op_ci_cidr,
+    extract_rex_capture_names, is_pre_agg_prefix_stage, is_single_key_time_sort,
+    parse_and_optimize, source_type_hint_matches_names, split_prevalence_array_field, AggFunc,
+    AggSpec, BinSpec, CiCompiledFilter, CiFilterNode, CiOp, CiStripeColumnView,
+    CiStripePreparedEval, ClassUidSet, EvalAggKind, EvalStringBudget, ExecutionGear,
+    OptimizedNplPlan, PipeStage, PrevalenceStageCondition, PrevalenceStageOp,
+    PrevalenceStageThreshold, PureMetaFilter, SortKey, TypedCellRef, GEAR1_MAX_TIME_TOPK_HEAD,
+    GEAR1_MAX_TOPK_HEAD, GEAR1_REX_MAX_MATCHES, MAX_EVAL_ROW_GROWTH_BYTES,
+    MAX_EVAL_STRING_GROWTH_BYTES, PREVALENCE_OUTPUT_COLS,
 };
+#[cfg(test)]
+use crate::query::npl::{with_gear1_max_groups_for_test, GEAR1_MAX_GROUPS};
 use crate::storage::dremel::{
     format_ipv4_buf, normalize_array_path, ArrayStructStripe, ColumnData, ColumnDtype,
     ColumnValues, PresenceBitmap, StripeBatch, COL_CLASS_UID, COL_EVENT_TIME_MS, COL_ID,
@@ -68,7 +70,7 @@ use crate::storage::dremel::{
 use aho_corasick::AhoCorasick;
 use crate::storage::filter::StripeFilters;
 use crate::storage::live_store::{
-    open_live_segment_batch, open_live_segment_batch_with_cancel, LiveSegment, OpenedLiveSegments,
+    open_live_segment_batch_with_cancel, LiveSegment, OpenedLiveSegments,
 };
 use crate::storage::packfile::{CandidateStripe, PackfilePruneQuery, PackfileReader};
 use crate::storage::reader::{
@@ -385,19 +387,7 @@ static JSON_FALLBACK_STRIPE_SEM: LazyLock<JsonFallbackStripeSem> = LazyLock::new
 /// `unmapped_tail["__spilled_root__"]` even if that individual stripe has `< 512` local columns!
 #[inline]
 fn segment_may_have_spilled_root(seg: &SegmentReader) -> bool {
-    let footer = seg.footer();
-    let non_unmapped_scalars = footer
-        .all_scalar_columns
-        .iter()
-        .filter(|c| {
-            !c.starts_with('_')
-                && c.as_str() != UNMAPPED_TAIL_COLUMN
-                && c.as_str() != "unmapped"
-                && !c.starts_with("unmapped.")
-        })
-        .count();
-    let floor = crate::storage::MAX_PROMOTED_NON_UNMAPPED_COLS.saturating_sub(32);
-    non_unmapped_scalars.saturating_add(footer.all_array_paths.len()) >= floor
+    seg.may_have_spilled_root_columns()
 }
 
 /// Returns `true` if any stripe in `wave` requires row-by-row JSON fallback evaluation.
@@ -508,10 +498,51 @@ const STREAM_STRIPE_WAVE_SIZE: usize = 16;
 /// Safety cap on total distinct-count hash-set entries held inside Gear-1 Pure Rust before
 /// transparently escalating to Gear-2 DuckDB's out-of-core spillable 2-stage radix `GROUP BY`.
 const GEAR1_MAX_DC_ENTRIES: usize = 262_144;
-/// Shared `64 MiB` heap-byte budget for Gear-1 pure-Rust grouped aggregations (`QueryStringInterner`,
-/// per-stripe/merged group keys, `DistinctSet::Utf8`, and `AggSlot::Min`/`Max` strings) and
-/// Gear-1 scan waves before transparently escalating to spillable Gear-2 DuckDB.
+/// Floor (`64 MiB`) for the shared heap-byte budget of Gear-1 pure-Rust grouped aggregations
+/// (`QueryStringInterner`, per-stripe/merged group keys, `DistinctSet::Utf8`, and
+/// `AggSlot::Min`/`Max` strings) before transparently escalating to spillable Gear-2 DuckDB.
 const GEAR1_AGG_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
+
+/// Initial lazy segment-open wave size for small-limit early-exit queries (`| head K`,
+/// `| sort -event_time_ms | head K` with `K <= LAZY_RAMP_MAX_LIMIT`), ramping exponentially
+/// `4 -> 8 -> 16 -> 32 -> batch_size` so `| head 1` or `| sort -event_time_ms | head 5` over
+/// hundreds of remote segments opens only `<= 4` segments on hit instead of `48`.
+const LAZY_RAMP_INITIAL_BATCH_SIZE: usize = 4;
+/// Maximum `early_limit` / `head_k` eligible for exponential lazy wave ramping (`<= 500`).
+const LAZY_RAMP_MAX_LIMIT: usize = 500;
+
+/// Dynamic Gear-1 per-query grouped aggregation heap-byte budget derived from `nano-budget`
+/// (`clamp(budget.effective_memory_bytes / 64, 64 MiB, 512 MiB)`, e.g. `256 MiB` on `16 GiB`
+/// RAM and `512 MiB` on `32+ GiB` RAM) bounded jointly by the process-wide global Gear-1 heap
+/// pool (`clamp(ram / 4, 256 MiB, 8 GiB)`, R3-11).
+#[cfg(test)]
+#[inline]
+fn gear1_agg_heap_budget_bytes_for_budget(budget: &nano_budget::RuntimeResourceBudget) -> usize {
+    budget.gear1_agg_heap_budget_bytes()
+}
+
+/// Active process per-query Gear-1 grouped aggregation heap-byte budget
+/// (`NANO_GEAR1_AGG_MAX_HEAP_BYTES` or `nano-budget`).
+#[inline]
+fn configured_gear1_agg_heap_budget_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(ov) = crate::query::gear1_dc::test_gear1_per_query_heap_limit_override() {
+        return ov;
+    }
+    crate::sizing::resolved_gear1_agg_max_heap_bytes()
+}
+
+/// Create a query-scoped [`Gear1ByteBudget`] enforcing BOTH the per-query Gear-1 aggregation
+/// heap cap (`NANO_GEAR1_AGG_MAX_HEAP_BYTES`) AND the process-wide Gear-1 aggregation pool
+/// (`NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES`, R3-11), automatically releasing reserved bytes on
+/// `Drop` (including escalation, errors, and unwinds).
+#[inline]
+fn new_gear1_agg_heap_budget() -> Gear1ByteBudget {
+    Gear1ByteBudget::with_global_pool(
+        configured_gear1_agg_heap_budget_bytes(),
+        crate::query::gear1_dc::process_gear1_agg_global_heap_pool(),
+    )
+}
 /// Cumulative wave/query materialized-row byte cap (`64 MiB`) inside `scan_segments_gear1` before
 /// escalating wide scans to spillable Gear-2 DuckDB.
 const GEAR1_SCAN_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -994,7 +1025,7 @@ impl LiveSegmentOpenFailures {
         }
     }
 
-    fn record(&mut self, opened: &OpenedLiveSegments) {
+    pub fn record(&mut self, opened: &OpenedLiveSegments) {
         self.opened = self.opened.saturating_add(opened.readers.len());
         if !opened.all_failed_segment_ids.is_empty() {
             for id in &opened.all_failed_segment_ids {
@@ -1056,16 +1087,23 @@ pub struct HistogramSpec {
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
     pub span_ms: i64,
+    /// Optional deadline after `head_k` cutoff becomes active: once all `head_k` newest rows are
+    /// guaranteed exact AND `Instant::now() >= deadline`, skip remaining strictly older stripes /
+    /// segments and mark [`FusedHistogram::partial`] as `true`.
+    pub post_cutoff_deadline: Option<std::time::Instant>,
 }
 
-/// Exact histogram bucket counts + total matched rows produced by a fused Gear-1
-/// `(SortHead + Histogram + TotalCount)` pass (`T2.4`).
+/// Exact (or post-cutoff budgeted partial) histogram bucket counts + total matched rows produced
+/// by a fused Gear-1 `(SortHead + Histogram + TotalCount)` pass (`T2.4`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FusedHistogram {
     pub span_ms: i64,
     /// Ascending `(bucket_start_ms, count)` non-zero buckets.
     pub buckets: Vec<(i64, u64)>,
     pub total_count: u64,
+    /// `true` when `HistogramSpec::post_cutoff_deadline` elapsed after `cutoff_ts` became active
+    /// and remaining older stripes/segments were skipped.
+    pub partial: bool,
 }
 
 /// Compact columnar result table storing column names ONCE instead of allocating & tearing down
@@ -1229,6 +1267,11 @@ trait SegmentSchemaSummary {
     fn summary_segment_id(&self) -> &str;
     fn summary_mask_identity(&self) -> (&str, u64, [u8; 32]);
     fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String>;
+    /// Whether this segment's column schema is already resident in RAM without issuing remote I/O.
+    #[inline]
+    fn summary_has_cached_schema(&self) -> bool {
+        true
+    }
 }
 
 impl SegmentSchemaSummary for SegmentReader {
@@ -1324,6 +1367,10 @@ impl SegmentSchemaSummary for LiveSegment {
             Err(_) => HashSet::new(), // Fail closed: never leak unverified columns on open failure.
         }
     }
+    #[inline]
+    fn summary_has_cached_schema(&self) -> bool {
+        self.cached_schema().is_some()
+    }
 }
 
 impl<T: SegmentSchemaSummary + ?Sized> SegmentSchemaSummary for Arc<T> {
@@ -1366,6 +1413,106 @@ impl<T: SegmentSchemaSummary + ?Sized> SegmentSchemaSummary for Arc<T> {
     fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String> {
         (**self).summary_visible_columns_for_mask(mask)
     }
+    #[inline]
+    fn summary_has_cached_schema(&self) -> bool {
+        (**self).summary_has_cached_schema()
+    }
+}
+
+impl<T: SegmentSchemaSummary + ?Sized> SegmentSchemaSummary for &T {
+    #[inline]
+    fn summary_ocsf_version(&self) -> OcsfVersion {
+        (**self).summary_ocsf_version()
+    }
+    #[inline]
+    fn summary_class_uid(&self) -> u32 {
+        (**self).summary_class_uid()
+    }
+    #[inline]
+    fn summary_scalar_columns(&self) -> &[String] {
+        (**self).summary_scalar_columns()
+    }
+    #[inline]
+    fn summary_array_paths(&self) -> &[String] {
+        (**self).summary_array_paths()
+    }
+    #[inline]
+    fn summary_col_dtype_masks(&self) -> &HashMap<String, u8> {
+        (**self).summary_col_dtype_masks()
+    }
+    #[inline]
+    fn summary_array_leaf_dtype_masks(&self) -> &HashMap<String, HashMap<String, u8>> {
+        (**self).summary_array_leaf_dtype_masks()
+    }
+    #[inline]
+    fn summary_time_bounds(&self) -> (i64, i64, u64) {
+        (**self).summary_time_bounds()
+    }
+    #[inline]
+    fn summary_segment_id(&self) -> &str {
+        (**self).summary_segment_id()
+    }
+    #[inline]
+    fn summary_mask_identity(&self) -> (&str, u64, [u8; 32]) {
+        (**self).summary_mask_identity()
+    }
+    fn summary_visible_columns_for_mask(&self, mask: &SegmentRowMask) -> HashSet<String> {
+        (**self).summary_visible_columns_for_mask(mask)
+    }
+    #[inline]
+    fn summary_has_cached_schema(&self) -> bool {
+        (**self).summary_has_cached_schema()
+    }
+}
+
+/// Returns `true` if inferring an [`ArrowColSpec`] for `col` inspects per-segment column schemas
+/// (`summary_col_dtype_masks` / `summary_array_leaf_dtype_masks`) rather than being resolved from
+/// fixed system/virtual column types.
+#[inline]
+fn col_needs_segment_schema_for_spec(col: &str) -> bool {
+    !is_nonnull_i64_system_col(col)
+        && !is_virtual_iso_string_col(col)
+        && !matches!(col, "ocsf_version" | "_ocsf_version" | "id" | "_id")
+}
+
+/// Returns `true` if any column in `cols` requires per-segment schema metadata for dtype inference.
+#[inline]
+fn any_col_needs_segment_schema(cols: &[String]) -> bool {
+    cols.iter().any(|c| col_needs_segment_schema_for_spec(c))
+}
+
+/// Hydrate column schemas for any unhydrated remote [`LiveSegment`] handles
+/// (`!summary_has_cached_schema()`) in bounded parallel chunks via
+/// [`open_live_segment_batch_with_cancel`] BEFORE calling `infer_arrow_col_specs` /
+/// `expand_select_all_logical_cols`, preventing serial `open_uncached()` round-trips and honoring
+/// `cancel` between every batch (`P2-1`).
+///
+/// When `!scan_resistant`, `open_live_segment_batch_with_cancel` calls `seg.open()` so opened
+/// readers stay cached in `MultiVmCatalogState.cached_readers` for the upcoming wave scan.
+fn hydrate_lazy_schemas_parallel_with_cancel(
+    segments: &[Arc<LiveSegment>],
+    batch_size: usize,
+    scan_resistant: bool,
+    cancel: Option<&QueryCancelContext>,
+    open_failures: &mut LiveSegmentOpenFailures,
+) -> Result<()> {
+    let unhydrated: Vec<Arc<LiveSegment>> = segments
+        .iter()
+        .filter(|s| !s.summary_has_cached_schema())
+        .cloned()
+        .collect();
+    if unhydrated.is_empty() {
+        return Ok(());
+    }
+    let step = batch_size.max(1);
+    for chunk in unhydrated.chunks(step) {
+        check_cancel_ctx(cancel)?;
+        let opened = open_live_segment_batch_with_cancel(chunk, scan_resistant, cancel, None);
+        check_cancel_ctx(cancel)?;
+        open_failures.record(&opened);
+        drop(opened);
+    }
+    Ok(())
 }
 
 /// Row-count threshold at or below which Gear-1 uses `SegmentReader::read_stripe_columns_for_rows`
@@ -3315,9 +3462,34 @@ impl QueryEngine {
         };
 
         let num_cols = columns.len();
-        let col_specs = match &precollected_open {
-            Some((_, active_segments)) => infer_arrow_col_specs(columns, active_segments),
-            None => infer_arrow_col_specs(columns, schema_segments),
+        let col_specs = match (&precollected_open, &batches) {
+            (Some((_, active_segments)), _) => infer_arrow_col_specs(columns, active_segments),
+            (
+                None,
+                SegmentBatchSource::Lazy {
+                    segments,
+                    batch_size,
+                    scan_resistant,
+                },
+            ) => {
+                if any_col_needs_segment_schema(columns) {
+                    hydrate_lazy_schemas_parallel_with_cancel(
+                        segments,
+                        *batch_size,
+                        *scan_resistant,
+                        cancel,
+                        open_failures,
+                    )?;
+                    let hydrated: Vec<&Arc<LiveSegment>> = segments
+                        .iter()
+                        .filter(|s| s.summary_has_cached_schema())
+                        .collect();
+                    infer_arrow_col_specs(columns, &hydrated)
+                } else {
+                    infer_arrow_col_specs(columns, &[] as &[SegmentReader])
+                }
+            }
+            (None, _) => infer_arrow_col_specs(columns, schema_segments),
         };
         let filter_is_true = matches!(plan.scan_filter, FilterExpr::True);
         let two_phase = StripeFilterTwoPhase::from_compiled(compiled);
@@ -3776,7 +3948,9 @@ impl QueryEngine {
             } => {
                 for seg_chunk in segments.chunks(batch_size.max(1)) {
                     check_cancel_ctx(cancel)?;
-                    let opened = open_live_segment_batch(seg_chunk, scan_resistant);
+                    let opened =
+                        open_live_segment_batch_with_cancel(seg_chunk, scan_resistant, cancel, None);
+                    check_cancel_ctx(cancel)?;
                     open_failures.record(&opened);
                     if opened.readers.is_empty() {
                         continue;
@@ -7237,23 +7411,85 @@ fn probe_stripe_filters_tristate(
         None => seg.read_stripe_filters_with_policy(s_dir.stripe_idx, cache_filters)?,
     };
     let ver = seg.trigram_index_version();
+    let seg_may_spill = seg.may_have_spilled_root_columns();
     if task.check_fuse
-        && !eval_stripe_pruning_with_schema(s_dir, compiled.pruning_compiled(), &filters, ver)
+        && !eval_stripe_pruning_with_schema_for_segment(
+            s_dir,
+            compiled.pruning_compiled(),
+            &filters,
+            ver,
+            seg_may_spill,
+        )
     {
         #[cfg(test)]
         TEST_STRIPE_FUSE_PRUNED.fetch_add(1, Ordering::Relaxed);
         return Ok(StripeFilterProbeOutcome::Pruned);
     }
     if task.check_proven_true
-        && compiled
-            .inner
-            .proven_true_stripe_with_version(s_dir, &filters, ver)
+        && compiled.inner.proven_true_stripe_with_version_for_segment(
+            s_dir,
+            &filters,
+            ver,
+            seg_may_spill,
+        )
     {
         #[cfg(test)]
         TEST_STRIPE_FUSE_PROVEN_TRUE.fetch_add(1, Ordering::Relaxed);
         return Ok(StripeFilterProbeOutcome::ProvenTrue);
     }
     Ok(StripeFilterProbeOutcome::MustScan)
+}
+
+/// Zero-I/O in-memory counterpart to [`probe_stripe_filters_tristate`]: resolves stripes whose
+/// filter result is already known from metadata/zone-maps, `wave_filters`, or the global LRU
+/// cache, returning `None` when a cold disk/object-store read is still required (preserving
+/// best-effort prefetch semantics for `head N` early-stop queries).
+fn try_probe_stripe_filters_in_memory(
+    seg: &SegmentReader,
+    s_dir: &StripeDirectory,
+    compiled: &CiCompiledFilter,
+    task: &StripeTask,
+    wave_filters: &HashMap<(usize, u32), Arc<StripeFilters>>,
+    already_proven_true: bool,
+) -> Option<StripeFilterProbeOutcome> {
+    if already_proven_true || compiled.inner.proven_true_stripe_zone_map(s_dir) {
+        return Some(StripeFilterProbeOutcome::ProvenTrue);
+    }
+    if !task.check_fuse && !task.check_proven_true {
+        return Some(StripeFilterProbeOutcome::MustScan);
+    }
+    let filters = wave_filters
+        .get(&(task.seg_idx, s_dir.stripe_idx))
+        .cloned()
+        .or_else(|| seg.cached_stripe_filters(s_dir.stripe_idx))?;
+    let ver = seg.trigram_index_version();
+    let seg_may_spill = seg.may_have_spilled_root_columns();
+    if task.check_fuse
+        && !eval_stripe_pruning_with_schema_for_segment(
+            s_dir,
+            compiled.pruning_compiled(),
+            &filters,
+            ver,
+            seg_may_spill,
+        )
+    {
+        #[cfg(test)]
+        TEST_STRIPE_FUSE_PRUNED.fetch_add(1, Ordering::Relaxed);
+        return Some(StripeFilterProbeOutcome::Pruned);
+    }
+    if task.check_proven_true
+        && compiled.inner.proven_true_stripe_with_version_for_segment(
+            s_dir,
+            &filters,
+            ver,
+            seg_may_spill,
+        )
+    {
+        #[cfg(test)]
+        TEST_STRIPE_FUSE_PROVEN_TRUE.fetch_add(1, Ordering::Relaxed);
+        return Some(StripeFilterProbeOutcome::ProvenTrue);
+    }
+    Some(StripeFilterProbeOutcome::MustScan)
 }
 
 /// Returns `true` when 100% of rows selected by `task` (`task.active_rows`, or all rows in
@@ -7384,21 +7620,25 @@ fn collect_stripe_tasks(
         candidate_segs.push((seg_idx, single_src));
     }
 
-    // Parallel pre-warm of segment-level `BinaryFuse16` summaries when >= 4 surviving segments
-    // carry `seg_raw_filter` and are schema-safe for raw-token pruning so cold S3/NVMe hunts
-    // overlap range GETs (`T1.4`, P1-21).
+    // Parallel pre-warm of uncached segment-level `BinaryFuse16` summaries on `COL_PREFETCH_POOL`
+    // when >= 4 surviving segments carry `seg_raw_filter` and are schema-safe for raw-token
+    // pruning so cold S3/GCS/NVMe hunts overlap range GETs at full concurrency (`T1.4`, P1-21).
     if can_seg_raw_prune {
         let segs_with_raw: Vec<usize> = candidate_segs
             .iter()
             .filter_map(|&(idx, _)| {
                 let s = &segments[idx];
                 (s.footer().seg_raw_filter_len > 0
-                    && pruning_cf.can_prune_segment_raw_tokens(&s.footer().stripes))
+                    && !s.is_segment_raw_token_filter_cached()
+                    && pruning_cf.can_prune_segment_raw_tokens_for_segment(
+                        &s.footer().stripes,
+                        s.may_have_spilled_root_columns(),
+                    ))
                 .then_some(idx)
             })
             .collect();
         if segs_with_raw.len() >= 4 {
-            crate::storage::reader::io_pool_install(|| {
+            crate::storage::reader::column_prefetch_pool_install(|| {
                 segs_with_raw.par_iter().for_each(|&idx| {
                     let _ = segments[idx].read_segment_raw_token_filter();
                 });
@@ -7408,16 +7648,19 @@ fn collect_stripe_tasks(
 
     for (seg_idx, single_src) in candidate_segs {
         let seg = &segments[seg_idx];
-        // T1.4 + P1-21: Schema-guarded segment-level `BinaryFuse16` raw-token probe BEFORE
-        // touching any stripe filters (never prunes nested JSON object paths whose keys are
-        // absent from raw-token postings).
+        let seg_may_spill = seg.may_have_spilled_root_columns();
+        // T1.4 + P1-21 + Fable P1-1: Schema-guarded segment-level `BinaryFuse16` raw-token probe
+        // BEFORE touching any stripe filters (never prunes nested JSON object paths or spilled
+        // root fields whose keys/non-string values are absent from raw-token postings).
         if can_seg_raw_prune
             && seg.footer().seg_raw_filter_len > 0
-            && pruning_cf.can_prune_segment_raw_tokens(&seg.footer().stripes)
+            && pruning_cf
+                .can_prune_segment_raw_tokens_for_segment(&seg.footer().stripes, seg_may_spill)
         {
             let seg_raw_may_match = match seg.read_segment_raw_token_filter() {
-                Ok(Some(seg_filter)) => pruning_cf.may_match_segment_raw_tokens(
+                Ok(Some(seg_filter)) => pruning_cf.may_match_segment_raw_tokens_for_segment(
                     &seg.footer().stripes,
+                    seg_may_spill,
                     |tok| seg_filter.may_contain_token(tok),
                     |val| seg_filter.may_contain_value(val),
                 ),
@@ -7450,7 +7693,6 @@ fn collect_stripe_tasks(
         );
         let seg_can_prove_true =
             check_non_trivial_filter && compiled.inner.can_prove_true_from_filters(trigram_ver);
-        let seg_may_spill = segment_may_have_spilled_root(seg);
 
         for s_dir in &seg.footer().stripes {
             let check_fuse = if let Some(allow) = seg_stripe_allowlist {
@@ -7493,13 +7735,19 @@ fn collect_stripe_tasks(
                     }
                 }
                 seg_check_fuse_when_unpruned
-                    && pruning_cf.can_prune_stripe_with_schema(s_dir, trigram_ver)
+                    && pruning_cf.can_prune_stripe_with_schema_for_segment(
+                        s_dir,
+                        trigram_ver,
+                        seg_may_spill,
+                    )
             };
 
             let check_proven_true = seg_can_prove_true
-                && compiled
-                    .inner
-                    .can_prove_true_stripe_with_filters(s_dir, trigram_ver);
+                && compiled.inner.can_prove_true_stripe_with_filters_for_segment(
+                    s_dir,
+                    trigram_ver,
+                    seg_may_spill,
+                );
 
             let (active_rows, source_hint_enforced_in_rows) = compute_allowed_stripe_rows(
                 seg,
@@ -7571,7 +7819,7 @@ fn prefetch_stripe_filters_on_io_pool(
     cancel: Option<&QueryCancelContext>,
     cache_insert: bool,
 ) -> Result<HashMap<(usize, u32), Arc<StripeFilters>>> {
-    prefetch_stripe_filters_for_filter_on_io_pool(
+    prefetch_stripe_filters_for_filter_on_pool(
         segments,
         tasks,
         plan.map(|p| &p.scan_filter),
@@ -7579,6 +7827,29 @@ fn prefetch_stripe_filters_on_io_pool(
         cancel,
         None,
         cache_insert,
+        false,
+        4,
+    )
+}
+
+fn prefetch_stripe_filters_on_column_pool(
+    segments: &[Arc<SegmentReader>],
+    tasks: &[StripeTask],
+    plan: Option<&OptimizedNplPlan>,
+    pure_meta_filter: Option<&PureMetaFilter>,
+    cancel: Option<&QueryCancelContext>,
+    cache_insert: bool,
+) -> Result<HashMap<(usize, u32), Arc<StripeFilters>>> {
+    prefetch_stripe_filters_for_filter_on_pool(
+        segments,
+        tasks,
+        plan.map(|p| &p.scan_filter),
+        pure_meta_filter,
+        cancel,
+        None,
+        cache_insert,
+        true,
+        2,
     )
 }
 
@@ -7590,6 +7861,31 @@ fn prefetch_stripe_filters_for_filter_on_io_pool(
     cancel: Option<&QueryCancelContext>,
     abort: Option<&AtomicBool>,
     cache_insert: bool,
+) -> Result<HashMap<(usize, u32), Arc<StripeFilters>>> {
+    prefetch_stripe_filters_for_filter_on_pool(
+        segments,
+        tasks,
+        scan_filter,
+        pure_meta_filter,
+        cancel,
+        abort,
+        cache_insert,
+        false,
+        4,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefetch_stripe_filters_for_filter_on_pool(
+    segments: &[Arc<SegmentReader>],
+    tasks: &[StripeTask],
+    scan_filter: Option<&FilterExpr>,
+    pure_meta_filter: Option<&PureMetaFilter>,
+    cancel: Option<&QueryCancelContext>,
+    abort: Option<&AtomicBool>,
+    cache_insert: bool,
+    use_column_pool: bool,
+    min_cold_tasks: usize,
 ) -> Result<HashMap<(usize, u32), Arc<StripeFilters>>> {
     let cold_filter_tasks: Vec<(usize, u32)> = tasks
         .iter()
@@ -7610,36 +7906,40 @@ fn prefetch_stripe_filters_for_filter_on_io_pool(
             Some((t.seg_idx, t.stripe_idx))
         })
         .collect();
-    if cold_filter_tasks.len() < 4 {
+    if cold_filter_tasks.len() < min_cold_tasks {
         return Ok(HashMap::new());
     }
     let cancel_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-    let loaded: Vec<((usize, u32), Option<Arc<StripeFilters>>)> =
-        crate::storage::reader::io_pool_install(|| {
-            cold_filter_tasks
-                .par_iter()
-                .map(|&(seg_idx, stripe_idx)| {
-                    if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
-                        return ((seg_idx, stripe_idx), None);
-                    }
-                    if let Err(e) = check_cancel_ctx(cancel) {
-                        if let Ok(mut slot) = cancel_err.lock() {
-                            if slot.is_none() {
-                                *slot = Some(e);
-                            }
+    let run_prefetch = || {
+        cold_filter_tasks
+            .par_iter()
+            .map(|&(seg_idx, stripe_idx)| {
+                if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
+                    return ((seg_idx, stripe_idx), None);
+                }
+                if let Err(e) = check_cancel_ctx(cancel) {
+                    if let Ok(mut slot) = cancel_err.lock() {
+                        if slot.is_none() {
+                            *slot = Some(e);
                         }
-                        return ((seg_idx, stripe_idx), None);
                     }
-                    // Best-effort prefetch (Opus LOW #9): ignore individual stripe I/O errors here so
-                    // `head N` early-stop queries never fail on a later stripe they would never visit;
-                    // actual visited stripes still report I/O errors authoritatively during execution.
-                    let res = segments[seg_idx]
-                        .read_stripe_filters_with_policy(stripe_idx, cache_insert)
-                        .ok();
-                    ((seg_idx, stripe_idx), res)
-                })
-                .collect()
-        });
+                    return ((seg_idx, stripe_idx), None);
+                }
+                // Best-effort prefetch (Opus LOW #9): ignore individual stripe I/O errors here so
+                // `head N` early-stop queries never fail on a later stripe they would never visit;
+                // actual visited stripes still report I/O errors authoritatively during execution.
+                let res = segments[seg_idx]
+                    .read_stripe_filters_with_policy(stripe_idx, cache_insert)
+                    .ok();
+                ((seg_idx, stripe_idx), res)
+            })
+            .collect()
+    };
+    let loaded: Vec<((usize, u32), Option<Arc<StripeFilters>>)> = if use_column_pool {
+        crate::storage::reader::column_prefetch_pool_install(run_prefetch)
+    } else {
+        crate::storage::reader::io_pool_install(run_prefetch)
+    };
     if let Some(err) = cancel_err.into_inner().unwrap_or(None) {
         return Err(err);
     }
@@ -7861,12 +8161,13 @@ fn scan_segments_gear1_inner(
     let byte_budget = max_bytes.map(Gear1ByteBudget::new);
 
     enum BatchScanProgress {
-        Continue,
+        Continue { had_hits: bool },
         ReachedLimit,
         EscalateToGear2,
     }
 
     let mut process_reader_batch = |segments: &[Arc<SegmentReader>]| -> Result<BatchScanProgress> {
+        let batch_rows_before = rows_out.len();
         let tasks = collect_stripe_tasks(plan, compiled, segments, pre_pruned_stripes, rbac, stats);
         if let Some(t) = telemetry {
             t.add_stripes_total(tasks.len() as u64);
@@ -7875,7 +8176,7 @@ fn scan_segments_gear1_inner(
             cache_stripe_filters && tasks.len() <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
 
         let run_one = |task: &StripeTask,
-                       wave_filters: &HashMap<(usize, u32), Arc<StripeFilters>>|
+                       pre_probed: Option<bool>|
          -> Result<StripeGear1Output> {
             check_cancel_ctx(cancel)?;
             if byte_budget.as_ref().is_some_and(Gear1ByteBudget::is_exceeded) {
@@ -7899,31 +8200,36 @@ fn scan_segments_gear1_inner(
 
             let seg = &segments[task.seg_idx];
             let s_dir = &seg.footer().stripes[task.stripe_idx as usize];
-            let meta_proven_true =
-                stripe_filter_proven_true(plan, pure_meta_filter.as_ref(), seg, s_dir, task);
-            let filter_proven_true = match probe_stripe_filters_tristate(
-                seg,
-                s_dir,
-                compiled,
-                task,
-                Some(wave_filters),
-                batch_cache_filters,
-                meta_proven_true,
-            )? {
-                StripeFilterProbeOutcome::Pruned => {
-                    if let Some(t) = telemetry {
-                        t.record_stripe(0, s_dir.filter_len as u64);
+            let filter_proven_true = match pre_probed {
+                Some(proven) => proven,
+                None => {
+                    let meta_proven_true =
+                        stripe_filter_proven_true(plan, pure_meta_filter.as_ref(), seg, s_dir, task);
+                    match probe_stripe_filters_tristate(
+                        seg,
+                        s_dir,
+                        compiled,
+                        task,
+                        None,
+                        batch_cache_filters,
+                        meta_proven_true,
+                    )? {
+                        StripeFilterProbeOutcome::Pruned => {
+                            if let Some(t) = telemetry {
+                                t.record_stripe(0, s_dir.filter_len as u64);
+                            }
+                            return Ok(StripeGear1Output {
+                                pruned_fuse: true,
+                                aborted_byte_cap: false,
+                                rows_evaluated: 0,
+                                rows_matched: 0,
+                                rows: Vec::new(),
+                            });
+                        }
+                        StripeFilterProbeOutcome::ProvenTrue => true,
+                        StripeFilterProbeOutcome::MustScan => false,
                     }
-                    return Ok(StripeGear1Output {
-                        pruned_fuse: true,
-                        aborted_byte_cap: false,
-                        rows_evaluated: 0,
-                        rows_matched: 0,
-                        rows: Vec::new(),
-                    });
                 }
-                StripeFilterProbeOutcome::ProvenTrue => true,
-                StripeFilterProbeOutcome::MustScan => false,
             };
 
             let eval_count = task
@@ -8392,22 +8698,23 @@ fn scan_segments_gear1_inner(
             })
         };
 
-        // Execute inline for single-stripe queries (0 spawn overhead) and parallel waves on bounded
-        // QUERY_CPU_POOL for multi-stripe / multi-segment scans.
-        // For bounded bare-text keyword scans (`plan.scan_all_text && probe_limit <= 500`), ramp
-        // wave width exponentially (4 -> 8 -> 16 -> 32) so early hits satisfy `head N`
-        // without decompressing 32 stripes concurrently while still parallelizing wave 1.
-        let max_wave_width = if plan.select_all_fields { 4usize } else { 32usize };
+        // Decouple wide `StripeFilters` prefetch & bloom pruning (32 -> 48 stripes on
+        // `column_prefetch_pool_install`) from `plan.select_all_fields` Phase-B full-row
+        // materialization concurrency (capped at 4 surviving stripes) so selective / 0-hit
+        // scans prune 32-48 stripes per wave instead of serializing 4 stripes at a time!
+        // When a wave yields 0 hits, accelerate empty-hit ramping (`4 -> 16 -> 48`) so
+        // zero-match scans avoid extra serial round trips.
+        let exec_wave_width = if plan.select_all_fields { 4usize } else { 32usize };
+        let filter_max_window = 48usize;
         let mut wave_offset = 0usize;
-        let mut wave_width = if plan.scan_all_text && probe_limit <= 500 {
-            4usize.min(max_wave_width)
+        let mut filter_window_width = if plan.scan_all_text && probe_limit <= 500 {
+            4usize
         } else {
-            max_wave_width
+            32usize
         };
         while wave_offset < tasks.len() {
-            let chunk = &tasks[wave_offset..(wave_offset + wave_width).min(tasks.len())];
+            let chunk = &tasks[wave_offset..(wave_offset + filter_window_width).min(tasks.len())];
             wave_offset += chunk.len();
-            wave_width = wave_width.saturating_mul(2).min(max_wave_width);
             check_cancel_ctx(cancel)?;
             if byte_budget.as_ref().is_some_and(Gear1ByteBudget::is_exceeded) {
                 return Ok(BatchScanProgress::EscalateToGear2);
@@ -8415,8 +8722,10 @@ fn scan_segments_gear1_inner(
             if remaining_rows.load(Ordering::Acquire) == 0 {
                 return Ok(BatchScanProgress::ReachedLimit);
             }
-            // D30-11: wave-scoped filter prefetch; wave-local filters drop immediately after wave.
-            let wave_filters = prefetch_stripe_filters_on_io_pool(
+            let wave_rows_before = rows_out.len();
+            // Wide wave-scoped filter prefetch on `COL_PREFETCH_POOL`; prune in memory and drop
+            // filters immediately BEFORE Phase-B full-row materialization!
+            let wave_filters = prefetch_stripe_filters_on_column_pool(
                 segments,
                 chunk,
                 Some(plan),
@@ -8424,10 +8733,78 @@ fn scan_segments_gear1_inner(
                 cancel,
                 batch_cache_filters,
             )?;
-            let outputs: Vec<Result<StripeGear1Output>> =
-                if chunk.len() <= 1 || wave_needs_json_fallback(segments, chunk, compiled) {
-                    let mut seq_out = Vec::with_capacity(chunk.len());
-                    for t in chunk {
+            enum PreFilterStep<'a> {
+                Pruned {
+                    filter_len: u32,
+                },
+                Surviving {
+                    task: &'a StripeTask,
+                    pre_probed: Option<bool>,
+                },
+            }
+            let mut steps: Vec<PreFilterStep<'_>> = Vec::with_capacity(chunk.len());
+            for t in chunk {
+                let seg = &segments[t.seg_idx];
+                let s_dir = &seg.footer().stripes[t.stripe_idx as usize];
+                let meta_proven_true =
+                    stripe_filter_proven_true(plan, pure_meta_filter.as_ref(), seg, s_dir, t);
+                match try_probe_stripe_filters_in_memory(
+                    seg,
+                    s_dir,
+                    compiled,
+                    t,
+                    &wave_filters,
+                    meta_proven_true,
+                ) {
+                    Some(StripeFilterProbeOutcome::Pruned) => {
+                        steps.push(PreFilterStep::Pruned {
+                            filter_len: s_dir.filter_len,
+                        });
+                    }
+                    Some(StripeFilterProbeOutcome::ProvenTrue) => {
+                        steps.push(PreFilterStep::Surviving {
+                            task: t,
+                            pre_probed: Some(true),
+                        });
+                    }
+                    Some(StripeFilterProbeOutcome::MustScan) => {
+                        steps.push(PreFilterStep::Surviving {
+                            task: t,
+                            pre_probed: Some(false),
+                        });
+                    }
+                    None => {
+                        steps.push(PreFilterStep::Surviving {
+                            task: t,
+                            pre_probed: None,
+                        });
+                    }
+                }
+            }
+            drop(wave_filters);
+
+            let mut pending: Vec<(&StripeTask, Option<bool>)> = Vec::with_capacity(exec_wave_width);
+            let flush_pending = |pending: &mut Vec<(&StripeTask, Option<bool>)>,
+                                 stats: &mut ScanStats,
+                                 seen_cols: &mut BTreeSet<String>,
+                                 rows_out: &mut Vec<BTreeMap<String, Value>>|
+             -> Result<Option<BatchScanProgress>> {
+                if pending.is_empty() {
+                    return Ok(None);
+                }
+                let use_seq = pending.len() <= 1
+                    || pending.iter().any(|&(t, _)| {
+                        let seg = &segments[t.seg_idx];
+                        let s_dir = &seg.footer().stripes[t.stripe_idx as usize];
+                        ci_node_needs_json_eval(
+                            &compiled.root,
+                            s_dir,
+                            segment_may_have_spilled_root(seg),
+                        )
+                    });
+                let outputs: Vec<Result<StripeGear1Output>> = if use_seq {
+                    let mut seq_out = Vec::with_capacity(pending.len());
+                    for &(t, pre) in pending.iter() {
                         check_cancel_ctx(cancel)?;
                         if remaining_rows.load(Ordering::Acquire) == 0 {
                             break;
@@ -8435,44 +8812,87 @@ fn scan_segments_gear1_inner(
                         if byte_budget.as_ref().is_some_and(Gear1ByteBudget::is_exceeded) {
                             break;
                         }
-                        seq_out.push(run_one(t, &wave_filters));
+                        seq_out.push(run_one(t, pre));
                     }
                     seq_out
                 } else {
-                    QUERY_CPU_POOL.install(|| chunk.par_iter().map(|t| run_one(t, &wave_filters)).collect())
+                    QUERY_CPU_POOL.install(|| {
+                        pending
+                            .par_iter()
+                            .map(|&(t, pre)| run_one(t, pre))
+                            .collect()
+                    })
                 };
-            drop(wave_filters);
+                pending.clear();
 
-            if byte_budget.as_ref().is_some_and(Gear1ByteBudget::is_exceeded) {
-                return Ok(BatchScanProgress::EscalateToGear2);
+                if byte_budget.as_ref().is_some_and(Gear1ByteBudget::is_exceeded) {
+                    return Ok(Some(BatchScanProgress::EscalateToGear2));
+                }
+
+                for res in outputs {
+                    let out = res?;
+                    if out.aborted_byte_cap {
+                        return Ok(Some(BatchScanProgress::EscalateToGear2));
+                    }
+                    if out.pruned_fuse {
+                        stats.stripes_pruned_fuse += 1;
+                        continue;
+                    }
+                    if out.rows_evaluated > 0 || !out.rows.is_empty() {
+                        stats.stripes_scanned += 1;
+                    }
+                    stats.rows_evaluated += out.rows_evaluated;
+                    stats.rows_matched += out.rows_matched;
+                    for row_map in out.rows {
+                        for k in row_map.keys() {
+                            seen_cols.insert(k.clone());
+                        }
+                        rows_out.push(row_map);
+                        if rows_out.len() >= probe_limit {
+                            return Ok(Some(BatchScanProgress::ReachedLimit));
+                        }
+                    }
+                }
+                Ok(None)
+            };
+
+            for step in steps {
+                match step {
+                    PreFilterStep::Pruned { filter_len } => {
+                        stats.stripes_pruned_fuse += 1;
+                        if let Some(t) = telemetry {
+                            t.record_stripe(0, filter_len as u64);
+                        }
+                    }
+                    PreFilterStep::Surviving { task, pre_probed } => {
+                        pending.push((task, pre_probed));
+                        if pending.len() >= exec_wave_width {
+                            if let Some(prog) =
+                                flush_pending(&mut pending, stats, &mut seen_cols, &mut rows_out)?
+                            {
+                                return Ok(prog);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(prog) =
+                flush_pending(&mut pending, stats, &mut seen_cols, &mut rows_out)?
+            {
+                return Ok(prog);
             }
 
-            for res in outputs {
-                let out = res?;
-                if out.aborted_byte_cap {
-                    return Ok(BatchScanProgress::EscalateToGear2);
-                }
-                if out.pruned_fuse {
-                    stats.stripes_pruned_fuse += 1;
-                    continue;
-                }
-                if out.rows_evaluated > 0 || !out.rows.is_empty() {
-                    stats.stripes_scanned += 1;
-                }
-                stats.rows_evaluated += out.rows_evaluated;
-                stats.rows_matched += out.rows_matched;
-                for row_map in out.rows {
-                    for k in row_map.keys() {
-                        seen_cols.insert(k.clone());
-                    }
-                    rows_out.push(row_map);
-                    if rows_out.len() >= probe_limit {
-                        return Ok(BatchScanProgress::ReachedLimit);
-                    }
-                }
+            if rows_out.len() == wave_rows_before {
+                filter_window_width = filter_window_width
+                    .saturating_mul(4)
+                    .min(filter_max_window);
+            } else {
+                filter_window_width = filter_window_width.saturating_mul(2).min(32usize);
             }
         }
-        Ok(BatchScanProgress::Continue)
+        Ok(BatchScanProgress::Continue {
+            had_hits: rows_out.len() > batch_rows_before,
+        })
     };
 
     match batches {
@@ -8489,17 +8909,47 @@ fn scan_segments_gear1_inner(
             batch_size,
             scan_resistant,
         } => {
-            for seg_chunk in segments.chunks(batch_size.max(1)) {
+            let max_step = batch_size.max(1);
+            let ramp_lazy_wave = !has_post_where
+                && (plan.early_limit.is_some_and(|l| l <= LAZY_RAMP_MAX_LIMIT)
+                    || probe_limit <= LAZY_RAMP_MAX_LIMIT);
+            let mut step = if ramp_lazy_wave {
+                LAZY_RAMP_INITIAL_BATCH_SIZE.min(max_step)
+            } else {
+                max_step
+            };
+            let mut offset = 0usize;
+            while offset < segments.len() {
                 check_cancel_ctx(cancel)?;
-                let opened = open_live_segment_batch(seg_chunk, scan_resistant);
+                let end = (offset + step).min(segments.len());
+                let seg_chunk = &segments[offset..end];
+                offset = end;
+                let opened = open_live_segment_batch_with_cancel(
+                    seg_chunk,
+                    scan_resistant,
+                    cancel,
+                    None,
+                );
+                check_cancel_ctx(cancel)?;
                 open_failures.record(&opened);
-                if opened.readers.is_empty() {
-                    continue;
-                }
-                let progress = process_reader_batch(&opened.readers)?;
+                let progress = if opened.readers.is_empty() {
+                    BatchScanProgress::Continue { had_hits: false }
+                } else {
+                    process_reader_batch(&opened.readers)?
+                };
                 drop(opened);
                 match progress {
-                    BatchScanProgress::Continue => {}
+                    BatchScanProgress::Continue { had_hits } => {
+                        if ramp_lazy_wave {
+                            if !had_hits {
+                                // Zero-hit wave: accelerate ramp (`4 -> 16 -> 48`) so zero-match
+                                // scans avoid extra serial remote-open round trips!
+                                step = step.saturating_mul(4).min(max_step);
+                            } else {
+                                step = step.saturating_mul(2).min(max_step);
+                            }
+                        }
+                    }
                     BatchScanProgress::ReachedLimit => break,
                     BatchScanProgress::EscalateToGear2 => {
                         return Ok(Gear1ScanOutcome::EscalateToGear2);
@@ -10848,8 +11298,25 @@ fn stream_live_segments_to_duckdb(
     let mut scan_cols = duck_plan.scan_columns_excluding_right(right_table_cols);
     extend_prevalence_auto_scalar_cols_set(&plan.stages, duck_plan.select_all_fields, &mut scan_cols);
 
+    let lazy_scan_resistant = crate::storage::live_store::live_segments_scan_resistant(live_segments);
+    let mut schemas_hydrated = false;
+    if (plan.has_join || duck_plan.select_all_fields) && !live_segments.is_empty() {
+        hydrate_lazy_schemas_parallel_with_cancel(
+            live_segments,
+            batch_size,
+            lazy_scan_resistant,
+            cancel,
+            open_failures,
+        )?;
+        schemas_hydrated = true;
+    }
+
     if plan.has_join && !live_segments.is_empty() {
-        let seg_avail_sets: Vec<HashSet<String>> = live_segments
+        let hydrated_join: Vec<&Arc<LiveSegment>> = live_segments
+            .iter()
+            .filter(|s| s.summary_has_cached_schema())
+            .collect();
+        let seg_avail_sets: Vec<HashSet<String>> = hydrated_join
             .iter()
             .map(|seg| seg.summary_scalar_columns().iter().cloned().collect())
             .collect();
@@ -10860,7 +11327,7 @@ fn stream_live_segments_to_duckdb(
             {
                 return true;
             }
-            live_segments.iter().zip(seg_avail_sets.iter()).any(|(seg, avail)| {
+            hydrated_join.iter().zip(seg_avail_sets.iter()).any(|(seg, avail)| {
                 let (phys, needs_tail) = CompatAdapter::physical_columns_for_segment_with_arrays(
                     std::slice::from_ref(col),
                     seg.summary_ocsf_version(),
@@ -10874,27 +11341,62 @@ fn stream_live_segments_to_duckdb(
         });
     }
 
-    let logical_cols = expand_select_all_logical_cols(
-        &scan_cols,
-        duck_plan.select_all_fields,
-        live_segments,
-        rbac,
-        if duck_plan.has_join {
-            Some(right_table_cols)
-        } else {
-            None
-        },
-    );
+    let logical_cols = if duck_plan.select_all_fields {
+        let hydrated_expand: Vec<&Arc<LiveSegment>> = live_segments
+            .iter()
+            .filter(|s| s.summary_has_cached_schema())
+            .collect();
+        expand_select_all_logical_cols(
+            &scan_cols,
+            true,
+            &hydrated_expand,
+            rbac,
+            if duck_plan.has_join {
+                Some(right_table_cols)
+            } else {
+                None
+            },
+        )
+    } else {
+        expand_select_all_logical_cols(
+            &scan_cols,
+            false,
+            &[] as &[SegmentReader],
+            rbac,
+            if duck_plan.has_join {
+                Some(right_table_cols)
+            } else {
+                None
+            },
+        )
+    };
 
-    let col_specs: Vec<HotColSpec> = infer_arrow_col_specs(&logical_cols, live_segments)
-        .into_iter()
-        .map(|s| HotColSpec {
-            name: s.name,
-            dtype: s.dtype,
-            nullable: s.nullable,
-            is_array_leaf: s.is_array_leaf,
-        })
-        .collect();
+    let col_specs: Vec<HotColSpec> = if any_col_needs_segment_schema(&logical_cols) {
+        if !schemas_hydrated {
+            hydrate_lazy_schemas_parallel_with_cancel(
+                live_segments,
+                batch_size,
+                lazy_scan_resistant,
+                cancel,
+                open_failures,
+            )?;
+        }
+        let hydrated_specs: Vec<&Arc<LiveSegment>> = live_segments
+            .iter()
+            .filter(|s| s.summary_has_cached_schema())
+            .collect();
+        infer_arrow_col_specs(&logical_cols, &hydrated_specs)
+    } else {
+        infer_arrow_col_specs(&logical_cols, &[] as &[SegmentReader])
+    }
+    .into_iter()
+    .map(|s| HotColSpec {
+        name: s.name,
+        dtype: s.dtype,
+        nullable: s.nullable,
+        is_array_leaf: s.is_array_leaf,
+    })
+    .collect();
     let (post_where_arrays, post_where_needs_keyword) =
         collect_post_where_helpers(&duck_plan.stages);
 
@@ -18288,6 +18790,7 @@ fn apply_post_agg_stages_columnar(
         .collect();
     let post_budget = Gear1ByteBudget::new(configured_post_agg_budget_bytes());
     let max_values_list_bytes = configured_values_list_finalize_max_bytes();
+    let max_groups = configured_gear1_max_groups();
     let mut post_truncated = false;
     for stage in trailing {
         match stage {
@@ -18587,7 +19090,7 @@ fn apply_post_agg_stages_columnar(
                         ) {
                             return Ok(None);
                         }
-                    } else if groups.len() < GEAR1_MAX_GROUPS {
+                    } else if groups.len() < max_groups {
                         let key_bytes = group_key_heap_bytes(&gk).saturating_add(64);
                         if !post_budget.charge(key_bytes) {
                             return Ok(None);
@@ -18720,7 +19223,7 @@ fn apply_post_agg_stages_columnar(
                             ) {
                                 return Ok(None);
                             }
-                        } else if groups.len() < GEAR1_MAX_GROUPS {
+                        } else if groups.len() < max_groups {
                             let key_bytes = group_key_heap_bytes(&gk).saturating_add(64);
                             if !post_budget.charge(key_bytes) {
                                 return Ok(None);
@@ -18800,7 +19303,7 @@ fn apply_post_agg_stages_columnar(
                         ) {
                             return Ok(None);
                         }
-                    } else if groups.len() < GEAR1_MAX_GROUPS {
+                    } else if groups.len() < max_groups {
                         let key_bytes = group_key_heap_bytes(&gk).saturating_add(64);
                         if !post_budget.charge(key_bytes) {
                             return Ok(None);
@@ -18874,7 +19377,7 @@ fn apply_post_agg_stages_columnar(
                     let gk = build_typed_group_key(row, &col_idx_map, None, fields);
                     if let Some(c) = counts.get_mut(&gk) {
                         *c += 1;
-                    } else if counts.len() < GEAR1_MAX_GROUPS {
+                    } else if counts.len() < max_groups {
                         counts.insert(gk, 1);
                     } else {
                         post_truncated = true;
@@ -18937,7 +19440,7 @@ fn apply_post_agg_stages_columnar(
                         if ts > kept[slot].0 {
                             kept[slot] = (ts, (row, budget));
                         }
-                    } else if key_to_slot.len() < GEAR1_MAX_GROUPS {
+                    } else if key_to_slot.len() < max_groups {
                         let slot = kept.len();
                         key_to_slot.insert(gk, slot);
                         kept.push((ts, (row, budget)));
@@ -19361,6 +19864,10 @@ fn partition_header_only_stats(
             by: &'a [String],
             fields: Vec<HeaderField>,
         },
+        Timechart {
+            span_ms: i64,
+            alias: &'a str,
+        },
         TopRare {
             limit: usize,
             fields_raw: &'a [String],
@@ -19387,6 +19894,20 @@ fn partition_header_only_stats(
                 fields.push(hf);
             }
             HeaderKind::Stats { aggs, by, fields }
+        }
+        PipeStage::Timechart { span_ms, aggs, by } => {
+            if *span_ms <= 0
+                || plan.stages.len() != 1
+                || !by.is_empty()
+                || aggs.len() != 1
+                || !matches!(aggs[0].func, AggFunc::Count)
+            {
+                return HeaderOnlyPartitionOutcome::Fallback;
+            }
+            HeaderKind::Timechart {
+                span_ms: *span_ms,
+                alias: aggs[0].alias.as_str(),
+            }
         }
         PipeStage::Top {
             limit,
@@ -19438,6 +19959,11 @@ fn partition_header_only_stats(
 
     let group_fields: &[HeaderField] = match &kind {
         HeaderKind::Stats { fields, .. } | HeaderKind::TopRare { fields, .. } => fields,
+        HeaderKind::Timechart { .. } => &[],
+    };
+    let timechart_span_ms: Option<i64> = match &kind {
+        HeaderKind::Timechart { span_ms, .. } => Some(*span_ms),
+        _ => None,
     };
     let needs_time_extrema = matches!(
         &kind,
@@ -19452,8 +19978,9 @@ fn partition_header_only_stats(
     let needs_per_stid = needs_source_type_name || rbac.is_source_restricted();
 
     // Partition segments into: (1) metadata-pruned, (2) O(1) header-accumulated, or
-    // (3) remainder requiring Tier-B scan (straddling time bounds, masked with time extrema,
-    // multi-source with time extrema, quarantine stid=0, missing metadata.log_source, etc.).
+    // (3) remainder requiring Tier-B scan (straddling time bounds / multi-bucket timechart,
+    // masked with time extrema, multi-source with time extrema, quarantine stid=0, missing
+    // metadata.log_source, etc.).
     let mut groups: HashMap<Vec<TypedCell>, HeaderGroupAcc> = HashMap::new();
     let mut total_authorized_rows: u64 = 0;
     let mut total_min_time_ms: i64 = i64::MAX;
@@ -19478,7 +20005,10 @@ fn partition_header_only_stats(
             continue;
         }
         let has_valid_time_bounds = meta.min_event_time_ms <= meta.max_event_time_ms;
-        if (pmf.min_time_ms.is_some() || pmf.max_time_ms.is_some() || needs_time_extrema)
+        if (pmf.min_time_ms.is_some()
+            || pmf.max_time_ms.is_some()
+            || needs_time_extrema
+            || timechart_span_ms.is_some())
             && !has_valid_time_bounds
         {
             remainder_indices.push(idx);
@@ -19506,6 +20036,18 @@ fn partition_header_only_stats(
                 continue;
             }
         }
+        let single_bucket_ms: Option<i64> = if let Some(span_ms) = timechart_span_ms {
+            let lo_b = timechart_bucket_ms(meta.min_event_time_ms, span_ms);
+            let hi_b = timechart_bucket_ms(meta.max_event_time_ms, span_ms);
+            if lo_b != hi_b {
+                // Segment straddles multiple timechart buckets -> scan ONLY this segment in Tier-B!
+                remainder_indices.push(idx);
+                continue;
+            }
+            Some(lo_b)
+        } else {
+            None
+        };
         if pmf.allowed_sources.is_some()
             && !segment_source_type_hint_may_match(
                 pmf.allowed_sources.as_deref(),
@@ -19582,16 +20124,20 @@ fn partition_header_only_stats(
             } else {
                 None
             };
-            let key: Vec<TypedCell> = group_fields
-                .iter()
-                .map(|hf| match hf {
-                    HeaderField::ClassUid => TypedCell::I64(meta.class_uid as i64),
-                    HeaderField::SourceType => {
-                        TypedCell::Str(single_st_name.expect("validated above").to_string())
-                    }
-                    HeaderField::MetadataLogSource => unreachable!(),
-                })
-                .collect();
+            let key: Vec<TypedCell> = if let Some(bucket_ms) = single_bucket_ms {
+                vec![TypedCell::I64(bucket_ms)]
+            } else {
+                group_fields
+                    .iter()
+                    .map(|hf| match hf {
+                        HeaderField::ClassUid => TypedCell::I64(meta.class_uid as i64),
+                        HeaderField::SourceType => {
+                            TypedCell::Str(single_st_name.expect("validated above").to_string())
+                        }
+                        HeaderField::MetadataLogSource => unreachable!(),
+                    })
+                    .collect()
+            };
             groups
                 .entry(key)
                 .or_insert(HeaderGroupAcc {
@@ -19606,13 +20152,17 @@ fn partition_header_only_stats(
         }
 
         if !needs_per_stid {
-            let key: Vec<TypedCell> = group_fields
-                .iter()
-                .map(|hf| match hf {
-                    HeaderField::ClassUid => TypedCell::I64(meta.class_uid as i64),
-                    HeaderField::SourceType | HeaderField::MetadataLogSource => unreachable!(),
-                })
-                .collect();
+            let key: Vec<TypedCell> = if let Some(bucket_ms) = single_bucket_ms {
+                vec![TypedCell::I64(bucket_ms)]
+            } else {
+                group_fields
+                    .iter()
+                    .map(|hf| match hf {
+                        HeaderField::ClassUid => TypedCell::I64(meta.class_uid as i64),
+                        HeaderField::SourceType | HeaderField::MetadataLogSource => unreachable!(),
+                    })
+                    .collect()
+            };
             groups
                 .entry(key)
                 .or_insert(HeaderGroupAcc {
@@ -19706,15 +20256,19 @@ fn partition_header_only_stats(
                 continue;
             }
             for (st_name, cnt) in pending {
-                let key: Vec<TypedCell> = group_fields
-                    .iter()
-                    .map(|hf| match hf {
-                        HeaderField::ClassUid => TypedCell::I64(meta.class_uid as i64),
-                        HeaderField::SourceType | HeaderField::MetadataLogSource => {
-                            TypedCell::Str(st_name.to_string())
-                        }
-                    })
-                    .collect();
+                let key: Vec<TypedCell> = if let Some(bucket_ms) = single_bucket_ms {
+                    vec![TypedCell::I64(bucket_ms)]
+                } else {
+                    group_fields
+                        .iter()
+                        .map(|hf| match hf {
+                            HeaderField::ClassUid => TypedCell::I64(meta.class_uid as i64),
+                            HeaderField::SourceType | HeaderField::MetadataLogSource => {
+                                TypedCell::Str(st_name.to_string())
+                            }
+                        })
+                        .collect()
+                };
                 groups
                     .entry(key)
                     .or_insert(HeaderGroupAcc {
@@ -19790,6 +20344,19 @@ fn partition_header_only_stats(
                 sort_rows_by_group_key(&mut rows, by.len());
                 rows
             };
+            (cols, rows)
+        }
+        HeaderKind::Timechart { alias, .. } => {
+            let cols = vec!["_time_bucket_ms".to_string(), alias.to_string()];
+            let mut rows: Vec<Vec<TypedCell>> = groups
+                .into_iter()
+                .filter(|(_, acc)| acc.count > 0)
+                .map(|(mut key, acc)| {
+                    key.push(TypedCell::I64(acc.count as i64));
+                    key
+                })
+                .collect();
+            sort_rows_by_group_key(&mut rows, 1);
             (cols, rows)
         }
         HeaderKind::TopRare {
@@ -21191,7 +21758,10 @@ struct StripeAggOutput {
 
 #[inline]
 fn timechart_bucket_ms(event_time_ms: i64, span_ms: i64) -> i64 {
-    ((event_time_ms as f64) / (span_ms as f64)).floor() as i64 * span_ms
+    if span_ms <= 0 {
+        return event_time_ms;
+    }
+    event_time_ms.div_euclid(span_ms).saturating_mul(span_ms)
 }
 
 /// Thread-local grouped-aggregation accumulator used by Rayon work-stealing
@@ -21201,6 +21771,12 @@ fn timechart_bucket_ms(event_time_ms: i64, span_ms: i64) -> i64 {
 /// `O(num_stripes)` serial coordinator merges to `O(cpu_threads)` parallel tree reductions!)
 /// while strictly enforcing `GEAR1_MAX_GROUPS`, `GEAR1_MAX_DC_ENTRIES` (for un-interned general
 /// distinct sets), and the shared `64 MiB` `Gear1ByteBudget`.
+/// Fixed per-entry heap accounting cost (bytes) for integer/fixed-width aggregate groups
+/// (`u64` packed IPv4, `i64`, `Option<i64>`, dense timechart buckets, packed u64/u128 keys) so
+/// `heap_budget` guards against `threads * 2M` group OOMs even when every aggregate slot is
+/// fixed-width (`count`/`sum`/`avg`, whose own `estimated_heap_bytes()` is 0) (P2-6).
+const GEAR1_FIXED_GROUP_ENTRY_BYTES: usize = 48;
+
 struct ThreadLocalAgg {
     stripes_pruned_fuse: usize,
     stripes_scanned: usize,
@@ -21218,10 +21794,12 @@ struct ThreadLocalAgg {
     dc_entries: usize,
     /// Exact heap bytes currently charged by this `ThreadLocalAgg` to `heap_budget`.
     charged_bytes: usize,
+    /// Active Gear-1 group cap captured once at query start.
+    max_groups: usize,
 }
 
 impl ThreadLocalAgg {
-    fn new(dense_tc_template: Option<(i64, usize)>) -> Self {
+    fn new(dense_tc_template: Option<(i64, usize)>, max_groups: usize) -> Self {
         Self {
             stripes_pruned_fuse: 0,
             stripes_scanned: 0,
@@ -21237,6 +21815,7 @@ impl ThreadLocalAgg {
             merged_dense_tc: dense_tc_template.map(|(base, n)| (base, vec![None; n])),
             dc_entries: 0,
             charged_bytes: 0,
+            max_groups,
         }
     }
 
@@ -21363,7 +21942,7 @@ impl ThreadLocalAgg {
                         }
                     } else {
                         if self.merged_str.len().saturating_add(self.merged_ipv4.len())
-                            >= GEAR1_MAX_GROUPS
+                            >= self.max_groups
                         {
                             ok = false;
                             break;
@@ -21396,13 +21975,15 @@ impl ThreadLocalAgg {
                         }
                     } else {
                         if self.merged_ipv4.len().saturating_add(self.merged_str.len())
-                            >= GEAR1_MAX_GROUPS
+                            >= self.max_groups
                         {
                             ok = false;
                             break;
                         }
                         self.dc_entries += Self::slot_general_dc_entries(&slots);
-                        let sb = slots.estimated_heap_bytes();
+                        let sb = slots
+                            .estimated_heap_bytes()
+                            .saturating_add(GEAR1_FIXED_GROUP_ENTRY_BYTES);
                         if !self.charge(sb, heap_budget) {
                             ok = false;
                         }
@@ -21441,7 +22022,11 @@ impl ThreadLocalAgg {
                                 }
                             } else {
                                 this.dc_entries += Self::slot_general_dc_entries(&slots);
-                                let sb = slots.estimated_heap_bytes().min(isize::MAX as usize) as isize;
+                                let sb = slots
+                                    .estimated_heap_bytes()
+                                    .saturating_add(GEAR1_FIXED_GROUP_ENTRY_BYTES)
+                                    .min(isize::MAX as usize)
+                                    as isize;
                                 g_grid[b_idx] = Some(slots);
                                 sb
                             };
@@ -21466,11 +22051,13 @@ impl ThreadLocalAgg {
                             None => return false,
                         }
                     } else {
-                        if this.merged_i64.len() >= GEAR1_MAX_GROUPS {
+                        if this.merged_i64.len() >= this.max_groups {
                             return false;
                         }
                         this.dc_entries += Self::slot_general_dc_entries(&slots);
-                        let sb = slots.estimated_heap_bytes();
+                        let sb = slots
+                            .estimated_heap_bytes()
+                            .saturating_add(GEAR1_FIXED_GROUP_ENTRY_BYTES);
                         if !this.charge(sb, heap_budget) {
                             return false;
                         }
@@ -21513,12 +22100,14 @@ impl ThreadLocalAgg {
                             None => ok = false,
                         }
                     } else {
-                        if self.merged_i64.len() >= GEAR1_MAX_GROUPS {
+                        if self.merged_i64.len() >= self.max_groups {
                             ok = false;
                             break;
                         }
                         self.dc_entries += Self::slot_general_dc_entries(&slots);
-                        let sb = slots.estimated_heap_bytes();
+                        let sb = slots
+                            .estimated_heap_bytes()
+                            .saturating_add(GEAR1_FIXED_GROUP_ENTRY_BYTES);
                         if !self.charge(sb, heap_budget) {
                             ok = false;
                         }
@@ -21547,12 +22136,14 @@ impl ThreadLocalAgg {
                             None => ok = false,
                         }
                     } else {
-                        if self.merged_opt_i64.len() >= GEAR1_MAX_GROUPS {
+                        if self.merged_opt_i64.len() >= self.max_groups {
                             ok = false;
                             break;
                         }
                         self.dc_entries += Self::slot_general_dc_entries(&slots);
-                        let sb = slots.estimated_heap_bytes();
+                        let sb = slots
+                            .estimated_heap_bytes()
+                            .saturating_add(GEAR1_FIXED_GROUP_ENTRY_BYTES);
                         if !self.charge(sb, heap_budget) {
                             ok = false;
                         }
@@ -21581,7 +22172,7 @@ impl ThreadLocalAgg {
                             None => ok = false,
                         }
                     } else {
-                        if self.merged_gen.len() >= GEAR1_MAX_GROUPS {
+                        if self.merged_gen.len() >= self.max_groups {
                             ok = false;
                             break;
                         }
@@ -21714,7 +22305,7 @@ impl ThreadLocalAgg {
                         }
                     }
                 } else {
-                    if a.merged_str.len().saturating_add(a.merged_ipv4.len()) >= GEAR1_MAX_GROUPS {
+                    if a.merged_str.len().saturating_add(a.merged_ipv4.len()) >= a.max_groups {
                         ok = false;
                         break;
                     }
@@ -21731,7 +22322,9 @@ impl ThreadLocalAgg {
         if ok {
             for (k, b_slots) in b.merged_ipv4.drain() {
                 if let Some(a_slots) = a.merged_ipv4.get_mut(&k) {
-                    let dup_bytes = b_slots.estimated_heap_bytes();
+                    let dup_bytes = b_slots
+                        .estimated_heap_bytes()
+                        .saturating_add(GEAR1_FIXED_GROUP_ENTRY_BYTES);
                     match a_slots.merge_from_with_interners(
                         b_slots,
                         agg_dc_interners,
@@ -21751,7 +22344,7 @@ impl ThreadLocalAgg {
                         }
                     }
                 } else {
-                    if a.merged_ipv4.len().saturating_add(a.merged_str.len()) >= GEAR1_MAX_GROUPS {
+                    if a.merged_ipv4.len().saturating_add(a.merged_str.len()) >= a.max_groups {
                         ok = false;
                         break;
                     }
@@ -21774,7 +22367,9 @@ impl ThreadLocalAgg {
                         for (a_opt, b_opt) in a_grid.iter_mut().zip(b_grid.into_iter()) {
                             let Some(b_slots) = b_opt else { continue };
                             if let Some(ref mut a_slots) = a_opt {
-                                let dup_bytes = b_slots.estimated_heap_bytes();
+                                let dup_bytes = b_slots
+                                    .estimated_heap_bytes()
+                                    .saturating_add(GEAR1_FIXED_GROUP_ENTRY_BYTES);
                                 match a_slots.merge_from_with_interners(
                                     b_slots,
                                     agg_dc_interners,
@@ -21807,7 +22402,9 @@ impl ThreadLocalAgg {
                             let Some(b_slots) = opt else { continue };
                             let bucket = b_base.saturating_add((idx as i64) * span_ms);
                             if let Some(a_slots) = a.merged_i64.get_mut(&bucket) {
-                                let dup_bytes = b_slots.estimated_heap_bytes();
+                                let dup_bytes = b_slots
+                                    .estimated_heap_bytes()
+                                    .saturating_add(GEAR1_FIXED_GROUP_ENTRY_BYTES);
                                 match a_slots.merge_from_with_interners(
                                     b_slots,
                                     agg_dc_interners,
@@ -21827,7 +22424,7 @@ impl ThreadLocalAgg {
                                     }
                                 }
                             } else {
-                                if a.merged_i64.len() >= GEAR1_MAX_GROUPS {
+                                if a.merged_i64.len() >= a.max_groups {
                                     ok = false;
                                     break;
                                 }
@@ -21855,7 +22452,9 @@ impl ThreadLocalAgg {
         if ok {
             for (k, b_slots) in b.merged_i64.drain() {
                 if let Some(a_slots) = a.merged_i64.get_mut(&k) {
-                    let dup_bytes = b_slots.estimated_heap_bytes();
+                    let dup_bytes = b_slots
+                        .estimated_heap_bytes()
+                        .saturating_add(GEAR1_FIXED_GROUP_ENTRY_BYTES);
                     match a_slots.merge_from_with_interners(
                         b_slots,
                         agg_dc_interners,
@@ -21875,7 +22474,7 @@ impl ThreadLocalAgg {
                         }
                     }
                 } else {
-                    if a.merged_i64.len() >= GEAR1_MAX_GROUPS {
+                    if a.merged_i64.len() >= a.max_groups {
                         ok = false;
                         break;
                     }
@@ -21892,7 +22491,9 @@ impl ThreadLocalAgg {
         if ok {
             for (k, b_slots) in b.merged_opt_i64.drain() {
                 if let Some(a_slots) = a.merged_opt_i64.get_mut(&k) {
-                    let dup_bytes = b_slots.estimated_heap_bytes();
+                    let dup_bytes = b_slots
+                        .estimated_heap_bytes()
+                        .saturating_add(GEAR1_FIXED_GROUP_ENTRY_BYTES);
                     match a_slots.merge_from_with_interners(
                         b_slots,
                         agg_dc_interners,
@@ -21912,7 +22513,7 @@ impl ThreadLocalAgg {
                         }
                     }
                 } else {
-                    if a.merged_opt_i64.len() >= GEAR1_MAX_GROUPS {
+                    if a.merged_opt_i64.len() >= a.max_groups {
                         ok = false;
                         break;
                     }
@@ -21951,7 +22552,7 @@ impl ThreadLocalAgg {
                         }
                     }
                 } else {
-                    if a.merged_gen.len() >= GEAR1_MAX_GROUPS {
+                    if a.merged_gen.len() >= a.max_groups {
                         ok = false;
                         break;
                     }
@@ -22032,6 +22633,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
     mut out_active_open: Option<&mut Vec<Arc<SegmentReader>>>,
 ) -> Result<Gear1AggOutcome> {
     check_cancel_ctx(cancel)?;
+    let max_groups = configured_gear1_max_groups();
     let prefix = &plan.stages[..core_idx];
     let compiled_prefix = CompiledPreAggPrefix::compile(prefix)?;
     let has_prefix = !compiled_prefix.is_empty();
@@ -22103,9 +22705,34 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
         agg_cols_set.insert(arr);
     }
     let agg_logical_cols: Vec<String> = agg_cols_set.into_iter().collect();
-    let specs_vec = match &precollected_open {
-        Some((_, active)) => infer_arrow_col_specs(&agg_logical_cols, active),
-        None => infer_arrow_col_specs(&agg_logical_cols, schema_segments),
+    let specs_vec = match (&precollected_open, &batches) {
+        (Some((_, active)), _) => infer_arrow_col_specs(&agg_logical_cols, active),
+        (
+            None,
+            SegmentBatchSource::Lazy {
+                segments,
+                batch_size,
+                scan_resistant,
+            },
+        ) => {
+            if any_col_needs_segment_schema(&agg_logical_cols) {
+                hydrate_lazy_schemas_parallel_with_cancel(
+                    segments,
+                    *batch_size,
+                    *scan_resistant,
+                    cancel,
+                    open_failures,
+                )?;
+                let hydrated: Vec<&Arc<LiveSegment>> = segments
+                    .iter()
+                    .filter(|s| s.summary_has_cached_schema())
+                    .collect();
+                infer_arrow_col_specs(&agg_logical_cols, &hydrated)
+            } else {
+                infer_arrow_col_specs(&agg_logical_cols, &[] as &[SegmentReader])
+            }
+        }
+        (None, _) => infer_arrow_col_specs(&agg_logical_cols, schema_segments),
     };
     let specs_map: HashMap<String, ArrowColSpec> = specs_vec
         .into_iter()
@@ -22128,11 +22755,13 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
         .map(|a| a.input_field().and_then(|f| specs_map.get(f).cloned()))
         .collect();
     let count_eval_compiled: Vec<Option<CiCompiledFilter>> = compile_agg_filters(aggs)?;
-    // Shared 64 MiB heap-byte budget across ShardedStringInterners / ReversibleShardedInterners
-    // (48 MiB cap), per-stripe/merged group keys, pre-agg chunk scratch overlays,
+    // Dynamic per-query (`clamp(ram / 64, 64 MiB, 512 MiB)`) + process-wide global pool
+    // (`clamp(ram / 4, 256 MiB, 8 GiB)`, R3-11) heap-byte budget across ShardedStringInterners /
+    // ReversibleShardedInterners (48 MiB cap), per-stripe/merged group keys (including 48 B/entry
+    // fixed-width integer/IPv4 groups), pre-agg chunk scratch overlays,
     // DistinctSet::Ipv4Compact/GlobalCompact/Utf8/General, EstDistinct HLL sketches,
     // BoundedDdSketch percentiles, and AggSlot::Min/Max/Earliest/Latest/First/Last strings!
-    let heap_budget = Arc::new(Gear1ByteBudget::new(GEAR1_AGG_MAX_HEAP_BYTES));
+    let heap_budget = Arc::new(new_gear1_agg_heap_budget());
     let agg_dc_interners: Vec<Option<ShardedStringInterner>> = aggs
         .iter()
         .zip(agg_specs.iter())
@@ -22235,8 +22864,11 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                 KeyStrategy::SingleStr => {
                     key.len() == 1 && matches!(key[0], TypedCell::Str(_))
                 }
+                KeyStrategy::SingleI64Timechart => {
+                    key.len() == 1 && matches!(key[0], TypedCell::I64(_))
+                }
                 KeyStrategy::General => true,
-                KeyStrategy::SingleI64Timechart | KeyStrategy::TimechartSingleStr => false,
+                KeyStrategy::TimechartSingleStr => false,
             });
         for (key, acc) in &seed.groups {
             if acc.count == 0 {
@@ -22325,7 +22957,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
 
     // Merged accumulator shared across ALL prefetch windows and ALL lazy segment batches
     // (`agg_dc_interners` is shared across all batches so `dc(...)` IDs merge bit-identically!).
-    let mut global_acc = ThreadLocalAgg::new(dense_tc_template);
+    let mut global_acc = ThreadLocalAgg::new(dense_tc_template, max_groups);
     if let Some(seed) = header_seed {
         global_acc.rows_matched = global_acc
             .rows_matched
@@ -22356,12 +22988,17 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                     ));
                 }
             }
-            KeyStrategy::SingleI64Col => {
+            KeyStrategy::SingleI64Col | KeyStrategy::SingleI64Timechart => {
                 for (key, acc) in seed.groups {
                     if acc.count == 0 {
                         continue;
                     }
                     if let Some(TypedCell::I64(v)) = key.first() {
+                        if global_acc.merged_i64.len() >= max_groups
+                            || !global_acc.charge(GEAR1_FIXED_GROUP_ENTRY_BYTES, &heap_budget)
+                        {
+                            return Ok(Gear1AggOutcome::EscalateToGear2);
+                        }
                         global_acc.merged_i64.insert(
                             *v,
                             build_seed_slots(acc.count, acc.min_time_ms, acc.max_time_ms),
@@ -22417,7 +23054,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                     );
                 }
             }
-            KeyStrategy::SingleI64Timechart | KeyStrategy::TimechartSingleStr => {}
+            KeyStrategy::TimechartSingleStr => {}
         }
     }
 
@@ -22687,7 +23324,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                 } else if let Some((dict, codes, presence)) =
                                     by_view.resolve_direct_dict_string(key_field)
                                 {
-                                    if dict.len() <= GEAR1_MAX_GROUPS {
+                                    if dict.len() <= max_groups {
                                         let mut counts = vec![0u64; dict.len()];
                                         let mut empty_cnt = 0u64;
                                         let all_present = presence.all_true();
@@ -22771,7 +23408,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                         if let Some(c) = str_counts.get_mut(cow.as_ref()) {
                                             *c += 1;
                                         } else {
-                                            if str_counts.len() >= GEAR1_MAX_GROUPS {
+                                            if str_counts.len() >= max_groups {
                                                 return false;
                                             }
                                             str_counts.insert(cow.into_owned(), 1);
@@ -23126,7 +23763,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                         }
                                     }
                                 } else {
-                                    if gen_map.len() >= GEAR1_MAX_GROUPS
+                                    if gen_map.len() >= max_groups
                                         || !charge_stripe_key!(
                                             group_key_heap_bytes(&gkey).saturating_add(48)
                                         )
@@ -23220,7 +23857,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                                 }
                                             }
                                         } else {
-                                            if gen_map.len() >= GEAR1_MAX_GROUPS
+                                            if gen_map.len() >= max_groups
                                                 || !charge_stripe_key!(
                                                     group_key_heap_bytes(&gkey).saturating_add(48)
                                                 )
@@ -23262,7 +23899,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                             if let Some(existing) = gen_map.get_mut(&gkey) {
                                                 existing
                                             } else {
-                                                if gen_map.len() >= GEAR1_MAX_GROUPS
+                                                if gen_map.len() >= max_groups
                                                     || !charge_stripe_key!(
                                                         group_key_heap_bytes(&gkey)
                                                             .saturating_add(48)
@@ -23347,7 +23984,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                     if let Some(existing) = gen_map.get_mut(&gkey) {
                                         existing
                                     } else {
-                                        if gen_map.len() >= GEAR1_MAX_GROUPS
+                                        if gen_map.len() >= max_groups
                                             || !charge_stripe_key!(
                                                 group_key_heap_bytes(&gkey).saturating_add(48)
                                             )
@@ -23529,7 +24166,9 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                             if let Some(c) = ip_counts.get_mut(&k) {
                                 *c += 1;
                             } else {
-                                if ip_counts.len() >= GEAR1_MAX_GROUPS {
+                                if ip_counts.len() >= max_groups
+                                    || !charge_stripe_key!(GEAR1_FIXED_GROUP_ENTRY_BYTES)
+                                {
                                     escalated.store(true, Ordering::Relaxed);
                                     return;
                                 }
@@ -23549,7 +24188,9 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                             let slots = if let Some(existing) = ip_map.get_mut(&k) {
                                 existing
                             } else {
-                                if ip_map.len() >= GEAR1_MAX_GROUPS {
+                                if ip_map.len() >= max_groups
+                                    || !charge_stripe_key!(GEAR1_FIXED_GROUP_ENTRY_BYTES)
+                                {
                                     escalated.store(true, Ordering::Relaxed);
                                     return;
                                 }
@@ -23572,7 +24213,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                         } else if let Some((dict, codes, presence)) =
                             view.resolve_direct_dict_string(key_field)
                         {
-                            if dict.len() <= GEAR1_MAX_GROUPS {
+                            if dict.len() <= max_groups {
                                 let mut counts = vec![0u64; dict.len()];
                                 let mut empty_cnt = 0u64;
                                 let all_present = presence.all_true();
@@ -23647,7 +24288,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                         }
                                     }
                                 } else {
-                                    if map.len() >= GEAR1_MAX_GROUPS
+                                    if map.len() >= max_groups
                                         || !charge_stripe_key!(cow.len().saturating_add(48))
                                     {
                                         escalated.store(true, Ordering::Relaxed);
@@ -23663,7 +24304,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                     } else if let Some((dict, codes, presence)) =
                         view.resolve_direct_dict_string(key_field)
                     {
-                        if dict.len() <= GEAR1_MAX_GROUPS {
+                        if dict.len() <= max_groups {
                             let mut slots_by_code: Vec<Option<InlineAggSlots>> =
                                 vec![None; dict.len()];
                             let empty_dict_idx = dict.iter().position(String::is_empty);
@@ -23729,7 +24370,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                             let slots = if let Some(existing) = map.get_mut(cow.as_ref()) {
                                 existing
                             } else {
-                                if map.len() >= GEAR1_MAX_GROUPS
+                                if map.len() >= max_groups
                                     || !charge_stripe_key!(cow.len().saturating_add(48))
                                 {
                                     escalated.store(true, Ordering::Relaxed);
@@ -23766,11 +24407,19 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                             .and_then(|d| (d >= 0).then_some((d / span_ms) as usize))
                             .filter(|&idx| idx < num_buckets);
                         let slots = if let Some(idx) = b_idx {
+                            if grid[idx].is_none()
+                                && !charge_stripe_key!(GEAR1_FIXED_GROUP_ENTRY_BYTES)
+                            {
+                                escalated.store(true, Ordering::Relaxed);
+                                return;
+                            }
                             grid[idx].get_or_insert_with(&new_slots)
                         } else if let Some(existing) = overflow.get_mut(&bucket) {
                             existing
                         } else {
-                            if overflow.len().saturating_add(num_buckets) >= GEAR1_MAX_GROUPS {
+                            if overflow.len().saturating_add(num_buckets) >= max_groups
+                                || !charge_stripe_key!(GEAR1_FIXED_GROUP_ENTRY_BYTES)
+                            {
                                 escalated.store(true, Ordering::Relaxed);
                                 return;
                             }
@@ -23791,7 +24440,9 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                         let slots = if let Some(existing) = map.get_mut(&bucket) {
                             existing
                         } else {
-                            if map.len() >= GEAR1_MAX_GROUPS {
+                            if map.len() >= max_groups
+                                || !charge_stripe_key!(GEAR1_FIXED_GROUP_ENTRY_BYTES)
+                            {
                                 escalated.store(true, Ordering::Relaxed);
                                 return;
                             }
@@ -23830,7 +24481,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                             } else if let Some(existing) = overflow.get_mut(&bucket) {
                                 existing
                             } else {
-                                if overflow.len().saturating_add(num_buckets) >= GEAR1_MAX_GROUPS {
+                                if overflow.len().saturating_add(num_buckets) >= max_groups {
                                     escalated.store(true, Ordering::Relaxed);
                                     return;
                                 }
@@ -23867,7 +24518,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                             let slots = if let Some(existing) = by_bucket.get_mut(&bucket) {
                                 existing
                             } else {
-                                if by_bucket.len() >= GEAR1_MAX_GROUPS {
+                                if by_bucket.len() >= max_groups {
                                     escalated.store(true, Ordering::Relaxed);
                                     return;
                                 }
@@ -23944,7 +24595,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                     existing
                                 } else {
                                     if occupied_cells.len().saturating_add(overflow.len())
-                                        >= GEAR1_MAX_GROUPS
+                                        >= max_groups
                                     {
                                         escalated.store(true, Ordering::Relaxed);
                                         return;
@@ -24037,7 +24688,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                             {
                                 existing
                             } else {
-                                if by_pair.len() >= GEAR1_MAX_GROUPS {
+                                if by_pair.len() >= max_groups {
                                     escalated.store(true, Ordering::Relaxed);
                                     return;
                                 }
@@ -24099,8 +24750,8 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                 let slots = if let Some(existing) = packed_map.get_mut(&pk64) {
                                     existing
                                 } else {
-                                    if packed_map.len().saturating_add(map.len())
-                                        >= GEAR1_MAX_GROUPS
+                                    if packed_map.len().saturating_add(map.len()) >= max_groups
+                                        || !charge_stripe_key!(GEAR1_FIXED_GROUP_ENTRY_BYTES)
                                     {
                                         escalated.store(true, Ordering::Relaxed);
                                         return;
@@ -24115,7 +24766,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                     existing
                                 } else {
                                     if packed_map.len().saturating_add(map.len())
-                                        >= GEAR1_MAX_GROUPS
+                                        >= max_groups
                                         || !charge_stripe_key!(
                                             group_key_heap_bytes(&gkey).saturating_add(48)
                                         )
@@ -24166,8 +24817,8 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                 let slots = if let Some(existing) = packed_map.get_mut(&pk) {
                                     existing
                                 } else {
-                                    if packed_map.len().saturating_add(map.len())
-                                        >= GEAR1_MAX_GROUPS
+                                    if packed_map.len().saturating_add(map.len()) >= max_groups
+                                        || !charge_stripe_key!(GEAR1_FIXED_GROUP_ENTRY_BYTES)
                                     {
                                         escalated.store(true, Ordering::Relaxed);
                                         return;
@@ -24182,7 +24833,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                     existing
                                 } else {
                                     if packed_map.len().saturating_add(map.len())
-                                        >= GEAR1_MAX_GROUPS
+                                        >= max_groups
                                         || !charge_stripe_key!(
                                             group_key_heap_bytes(&gkey).saturating_add(48)
                                         )
@@ -24230,7 +24881,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                         let slots = if let Some(existing) = map.get_mut(&gkey) {
                             existing
                         } else {
-                            if map.len() >= GEAR1_MAX_GROUPS
+                            if map.len() >= max_groups
                                 || !charge_stripe_key!(
                                     group_key_heap_bytes(&gkey).saturating_add(48)
                                 )
@@ -24253,7 +24904,9 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                     let slots = if let Some(existing) = map.get_mut(&k) {
                         existing
                     } else {
-                        if map.len() >= GEAR1_MAX_GROUPS {
+                        if map.len() >= max_groups
+                            || !charge_stripe_key!(GEAR1_FIXED_GROUP_ENTRY_BYTES)
+                        {
                             escalated.store(true, Ordering::Relaxed);
                             return;
                         }
@@ -24273,7 +24926,9 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                     let slots = if let Some(existing) = map.get_mut(&k) {
                         existing
                     } else {
-                        if map.len() >= GEAR1_MAX_GROUPS {
+                        if map.len() >= max_groups
+                            || !charge_stripe_key!(GEAR1_FIXED_GROUP_ENTRY_BYTES)
+                        {
                             escalated.store(true, Ordering::Relaxed);
                             return;
                         }
@@ -24309,8 +24964,8 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                 let slots = if let Some(existing) = packed_map.get_mut(&pk64) {
                                     existing
                                 } else {
-                                    if packed_map.len().saturating_add(map.len())
-                                        >= GEAR1_MAX_GROUPS
+                                    if packed_map.len().saturating_add(map.len()) >= max_groups
+                                        || !charge_stripe_key!(GEAR1_FIXED_GROUP_ENTRY_BYTES)
                                     {
                                         escalated.store(true, Ordering::Relaxed);
                                         return;
@@ -24325,7 +24980,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                     existing
                                 } else {
                                     if packed_map.len().saturating_add(map.len())
-                                        >= GEAR1_MAX_GROUPS
+                                        >= max_groups
                                         || !charge_stripe_key!(
                                             group_key_heap_bytes(&gkey).saturating_add(48)
                                         )
@@ -24376,8 +25031,8 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                 let slots = if let Some(existing) = packed_map.get_mut(&pk) {
                                     existing
                                 } else {
-                                    if packed_map.len().saturating_add(map.len())
-                                        >= GEAR1_MAX_GROUPS
+                                    if packed_map.len().saturating_add(map.len()) >= max_groups
+                                        || !charge_stripe_key!(GEAR1_FIXED_GROUP_ENTRY_BYTES)
                                     {
                                         escalated.store(true, Ordering::Relaxed);
                                         return;
@@ -24392,7 +25047,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                     existing
                                 } else {
                                     if packed_map.len().saturating_add(map.len())
-                                        >= GEAR1_MAX_GROUPS
+                                        >= max_groups
                                         || !charge_stripe_key!(
                                             group_key_heap_bytes(&gkey).saturating_add(48)
                                         )
@@ -24440,7 +25095,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                         let slots = if let Some(existing) = map.get_mut(&gkey) {
                             existing
                         } else {
-                            if map.len() >= GEAR1_MAX_GROUPS
+                            if map.len() >= max_groups
                                 || !charge_stripe_key!(
                                     group_key_heap_bytes(&gkey).saturating_add(48)
                                 )
@@ -24665,7 +25320,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                           wave_col_prefetch: &HashMap<usize, PrefetchedStripeRanges>|
          -> Result<ThreadLocalAgg> {
             if window.len() <= 1 || wave_needs_json_fallback(segments, window, compiled) {
-                let mut acc = ThreadLocalAgg::new(dense_tc_template);
+                let mut acc = ThreadLocalAgg::new(dense_tc_template, max_groups);
                 for t in window {
                     check_cancel_ctx(cancel)?;
                     if acc.aborted
@@ -24691,7 +25346,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                 window
                     .par_iter()
                     .try_fold(
-                        || ThreadLocalAgg::new(dense_tc_template),
+                        || ThreadLocalAgg::new(dense_tc_template, max_groups),
                         |mut acc, task| -> Result<ThreadLocalAgg> {
                             check_cancel_ctx(cancel)?;
                             if acc.aborted
@@ -24714,7 +25369,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                         },
                     )
                     .try_reduce(
-                        || ThreadLocalAgg::new(dense_tc_template),
+                        || ThreadLocalAgg::new(dense_tc_template, max_groups),
                         |a, b| {
                             Ok(ThreadLocalAgg::reduce_merge(
                                 a,
@@ -24782,7 +25437,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
             drop(cur_filters);
             drop(cur_col_prefetch);
             let win_acc = win_res?;
-            let prev_global = std::mem::replace(global_acc, ThreadLocalAgg::new(None));
+            let prev_global = std::mem::replace(global_acc, ThreadLocalAgg::new(None, max_groups));
             *global_acc = ThreadLocalAgg::reduce_merge(
                 prev_global,
                 win_acc,
@@ -25002,7 +25657,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                             return Ok(Gear1AggOutcome::EscalateToGear2);
                         }
                     } else {
-                        if merged_str.len() >= GEAR1_MAX_GROUPS
+                        if merged_str.len() >= max_groups
                             || !heap_budget.charge(s.len().saturating_add(48))
                         {
                             return Ok(Gear1AggOutcome::EscalateToGear2);
@@ -25054,7 +25709,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
                                     return Ok(Gear1AggOutcome::EscalateToGear2);
                                 }
                             } else {
-                                if merged_i64.len() >= GEAR1_MAX_GROUPS {
+                                if merged_i64.len() >= max_groups {
                                     return Ok(Gear1AggOutcome::EscalateToGear2);
                                 }
                                 merged_i64.insert(bucket, slots);
@@ -25345,6 +26000,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
     open_failures: &mut LiveSegmentOpenFailures,
 ) -> Result<Gear1AggOutcome> {
     check_cancel_ctx(cancel)?;
+    let max_groups = configured_gear1_max_groups();
     // Explicit wide payload columns (`raw_data`, `evidences`) MUST escalate upfront; implicit
     // `evidences` expanded by `select_all_fields = true` from `class_uid=2004` segments does NOT!
     let explicit_wide_requested = plan_explicitly_requests_wide_payload(plan);
@@ -25387,15 +26043,48 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
         plan.select_all_fields,
         &mut dedup_req_cols,
     );
-    let base_logical_cols = match &precollected_open {
-        Some((_, active)) => expand_select_all_logical_cols(
+    let mut dedup_schemas_hydrated = false;
+    let base_logical_cols = match (&precollected_open, &batches) {
+        (Some((_, active)), _) => expand_select_all_logical_cols(
             &dedup_req_cols,
             plan.select_all_fields,
             active,
             rbac,
             None,
         ),
-        None => expand_select_all_logical_cols(
+        (
+            None,
+            SegmentBatchSource::Lazy {
+                segments,
+                batch_size,
+                scan_resistant,
+            },
+        ) => {
+            if plan.select_all_fields {
+                hydrate_lazy_schemas_parallel_with_cancel(
+                    segments,
+                    *batch_size,
+                    *scan_resistant,
+                    cancel,
+                    open_failures,
+                )?;
+                dedup_schemas_hydrated = true;
+                let hydrated: Vec<&Arc<LiveSegment>> = segments
+                    .iter()
+                    .filter(|s| s.summary_has_cached_schema())
+                    .collect();
+                expand_select_all_logical_cols(&dedup_req_cols, true, &hydrated, rbac, None)
+            } else {
+                expand_select_all_logical_cols(
+                    &dedup_req_cols,
+                    false,
+                    &[] as &[SegmentReader],
+                    rbac,
+                    None,
+                )
+            }
+        }
+        (None, _) => expand_select_all_logical_cols(
             &dedup_req_cols,
             plan.select_all_fields,
             schema_segments,
@@ -25408,9 +26097,36 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
     } else {
         base_logical_cols.clone()
     };
-    let col_specs = match &precollected_open {
-        Some((_, active)) => infer_arrow_col_specs(&logical_cols, active),
-        None => infer_arrow_col_specs(&logical_cols, schema_segments),
+    let col_specs = match (&precollected_open, &batches) {
+        (Some((_, active)), _) => infer_arrow_col_specs(&logical_cols, active),
+        (
+            None,
+            SegmentBatchSource::Lazy {
+                segments,
+                batch_size,
+                scan_resistant,
+            },
+        ) => {
+            if any_col_needs_segment_schema(&logical_cols) {
+                if !dedup_schemas_hydrated {
+                    hydrate_lazy_schemas_parallel_with_cancel(
+                        segments,
+                        *batch_size,
+                        *scan_resistant,
+                        cancel,
+                        open_failures,
+                    )?;
+                }
+                let hydrated: Vec<&Arc<LiveSegment>> = segments
+                    .iter()
+                    .filter(|s| s.summary_has_cached_schema())
+                    .collect();
+                infer_arrow_col_specs(&logical_cols, &hydrated)
+            } else {
+                infer_arrow_col_specs(&logical_cols, &[] as &[SegmentReader])
+            }
+        }
+        (None, _) => infer_arrow_col_specs(&logical_cols, schema_segments),
     };
     let key_specs: Vec<ArrowColSpec> = dedup_fields
         .iter()
@@ -25473,7 +26189,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
     let cap_is_internal = !has_trailing_sort_or_where
         && explicit_head.is_none_or(|h| result_limit < h);
     let probe_limit = if has_trailing_sort_or_where {
-        GEAR1_MAX_GROUPS
+        max_groups
     } else if cap_is_internal {
         effective_limit.saturating_add(1)
     } else {
@@ -25491,7 +26207,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
         (SegmentBatchSource::Open(segs), None) => segs.iter().map(|s| s.footer().stripes.len()).sum(),
     };
     let cache_stripe_filters = total_est_stripes <= STRIPE_FILTER_SCAN_RESISTANT_THRESHOLD;
-    let dedup_heap_budget = Gear1ByteBudget::new(GEAR1_AGG_MAX_HEAP_BYTES);
+    let dedup_heap_budget = new_gear1_agg_heap_budget();
 
     struct StripeDedupPrep {
         pruned_fuse: bool,
@@ -25715,7 +26431,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
                                             return Ok(empty_prep(false, true, eval_count));
                                         }
                                         best.insert(k, cand);
-                                        if best.len() > GEAR1_MAX_GROUPS {
+                                        if best.len() > max_groups {
                                             break;
                                         }
                                     }
@@ -25723,7 +26439,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
                             }
                             drop(overlay);
                             dedup_heap_budget.release(overlay_bytes);
-                            if best.len() > GEAR1_MAX_GROUPS {
+                            if best.len() > max_groups {
                                 break;
                             }
                             continue;
@@ -25754,7 +26470,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
                                         return Ok(empty_prep(false, true, eval_count));
                                     }
                                     best.insert(k, cand);
-                                    if best.len() > GEAR1_MAX_GROUPS {
+                                    if best.len() > max_groups {
                                         break;
                                     }
                                 }
@@ -25763,7 +26479,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
                     }
                     drop(overlay);
                     dedup_heap_budget.release(overlay_bytes);
-                    if best.len() > GEAR1_MAX_GROUPS {
+                    if best.len() > max_groups {
                         break;
                     }
                 }
@@ -25907,7 +26623,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
                                             return None;
                                         }
                                         best.insert(k, cand);
-                                        if best.len() > GEAR1_MAX_GROUPS {
+                                        if best.len() > max_groups {
                                             return Some(true);
                                         }
                                     }
@@ -25971,7 +26687,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
                                     return Ok(empty_prep(false, true, eval_count));
                                 }
                                 best.insert(k, cand);
-                                if best.len() > GEAR1_MAX_GROUPS {
+                                if best.len() > max_groups {
                                     break;
                                 }
                             }
@@ -26040,7 +26756,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
                 stats.stripes_scanned += 1;
                 stats.rows_evaluated += prep.rows_evaluated;
                 stats.rows_matched += prep.rows_matched;
-                if prep.local_unique.len() > GEAR1_MAX_GROUPS {
+                if prep.local_unique.len() > max_groups {
                     dedup_heap_budget.release(local_bytes);
                     return Ok(true);
                 }
@@ -26059,7 +26775,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
                         let slot = slot_winners.len();
                         slot_winners.push((t, id, r, prep.global_seg_idx, prep.stripe_idx));
                         key_to_slot.insert(k, slot);
-                        if slot_winners.len() > GEAR1_MAX_GROUPS {
+                        if slot_winners.len() > max_groups {
                             dedup_heap_budget.release(local_bytes);
                             return Ok(true);
                         }
@@ -26121,7 +26837,9 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
             for (chunk_idx, seg_chunk) in segments.chunks(eff_batch).enumerate() {
                 check_cancel_ctx(cancel)?;
                 let chunk_base = chunk_idx * eff_batch;
-                let opened = open_live_segment_batch(seg_chunk, scan_resistant);
+                let opened =
+                    open_live_segment_batch_with_cancel(seg_chunk, scan_resistant, cancel, None);
+                check_cancel_ctx(cancel)?;
                 open_failures.record(&opened);
                 if opened.readers.is_empty() {
                     continue;
@@ -26482,8 +27200,13 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
                         break;
                     }
                 } else if let Some(live_seg) = segments.get(seg_idx as usize) {
-                    let reopened =
-                        open_live_segment_batch(&[Arc::clone(live_seg)], scan_resistant);
+                    let reopened = open_live_segment_batch_with_cancel(
+                        &[Arc::clone(live_seg)],
+                        scan_resistant,
+                        cancel,
+                        None,
+                    );
+                    check_cancel_ctx(cancel)?;
                     open_failures.record(&reopened);
                     if let Some(seg) = reopened.readers.first() {
                         if hydrate_seg(seg, stripes_map, &mut placed)? {
@@ -27232,7 +27955,7 @@ impl DenseHistAcc {
         }
     }
 
-    fn into_fused_histogram(self) -> FusedHistogram {
+    fn into_fused_histogram(self, partial: bool) -> FusedHistogram {
         let mut buckets: Vec<(i64, u64)> = Vec::new();
         for (idx, cnt) in self.counts.into_iter().enumerate() {
             if cnt > 0 {
@@ -27250,6 +27973,7 @@ impl DenseHistAcc {
             span_ms: self.span_ms,
             buckets,
             total_count: self.total,
+            partial,
         }
     }
 }
@@ -27851,23 +28575,74 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
         plan.select_all_fields,
         &mut sort_req_cols,
     );
-    let base_logical_cols = match &precollected_open {
-        Some((_, active)) => expand_select_all_logical_cols(
+    // For lazy time-sorted Top-K queries (`sort ±event_time_ms | head K`, with or without a fused
+    // histogram) over unhydrated remote handles (`RemoteOpener` / `RemoteCold`), defer full
+    // `select_all_fields` expansion and Arrow dtype inference to Pass 2 (where every winning
+    // `LiveSegment` already hydrated its `LiveSegmentSchema` during Pass 1) so Pass 1 never
+    // eagerly opens all N remote segments before the ramping lazy wave starts!
+    let defer_lazy_schema_to_pass2 = matches!(batches, SegmentBatchSource::Lazy { .. })
+        && time_sort_desc.is_some()
+        && schema_segments.iter().any(|s| !s.summary_has_cached_schema());
+    let mut sort_schemas_hydrated = false;
+    let mut base_logical_cols = if defer_lazy_schema_to_pass2 {
+        expand_select_all_logical_cols(
             &sort_req_cols,
-            plan.select_all_fields,
-            active,
+            false,
+            &[] as &[SegmentReader],
             rbac,
             None,
-        ),
-        None => expand_select_all_logical_cols(
-            &sort_req_cols,
-            plan.select_all_fields,
-            schema_segments,
-            rbac,
-            None,
-        ),
+        )
+    } else {
+        match (&precollected_open, &batches) {
+            (Some((_, active)), _) => expand_select_all_logical_cols(
+                &sort_req_cols,
+                plan.select_all_fields,
+                active,
+                rbac,
+                None,
+            ),
+            (
+                None,
+                SegmentBatchSource::Lazy {
+                    segments,
+                    batch_size,
+                    scan_resistant,
+                },
+            ) => {
+                if plan.select_all_fields {
+                    hydrate_lazy_schemas_parallel_with_cancel(
+                        segments,
+                        *batch_size,
+                        *scan_resistant,
+                        cancel,
+                        open_failures,
+                    )?;
+                    sort_schemas_hydrated = true;
+                    let hydrated: Vec<&Arc<LiveSegment>> = segments
+                        .iter()
+                        .filter(|s| s.summary_has_cached_schema())
+                        .collect();
+                    expand_select_all_logical_cols(&sort_req_cols, true, &hydrated, rbac, None)
+                } else {
+                    expand_select_all_logical_cols(
+                        &sort_req_cols,
+                        false,
+                        &[] as &[SegmentReader],
+                        rbac,
+                        None,
+                    )
+                }
+            }
+            (None, _) => expand_select_all_logical_cols(
+                &sort_req_cols,
+                plan.select_all_fields,
+                schema_segments,
+                rbac,
+                None,
+            ),
+        }
     };
-    let logical_cols = if has_prefix {
+    let mut logical_cols = if has_prefix {
         compiled_prefix.apply_schema_to_cols(&base_logical_cols)
     } else {
         base_logical_cols.clone()
@@ -27949,10 +28724,42 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
             }
         }
     }
-    let col_specs = match (&precollected_open, spec_override_open) {
-        (Some(_), Some(override_segs)) => infer_arrow_col_specs(&logical_cols, override_segs),
-        (Some((_, active)), None) => infer_arrow_col_specs(&logical_cols, active),
-        (None, _) => infer_arrow_col_specs(&logical_cols, schema_segments),
+    let mut col_specs = if defer_lazy_schema_to_pass2 {
+        infer_arrow_col_specs(&logical_cols, &[] as &[SegmentReader])
+    } else {
+        match (&precollected_open, spec_override_open, &batches) {
+            (Some(_), Some(override_segs), _) => infer_arrow_col_specs(&logical_cols, override_segs),
+            (Some((_, active)), None, _) => infer_arrow_col_specs(&logical_cols, active),
+            (
+                None,
+                _,
+                SegmentBatchSource::Lazy {
+                    segments,
+                    batch_size,
+                    scan_resistant,
+                },
+            ) => {
+                if any_col_needs_segment_schema(&logical_cols) {
+                    if !sort_schemas_hydrated {
+                        hydrate_lazy_schemas_parallel_with_cancel(
+                            segments,
+                            *batch_size,
+                            *scan_resistant,
+                            cancel,
+                            open_failures,
+                        )?;
+                    }
+                    let hydrated: Vec<&Arc<LiveSegment>> = segments
+                        .iter()
+                        .filter(|s| s.summary_has_cached_schema())
+                        .collect();
+                    infer_arrow_col_specs(&logical_cols, &hydrated)
+                } else {
+                    infer_arrow_col_specs(&logical_cols, &[] as &[SegmentReader])
+                }
+            }
+            (None, _, _) => infer_arrow_col_specs(&logical_cols, schema_segments),
+        }
     };
 
     if head_k == 0 && hist_spec.is_none() {
@@ -28064,14 +28871,25 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
 
     // If every projected column is already present in `sort_specs`, Pass 2 can materialize
     // directly from `StripeSortCandidate.sort_keys` with ZERO extra stripe reads!
-    let col_to_sort_idx: Option<Vec<usize>> = col_specs
-        .iter()
-        .map(|cs| sort_specs.iter().position(|ss| ss.name == cs.name))
-        .collect();
+    // When `defer_lazy_schema_to_pass2 && plan.select_all_fields`, Pass 2 MUST run to expand and
+    // hydrate all columns from the winning segments.
+    let col_to_sort_idx: Option<Vec<usize>> =
+        if defer_lazy_schema_to_pass2 && plan.select_all_fields {
+            None
+        } else {
+            col_specs
+                .iter()
+                .map(|cs| sort_specs.iter().position(|ss| ss.name == cs.name))
+                .collect()
+        };
 
     let pure_meta_filter = analyze_pure_meta_filter(&plan.scan_filter);
     let two_phase = StripeFilterTwoPhase::from_compiled(compiled);
     let cutoff_active = AtomicBool::new(false);
+    let hist_partial = AtomicBool::new(false);
+    let hist_post_cutoff_expired = || -> bool {
+        hist_spec.is_some_and(|h| h.post_cutoff_deadline.is_some_and(|d| Instant::now() >= d))
+    };
     let cutoff_ts = AtomicI64::new(if time_sort_desc.unwrap_or(true) {
         i64::MIN
     } else {
@@ -28168,7 +28986,13 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                     }
                 }
             }
-            if skip_topk && hist_spec.is_none() {
+            if skip_topk
+                && (hist_spec.is_none()
+                    || (cutoff_active.load(Ordering::Acquire) && hist_post_cutoff_expired()))
+            {
+                if hist_spec.is_some() {
+                    hist_partial.store(true, Ordering::Release);
+                }
                 return Ok(StripeTopKOut {
                     pruned_fuse: false,
                     aborted_prefix: false,
@@ -28903,7 +29727,8 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
             if prefix_budget.is_exceeded() || sort_keys_budget.is_exceeded() {
                 return Ok(true);
             }
-            if hist_spec.is_none() {
+            let allow_cutoff_exit = hist_spec.is_none() || hist_post_cutoff_expired();
+            if allow_cutoff_exit {
                 if let Some(desc) = time_sort_desc {
                     if cutoff_active.load(Ordering::Acquire) {
                         let c = cutoff_ts.load(Ordering::Acquire);
@@ -28916,6 +29741,9 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                                 next_s.min_event_time_ms > c
                             };
                             if done {
+                                if hist_spec.is_some() {
+                                    hist_partial.store(true, Ordering::Release);
+                                }
                                 break;
                             }
                         }
@@ -28923,6 +29751,7 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                 }
             }
             let effective_wave = if hist_spec.is_some()
+                && !allow_cutoff_exit
                 && (head_k == 0 || cutoff_active.load(Ordering::Acquire))
             {
                 // Stripes past `cutoff_ts` emit 0 Top-K candidates (histogram-only), so use
@@ -28932,7 +29761,7 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                 wave_size
             };
             let mut end = (task_offset + effective_wave).min(tasks.len());
-            if hist_spec.is_none() {
+            if allow_cutoff_exit {
                 if let Some(desc) = time_sort_desc {
                     if cutoff_active.load(Ordering::Acquire) {
                         let c = cutoff_ts.load(Ordering::Acquire);
@@ -28946,6 +29775,9 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                                     s.min_event_time_ms > c
                                 };
                             if strictly_worse {
+                                if hist_spec.is_some() {
+                                    hist_partial.store(true, Ordering::Release);
+                                }
                                 end -= 1;
                             } else {
                                 break;
@@ -29115,16 +29947,33 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                 .collect();
             let mut winning_readers: HashMap<u32, Arc<SegmentReader>> = HashMap::new();
             let reader_cache_cap = batch_size.clamp(1, 16);
-            let chunk_step = batch_size.max(1);
-            for (chunk_idx, seg_chunk) in ordered.chunks(chunk_step).enumerate() {
+            let max_step = batch_size.max(1);
+            let ramp_lazy_wave = head_k <= LAZY_RAMP_MAX_LIMIT
+                && time_sort_desc.is_some()
+                && hist_spec.is_none_or(|h| h.post_cutoff_deadline.is_some());
+            let mut chunk_step = if ramp_lazy_wave {
+                LAZY_RAMP_INITIAL_BATCH_SIZE.min(max_step)
+            } else {
+                max_step
+            };
+            let mut chunk_offset = 0usize;
+            while chunk_offset < ordered.len() {
                 check_cancel_ctx(cancel)?;
-                let chunk_base = chunk_idx * chunk_step;
+                let chunk_base = chunk_offset;
+                let chunk_end = (chunk_offset + chunk_step).min(ordered.len());
+                let seg_chunk = &ordered[chunk_base..chunk_end];
+                chunk_offset = chunk_end;
+                if ramp_lazy_wave {
+                    chunk_step = chunk_step.saturating_mul(2).min(max_step);
+                }
                 let mut filtered_chunk: Vec<Arc<LiveSegment>> = Vec::with_capacity(seg_chunk.len());
                 let mut filtered_gidxs: Vec<u32> = Vec::with_capacity(seg_chunk.len());
-                if hist_spec.is_none() {
+                let allow_cutoff_exit = hist_spec.is_none() || hist_post_cutoff_expired();
+                if allow_cutoff_exit {
                     if let Some(desc) = time_sort_desc {
                         if cutoff_active.load(Ordering::Acquire) {
                             let c = cutoff_ts.load(Ordering::Acquire);
+                            let mut skipped_any_for_hist = false;
                             for (offset, s) in seg_chunk.iter().enumerate() {
                                 let m = s.meta();
                                 let valid =
@@ -29138,7 +29987,12 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                                 if keep {
                                     filtered_chunk.push(Arc::clone(s));
                                     filtered_gidxs.push((chunk_base + offset) as u32);
+                                } else {
+                                    skipped_any_for_hist = true;
                                 }
+                            }
+                            if skipped_any_for_hist && hist_spec.is_some() {
+                                hist_partial.store(true, Ordering::Release);
                             }
                         } else {
                             for (offset, s) in seg_chunk.iter().enumerate() {
@@ -29161,13 +30015,22 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                     }
                 }
                 if filtered_chunk.is_empty() {
-                    if hist_spec.is_none() && time_sort_desc.is_some() {
+                    if allow_cutoff_exit && time_sort_desc.is_some() {
                         // Ordered by time bound: every subsequent chunk is strictly worse too.
+                        if hist_spec.is_some() {
+                            hist_partial.store(true, Ordering::Release);
+                        }
                         break;
                     }
                     continue;
                 }
-                let opened = open_live_segment_batch(&filtered_chunk, scan_resistant);
+                let opened = open_live_segment_batch_with_cancel(
+                    &filtered_chunk,
+                    scan_resistant,
+                    cancel,
+                    None,
+                );
+                check_cancel_ctx(cancel)?;
                 open_failures.record(&opened);
                 if opened.readers.is_empty() {
                     continue;
@@ -29211,8 +30074,23 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                         .map(|t| (t.seg_idx, t.stripe_idx))
                         .collect();
                     let samples = sample_topk_stripes(&task_ids);
+                    let wave_base_cols_owned: Option<Vec<String>> =
+                        if defer_lazy_schema_to_pass2 && plan.select_all_fields {
+                            Some(expand_select_all_logical_cols(
+                                &sort_req_cols,
+                                true,
+                                &opened.readers,
+                                rbac,
+                                None,
+                            ))
+                        } else {
+                            None
+                        };
+                    let wave_base_cols: &[String] = wave_base_cols_owned
+                        .as_deref()
+                        .unwrap_or(&base_logical_cols);
                     let batch_est = estimate_projected_bytes_per_row(
-                        &base_logical_cols,
+                        wave_base_cols,
                         &opened.readers,
                         &samples,
                     );
@@ -29233,7 +30111,7 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                         lazy_max_wave_size = lazy_max_wave_size.min(bounded_wave);
                     }
                     if gear1_topk_projection_too_wide_with_wave(
-                        &base_logical_cols,
+                        wave_base_cols,
                         &opened.readers,
                         &samples,
                         needed_winners,
@@ -29297,6 +30175,20 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
     // Pass 2 (Single hydration pass — T1.1): group the `<= head_k` winning coordinates by
     // `(seg_idx, stripe_idx)` and hydrate `logical_cols` ONCE ONLY for winning stripes!
     let top_rows: Vec<Vec<TypedCell>> = if final_count == 0 {
+        if defer_lazy_schema_to_pass2 && plan.select_all_fields {
+            base_logical_cols = expand_select_all_logical_cols(
+                &sort_req_cols,
+                true,
+                &[] as &[SegmentReader],
+                rbac,
+                None,
+            );
+            logical_cols = if has_prefix {
+                compiled_prefix.apply_schema_to_cols(&base_logical_cols)
+            } else {
+                base_logical_cols.clone()
+            };
+        }
         Vec::new()
     } else if let Some(ref map_indices) = col_to_sort_idx {
         // Every requested projection column is already materialized inside `sort_keys`!
@@ -29323,23 +30215,64 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
         // Release all Pass-1 sort-key memory BEFORE hydrating wide Pass-2 projection columns!
         drop(all_candidates);
 
+        // When schema expansion/inference was deferred for lazy remote handles, compute exact
+        // `base_logical_cols`, `logical_cols`, `col_specs`, and `whole_arr_cols` strictly from the
+        // winning segments (each of which was ALREADY opened in Pass 1 and hydrated `cold_schema`,
+        // so this performs 0 extra remote opens and retains 0 extra readers!).
+        let deferred_winning_live: Option<Vec<Arc<LiveSegment>>> = if defer_lazy_schema_to_pass2 {
+            if let Pass2Source::Lazy { ref ordered, .. } = pass2_source {
+                let winning: Vec<Arc<LiveSegment>> = by_seg_stripe
+                    .keys()
+                    .filter_map(|&gidx| ordered.get(gidx as usize).cloned())
+                    .collect();
+                base_logical_cols = expand_select_all_logical_cols(
+                    &sort_req_cols,
+                    plan.select_all_fields,
+                    &winning,
+                    rbac,
+                    None,
+                );
+                logical_cols = if has_prefix {
+                    compiled_prefix.apply_schema_to_cols(&base_logical_cols)
+                } else {
+                    base_logical_cols.clone()
+                };
+                col_specs = infer_arrow_col_specs(&logical_cols, &winning);
+                Some(winning)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let whole_arr_cols: HashSet<String> = if plan.select_all_fields {
             let mut set = HashSet::new();
-            match &precollected_open {
-                Some((_, active)) => {
-                    for seg in active {
-                        for ap in seg.array_paths() {
-                            if !ap.starts_with('_') {
-                                set.insert(ap.clone());
-                            }
+            if let Some(ref winning) = deferred_winning_live {
+                for seg in winning {
+                    for ap in seg.summary_array_paths() {
+                        if !ap.starts_with('_') {
+                            set.insert(ap.clone());
                         }
                     }
                 }
-                None => {
-                    for seg in schema_segments {
-                        for ap in seg.summary_array_paths() {
-                            if !ap.starts_with('_') {
-                                set.insert(ap.clone());
+            } else {
+                match &precollected_open {
+                    Some((_, active)) => {
+                        for seg in active {
+                            for ap in seg.array_paths() {
+                                if !ap.starts_with('_') {
+                                    set.insert(ap.clone());
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        for seg in schema_segments {
+                            for ap in seg.summary_array_paths() {
+                                if !ap.starts_with('_') {
+                                    set.insert(ap.clone());
+                                }
                             }
                         }
                     }
@@ -29508,8 +30441,13 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
                             break;
                         }
                     } else if let Some(live_seg) = ordered.get(seg_idx as usize) {
-                        let reopened =
-                            open_live_segment_batch(&[Arc::clone(live_seg)], scan_resistant);
+                        let reopened = open_live_segment_batch_with_cancel(
+                            &[Arc::clone(live_seg)],
+                            scan_resistant,
+                            cancel,
+                            None,
+                        );
+                        check_cancel_ctx(cancel)?;
                         open_failures.record(&reopened);
                         if let Some(seg) = reopened.readers.first() {
                             if hydrate_seg(seg, stripes_map, &mut placed)? {
@@ -29548,7 +30486,8 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
         elapsed_ms: started_at.elapsed().as_secs_f64() * 1000.0,
         generated_sql: None,
         truncated: hit_internal_cap || post_truncated,
-        histogram: global_hist.map(DenseHistAcc::into_fused_histogram),
+        histogram: global_hist
+            .map(|gh| gh.into_fused_histogram(hist_partial.load(Ordering::Acquire))),
     }))
 }
 
@@ -29685,6 +30624,7 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
         now_ms: prevalence_query_now_ms(),
     };
     let trailing = &plan.stages[core_idx + 1..];
+    let max_groups = configured_gear1_max_groups();
 
     // Pass 1: run `[prefix..., Stats { aggs, by }]` via Gear-1 grouped aggregator (`<= 65,536`
     // groups, `<= 64 MiB`). If Pass 1 exceeds group or byte budgets, escalate cleanly to Gear-2!
@@ -29705,7 +30645,7 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
         batches,
         pre_pruned_stripes,
         rbac,
-        GEAR1_MAX_GROUPS.saturating_add(1),
+        max_groups.saturating_add(1),
         prevalence_snap,
         &mut pass1_stats,
         started_at,
@@ -29720,12 +30660,12 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
         Gear1AggOutcome::Completed(res) => res,
         Gear1AggOutcome::EscalateToGear2 => return Ok(Gear1AggOutcome::EscalateToGear2),
     };
-    if pass1_res.table.rows.len() > GEAR1_MAX_GROUPS {
+    if pass1_res.table.rows.len() > max_groups {
         return Ok(Gear1AggOutcome::EscalateToGear2);
     }
 
     // Build bounded O(1) lookup map: `by_key -> [agg_0, agg_1, ...]`.
-    let lookup_budget = Gear1ByteBudget::new(GEAR1_AGG_MAX_HEAP_BYTES);
+    let lookup_budget = new_gear1_agg_heap_budget();
     let mut lookup_map: HashMap<GroupKey, Vec<TypedCell>> =
         HashMap::with_capacity(pass1_res.table.rows.len());
     for row in pass1_res.table.rows {
@@ -30067,15 +31007,48 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
         }
         SegmentBatchSource::Lazy { .. } => None,
     };
-    let base_logical_cols = match &precollected_open {
-        Some((_, active)) => expand_select_all_logical_cols(
+    let mut eventstats_schemas_hydrated = false;
+    let base_logical_cols = match (&precollected_open, &batches) {
+        (Some((_, active)), _) => expand_select_all_logical_cols(
             &base_req_all,
             plan.select_all_fields,
             active,
             rbac,
             None,
         ),
-        None => expand_select_all_logical_cols(
+        (
+            None,
+            SegmentBatchSource::Lazy {
+                segments,
+                batch_size,
+                scan_resistant,
+            },
+        ) => {
+            if plan.select_all_fields {
+                hydrate_lazy_schemas_parallel_with_cancel(
+                    segments,
+                    *batch_size,
+                    *scan_resistant,
+                    cancel,
+                    open_failures,
+                )?;
+                eventstats_schemas_hydrated = true;
+                let hydrated: Vec<&Arc<LiveSegment>> = segments
+                    .iter()
+                    .filter(|s| s.summary_has_cached_schema())
+                    .collect();
+                expand_select_all_logical_cols(&base_req_all, true, &hydrated, rbac, None)
+            } else {
+                expand_select_all_logical_cols(
+                    &base_req_all,
+                    false,
+                    &[] as &[SegmentReader],
+                    rbac,
+                    None,
+                )
+            }
+        }
+        (None, _) => expand_select_all_logical_cols(
             &base_req_all,
             plan.select_all_fields,
             schema_segments,
@@ -30091,9 +31064,36 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
     // Fable Pre-existing #4: infer `post_prefix_specs` from Pass 1's active segment set (not the
     // `pushed_base_preds`-narrowed Pass-2 subset) so `by` columns resolve to the exact same
     // `TypedCell` variant stored in `lookup_map` even under cross-segment schema skew!
-    let post_prefix_specs = match &precollected_open {
-        Some(_) => infer_arrow_col_specs(&post_prefix_cols, &pass1_active_open),
-        None => infer_arrow_col_specs(&post_prefix_cols, schema_segments),
+    let post_prefix_specs = match (&precollected_open, &batches) {
+        (Some(_), _) => infer_arrow_col_specs(&post_prefix_cols, &pass1_active_open),
+        (
+            None,
+            SegmentBatchSource::Lazy {
+                segments,
+                batch_size,
+                scan_resistant,
+            },
+        ) => {
+            if any_col_needs_segment_schema(&post_prefix_cols) {
+                if !eventstats_schemas_hydrated {
+                    hydrate_lazy_schemas_parallel_with_cancel(
+                        segments,
+                        *batch_size,
+                        *scan_resistant,
+                        cancel,
+                        open_failures,
+                    )?;
+                }
+                let hydrated: Vec<&Arc<LiveSegment>> = segments
+                    .iter()
+                    .filter(|s| s.summary_has_cached_schema())
+                    .collect();
+                infer_arrow_col_specs(&post_prefix_cols, &hydrated)
+            } else {
+                infer_arrow_col_specs(&post_prefix_cols, &[] as &[SegmentReader])
+            }
+        }
+        (None, _) => infer_arrow_col_specs(&post_prefix_cols, schema_segments),
     };
     let by_indices: Vec<Option<usize>> = by
         .iter()
@@ -30323,7 +31323,7 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
                                 cells.len().saturating_mul(std::mem::size_of::<TypedCell>()),
                                 usize::saturating_add,
                             );
-                        if buffered_rows.len() >= GEAR1_MAX_GROUPS
+                        if buffered_rows.len() >= max_groups
                             || !lookup_budget.charge(row_bytes)
                         {
                             return false;
@@ -30412,7 +31412,9 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
                 if reached_early_cap {
                     break;
                 }
-                let opened = open_live_segment_batch(seg_chunk, scan_resistant);
+                let opened =
+                    open_live_segment_batch_with_cancel(seg_chunk, scan_resistant, cancel, None);
+                check_cancel_ctx(cancel)?;
                 open_failures.record(&opened);
                 if opened.readers.is_empty() {
                     continue;
@@ -31565,6 +32567,7 @@ fn apply_post_duckdb_prevalence_tail(
     res.arrow_batches.clear();
     let post_budget = Gear1ByteBudget::new(configured_post_agg_budget_bytes());
     let max_values_list_bytes = configured_values_list_finalize_max_bytes();
+    let max_groups = configured_gear1_max_groups();
 
     for stage in tail_stages {
         match stage {
@@ -31835,7 +32838,7 @@ fn apply_post_duckdb_prevalence_tail(
                             ) {
                                 bail!("post-prevalence stats stage exceeded memory budget");
                             }
-                        } else if groups.len() < GEAR1_MAX_GROUPS {
+                        } else if groups.len() < max_groups {
                             let key_bytes = group_key_heap_bytes(&gk).saturating_add(64);
                             if !post_budget.charge(key_bytes) {
                                 bail!("post-prevalence stats stage exceeded memory budget");
@@ -31910,7 +32913,7 @@ fn apply_post_duckdb_prevalence_tail(
                         ) {
                             bail!("post-prevalence timechart stage exceeded memory budget");
                         }
-                    } else if groups.len() < GEAR1_MAX_GROUPS {
+                    } else if groups.len() < max_groups {
                         let key_bytes = group_key_heap_bytes(&gk).saturating_add(64);
                         if !post_budget.charge(key_bytes) {
                             bail!("post-prevalence timechart stage exceeded memory budget");
@@ -31989,7 +32992,7 @@ fn apply_post_duckdb_prevalence_tail(
                         ) {
                             bail!("post-prevalence eventstats stage exceeded memory budget");
                         }
-                    } else if groups.len() < GEAR1_MAX_GROUPS {
+                    } else if groups.len() < max_groups {
                         let key_bytes = group_key_heap_bytes(&gk).saturating_add(64);
                         if !post_budget.charge(key_bytes) {
                             bail!("post-prevalence eventstats stage exceeded memory budget");
@@ -32074,7 +33077,7 @@ fn apply_post_duckdb_prevalence_tail(
                     let gk = build_json_group_key(row, None, fields);
                     if let Some(c) = counts.get_mut(&gk) {
                         *c += 1;
-                    } else if counts.len() < GEAR1_MAX_GROUPS {
+                    } else if counts.len() < max_groups {
                         counts.insert(gk, 1);
                     } else {
                         res.truncated = true;
@@ -32131,7 +33134,7 @@ fn apply_post_duckdb_prevalence_tail(
                         if ts > kept[slot].0 {
                             kept[slot] = (ts, (row, budget));
                         }
-                    } else if key_to_slot.len() < GEAR1_MAX_GROUPS {
+                    } else if key_to_slot.len() < max_groups {
                         let slot = kept.len();
                         key_to_slot.insert(gk, slot);
                         kept.push((ts, (row, budget)));
@@ -33518,7 +34521,9 @@ mod tests {
         let rbac = RbacScope::unrestricted();
 
         let q = r#"class_uid=4001 | stats count by dst_endpoint.ip | sort -count, dst_endpoint.ip | head 5"#;
-        let (auto_res, _) = engine.execute_npl(q, &[seg.clone()], &rbac).unwrap();
+        let (auto_res, _) = with_gear1_max_groups_for_test(GEAR1_MAX_GROUPS, || {
+            engine.execute_npl(q, &[seg.clone()], &rbac).unwrap()
+        });
         assert_eq!(
             auto_res.gear,
             ExecutionGear::Gear2DuckDb,
@@ -34922,7 +35927,7 @@ mod tests {
         });
 
         let (sp_res, _) = engine
-            .execute_npl(
+            .execute_npl_forced_gear2(
                 r#"class_uid=4001 | stats count, dc(device.hostname) as hosts by dst_endpoint.ip | sort -count, dst_endpoint.ip | head 10"#,
                 &[spill_seg],
                 &rbac_a,
@@ -35465,7 +36470,7 @@ mod tests {
     #[test]
     fn test_perf_wins_pruning_cost_ordering_single_pass_and_pool_bounds() {
         // 1. Bounded default pool sizing hygiene (cgroup/host hardware auto-sized)
-        assert!(crate::storage::reader::configured_io_pool_threads() <= 16);
+        assert!((2..=32).contains(&crate::storage::reader::configured_io_pool_threads()));
         assert!((2..=64).contains(&configured_query_cpu_threads()));
         assert!((1..=16).contains(&max_pooled_duckdb_conns()));
 
@@ -39651,6 +40656,7 @@ mod tests {
             start_ms: Some(base_ts),
             end_ms: Some(base_ts + 5 * span_ms),
             span_ms,
+            post_cutoff_deadline: None,
         };
 
         // Test BOTH unfiltered (`filter_proven_true` 0-col header fast path!) AND filtered queries!
@@ -40253,7 +41259,11 @@ mod tests {
             ],
         });
         assert_eq!(ext_esc_plan.gear, ExecutionGear::Gear1PureRust);
-        let (ext_res, _) = engine.execute_plan(&ext_esc_plan, &[Arc::clone(&seg)], &rbac).unwrap();
+        let (ext_res, _) = with_gear1_max_groups_for_test(GEAR1_MAX_GROUPS, || {
+            engine
+                .execute_plan(&ext_esc_plan, &[Arc::clone(&seg)], &rbac)
+                .unwrap()
+        });
         assert_eq!(
             ext_res.executed_gear, EXECUTED_GEAR_GEAR2_DUCKDB,
             "exceeding GEAR1_MAX_GROUPS on extended stats must escalate cleanly to Gear-2"
@@ -40269,7 +41279,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ev_esc_plan.gear, ExecutionGear::Gear1PureRust);
-        let (ev_res, _) = engine.execute_plan(&ev_esc_plan, &[Arc::clone(&seg)], &rbac).unwrap();
+        let (ev_res, _) = with_gear1_max_groups_for_test(GEAR1_MAX_GROUPS, || {
+            engine
+                .execute_plan(&ev_esc_plan, &[Arc::clone(&seg)], &rbac)
+                .unwrap()
+        });
         assert_eq!(
             ev_res.executed_gear, EXECUTED_GEAR_GEAR2_DUCKDB,
             "exceeding GEAR1_MAX_GROUPS on raw eventstats must escalate cleanly to Gear-2"
@@ -41204,6 +42218,7 @@ mod tests {
             start_ms: Some(base_ts),
             end_ms: Some(base_ts + 4 * span_ms),
             span_ms,
+            post_cutoff_deadline: None,
         };
 
         // Helper: sort `all_ref_rows` using exact `TypedCell::cmp_sort` + `(seg_idx, stripe_idx, row_idx)`!
@@ -45199,6 +46214,7 @@ mod tests {
                     start_ms: Some(base_ts),
                     end_ms: Some(base_ts + 400_000),
                     span_ms: 60_000,
+                    post_cutoff_deadline: None,
                 }),
             )
             .unwrap();
@@ -47120,6 +48136,7 @@ mod tests {
             start_ms: Some(1_700_000_000_000),
             end_ms: Some(1_700_086_400_000),
             span_ms: 3_600_000,
+            post_cutoff_deadline: None,
         };
         assert!(!should_bypass_gear1_for_high_state_agg(
             &m04,
@@ -48432,5 +49449,1529 @@ mod tests {
             op: PrevalenceStageOp::Lt,
             threshold: PrevalenceStageThreshold::Count(5),
         },);
+    }
+
+    #[test]
+    fn p2_6_fixed_width_integer_and_ipv4_groups_charge_heap_budget_and_release_on_merge() {
+        let count_slot = || -> InlineAggSlots { [AggSlot::Count(1)].into_iter().collect() };
+
+        // 1. SingleI64 groups with fixed-width AggSlot::Count must charge GEAR1_FIXED_GROUP_ENTRY_BYTES
+        //    per group and abort cleanly once the byte budget is exceeded, even far below max_groups.
+        let small_budget = Gear1ByteBudget::new(GEAR1_FIXED_GROUP_ENTRY_BYTES * 5);
+        let escalated = AtomicBool::new(false);
+        let mut acc = ThreadLocalAgg::new(None, 2_000_000);
+        let mut map_i64: HashMap<i64, InlineAggSlots> = HashMap::new();
+        for k in 0..10i64 {
+            map_i64.insert(k, count_slot());
+        }
+        let ok = acc.fold_stripe_output(
+            StripeAggOutput {
+                pruned_fuse: false,
+                aborted: false,
+                rows_evaluated: 10,
+                rows_matched: 10,
+                partial: StripePartialAgg::SingleI64(map_i64),
+                local_charged_bytes: 0,
+            },
+            None,
+            &[],
+            &[],
+            &small_budget,
+            &escalated,
+        );
+        assert!(!ok, "fixed-width i64 groups exceeding heap_budget must abort");
+        assert!(acc.aborted);
+        assert!(escalated.load(Ordering::Relaxed));
+        assert_eq!(small_budget.used(), 0, "aborted accumulator must release all charged bytes");
+
+        // 2. SingleOptIpv4 and SingleOptI64 charge GEAR1_FIXED_GROUP_ENTRY_BYTES per unique group
+        //    and release duplicate key charges symmetrically during reduce_merge.
+        let budget = Gear1ByteBudget::new(GEAR1_FIXED_GROUP_ENTRY_BYTES * 100);
+        let esc = AtomicBool::new(false);
+        let mut a = ThreadLocalAgg::new(None, 1_000);
+        let mut b = ThreadLocalAgg::new(None, 1_000);
+        let mut ip_a: HashMap<u64, InlineAggSlots> = HashMap::new();
+        let mut ip_b: HashMap<u64, InlineAggSlots> = HashMap::new();
+        for k in 1..=4u64 {
+            ip_a.insert((1u64 << 32) | k, count_slot());
+        }
+        for k in 3..=6u64 {
+            ip_b.insert((1u64 << 32) | k, count_slot());
+        }
+        assert!(a.fold_stripe_output(
+            StripeAggOutput {
+                pruned_fuse: false,
+                aborted: false,
+                rows_evaluated: 4,
+                rows_matched: 4,
+                partial: StripePartialAgg::SingleOptIpv4(ip_a),
+                local_charged_bytes: 0,
+            },
+            None,
+            &[],
+            &[],
+            &budget,
+            &esc,
+        ));
+        assert!(b.fold_stripe_output(
+            StripeAggOutput {
+                pruned_fuse: false,
+                aborted: false,
+                rows_evaluated: 4,
+                rows_matched: 4,
+                partial: StripePartialAgg::SingleOptIpv4(ip_b),
+                local_charged_bytes: 0,
+            },
+            None,
+            &[],
+            &[],
+            &budget,
+            &esc,
+        ));
+        assert_eq!(budget.used(), GEAR1_FIXED_GROUP_ENTRY_BYTES * 8);
+        let merged = ThreadLocalAgg::reduce_merge(a, b, None, &[], &[], &budget, &esc);
+        assert!(!merged.aborted);
+        assert_eq!(merged.merged_ipv4.len(), 6);
+        assert_eq!(
+            budget.used(),
+            GEAR1_FIXED_GROUP_ENTRY_BYTES * 6,
+            "duplicate IPv4 group charges must be released on reduce_merge"
+        );
+    }
+
+    #[test]
+    fn r2_21_gear1_agg_heap_budget_scales_dynamically_with_nano_budget() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+        let b_tiny = nano_budget::RuntimeResourceBudget::for_testing(512 * nano_budget::MIB, 2);
+        let b_4g = nano_budget::RuntimeResourceBudget::for_testing(4 * nano_budget::GIB, 4);
+        let b_16g = nano_budget::RuntimeResourceBudget::for_testing(16 * nano_budget::GIB, 16);
+        let b_32g = nano_budget::RuntimeResourceBudget::for_testing(32 * nano_budget::GIB, 16);
+        let b_64g = nano_budget::RuntimeResourceBudget::for_testing(64 * nano_budget::GIB, 32);
+        let b_256g = nano_budget::RuntimeResourceBudget::for_testing(256 * nano_budget::GIB, 64);
+
+        assert_eq!(gear1_agg_heap_budget_bytes_for_budget(&b_tiny), 64 * MIB);
+        assert_eq!(gear1_agg_heap_budget_bytes_for_budget(&b_4g), 64 * MIB);
+        assert_eq!(gear1_agg_heap_budget_bytes_for_budget(&b_16g), 256 * MIB);
+        assert_eq!(gear1_agg_heap_budget_bytes_for_budget(&b_32g), 512 * MIB);
+        assert_eq!(gear1_agg_heap_budget_bytes_for_budget(&b_64g), 512 * MIB);
+        assert_eq!(gear1_agg_heap_budget_bytes_for_budget(&b_256g), 512 * MIB);
+        assert_eq!(b_tiny.gear1_agg_global_heap_budget_bytes(), 256 * MIB);
+        assert_eq!(b_4g.gear1_agg_global_heap_budget_bytes(), GIB);
+        assert_eq!(b_16g.gear1_agg_global_heap_budget_bytes(), 4 * GIB);
+        assert_eq!(b_64g.gear1_agg_global_heap_budget_bytes(), 8 * GIB);
+
+        // On 16 GiB RAM (256 MiB per-query / 4 GiB global Gear-1 heap budget), 65,536 fixed-width
+        // IPv4 groups across 16 Rayon thread-local accumulators (16 * 65_536 * 48 B = 48 MiB) plus
+        // active stripes fits comfortably without triggering Gear-2 fallback!
+        let pool_16g = Arc::new(crate::query::gear1_dc::Gear1GlobalHeapPool::new(
+            b_16g.gear1_agg_global_heap_budget_bytes(),
+        ));
+        {
+            let budget_16g = Gear1ByteBudget::with_global_pool(
+                gear1_agg_heap_budget_bytes_for_budget(&b_16g),
+                Arc::clone(&pool_16g),
+            );
+            let peak_16_threads = 16usize * 65_536 * GEAR1_FIXED_GROUP_ENTRY_BYTES;
+            assert!(
+                budget_16g.try_charge(peak_16_threads),
+                "16 threads x 65k fixed-width groups ({peak_16_threads} B) must fit in 16 GiB Gear-1 budget"
+            );
+            budget_16g.release(peak_16_threads);
+            assert_eq!(budget_16g.used(), 0);
+        }
+        assert_eq!(
+            pool_16g.reserved(),
+            0,
+            "dropping pooled Gear1ByteBudget must release 100% of global pool bytes"
+        );
+    }
+
+    #[test]
+    fn v262_rc3_ramping_lazy_waves_for_head_and_sort_head_over_100_remote_segments() {
+        use crate::storage::reader::MemoryByteReader;
+        use crate::storage::{LiveSegment, SegmentWriter, WriterConfig};
+        use crate::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+
+        let base_ts = 1_770_000_000_000i64;
+        let opens = Arc::new(AtomicUsize::new(0));
+
+        // Helper to build 100 disjoint time-ordered remote segments (0..100, newest is #99)
+        // stored in shuffled order so we prove sorting newest-first / oldest-first works!
+        let make_remote_segments = |overlap_seg_idx: Option<usize>| -> Vec<Arc<LiveSegment>> {
+            let mut segs: Vec<Arc<LiveSegment>> = Vec::with_capacity(100);
+            for i in 0..100usize {
+                let mut recs: Vec<OcsfRecord> = Vec::with_capacity(3);
+                for r in 0..3usize {
+                    let ts = if overlap_seg_idx == Some(i) && r == 2 {
+                        // Make segment `overlap_seg_idx` overlap into the top-5 window so Wave 2
+                        // MUST be opened for exact cutoff soundness!
+                        base_ts + 99 * 10_000 + 250
+                    } else {
+                        base_ts + (i as i64) * 10_000 + (r as i64) * 100
+                    };
+                    recs.push(OcsfRecord {
+                        id: mint_uuidv8(ts, 4001, 0, (i * 10 + r + 1) as u64),
+                        event_time_ms: ts,
+                        ingest_time_ms: ts + 10,
+                        class_uid: 4001,
+                        ocsf_version: OcsfVersion::V1_8,
+                        source_type: "zeek_conn".to_string(),
+                        source_type_id: 1,
+                        wire_bytes: 128,
+                        payload: serde_json::json!({
+                            "class_uid": 4001,
+                            "activity_id": 1,
+                            "src_endpoint": {
+                                "ip": format!("10.20.{}.{}", i / 10, i % 10),
+                                "port": (20_000 + i * 10 + r) as i64,
+                            },
+                            "device": { "hostname": format!("remote-host-{i:03}") },
+                        }),
+                        matched_rule_ids: Vec::new(),
+                    });
+                }
+                let (raw_bytes, mut meta) =
+                    SegmentWriter::write_to_vec(recs, WriterConfig::default()).unwrap();
+                let seg_id = meta.segment_id.clone();
+                meta.path = format!("s3://test-bucket/{seg_id}.seg");
+                meta.segment_file_bytes = raw_bytes.len() as u64;
+                let raw_arc = Arc::new(raw_bytes);
+                let opens_c = Arc::clone(&opens);
+                let opener: Arc<dyn Fn(bool) -> Result<Arc<SegmentReader>> + Send + Sync> =
+                    Arc::new(move |_bypass_cache: bool| {
+                        opens_c.fetch_add(1, Ordering::SeqCst);
+                        let br = Arc::new(MemoryByteReader::new(raw_arc.as_ref().clone()));
+                        Ok(Arc::new(SegmentReader::open_header(br)?))
+                    });
+                segs.push(LiveSegment::from_remote_opener(
+                    meta,
+                    format!("{seg_id}.seg"),
+                    Some(4_096),
+                    opener,
+                ));
+            }
+            // Interleave/reverse order so segments are NOT already newest-first.
+            segs.sort_by_key(|s| (s.meta().min_event_time_ms % 13, s.meta().min_event_time_ms));
+            segs
+        };
+
+        let engine = QueryEngine::default();
+        let rbac = RbacScope::unrestricted();
+
+        // 1. `class_uid=4001 | head 1` over 100 lazy remote segments opens <= 4 segments!
+        let segs_head = make_remote_segments(None);
+        opens.store(0, Ordering::SeqCst);
+        let plan_head = parse_and_optimize("class_uid=4001 | head 1").unwrap();
+        let res_head = match engine
+            .execute_plan_over_live_segments_with_cancel(&plan_head, &segs_head, &rbac, None, None)
+            .unwrap()
+        {
+            LivePlanExecutionOutcome::Completed { result, .. } => result,
+            LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("head 1 must stay in Gear-1")
+            }
+        };
+        assert_eq!(res_head.rows.len(), 1);
+        let opens_head = opens.load(Ordering::SeqCst);
+        assert!(
+            opens_head > 0 && opens_head <= 4,
+            "`| head 1` over 100 lazy remote segments must open <= 4 segments (got {opens_head})"
+        );
+
+        // 2. `* | sort -event_time_ms | head 5` (select_all_fields = true) over 100 lazy remote
+        //    segments opens <= 4 segments, returns exact 5 newest timestamps AND full hydrated
+        //    OCSF columns with exact numeric Int64 dtypes!
+        let segs_sort_desc = make_remote_segments(None);
+        opens.store(0, Ordering::SeqCst);
+        let plan_sort_desc = parse_and_optimize("* | sort -event_time_ms | head 5").unwrap();
+        let res_sort_desc = match engine
+            .execute_plan_over_live_segments_with_cancel(
+                &plan_sort_desc,
+                &segs_sort_desc,
+                &rbac,
+                None,
+                None,
+            )
+            .unwrap()
+        {
+            LivePlanExecutionOutcome::Completed { result, .. } => result,
+            LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("sort -event_time_ms | head 5 must stay in Gear-1")
+            }
+        };
+        let opens_desc = opens.load(Ordering::SeqCst);
+        assert!(
+            opens_desc > 0 && opens_desc <= 4,
+            "`| sort -event_time_ms | head 5` over 100 lazy remote segments must open <= 4 segments (got {opens_desc})"
+        );
+        assert_eq!(res_sort_desc.rows.len(), 5);
+        let expected_top5_ts = vec![
+            base_ts + 99 * 10_000 + 200,
+            base_ts + 99 * 10_000 + 100,
+            base_ts + 99 * 10_000,
+            base_ts + 98 * 10_000 + 200,
+            base_ts + 98 * 10_000 + 100,
+        ];
+        let got_top5_ts: Vec<i64> = res_sort_desc
+            .rows
+            .iter()
+            .map(|r| r.get("event_time_ms").and_then(|v| v.as_i64()).unwrap())
+            .collect();
+        assert_eq!(got_top5_ts, expected_top5_ts);
+        // Verify Pass-2 deferred schema expansion hydrated non-system columns with exact Int64 dtype!
+        assert_eq!(
+            res_sort_desc.rows[0].get("device.hostname"),
+            Some(&serde_json::json!("remote-host-099"))
+        );
+        assert_eq!(
+            res_sort_desc.rows[0].get("src_endpoint.port"),
+            Some(&serde_json::json!(20_992i64))
+        );
+
+        // 3. Projected `| sort -event_time_ms | head 5 | table event_time_ms, src_endpoint.port`
+        //    also opens <= 4 segments and preserves exact Int64 port type!
+        let segs_proj = make_remote_segments(None);
+        opens.store(0, Ordering::SeqCst);
+        let plan_proj = parse_and_optimize(
+            "* | sort -event_time_ms | head 5 | table event_time_ms, src_endpoint.port",
+        )
+        .unwrap();
+        let res_proj = match engine
+            .execute_plan_over_live_segments_with_cancel(&plan_proj, &segs_proj, &rbac, None, None)
+            .unwrap()
+        {
+            LivePlanExecutionOutcome::Completed { result, .. } => result,
+            LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("projected sort -event_time_ms | head 5 must stay in Gear-1")
+            }
+        };
+        let opens_proj = opens.load(Ordering::SeqCst);
+        assert!(
+            opens_proj > 0 && opens_proj <= 4,
+            "projected sort -event_time_ms | head 5 must open <= 4 segments (got {opens_proj})"
+        );
+        assert_eq!(res_proj.rows.len(), 5);
+        assert_eq!(
+            res_proj.rows[0].get("src_endpoint.port"),
+            Some(&serde_json::json!(20_992i64))
+        );
+
+        // 4. ASC `| sort +event_time_ms | head 5` over 100 lazy remote segments opens <= 4
+        //    segments and returns exact 5 oldest timestamps!
+        let segs_asc = make_remote_segments(None);
+        opens.store(0, Ordering::SeqCst);
+        let plan_asc = parse_and_optimize("* | sort +event_time_ms | head 5").unwrap();
+        let res_asc = match engine
+            .execute_plan_over_live_segments_with_cancel(&plan_asc, &segs_asc, &rbac, None, None)
+            .unwrap()
+        {
+            LivePlanExecutionOutcome::Completed { result, .. } => result,
+            LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("sort +event_time_ms | head 5 must stay in Gear-1")
+            }
+        };
+        let opens_asc = opens.load(Ordering::SeqCst);
+        assert!(
+            opens_asc > 0 && opens_asc <= 4,
+            "`| sort +event_time_ms | head 5` over 100 lazy remote segments must open <= 4 segments (got {opens_asc})"
+        );
+        let got_oldest_ts: Vec<i64> = res_asc
+            .rows
+            .iter()
+            .map(|r| r.get("event_time_ms").and_then(|v| v.as_i64()).unwrap())
+            .collect();
+        assert_eq!(
+            got_oldest_ts,
+            vec![
+                base_ts,
+                base_ts + 100,
+                base_ts + 200,
+                base_ts + 10_000,
+                base_ts + 10_100,
+            ]
+        );
+
+        // 5. Cutoff soundness with overlapping timestamp in an older segment (index 10 gets an
+        //    event at `base_ts + 99 * 10_000 + 250`, making its `max_event_time_ms` the global
+        //    maximum so newest-first ordering visits it in Wave 1 and still prunes 96 segments!).
+        let segs_overlap = make_remote_segments(Some(10));
+        opens.store(0, Ordering::SeqCst);
+        let res_overlap = match engine
+            .execute_plan_over_live_segments_with_cancel(
+                &plan_sort_desc,
+                &segs_overlap,
+                &rbac,
+                None,
+                None,
+            )
+            .unwrap()
+        {
+            LivePlanExecutionOutcome::Completed { result, .. } => result,
+            LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("overlapping sort -event_time_ms | head 5 must stay in Gear-1")
+            }
+        };
+        let opens_overlap = opens.load(Ordering::SeqCst);
+        assert!(
+            opens_overlap > 0 && opens_overlap <= 8,
+            "overlapping sort -event_time_ms | head 5 must open <= 8 segments (got {opens_overlap})"
+        );
+        assert_eq!(
+            res_overlap.rows[0]
+                .get("event_time_ms")
+                .and_then(|v| v.as_i64()),
+            Some(base_ts + 99 * 10_000 + 250),
+            "overlapping segment's newest event must win rank #1"
+        );
+        assert_eq!(
+            res_overlap.rows[0].get("device.hostname"),
+            Some(&serde_json::json!("remote-host-010"))
+        );
+
+        // 6. Wave-2 boundary overlap soundness: Wave 1 (4 newest segments: 99, 98, 97, 96) holds
+        //    maxes [995k, 985k, 984k, 983k] and second rows at 950k, so Wave 1's 5th-newest row is
+        //    950k (cutoff = 950k). Segment 95 (in Wave 2!) has [981k, 982k] >= 950k so Wave 2 MUST
+        //    open segment 95 (beating 950k for rank #5!) while pruning segments 94..0 (< 950k) ->
+        //    exact total opens = 5 out of 100!
+        let wave2_opens = Arc::new(AtomicUsize::new(0));
+        let mut boundary_segs: Vec<Arc<LiveSegment>> = Vec::with_capacity(100);
+        for i in 0..100usize {
+            let (row0_ts, row1_ts) = match i {
+                99 => (base_ts + 950_000, base_ts + 995_000),
+                98 => (base_ts + 950_000, base_ts + 985_000),
+                97 => (base_ts + 950_000, base_ts + 984_000),
+                96 => (base_ts + 950_000, base_ts + 983_000),
+                95 => (base_ts + 981_000, base_ts + 982_000), // Wave 2 #5: strictly beats Wave 1's 950k!
+                _ => (
+                    base_ts + (i as i64) * 1_000,
+                    base_ts + (i as i64) * 1_000 + 500,
+                ),
+            };
+            let recs = vec![
+                OcsfRecord {
+                    id: mint_uuidv8(row0_ts, 4001, 0, (i * 2 + 1) as u64),
+                    event_time_ms: row0_ts,
+                    ingest_time_ms: row0_ts + 10,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_8,
+                    source_type: "zeek_conn".to_string(),
+                    source_type_id: 1,
+                    wire_bytes: 128,
+                    payload: serde_json::json!({
+                        "class_uid": 4001,
+                        "device": { "hostname": format!("boundary-{i:03}-a") },
+                    }),
+                    matched_rule_ids: Vec::new(),
+                },
+                OcsfRecord {
+                    id: mint_uuidv8(row1_ts, 4001, 0, (i * 2 + 2) as u64),
+                    event_time_ms: row1_ts,
+                    ingest_time_ms: row1_ts + 10,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_8,
+                    source_type: "zeek_conn".to_string(),
+                    source_type_id: 1,
+                    wire_bytes: 128,
+                    payload: serde_json::json!({
+                        "class_uid": 4001,
+                        "device": { "hostname": format!("boundary-{i:03}-b") },
+                    }),
+                    matched_rule_ids: Vec::new(),
+                },
+            ];
+            let (raw_bytes, mut meta) =
+                SegmentWriter::write_to_vec(recs, WriterConfig::default()).unwrap();
+            let seg_id = meta.segment_id.clone();
+            meta.path = format!("s3://test-bucket/{seg_id}.seg");
+            meta.segment_file_bytes = raw_bytes.len() as u64;
+            let raw_arc = Arc::new(raw_bytes);
+            let opens_c = Arc::clone(&wave2_opens);
+            let opener: Arc<dyn Fn(bool) -> Result<Arc<SegmentReader>> + Send + Sync> =
+                Arc::new(move |_bypass: bool| {
+                    opens_c.fetch_add(1, Ordering::SeqCst);
+                    let br = Arc::new(MemoryByteReader::new(raw_arc.as_ref().clone()));
+                    Ok(Arc::new(SegmentReader::open_header(br)?))
+                });
+            boundary_segs.push(LiveSegment::from_remote_opener(
+                meta,
+                format!("{seg_id}.seg"),
+                Some(4_096),
+                opener,
+            ));
+        }
+        let res_boundary = match engine
+            .execute_plan_over_live_segments_with_cancel(
+                &plan_sort_desc,
+                &boundary_segs,
+                &rbac,
+                None,
+                None,
+            )
+            .unwrap()
+        {
+            LivePlanExecutionOutcome::Completed { result, .. } => result,
+            LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("boundary sort -event_time_ms | head 5 must stay in Gear-1")
+            }
+        };
+        let got_boundary_ts: Vec<i64> = res_boundary
+            .rows
+            .iter()
+            .map(|r| r.get("event_time_ms").and_then(|v| v.as_i64()).unwrap())
+            .collect();
+        assert_eq!(
+            got_boundary_ts,
+            vec![
+                base_ts + 995_000,
+                base_ts + 985_000,
+                base_ts + 984_000,
+                base_ts + 983_000,
+                base_ts + 982_000,
+            ],
+            "Wave-2 segment #5 (982_000) must beat Wave-1's 5th row (950_000) for exact cutoff soundness"
+        );
+        assert_eq!(
+            wave2_opens.load(Ordering::SeqCst),
+            5,
+            "Wave 1 opens 4 segments, Wave 2 opens ONLY the 1 straddling segment #5, then skips 95 remaining segments"
+        );
+    }
+
+    #[test]
+    fn v262_rc3_r3_11_concurrent_gear1_grouped_agg_escalates_on_global_pool_and_releases() {
+        use crate::query::gear1_dc::{set_test_gear1_agg_heap_override, Gear1GlobalHeapPool};
+        use crate::storage::reader::MemoryByteReader;
+        use crate::storage::{LiveSegment, SegmentWriter, WriterConfig};
+        use crate::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+
+        // Build a segment with 2,000 distinct string group keys (~150 KiB of group-key heap).
+        let base_ts = 1_770_000_000_000i64;
+        let recs: Vec<OcsfRecord> = (0..2_000usize)
+            .map(|i| {
+                let ts = base_ts + i as i64;
+                OcsfRecord {
+                    id: mint_uuidv8(ts, 4001, 0, i as u64 + 1),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts + 10,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_8,
+                    source_type: "zeek_conn".to_string(),
+                    source_type_id: 1,
+                    wire_bytes: 128,
+                    payload: serde_json::json!({
+                        "class_uid": 4001,
+                        "device": { "hostname": format!("r3-11-unique-hostname-padding-{i:06}-corp.example.internal") },
+                    }),
+                    matched_rule_ids: Vec::new(),
+                }
+            })
+            .collect();
+        let (raw_bytes, _) = SegmentWriter::write_to_vec(recs, WriterConfig::default()).unwrap();
+        let reader = Arc::new(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(raw_bytes))).unwrap(),
+        );
+        let segs = vec![LiveSegment::resident(reader)];
+        let engine = QueryEngine::default();
+        let rbac = RbacScope::unrestricted();
+        let plan = parse_and_optimize("* | stats count by device.hostname").unwrap();
+
+        // 1. Single query with ample global pool completes in Gear-1 and releases pool back to 0.
+        let ample_pool = Arc::new(Gear1GlobalHeapPool::new(4 * 1024 * 1024));
+        {
+            let _guard = set_test_gear1_agg_heap_override(
+                Some(2 * 1024 * 1024),
+                Some(Arc::clone(&ample_pool)),
+            );
+            let outcome = engine
+                .execute_plan_over_live_segments_with_cancel(&plan, &segs, &rbac, None, None)
+                .unwrap();
+            match outcome {
+                LivePlanExecutionOutcome::Completed { result, .. } => {
+                    assert_eq!(result.rows.len(), 2_000);
+                }
+                LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                    panic!("single query within 2 MiB per-query / 4 MiB global pool should complete in Gear-1")
+                }
+            }
+        }
+        assert_eq!(
+            ample_pool.reserved(),
+            0,
+            "completed Gear-1 agg query must release 100% of global pool bytes"
+        );
+
+        // 2. Simulate concurrent queries already holding almost the entire global pool:
+        //    this query's per-query cap is 2 MiB (plenty), yet the global pool only has 16 KiB
+        //    available -> MUST cleanly escalate to Gear-2 DuckDB and release its reservation!
+        let tight_pool = Arc::new(Gear1GlobalHeapPool::new(512 * 1024));
+        let concurrent_holder =
+            Gear1ByteBudget::with_global_pool_chunked(512 * 1024, Arc::clone(&tight_pool), 1024);
+        assert!(concurrent_holder.charge(496 * 1024));
+        assert_eq!(tight_pool.reserved(), 496 * 1024);
+
+        {
+            let _guard = set_test_gear1_agg_heap_override(
+                Some(2 * 1024 * 1024),
+                Some(Arc::clone(&tight_pool)),
+            );
+            let outcome = engine
+                .execute_plan_over_live_segments_with_cancel(&plan, &segs, &rbac, None, None)
+                .unwrap();
+            assert!(
+                matches!(outcome, LivePlanExecutionOutcome::EscalateToGear2 { .. }),
+                "Gear-1 agg query exceeding shared global pool must cleanly escalate to Gear-2"
+            );
+        }
+        assert_eq!(
+            tight_pool.reserved(),
+            496 * 1024,
+            "escalated query must release all its global pool bytes while leaving other holders intact"
+        );
+        drop(concurrent_holder);
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "dropping remaining holder must return global pool to 0"
+        );
+    }
+
+    #[test]
+    fn v262_rc3_p1_1_cancel_during_last_wave_lazy_open_never_returns_completed() {
+        use crate::storage::reader::MemoryByteReader;
+        use crate::storage::{LiveSegment, SegmentWriter, WriterConfig};
+        use crate::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+
+        let base_ts = 1_771_000_000_000i64;
+        let engine = QueryEngine::default();
+        let rbac = RbacScope::unrestricted();
+
+        let make_seg_bytes = |i: usize| {
+            let ts = base_ts + (i as i64) * 1_000;
+            let rec = OcsfRecord {
+                id: mint_uuidv8(ts, 4001, 0, (i + 1) as u64),
+                event_time_ms: ts,
+                ingest_time_ms: ts + 5,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_8,
+                source_type: "zeek_conn".to_string(),
+                source_type_id: 1,
+                wire_bytes: 128,
+                payload: serde_json::json!({
+                    "class_uid": 4001,
+                    "device": { "hostname": format!("p1-1-host-{i:03}") },
+                    "dst_endpoint": { "port": 443i64 + (i as i64 % 5) },
+                }),
+                matched_rule_ids: Vec::new(),
+            };
+            let (raw, mut meta) = SegmentWriter::write_to_vec(
+                vec![rec],
+                WriterConfig {
+                    segment_id: format!("p1-1-seg-{i:03}"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let seg_id = meta.segment_id.clone();
+            meta.path = format!("s3://test-bucket/{seg_id}.seg");
+            meta.segment_file_bytes = raw.len() as u64;
+            (Arc::new(raw), meta)
+        };
+
+        // 1. Scan (`scan_segments_gear1_inner`) — cancel tripped inside the last wave's opener
+        //    MUST return `Err` (never `Completed` with partial rows)!
+        {
+            let cancel_ctx = QueryCancelContext::new();
+            // 6 segments with `| head 100`: Wave 1 ramps to 4, Wave 2 (last wave) has 2 segments.
+            let mut segs: Vec<Arc<LiveSegment>> = Vec::with_capacity(6);
+            for i in 0..6usize {
+                let (raw, meta) = make_seg_bytes(i);
+                let seg_id = meta.segment_id.clone();
+                let ctx_c = cancel_ctx.clone();
+                let opener: Arc<dyn Fn(bool) -> Result<Arc<SegmentReader>> + Send + Sync> =
+                    Arc::new(move |_bypass: bool| {
+                        if i == 4 {
+                            // Trip cancel during the last wave's open!
+                            ctx_c.cancel();
+                        }
+                        let br = Arc::new(MemoryByteReader::new(raw.as_ref().clone()));
+                        Ok(Arc::new(SegmentReader::open_header(br)?))
+                    });
+                segs.push(LiveSegment::from_remote_opener(
+                    meta,
+                    format!("{seg_id}.seg"),
+                    Some(4_096),
+                    opener,
+                ));
+            }
+            let plan = parse_and_optimize("class_uid=4001 | head 100").unwrap();
+            let res = engine.execute_plan_over_live_segments_with_cancel(
+                &plan,
+                &segs,
+                &rbac,
+                None,
+                Some(&cancel_ctx),
+            );
+            assert!(
+                res.is_err(),
+                "scan cancelled during last-wave lazy open must return Err, got {:?}",
+                res.map(|o| matches!(o, LivePlanExecutionOutcome::Completed { .. }))
+            );
+        }
+
+        // 2. Sort-head Pass 1 (`execute_gear1_bounded_sort_head_inner`) with sort-key-only
+        //    projection (`table event_time_ms` skips Pass 2) — timeout tripped inside the last
+        //    wave's opener MUST return `Err` (never `Completed`)!
+        {
+            let cancel_ctx = QueryCancelContext::new();
+            // 6 segments with `| sort -event_time_ms | head 100 | table event_time_ms`:
+            // ordered newest-first (5,4,3,2,1,0); Wave 1 opens 5..=2, Wave 2 (last wave) opens 1,0.
+            let mut segs: Vec<Arc<LiveSegment>> = Vec::with_capacity(6);
+            for i in 0..6usize {
+                let (raw, meta) = make_seg_bytes(i);
+                let seg_id = meta.segment_id.clone();
+                let ctx_c = cancel_ctx.clone();
+                let opener: Arc<dyn Fn(bool) -> Result<Arc<SegmentReader>> + Send + Sync> =
+                    Arc::new(move |_bypass: bool| {
+                        if i == 1 {
+                            // Trip timeout during Pass 1's last wave open!
+                            ctx_c.trigger_timeout();
+                        }
+                        let br = Arc::new(MemoryByteReader::new(raw.as_ref().clone()));
+                        Ok(Arc::new(SegmentReader::open_header(br)?))
+                    });
+                segs.push(LiveSegment::from_remote_opener(
+                    meta,
+                    format!("{seg_id}.seg"),
+                    Some(4_096),
+                    opener,
+                ));
+            }
+            let plan = parse_and_optimize(
+                "class_uid=4001 | sort -event_time_ms | head 100 | table event_time_ms",
+            )
+            .unwrap();
+            let res = engine.execute_plan_over_live_segments_columnar_with_histogram(
+                &plan,
+                &segs,
+                &rbac,
+                None,
+                Some(&cancel_ctx),
+                None,
+            );
+            let err = match res {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("sort-head Pass 1 timed out during last-wave open must return Err"),
+            };
+            assert!(
+                err.to_ascii_lowercase().contains("timed out"),
+                "expected timeout error, got: {err}"
+            );
+        }
+
+        // 3. Sort-head Pass 2 winner re-open (`execute_gear1_bounded_sort_head_inner`):
+        //    20 segments with 1 event each, `| sort -event_time_ms | head 20 | table event_time_ms, device.hostname`.
+        //    `winning_readers` holds at most `reader_cache_cap = 16`, so >= 4 winning segments MUST
+        //    be re-opened in Pass 2; tripping cancel on any Pass-2 re-open MUST return `Err`
+        //    (never `Completed` with < 20 rows)!
+        {
+            let cancel_ctx = QueryCancelContext::new();
+            let mut segs: Vec<Arc<LiveSegment>> = Vec::with_capacity(20);
+            for i in 0..20usize {
+                let (raw, meta) = make_seg_bytes(i);
+                let seg_id = meta.segment_id.clone();
+                let open_count = Arc::new(AtomicUsize::new(0));
+                let ctx_c = cancel_ctx.clone();
+                let opener: Arc<dyn Fn(bool) -> Result<Arc<SegmentReader>> + Send + Sync> =
+                    Arc::new(move |_bypass: bool| {
+                        let prev = open_count.fetch_add(1, Ordering::SeqCst);
+                        if prev >= 1 {
+                            // Pass-2 re-open of an evicted winning segment: trip cancel!
+                            ctx_c.cancel();
+                        }
+                        let br = Arc::new(MemoryByteReader::new(raw.as_ref().clone()));
+                        Ok(Arc::new(SegmentReader::open_header(br)?))
+                    });
+                segs.push(LiveSegment::from_remote_opener(
+                    meta,
+                    format!("{seg_id}.seg"),
+                    Some(4_096),
+                    opener,
+                ));
+            }
+            let plan = parse_and_optimize(
+                "class_uid=4001 | sort -event_time_ms | head 20 | table event_time_ms, device.hostname",
+            )
+            .unwrap();
+            let res = engine.execute_plan_over_live_segments_columnar_with_histogram(
+                &plan,
+                &segs,
+                &rbac,
+                None,
+                Some(&cancel_ctx),
+                None,
+            );
+            assert!(
+                res.is_err(),
+                "sort-head Pass 2 cancelled during winner re-open must return Err, never partial Completed"
+            );
+        }
+    }
+
+    #[test]
+    fn v262_rc3_p2_1_tier_b_grouped_agg_hydrates_remote_schemas_in_parallel_via_open_and_honors_cancel()
+    {
+        use crate::storage::reader::MemoryByteReader;
+        use crate::storage::{LiveSegment, SegmentWriter, WriterConfig};
+        use crate::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use std::sync::{Barrier, Mutex};
+
+        let base_ts = 1_772_000_000_000i64;
+        let engine = QueryEngine::default();
+        let rbac = RbacScope::unrestricted();
+
+        let make_remote_batch = |count: usize, with_barrier: bool| {
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let max_concurrent = Arc::new(AtomicUsize::new(0));
+            let cold_opens = Arc::new(AtomicUsize::new(0));
+            let bypass_true_calls = Arc::new(AtomicUsize::new(0));
+            let reader_cache: Arc<Mutex<HashMap<String, Arc<SegmentReader>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let barrier = with_barrier.then(|| Arc::new(Barrier::new(2)));
+            let barrier_claimed = Arc::new(AtomicUsize::new(0));
+
+            let mut segs: Vec<Arc<LiveSegment>> = Vec::with_capacity(count);
+            for i in 0..count {
+                let ts = base_ts + (i as i64) * 1_000;
+                let port = if i % 2 == 0 { 443i64 } else { 80i64 };
+                let rec = OcsfRecord {
+                    id: mint_uuidv8(ts, 4001, 0, (i + 1) as u64),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts + 5,
+                    class_uid: 4001,
+                    ocsf_version: OcsfVersion::V1_8,
+                    source_type: "zeek_conn".to_string(),
+                    source_type_id: 1,
+                    wire_bytes: 128,
+                    payload: serde_json::json!({
+                        "class_uid": 4001,
+                        "dst_endpoint": { "port": port },
+                    }),
+                    matched_rule_ids: Vec::new(),
+                };
+                let (raw, mut meta) = SegmentWriter::write_to_vec(
+                    vec![rec],
+                    WriterConfig {
+                        segment_id: format!("p2-1-seg-{i:03}"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let seg_id = meta.segment_id.clone();
+                meta.path = format!("s3://test-bucket/{seg_id}.seg");
+                meta.segment_file_bytes = raw.len() as u64;
+                let raw_arc = Arc::new(raw);
+                let in_flight_c = Arc::clone(&in_flight);
+                let max_c = Arc::clone(&max_concurrent);
+                let cold_c = Arc::clone(&cold_opens);
+                let bypass_c = Arc::clone(&bypass_true_calls);
+                let cache_c = Arc::clone(&reader_cache);
+                let seg_id_c = seg_id.clone();
+                let barrier_c = barrier.clone();
+                let claimed_c = Arc::clone(&barrier_claimed);
+
+                let opener: Arc<dyn Fn(bool) -> Result<Arc<SegmentReader>> + Send + Sync> =
+                    Arc::new(move |bypass_reader_cache: bool| {
+                        if bypass_reader_cache {
+                            bypass_c.fetch_add(1, Ordering::SeqCst);
+                        } else if let Some(hit) = cache_c.lock().unwrap().get(&seg_id_c).cloned() {
+                            return Ok(hit);
+                        }
+                        let cur = in_flight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_c.fetch_max(cur, Ordering::SeqCst);
+                        if let Some(ref b) = barrier_c {
+                            if claimed_c.fetch_add(1, Ordering::SeqCst) < 2 {
+                                // Only completes if >= 2 openers execute concurrently!
+                                b.wait();
+                            }
+                        }
+                        cold_c.fetch_add(1, Ordering::SeqCst);
+                        let br = Arc::new(MemoryByteReader::new(raw_arc.as_ref().clone()));
+                        let reader = Arc::new(SegmentReader::open_header(br)?);
+                        in_flight_c.fetch_sub(1, Ordering::SeqCst);
+                        if !bypass_reader_cache {
+                            cache_c
+                                .lock()
+                                .unwrap()
+                                .insert(seg_id_c.clone(), Arc::clone(&reader));
+                        }
+                        Ok(reader)
+                    });
+                segs.push(LiveSegment::from_remote_opener(
+                    meta,
+                    format!("{seg_id}.seg"),
+                    Some(4_096),
+                    opener,
+                ));
+            }
+            (segs, max_concurrent, cold_opens, bypass_true_calls)
+        };
+
+        // 1. Tier-B grouped agg `class_uid=4001 | stats count() by dst_endpoint.port` over 8
+        //    unhydrated remote handles MUST hydrate schemas in parallel via `open()` (not serial
+        //    `open_uncached()`), populate the cache once (0 double-opens), and preserve Int64 port!
+        let (segs, max_conc, cold_opens, bypass_calls) = make_remote_batch(8, true);
+        let plan = parse_and_optimize("class_uid=4001 | stats count() by dst_endpoint.port").unwrap();
+        let res = match engine
+            .execute_plan_over_live_segments_with_cancel(&plan, &segs, &rbac, None, None)
+            .unwrap()
+        {
+            LivePlanExecutionOutcome::Completed { result, .. } => result,
+            LivePlanExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("Tier-B grouped agg by dst_endpoint.port must complete in Gear-1")
+            }
+        };
+        assert_eq!(res.rows.len(), 2);
+        assert!(
+            max_conc.load(Ordering::SeqCst) >= 2,
+            "remote schema hydration must execute in parallel (got max_concurrent={})",
+            max_conc.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            bypass_calls.load(Ordering::SeqCst),
+            0,
+            "schema hydration for !scan_resistant must use open() (bypass_reader_cache=false), never serial open_uncached()"
+        );
+        assert_eq!(
+            cold_opens.load(Ordering::SeqCst),
+            8,
+            "each remote segment must be cold-opened ONCE (hydration warms reader cache for wave scan)"
+        );
+        let port_counts: HashMap<i64, u64> = res
+            .rows
+            .iter()
+            .map(|r| {
+                let p = r
+                    .get("dst_endpoint.port")
+                    .and_then(|v| v.as_i64())
+                    .expect("dst_endpoint.port must keep exact Int64 dtype after hydration");
+                let c = r
+                    .get("count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap();
+                (p, c)
+            })
+            .collect();
+        assert_eq!(port_counts.get(&443), Some(&4));
+        assert_eq!(port_counts.get(&80), Some(&4));
+
+        // 2. Cancellation during multi-chunk parallel hydration (60 segments -> chunks [48, 12])
+        //    stops cleanly after chunk 1 without opening all 60 segments!
+        let cancel_ctx = QueryCancelContext::new();
+        let opened_cancel = Arc::new(AtomicUsize::new(0));
+        let mut cancel_segs: Vec<Arc<LiveSegment>> = Vec::with_capacity(60);
+        for i in 0..60usize {
+            let ts = base_ts + (i as i64) * 1_000;
+            let rec = OcsfRecord {
+                id: mint_uuidv8(ts, 4001, 0, (i + 1) as u64),
+                event_time_ms: ts,
+                ingest_time_ms: ts + 5,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_8,
+                source_type: "zeek_conn".to_string(),
+                source_type_id: 1,
+                wire_bytes: 128,
+                payload: serde_json::json!({
+                    "class_uid": 4001,
+                    "dst_endpoint": { "port": 443i64 },
+                }),
+                matched_rule_ids: Vec::new(),
+            };
+            let (raw, mut meta) = SegmentWriter::write_to_vec(
+                vec![rec],
+                WriterConfig {
+                    segment_id: format!("p1-1-seg-{i:03}"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let seg_id = meta.segment_id.clone();
+            meta.path = format!("s3://test-bucket/{seg_id}.seg");
+            meta.segment_file_bytes = raw.len() as u64;
+            let raw_arc = Arc::new(raw);
+            let ctx_c = cancel_ctx.clone();
+            let opened_c = Arc::clone(&opened_cancel);
+            let opener: Arc<dyn Fn(bool) -> Result<Arc<SegmentReader>> + Send + Sync> =
+                Arc::new(move |_bypass: bool| {
+                    let n = opened_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        ctx_c.cancel();
+                    }
+                    let br = Arc::new(MemoryByteReader::new(raw_arc.as_ref().clone()));
+                    Ok(Arc::new(SegmentReader::open_header(br)?))
+                });
+            cancel_segs.push(LiveSegment::from_remote_opener(
+                meta,
+                format!("{seg_id}.seg"),
+                Some(4_096),
+                opener,
+            ));
+        }
+        let cancel_res = engine.execute_plan_over_live_segments_with_cancel(
+            &plan,
+            &cancel_segs,
+            &rbac,
+            None,
+            Some(&cancel_ctx),
+        );
+        assert!(
+            cancel_res.is_err(),
+            "cancelled Tier-B remote schema hydration must return Err"
+        );
+        assert!(
+            opened_cancel.load(Ordering::SeqCst) < 60,
+            "cancelled hydration must stop before opening second chunk (opened={})",
+            opened_cancel.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn rc4_tier_a_header_only_timechart_parity_single_bucket_and_straddling() {
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let rbac = RbacScope::unrestricted();
+        let hour_ms: i64 = 3_600_000;
+        let base_ts: i64 = 1_700_000_400_000 - (1_700_000_400_000 % hour_ms);
+
+        let build_seg = |seg_id: &str, timestamps: &[i64], class_uid: u32| -> (Vec<u8>, SegmentMeta) {
+            let records: Vec<OcsfRecord> = timestamps
+                .iter()
+                .enumerate()
+                .map(|(i, &ts)| OcsfRecord {
+                    id: [(i as u8).wrapping_add(1); 16],
+                    event_time_ms: ts,
+                    ingest_time_ms: ts,
+                    class_uid,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "sysmon".into(),
+                    wire_bytes: 96,
+                    payload: json!({
+                        "class_uid": class_uid,
+                        "status_id": 1,
+                        "src_endpoint": { "ip": "10.0.0.1" },
+                    }),
+                    matched_rule_ids: Vec::new(),
+                })
+                .collect();
+            let (raw, mut meta) = SegmentWriter::write_to_vec(
+                records,
+                WriterConfig {
+                    segment_id: seg_id.into(),
+                    tenant_id: "default".into(),
+                    stripe_rows: 100,
+                    ..WriterConfig::default()
+                },
+            )
+            .unwrap();
+            meta.path = format!("s3://test-bucket/{seg_id}.seg");
+            meta.segment_file_bytes = raw.len() as u64;
+            (raw, meta)
+        };
+
+        // 4 single-bucket segments across buckets 0, 1, 1, 2 (plus 1 wrong class_uid segment)
+        let s0_ts: Vec<i64> = (0..12).map(|i| base_ts + i * 1_000).collect();
+        let s1_ts: Vec<i64> = (0..17).map(|i| base_ts + hour_ms + 5_000 + i * 1_000).collect();
+        let s2_ts: Vec<i64> = (0..9).map(|i| base_ts + hour_ms + 90_000 + i * 1_000).collect();
+        let s3_ts: Vec<i64> = (0..21).map(|i| base_ts + 2 * hour_ms + 2_000 + i * 1_000).collect();
+        let s_other_cls_ts: Vec<i64> = (0..10).map(|i| base_ts + i * 1_000).collect();
+
+        // 1 straddling multi-bucket segment spanning buckets 1 and 2 (7 rows in b1, 11 rows in b2)
+        let mut straddle_ts: Vec<i64> = (0..7)
+            .map(|i| base_ts + 2 * hour_ms - 10_000 + i * 1_000)
+            .collect();
+        straddle_ts.extend((0..11).map(|i| base_ts + 2 * hour_ms + 1_000 + i * 1_000));
+
+        let pure_raws = vec![
+            build_seg("tc-single-0", &s0_ts, 4001),
+            build_seg("tc-single-1a", &s1_ts, 4001),
+            build_seg("tc-single-1b", &s2_ts, 4001),
+            build_seg("tc-single-2", &s3_ts, 4001),
+            build_seg("tc-other-cls", &s_other_cls_ts, 1007),
+        ];
+        let straddle_raw = build_seg("tc-straddle-1-2", &straddle_ts, 4001);
+
+        let wrap_lazy = |items: &[(Vec<u8>, SegmentMeta)],
+                         opened: &Arc<AtomicUsize>|
+         -> Vec<Arc<LiveSegment>> {
+            items
+                .iter()
+                .map(|(raw, meta)| {
+                    let raw_arc = Arc::new(raw.clone());
+                    let opened_c = Arc::clone(opened);
+                    let opener: Arc<dyn Fn(bool) -> Result<Arc<SegmentReader>> + Send + Sync> =
+                        Arc::new(move |_bypass: bool| {
+                            opened_c.fetch_add(1, Ordering::SeqCst);
+                            let br = Arc::new(MemoryByteReader::new(raw_arc.as_ref().clone()));
+                            Ok(Arc::new(SegmentReader::open_header(br)?))
+                        });
+                    LiveSegment::from_remote_opener(
+                        meta.clone(),
+                        format!("{}.seg", meta.segment_id),
+                        Some(4_096),
+                        opener,
+                    )
+                })
+                .collect()
+        };
+
+        let tc_plan = parse_and_optimize("class_uid=4001 | timechart span=1h count").unwrap();
+        // Equivalent Gear-1 Tier-B reference query (non-header-evaluable predicate `status_id=1`,
+        // which matches 100% of rows but forces regular Tier-B `execute_gear1_grouped_agg_inner`).
+        let ref_plan =
+            parse_and_optimize("class_uid=4001 AND status_id=1 | timechart span=1h count").unwrap();
+
+        // 1. Pure Tier-A Timechart: ALL enclosed single-bucket segments -> 0 remote opens!
+        let opened_pure = Arc::new(AtomicUsize::new(0));
+        let pure_lazy = wrap_lazy(&pure_raws, &opened_pure);
+        let pure_open: Vec<Arc<SegmentReader>> = pure_raws
+            .iter()
+            .map(|(raw, _)| {
+                Arc::new(SegmentReader::open_header(Arc::new(MemoryByteReader::new(raw.clone()))).unwrap())
+            })
+            .collect();
+        assert!(is_header_only_stats_eligible_live_segments(
+            &tc_plan, &pure_lazy, &rbac
+        ));
+        let pure_res = match engine
+            .execute_plan_over_live_segments_columnar_with_batch_size(
+                &tc_plan, &pure_lazy, &rbac, None, None, 16, None,
+            )
+            .unwrap()
+        {
+            LiveColumnarExecutionOutcome::Completed { result, .. } => result,
+            LiveColumnarExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("pure Tier-A timechart must not escalate")
+            }
+        };
+        assert_eq!(pure_res.executed_gear, EXECUTED_GEAR_HEADER_ONLY);
+        assert_eq!(
+            opened_pure.load(Ordering::SeqCst),
+            0,
+            "pure Tier-A timechart must perform 0 remote opens"
+        );
+        let (ref_pure_res, _) = engine
+            .execute_plan_columnar_with_histogram(&ref_plan, &pure_open, &rbac, None, None, None)
+            .unwrap();
+        assert_eq!(ref_pure_res.executed_gear, EXECUTED_GEAR_GEAR1_RUST);
+        assert_eq!(pure_res.table.columns, ref_pure_res.table.columns);
+        assert_eq!(pure_res.table.rows, ref_pure_res.table.rows);
+        assert_eq!(
+            pure_res.table.rows,
+            vec![
+                vec![TypedCell::I64(base_ts), TypedCell::I64(12)],
+                vec![TypedCell::I64(base_ts + hour_ms), TypedCell::I64(26)],
+                vec![TypedCell::I64(base_ts + 2 * hour_ms), TypedCell::I64(21)],
+            ]
+        );
+
+        // 2. Hybrid Tier-A + Tier-B Timechart: 4 single-bucket + 1 straddling multi-bucket ->
+        //    ONLY the 1 straddling segment is opened, and results match Gear-1 byte-for-byte!
+        let mut mixed_raws = pure_raws.clone();
+        mixed_raws.push(straddle_raw);
+        let opened_hybrid = Arc::new(AtomicUsize::new(0));
+        let mixed_lazy = wrap_lazy(&mixed_raws, &opened_hybrid);
+        let mixed_open: Vec<Arc<SegmentReader>> = mixed_raws
+            .iter()
+            .map(|(raw, _)| {
+                Arc::new(SegmentReader::open_header(Arc::new(MemoryByteReader::new(raw.clone()))).unwrap())
+            })
+            .collect();
+        let hybrid_res = match engine
+            .execute_plan_over_live_segments_columnar_with_batch_size(
+                &tc_plan, &mixed_lazy, &rbac, None, None, 16, None,
+            )
+            .unwrap()
+        {
+            LiveColumnarExecutionOutcome::Completed { result, .. } => result,
+            LiveColumnarExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("hybrid Tier-A+Tier-B timechart must not escalate")
+            }
+        };
+        assert_eq!(
+            opened_hybrid.load(Ordering::SeqCst),
+            1,
+            "hybrid timechart must open ONLY the 1 straddling segment"
+        );
+        let (ref_mixed_res, _) = engine
+            .execute_plan_columnar_with_histogram(&ref_plan, &mixed_open, &rbac, None, None, None)
+            .unwrap();
+        assert_eq!(hybrid_res.table.columns, ref_mixed_res.table.columns);
+        assert_eq!(hybrid_res.table.rows, ref_mixed_res.table.rows);
+        assert_eq!(
+            hybrid_res.table.rows,
+            vec![
+                vec![TypedCell::I64(base_ts), TypedCell::I64(12)],
+                vec![TypedCell::I64(base_ts + hour_ms), TypedCell::I64(26 + 7)],
+                vec![TypedCell::I64(base_ts + 2 * hour_ms), TypedCell::I64(21 + 11)],
+            ]
+        );
+
+        // 3. Disqualified shapes (`by ...`, trailing stages) do NOT claim pure header-only.
+        let by_plan =
+            parse_and_optimize("class_uid=4001 | timechart span=1h count by class_uid").unwrap();
+        assert!(!is_header_only_stats_eligible_live_segments(
+            &by_plan, &pure_lazy, &rbac
+        ));
+        let post_stage_plan =
+            parse_and_optimize("class_uid=4001 | timechart span=1h count | head 2").unwrap();
+        assert!(!is_header_only_stats_eligible_live_segments(
+            &post_stage_plan,
+            &pure_lazy,
+            &rbac
+        ));
+    }
+
+    #[test]
+    fn rc4_fused_histogram_deferred_lazy_schema_and_post_cutoff_deadline() {
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let rbac = RbacScope::unrestricted();
+        let hour_ms: i64 = 3_600_000;
+        let base_ts: i64 = 1_700_000_400_000 - (1_700_000_400_000 % hour_ms);
+        let num_segs = 12usize;
+        let rows_per_seg = 25usize;
+
+        let mut seg_raws: Vec<(Vec<u8>, SegmentMeta)> = Vec::with_capacity(num_segs);
+        for s in 0..num_segs {
+            let seg_base = base_ts + (s as i64) * hour_ms;
+            let records: Vec<OcsfRecord> = (0..rows_per_seg)
+                .map(|r| {
+                    let ts = seg_base + (r as i64) * 1_000;
+                    OcsfRecord {
+                        id: [((s * rows_per_seg + r) & 0xFF) as u8; 16],
+                        event_time_ms: ts,
+                        ingest_time_ms: ts,
+                        class_uid: 4001,
+                        ocsf_version: OcsfVersion::V1_10,
+                        source_type_id: 1,
+                        source_type: "firewall".into(),
+                        wire_bytes: 128,
+                        payload: json!({
+                            "class_uid": 4001,
+                            "status_id": 1,
+                            "src_endpoint": { "ip": format!("10.0.{s}.{r}") },
+                            "dst_endpoint": { "ip": format!("192.168.{s}.{r}") },
+                        }),
+                        matched_rule_ids: Vec::new(),
+                    }
+                })
+                .collect();
+            let (raw, mut meta) = SegmentWriter::write_to_vec(
+                records,
+                WriterConfig {
+                    segment_id: format!("hist-deadline-seg-{s:02}"),
+                    tenant_id: "default".into(),
+                    stripe_rows: 100,
+                    ..WriterConfig::default()
+                },
+            )
+            .unwrap();
+            meta.path = format!("s3://test-bucket/hist-deadline-seg-{s:02}.seg");
+            meta.segment_file_bytes = raw.len() as u64;
+            seg_raws.push((raw, meta));
+        }
+
+        let make_lazy = |opened: &Arc<AtomicUsize>| -> Vec<Arc<LiveSegment>> {
+            seg_raws
+                .iter()
+                .map(|(raw, meta)| {
+                    let raw_arc = Arc::new(raw.clone());
+                    let opened_c = Arc::clone(opened);
+                    let opener: Arc<dyn Fn(bool) -> Result<Arc<SegmentReader>> + Send + Sync> =
+                        Arc::new(move |_bypass: bool| {
+                            opened_c.fetch_add(1, Ordering::SeqCst);
+                            let br = Arc::new(MemoryByteReader::new(raw_arc.as_ref().clone()));
+                            Ok(Arc::new(SegmentReader::open_header(br)?))
+                        });
+                    LiveSegment::from_remote_opener(
+                        meta.clone(),
+                        format!("{}.seg", meta.segment_id),
+                        Some(4_096),
+                        opener,
+                    )
+                })
+                .collect()
+        };
+
+        // `select_all_fields == true` raw sort+head query!
+        let plan = parse_and_optimize("class_uid=4001 | sort -event_time_ms | head 10").unwrap();
+        assert!(plan.select_all_fields);
+
+        // 1. Exact baseline (`post_cutoff_deadline: None`): visits all 12 segments, `partial == false`.
+        let opened_exact = Arc::new(AtomicUsize::new(0));
+        let lazy_exact = make_lazy(&opened_exact);
+        let exact_res = match engine
+            .execute_plan_over_live_segments_columnar_with_batch_size(
+                &plan,
+                &lazy_exact,
+                &rbac,
+                None,
+                None,
+                16,
+                Some(HistogramSpec {
+                    start_ms: Some(base_ts),
+                    end_ms: Some(base_ts + (num_segs as i64) * hour_ms),
+                    span_ms: hour_ms,
+                    post_cutoff_deadline: None,
+                }),
+            )
+            .unwrap()
+        {
+            LiveColumnarExecutionOutcome::Completed { result, .. } => result,
+            LiveColumnarExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("exact fused sort+hist must stay in Gear-1")
+            }
+        };
+        let exact_hist = exact_res.histogram.as_ref().expect("fused histogram present");
+        assert!(!exact_hist.partial, "exact mode must return partial == false");
+        assert_eq!(exact_hist.total_count, (num_segs * rows_per_seg) as u64);
+        assert_eq!(exact_hist.buckets.len(), num_segs);
+        assert_eq!(exact_res.table.rows.len(), 10);
+        // Deferred lazy schema must NOT double-open all segments before Pass 1!
+        assert_eq!(
+            opened_exact.load(Ordering::SeqCst),
+            num_segs,
+            "defer_lazy_schema_to_pass2 must open each segment at most once (no eager pre-pass!)"
+        );
+
+        // 2. Expired `post_cutoff_deadline`: returns EXACT Top-10 rows, sets `partial == true`,
+        //    and skips remaining older segments without opening them!
+        let opened_budgeted = Arc::new(AtomicUsize::new(0));
+        let lazy_budgeted = make_lazy(&opened_budgeted);
+        let expired_deadline = Instant::now() - std::time::Duration::from_secs(1);
+        let budgeted_res = match engine
+            .execute_plan_over_live_segments_columnar_with_batch_size(
+                &plan,
+                &lazy_budgeted,
+                &rbac,
+                None,
+                None,
+                16,
+                Some(HistogramSpec {
+                    start_ms: Some(base_ts),
+                    end_ms: Some(base_ts + (num_segs as i64) * hour_ms),
+                    span_ms: hour_ms,
+                    post_cutoff_deadline: Some(expired_deadline),
+                }),
+            )
+            .unwrap()
+        {
+            LiveColumnarExecutionOutcome::Completed { result, .. } => result,
+            LiveColumnarExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("budgeted fused sort+hist must stay in Gear-1")
+            }
+        };
+        let budgeted_hist = budgeted_res
+            .histogram
+            .as_ref()
+            .expect("budgeted fused histogram present");
+        assert!(
+            budgeted_hist.partial,
+            "expired post_cutoff_deadline must mark histogram partial == true"
+        );
+        assert!(
+            budgeted_hist.total_count < (num_segs * rows_per_seg) as u64,
+            "budgeted early exit should stop before scanning all older segments (total={})",
+            budgeted_hist.total_count
+        );
+        assert!(
+            opened_budgeted.load(Ordering::SeqCst) <= LAZY_RAMP_INITIAL_BATCH_SIZE,
+            "ramping + expired post_cutoff_deadline must open at most wave-1 ({}) segments, got {}",
+            LAZY_RAMP_INITIAL_BATCH_SIZE,
+            opened_budgeted.load(Ordering::SeqCst)
+        );
+        // Top-10 rows MUST be byte-for-byte identical to the exact baseline!
+        assert_eq!(budgeted_res.table.columns, exact_res.table.columns);
+        assert_eq!(budgeted_res.table.rows, exact_res.table.rows);
+
+        // 3. Unexpired future `post_cutoff_deadline`: completes all 12 segments with `partial == false`.
+        let opened_future = Arc::new(AtomicUsize::new(0));
+        let lazy_future = make_lazy(&opened_future);
+        let future_deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let future_res = match engine
+            .execute_plan_over_live_segments_columnar_with_batch_size(
+                &plan,
+                &lazy_future,
+                &rbac,
+                None,
+                None,
+                16,
+                Some(HistogramSpec {
+                    start_ms: Some(base_ts),
+                    end_ms: Some(base_ts + (num_segs as i64) * hour_ms),
+                    span_ms: hour_ms,
+                    post_cutoff_deadline: Some(future_deadline),
+                }),
+            )
+            .unwrap()
+        {
+            LiveColumnarExecutionOutcome::Completed { result, .. } => result,
+            LiveColumnarExecutionOutcome::EscalateToGear2 { .. } => {
+                panic!("future deadline fused sort+hist must stay in Gear-1")
+            }
+        };
+        let future_hist = future_res
+            .histogram
+            .as_ref()
+            .expect("future deadline fused histogram present");
+        assert!(!future_hist.partial);
+        assert_eq!(future_hist.total_count, (num_segs * rows_per_seg) as u64);
+        assert_eq!(future_res.table.rows, exact_res.table.rows);
+    }
+
+    #[test]
+    fn rc4_multi_stripe_spilled_root_e2e_and_euclidean_timechart_bucket_ms() {
+        use crate::types::OcsfRecord;
+
+        // 1. CRE P3-16: Exact Euclidean `timechart_bucket_ms` (positive, negative, >2^53, i64::MIN, span<=0).
+        assert_eq!(timechart_bucket_ms(0, 60_000), 0);
+        assert_eq!(timechart_bucket_ms(59_999, 60_000), 0);
+        assert_eq!(timechart_bucket_ms(60_000, 60_000), 60_000);
+        assert_eq!(timechart_bucket_ms(-1, 60_000), -60_000);
+        assert_eq!(timechart_bucket_ms(-60_000, 60_000), -60_000);
+        assert_eq!(timechart_bucket_ms(-60_001, 60_000), -120_000);
+        // Above 2^53 where f64 loses 1-ms precision:
+        let big_ts: i64 = (1i64 << 54) + 1;
+        assert_eq!(timechart_bucket_ms(big_ts, 1), big_ts);
+        let big_aligned: i64 = ((1i64 << 54) / 1_000) * 1_000;
+        assert_eq!(timechart_bucket_ms(big_aligned + 1, 1_000), big_aligned);
+        assert_eq!(
+            timechart_bucket_ms(big_aligned - 1, 1_000),
+            big_aligned - 1_000
+        );
+        // Saturation at i64::MIN and non-positive span guard (no panic):
+        assert_eq!(timechart_bucket_ms(i64::MIN, 60_000), i64::MIN);
+        assert_eq!(timechart_bucket_ms(12345, 0), 12345);
+        assert_eq!(timechart_bucket_ms(12345, -1), 12345);
+
+        // 2. Fable P1-1 / CRE P0-3 E2E: Multi-stripe >512-col segment where Stripe 0 has <100
+        //    columns and carries spilled numeric/bool leaves in `unmapped_tail["__spilled_root__"]`.
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let rbac = RbacScope::unrestricted();
+        let base_ts: i64 = 1_750_000_000_000;
+
+        let mut recs = Vec::with_capacity(20);
+        for i in 0..20usize {
+            let ts = base_ts + (i as i64) * 1_000;
+            let mut map = serde_json::Map::new();
+            map.insert("class_uid".into(), serde_json::json!(1007));
+            map.insert("device".into(), serde_json::json!({ "hostname": format!("h-{i}") }));
+            map.insert("dst_endpoint".into(), serde_json::json!({ "ip": "10.0.0.1" }));
+            if i < 10 {
+                if i == 3 {
+                    map.insert(
+                        "spilled_metrics".into(),
+                        serde_json::json!({ "code": 777, "flagged": true }),
+                    );
+                }
+            } else {
+                for c in 0..530usize {
+                    map.insert(format!("zcol_{c:04}"), serde_json::json!(format!("v_{i}_{c}")));
+                }
+            }
+            recs.push(OcsfRecord {
+                id: crate::types::mint_uuidv8(ts, 1007, 1, i as u64 + 1),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "sysmon".into(),
+                payload: Value::Object(map),
+                wire_bytes: 256,
+                matched_rule_ids: Vec::new(),
+            });
+        }
+        let (seg_bytes, _) = crate::storage::writer::SegmentWriter::write_to_vec(
+            recs,
+            crate::storage::writer::WriterConfig {
+                segment_id: "rc4_e2e_multi_stripe_spill".into(),
+                tenant_id: "default".into(),
+                stripe_rows: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seg = Arc::new(
+            SegmentReader::open_header(Arc::new(crate::storage::MemoryByteReader::new(seg_bytes)))
+                .unwrap(),
+        );
+        assert!(seg.may_have_spilled_root_columns());
+        assert!(seg.footer().stripes[0].columns.len() < 100);
+
+        for (query, expected_count) in [
+            (r#"spilled_metrics.flagged = "true" | stats count"#, 1u64),
+            (r#"spilled_metrics.code = "777" | stats count"#, 1u64),
+            (r#"NOT (spilled_metrics.flagged = "true") | stats count"#, 19u64),
+        ] {
+            let plan = parse_and_optimize(query).unwrap();
+            let (res, _) = engine
+                .execute_plan(&plan, &[Arc::clone(&seg)], &rbac)
+                .unwrap();
+            assert_eq!(
+                res.rows[0]["count"].as_u64(),
+                Some(expected_count),
+                "query `{query}` count mismatch on multi-stripe spilled segment"
+            );
+        }
+
+        // Control: normal <480-column OCSF 1.x segment WITH `unmapped_tail` STILL bloom-prunes
+        // an absent `dst_endpoint.ip`!
+        let mut small_recs = Vec::with_capacity(10);
+        for i in 0..10usize {
+            let ts = base_ts + (i as i64) * 1_000;
+            small_recs.push(OcsfRecord {
+                id: crate::types::mint_uuidv8(ts, 4001, 1, i as u64 + 100),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "netflow".into(),
+                payload: serde_json::json!({
+                    "class_uid": 4001,
+                    "dst_endpoint": { "ip": "10.0.0.5" },
+                    "unmapped": { "rare_tag": format!("r_{i}") }
+                }),
+                wire_bytes: 128,
+                matched_rule_ids: Vec::new(),
+            });
+        }
+        let (small_bytes, _) = crate::storage::writer::SegmentWriter::write_to_vec(
+            small_recs,
+            crate::storage::writer::WriterConfig {
+                segment_id: "rc4_e2e_small_ocsf1x_unmapped_tail".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let small_seg = Arc::new(
+            SegmentReader::open_header(Arc::new(crate::storage::MemoryByteReader::new(small_bytes)))
+                .unwrap(),
+        );
+        assert!(!small_seg.may_have_spilled_root_columns());
+        assert!(small_seg.footer().stripes[0]
+            .columns
+            .contains_key(UNMAPPED_TAIL_COLUMN));
+        let absent_plan =
+            parse_and_optimize(r#"dst_endpoint.ip = "198.51.100.99" | stats count"#).unwrap();
+        let (absent_res, absent_stats) = engine
+            .execute_plan(&absent_plan, &[Arc::clone(&small_seg)], &rbac)
+            .unwrap();
+        assert_eq!(absent_res.rows[0]["count"].as_u64(), Some(0));
+        assert!(
+            absent_stats.stripes_pruned_fuse >= 1,
+            "normal <480-col OCSF 1.x dst_endpoint.ip + unmapped_tail must still fuse-prune absent IP"
+        );
     }
 }

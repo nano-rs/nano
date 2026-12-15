@@ -275,7 +275,7 @@ pub(super) fn validate_layout(layout: &serde_json::Value) -> Result<(), ApiError
 
 /// Validate the dashboard panels array (DSH14/DSH43): array shape, count cap,
 /// per-panel structure, and unique panel ids.
-pub(super) fn validate_panels(panels: &serde_json::Value) -> Result<(), ApiError> {
+pub(crate) fn validate_panels(panels: &serde_json::Value) -> Result<(), ApiError> {
     let panels = panels.as_array().ok_or_else(|| {
         ApiError::ValidationError("Dashboard panels must be an array".to_string())
     })?;

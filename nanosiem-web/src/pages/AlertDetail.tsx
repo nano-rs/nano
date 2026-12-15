@@ -503,16 +503,18 @@ function BreachCard({ payload, index }: { payload: Record<string, unknown>; inde
           Breach payload{index ? ` · ${index}` : ''}
         </span>
       </div>
-      <div className="p-3.5 grid grid-cols-1 @min-[680px]:grid-cols-2 gap-x-10 font-mono text-[11px]">
-        {entries.map(([k, v]) => (
-          <div
-            key={k}
-            className="flex items-start justify-between gap-4 py-1.5 border-b border-border/40"
-          >
-            <span className="text-muted-foreground shrink-0">{k}</span>
-            <span className="text-foreground text-right break-all">{fmtBreachValue(v)}</span>
-          </div>
-        ))}
+      <div className="@container">
+        <div className="p-3.5 grid grid-cols-1 @min-[680px]:grid-cols-2 gap-x-10 font-mono text-[11px]">
+          {entries.map(([k, v]) => (
+            <div
+              key={k}
+              className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5 py-1.5 border-b border-border/40 min-w-0"
+            >
+              <span className="text-muted-foreground max-w-full [overflow-wrap:anywhere]">{k}</span>
+              <span className="text-foreground text-right flex-1 min-w-[140px] max-w-full [overflow-wrap:anywhere]">{fmtBreachValue(v)}</span>
+            </div>
+          ))}
+        </div>
       </div>
       <details className="border-t border-border">
         <summary className="px-3.5 py-2 cursor-pointer font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground hover:text-foreground select-none">

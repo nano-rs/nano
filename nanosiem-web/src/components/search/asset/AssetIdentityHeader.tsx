@@ -9,6 +9,7 @@ import { AddToWatchlistMenu } from '@/enterprise/components/risk/watchlists/AddT
 import { useCapabilities } from '@/hooks/use-capabilities';
 import type { AssetDossierIdentity } from '@/lib/api/types';
 import type { EntityRiskSummary } from '@/lib/api/types';
+import { IdentityConfidenceGuard } from '@/components/search/IdentityConfidenceGuard';
 import {
   FactCell,
   RiskGauge,
@@ -77,6 +78,22 @@ export function AssetIdentityHeader({
             <div className="text-[12.5px] text-muted-foreground/70 mt-0.5 font-mono truncate">
               {subLine}
             </div>
+          )}
+
+          {(identity.reassignment_suspected ||
+            identity.identity_confidence ||
+            identity.identity_source ||
+            (identity.identity_candidates && identity.identity_candidates.length > 0)) && (
+            <IdentityConfidenceGuard
+              className="mt-2"
+              guard={{
+                identity_source: identity.identity_source,
+                identity_confidence: identity.identity_confidence,
+                reassignment_suspected: identity.reassignment_suspected,
+                identity_gap_secs: identity.identity_gap_secs,
+                identity_candidates: identity.identity_candidates,
+              }}
+            />
           )}
 
           {/* Key facts — 4 columns × 2 rows */}

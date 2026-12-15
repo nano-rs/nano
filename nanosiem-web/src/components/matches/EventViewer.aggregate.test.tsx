@@ -137,4 +137,51 @@ describe('EventViewer aggregate rows', () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('/.git/config'));
     await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Copied' })));
   });
+
+  it('flattens OCSF enrichments object arrays (native and JSON-encoded) instead of dumping raw JSON', () => {
+    const enrichmentPayload = [
+      {
+        data: {
+          confidence: 65,
+          ioc_type: 'ip:port',
+          malware: 'win.cobalt_strike',
+          threat_type: 'botnet_cc',
+        },
+        name: 'ioc_match',
+        provider: 'threatfox',
+        type: 'threat_intelligence',
+        value: '185.12.59.118:80',
+      },
+    ];
+
+    for (const enrichments of [enrichmentPayload, JSON.stringify(enrichmentPayload)]) {
+      cleanup();
+      const { container } = renderViewer({
+        events: [
+          {
+            id: 'ev_enrich',
+            time: 1796496112000,
+            enrichments,
+            'unmapped.jsonPayload.backendTargetProjectNumber': 'projects/792849002245',
+          },
+        ],
+      });
+      const grid = container.querySelector('.grid') as HTMLElement;
+      expect(grid).toBeTruthy();
+      const g = within(grid);
+      expect(g.getByText('enrichments.provider:')).toBeTruthy();
+      expect(g.getByText('threatfox')).toBeTruthy();
+      expect(g.getByText('enrichments.data.malware:')).toBeTruthy();
+      expect(g.getByText('win.cobalt_strike')).toBeTruthy();
+      expect(g.getByText('enrichments.data.confidence:')).toBeTruthy();
+      expect(g.getByText('65')).toBeTruthy();
+      expect(g.getByText('enrichments.value:')).toBeTruthy();
+      expect(g.getByText('185.12.59.118:80')).toBeTruthy();
+      expect(grid.textContent).not.toContain('[{"data"');
+
+      // Long unmapped field uses flex-wrap row so the value gets full width instead of squashing.
+      const longKey = g.getByText('unmapped.jsonPayload.backendTargetProjectNumber:');
+      expect(longKey.parentElement?.className).toContain('flex-wrap');
+    }
+  });
 });

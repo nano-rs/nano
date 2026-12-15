@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use nano_spool::query::npl::{CiCompiledFilter, ClassUidSet, GEAR1_MAX_TIME_TOPK_HEAD};
 use nano_spool::query::{
     optimize_plan, AggFunc, AggSpec, BinOp, EvalExpr, NplPlan, PipeStage, SortKey,
 };
@@ -95,12 +96,21 @@ const RETRO_OBSERVABLE_COLUMNS: &[&str] = &[
     "user.uid",
     "actor.user.email_addr",
     "user.email_addr",
+    "email.from",
+    "email.to",
 ];
 /// Named-host identity (first non-empty) for Retro distinct-host counts and the denominator.
 const RETRO_HOST_COLUMNS: &[&str] = &["device.hostname", "src_endpoint.hostname"];
-/// Most indicators one Retro view hunts; the rest is reported as partial, never silently dropped.
-/// All of them are hunted in ONE hot + cold pass (one `InSet` per observable column).
+/// Legacy per-batch reference constant (kept for unit tests); full-feed `InSet` retro scans
+/// now scan up to [`RETRO_SCAN_MAX_INDICATORS`] in ONE hot + cold pass!
 const RETRO_MAX_INDICATORS: usize = 5_000;
+/// Full-feed indicator ceiling for one Retro hunt (matches `adapter.rs` feed load cap so 10k
+/// custom lists and 173k ThreatFox feeds are scanned completely without silent data loss).
+const RETRO_SCAN_MAX_INDICATORS: usize = super::adapter::MAX_IOC_FEED_LOAD_INDICATORS;
+/// Maximum unmatched indicators returned in `RetroResponse::no_hits` / echoed in `_retro_summary`
+/// so large feeds (e.g. 173k ThreatFox) keep JSON responses compact while STILL scanning every
+/// indicator for real hits.
+const RETRO_NO_HITS_DISPLAY_CAP: usize = 500;
 /// Matched events kept by one Retro view.
 const RETRO_VIEW_ROW_BUDGET: usize = 100_000;
 const TIMELINE_BUCKETS: u32 = 28;
@@ -138,6 +148,343 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+static TEST_RETRO_SCAN_MAX_INDICATORS_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_RETRO_VIEW_ROW_BUDGET_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_RETRO_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn effective_retro_scan_max_indicators() -> usize {
+    #[cfg(test)]
+    {
+        let cap = TEST_RETRO_SCAN_MAX_INDICATORS_OVERRIDE.load(Ordering::Relaxed);
+        if cap > 0 {
+            return cap;
+        }
+    }
+    RETRO_SCAN_MAX_INDICATORS
+}
+
+fn effective_retro_view_row_budget() -> usize {
+    #[cfg(test)]
+    {
+        let cap = TEST_RETRO_VIEW_ROW_BUDGET_OVERRIDE.load(Ordering::Relaxed);
+        if cap > 0 {
+            return cap;
+        }
+    }
+    RETRO_VIEW_ROW_BUDGET
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedRetroIndicators {
+    indicators: Vec<String>,
+    total_available: usize,
+    /// `true` when `total_available` is an exact count; `false` when an upstream source stopped at
+    /// a `+1` sentinel or load cap so more indicators exist beyond `indicators.len()`.
+    total_available_exact: bool,
+    /// `true` when indicators were truncated by a source/scan cap (distinct from `source_error`).
+    indicators_truncated: bool,
+    /// `true` when either `indicators_truncated` or `source_error.is_some()`.
+    truncated: bool,
+    /// Non-empty when any indicator source (feeds dir I/O, PostgreSQL query/timeout, or nanostore
+    /// enrichments fallback) failed, so callers NEVER surface an outage as a clean `"not_seen"`.
+    source_error: Option<String>,
+}
+
+#[inline]
+fn scaled_view_cap(base: usize) -> usize {
+    base.saturating_mul(nano_budget::RuntimeResourceBudget::detect().scale_tier_multiplier())
+}
+
+/// Interactive view row-scan cap for raw/top-K views that scales with container RAM on single-VM
+/// local NVMe while keeping Multi-VM remote object-store narrow-projected top-K scans strictly
+/// inside Gear-1 Pure Rust's 64 MiB wide top-K envelope (`multi_vm_cap <= 10_000`) so remote
+/// GCS/S3 interactive triage views stay on bounded lazy waves.
+#[inline]
+fn interactive_view_scan_cap(base: usize, multi_vm_cap: usize, is_multi_vm: bool) -> usize {
+    let max_gear1_cap = GEAR1_MAX_TIME_TOPK_HEAD.saturating_sub(1);
+    if is_multi_vm {
+        base.min(multi_vm_cap).min(max_gear1_cap)
+    } else {
+        scaled_view_cap(base).min(max_gear1_cap)
+    }
+}
+
+/// Multi-VM remote object-store interactive scan cap for `| asset` pagination & facets.
+const ASSET_EVENTS_MULTI_VM_SCAN_CAP: usize = 1_000;
+
+/// Multi-VM remote object-store segment budget for `| baseline` current-window `Stats` scans.
+/// Keeps uncompacted multi-thousand-segment bursts inside interactive SLAs while preserving
+/// 100% of rare OCSF classes and stratified newest + oldest + middle coverage across the
+/// majority class. Single-VM / compacted deployments (`<= 160` segments) are never sampled.
+const BASELINE_MULTI_VM_MAX_STATS_SEGMENTS: usize = 160;
+/// Multi-VM per-wave segment size and soft elapsed-time budget for `| baseline` current-window
+/// `Stats` scans. Wave 0 (`<= 24` stratified segments) covers rare OCSF classes + newest/oldest/
+/// middle majority segments in a single lazy batch (~4–7s even for 20%-of-cluster hot IPs), while
+/// subsequent waves expand coverage up to `BASELINE_MULTI_VM_MAX_STATS_SEGMENTS` (`160`) until the
+/// soft budget (`10s` launch gate / `14s` hard wave deadline) is reached.
+const BASELINE_MULTI_VM_WAVE_SEGMENTS: usize = 24;
+const BASELINE_MULTI_VM_SOFT_STOP_SECS: u64 = 10;
+const BASELINE_MULTI_VM_TOTAL_BUDGET_SECS: u64 = 14;
+const BASELINE_MULTI_VM_MIN_WAVE_BUDGET_SECS: u64 = 4;
+
+/// Multi-VM soft elapsed-time budget for secondary (`hop > 0`) `| lateral` BFS expansion when
+/// Hop 0 already yielded edges. Prevents dead-end external-IP hops over uncompacted bursts from
+/// blowing the 45s interactive gateway timeout while still returning the discovered graph cleanly.
+const LATERAL_MULTI_VM_SOFT_STOP_SECS: u64 = 15;
+const LATERAL_MULTI_VM_TOTAL_BUDGET_SECS: u64 = 18;
+const LATERAL_MULTI_VM_MIN_HOP_BUDGET_SECS: u64 = 5;
+
+/// Build an isolated child `QueryCancelContext` bounded by an interactive Multi-VM soft budget
+/// (`max(started + total_budget_secs, now + min_step_budget_secs)`, clamped to any tighter outer
+/// deadline) and bridged to outer `cancel` via `register_scoped_interrupt`.
+///
+/// Guarantees:
+/// 1. A soft child timeout NEVER flips/poisons the outer `AgentLaneCancelToken` or `cancel_ctx`.
+/// 2. Outer client disconnect or 45s sync timeout IMMEDIATELY propagates into the child context
+///    (including active Gear-2 DuckDB `InterruptHandle`s).
+fn make_soft_budget_child_cancel_ctx(
+    started: Instant,
+    total_budget_secs: u64,
+    min_step_budget_secs: u64,
+    cancel: Option<&super::agentlane::AgentLaneCancelToken>,
+    cancel_ctx: Option<&nano_spool::query::gear1::QueryCancelContext>,
+) -> (
+    nano_spool::query::gear1::QueryCancelContext,
+    Option<super::agentlane::AgentLaneInterruptGuard>,
+) {
+    let soft_deadline = (started + std::time::Duration::from_secs(total_budget_secs))
+        .max(Instant::now() + std::time::Duration::from_secs(min_step_budget_secs));
+    let effective_deadline = match cancel_ctx.and_then(|c| c.deadline()) {
+        Some(outer_d) => outer_d.min(soft_deadline),
+        None => soft_deadline,
+    };
+    let child =
+        nano_spool::query::gear1::QueryCancelContext::new().with_deadline(effective_deadline);
+    if cancel.is_some_and(super::agentlane::AgentLaneCancelToken::is_cancelled)
+        || cancel_ctx.is_some_and(nano_spool::query::gear1::QueryCancelContext::is_aborted)
+    {
+        child.cancel();
+    }
+    let guard = cancel.map(|tok| {
+        let child_cb = child.clone();
+        tok.register_scoped_interrupt(move || {
+            child_cb.cancel();
+        })
+    });
+    (child, guard)
+}
+
+/// Peel one deterministic class- and time-stratified wave of `wave_size` items from `segments`,
+/// returning `(selected, remainder)` as an exact disjoint partition (`selected.len() +
+/// remainder.len() == original.len()`).
+///
+/// - When `wave_size == 0` or `segments.len() <= wave_size`, returns `(segments, Vec::new())`.
+/// - Otherwise partitions by `class_uid`, reserves at least `max(wave_size / 3, minority_class_count)`
+///   slots (capped so the majority class retains at least 2 endpoints when `wave_size >= 3`, while
+///   flowing any unused majority slots into minority classes so balanced multi-class inputs never
+///   underfill below `wave_size`) for minority OCSF classes (100% retained when total minority
+///   segments fit; round-robin newest/oldest per class otherwise), and allocates remaining slots to
+///   the majority class across newest 50%, oldest 25%, and centered evenly-strided middle 25%.
+fn take_stratified_baseline_wave_by_key<T, F>(
+    segments: Vec<T>,
+    wave_size: usize,
+    key_fn: &F,
+) -> (Vec<T>, Vec<T>)
+where
+    F: Fn(&T) -> (u32, i64, String),
+{
+    if wave_size == 0 || segments.len() <= wave_size {
+        return (segments, Vec::new());
+    }
+
+    let original_len = segments.len();
+    // Partition by class_uid, ordering each bucket newest-first deterministically.
+    let mut by_class: BTreeMap<u32, Vec<(i64, String, T)>> = BTreeMap::new();
+    for seg in segments {
+        let (class_uid, max_ts, seg_id) = key_fn(&seg);
+        by_class.entry(class_uid).or_default().push((max_ts, seg_id, seg));
+    }
+    for bucket in by_class.values_mut() {
+        bucket.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    }
+
+    // Identify the largest (majority) class; ties break deterministically by highest class_uid.
+    let majority_class = by_class
+        .iter()
+        .max_by_key(|(cls, v)| (v.len(), *cls))
+        .map(|(cls, _)| *cls)
+        .unwrap_or(0);
+
+    let mut majority_bucket: Vec<T> = by_class
+        .remove(&majority_class)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, _, seg)| seg)
+        .collect();
+
+    let mut selected: Vec<T> = Vec::with_capacity(wave_size);
+    let mut remainder: Vec<T> = Vec::with_capacity(original_len.saturating_sub(wave_size));
+    let minority_total: usize = by_class.values().map(Vec::len).sum();
+    // Ensure every minority class can land at least one segment in Wave 0 (even when > 8 minority
+    // OCSF classes exist alongside a majority class), while still reserving >= 2 newest/oldest
+    // majority endpoints whenever `wave_size >= 3` and flowing unused majority slots to minority
+    // classes so balanced multi-class inputs never underfill `wave_size`.
+    let minority_floor = if by_class.is_empty() {
+        0
+    } else {
+        (wave_size / 3)
+            .max(by_class.len())
+            .min(wave_size.saturating_sub(2).max(1))
+    };
+    let minority_cap = minority_floor
+        .max(usize::from(!by_class.is_empty()))
+        .max(wave_size.saturating_sub(majority_bucket.len()))
+        .min(wave_size);
+
+    if minority_total <= minority_cap {
+        for (_, bucket) in by_class {
+            selected.extend(bucket.into_iter().map(|(_, _, seg)| seg));
+        }
+    } else if !by_class.is_empty() {
+        // Round-robin alternating newest (front) and oldest (back) across minority classes so
+        // every non-majority OCSF class gets balanced start+end representation.
+        let mut deques: Vec<std::collections::VecDeque<T>> = by_class
+            .into_values()
+            .map(|v| v.into_iter().map(|(_, _, seg)| seg).collect())
+            .collect();
+        let mut take_newest = true;
+        while selected.len() < minority_cap {
+            let mut progressed = false;
+            for dq in &mut deques {
+                if selected.len() >= minority_cap {
+                    break;
+                }
+                let next = if take_newest { dq.pop_front() } else { dq.pop_back() };
+                if let Some(seg) = next {
+                    selected.push(seg);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+            take_newest = !take_newest;
+        }
+        for dq in deques {
+            remainder.extend(dq);
+        }
+    }
+
+    let rem_slots = wave_size.saturating_sub(selected.len());
+    if rem_slots == 0 {
+        remainder.extend(majority_bucket);
+    } else if !majority_bucket.is_empty() {
+        if majority_bucket.len() <= rem_slots {
+            selected.extend(majority_bucket);
+        } else {
+            let n = majority_bucket.len();
+            let newest_n = (rem_slots / 2).max(1).min(rem_slots);
+            let oldest_n = if rem_slots == 2 {
+                1.min(n.saturating_sub(newest_n))
+            } else {
+                (rem_slots.saturating_sub(newest_n) / 2).min(n.saturating_sub(newest_n))
+            };
+            let middle_n = rem_slots.saturating_sub(newest_n + oldest_n);
+
+            let mut keep = vec![false; n];
+            for flag in keep.iter_mut().take(newest_n) {
+                *flag = true;
+            }
+            let oldest_start = n.saturating_sub(oldest_n);
+            for flag in keep.iter_mut().skip(oldest_start) {
+                *flag = true;
+            }
+            let middle_len = oldest_start.saturating_sub(newest_n);
+            if middle_n > 0 && middle_len > 0 {
+                for k in 0..middle_n {
+                    let idx = newest_n + ((2 * k + 1) * middle_len) / (2 * middle_n);
+                    if idx < oldest_start {
+                        keep[idx] = true;
+                    }
+                }
+            }
+            for (seg, take) in majority_bucket.drain(..).zip(keep) {
+                if take {
+                    selected.push(seg);
+                } else {
+                    remainder.push(seg);
+                }
+            }
+        }
+    }
+
+    (selected, remainder)
+}
+
+/// Deterministically stratify `segments` down to `max_segments` when a Multi-VM `| baseline`
+/// current window spans an uncompacted burst exceeding `max_segments`.
+#[cfg(test)]
+fn stratify_baseline_segments_by_key<T, F>(
+    segments: Vec<T>,
+    max_segments: usize,
+    key_fn: F,
+) -> (Vec<T>, bool)
+where
+    F: Fn(&T) -> (u32, i64, String),
+{
+    if max_segments == 0 || segments.len() <= max_segments {
+        return (segments, false);
+    }
+    let (selected, _) = take_stratified_baseline_wave_by_key(segments, max_segments, &key_fn);
+    (selected, true)
+}
+
+/// Deterministically cap `segments` at `max_segments` (when `> 0`) and partition the retained
+/// segments into progressive class- and time-stratified waves of at most `wave_size` segments.
+///
+/// Wave 0 alone covers minority OCSF classes plus newest, oldest, and evenly-strided middle
+/// segments of the majority class so an interactive Multi-VM soft stop after Wave 0 never drops
+/// rare classes or the start/end of the current window.
+fn stratify_baseline_segments_into_waves_by_key<T, F>(
+    segments: Vec<T>,
+    max_segments: usize,
+    wave_size: usize,
+    key_fn: F,
+) -> (Vec<Vec<T>>, bool)
+where
+    F: Fn(&T) -> (u32, i64, String),
+{
+    let (mut remaining, seg_sampled) = if max_segments > 0 && segments.len() > max_segments {
+        let (capped, _) = take_stratified_baseline_wave_by_key(segments, max_segments, &key_fn);
+        (capped, true)
+    } else {
+        (segments, false)
+    };
+    if remaining.is_empty() {
+        return (Vec::new(), seg_sampled);
+    }
+    if wave_size == 0 || remaining.len() <= wave_size {
+        return (vec![remaining], seg_sampled);
+    }
+    let mut waves: Vec<Vec<T>> = Vec::with_capacity(remaining.len().div_ceil(wave_size));
+    while remaining.len() > wave_size {
+        let (wave, rest) = take_stratified_baseline_wave_by_key(remaining, wave_size, &key_fn);
+        waves.push(wave);
+        remaining = rest;
+    }
+    if !remaining.is_empty() {
+        waves.push(remaining);
+    }
+    (waves, seg_sampled)
+}
+
 #[inline]
 fn effective_signals_risk_scan_cap() -> usize {
     #[cfg(test)]
@@ -146,7 +493,7 @@ fn effective_signals_risk_scan_cap() -> usize {
             return cap;
         }
     }
-    SIGNALS_RISK_SCAN_CAP
+    scaled_view_cap(SIGNALS_RISK_SCAN_CAP)
 }
 
 const COMMON_COUNTRIES: &[&str] = &["US", "CA", "GB", "FR", "DE", "JP", "AU", "NL", "IE", "SG"];
@@ -256,6 +603,24 @@ impl NanoOcsfBackend {
         self.refresh_metadata_snapshot()
     }
 
+    /// Check whether any cold Parquet segment overlaps `[start_ms, end_ms]` for a full
+    /// [`ClassUidSet`] (or all classes when `None`), avoiding false cold hits on unrelated classes.
+    fn has_overlapping_cold_for_class_set(
+        &self,
+        snap: &LiveStoreSnapshot,
+        class_uid_set: Option<&ClassUidSet>,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        rbac: &RbacScope,
+    ) -> bool {
+        match class_uid_set {
+            None => self.has_overlapping_cold_for_window(snap, None, start_ms, end_ms, rbac),
+            Some(set) => set.as_slice().iter().any(|&cls| {
+                self.has_overlapping_cold_for_window(snap, Some(cls), start_ms, end_ms, rbac)
+            }),
+        }
+    }
+
     /// Gate a product/retro view blocking worker on `QueryLane::Interactive`, arm a
     /// [`CancelTokenDropGuard`] so client disconnect/timeout cancels in-flight scans immediately,
     /// and propagate `view_memory::current()` into `spawn_blocking` (Carbon #480 #3).
@@ -343,7 +708,7 @@ impl NanoOcsfBackend {
             .map(str::to_string);
 
         self.run_gated_product_view_blocking("asset_dossier", move |this, cancel, vm_ctx| {
-            let snap = this.current_snapshot();
+            let (snap, pinned_hot, _stale_warn) = this.refresh_metadata_snapshot_checked_pinned()?;
             let rbac = this.rbac_for_scope_and_tenant(&scope, &snap, tenant_owned.as_deref());
             let default_tenant =
                 nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id();
@@ -358,6 +723,18 @@ impl NanoOcsfBackend {
             let start_ms = time_range.start.timestamp_millis();
             let end_ms = time_range.end.timestamp_millis();
             let search = with_time_bounds(ident_filter, Some(start_ms), Some(end_ms));
+            let dossier_cap = interactive_view_scan_cap(
+                ASSET_DOSSIER_SCAN_CAP,
+                1_500,
+                this.is_multi_vm(),
+            );
+            let pre_open_filter = CiCompiledFilter::compile(&search).ok();
+            let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
+                .as_ref()
+                .map(std::slice::from_ref)
+                .unwrap_or(&[]);
+            let fed_cancel = super::duckdb_pushdown::make_federated_cancel(Some(&cancel));
+            let cancel_ctx = fed_cancel.as_ref().map(|(c, _)| c.query_cancel_ctx());
 
             let plan = optimize_plan(NplPlan {
                 search,
@@ -366,21 +743,23 @@ impl NanoOcsfBackend {
                         field: "event_time_ms".to_string(),
                         descending: true,
                     }]),
-                    PipeStage::Head(ASSET_DOSSIER_SCAN_CAP),
+                    PipeStage::Head(dossier_cap),
                     PipeStage::Table(asset_dossier_columns()),
                 ],
             });
-            let active_segs = this
-                .resolve_segments_for_query_with_hints_and_cancel(
+            let active_live = this
+                .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                    pinned_hot.as_ref(),
                     &snap,
                     &rbac,
                     None,
                     None,
                     Some(start_ms),
                     Some(end_ms),
+                    pre_open_slice,
                     Some(&cancel),
-                )?
-                .segments;
+                    cancel_ctx,
+                )?;
             let has_cold = this.has_overlapping_cold_for_window(
                 &snap,
                 None,
@@ -388,17 +767,18 @@ impl NanoOcsfBackend {
                 Some(end_ms),
                 &rbac,
             );
-            if active_segs.is_empty() && !has_cold {
+            if active_live.is_empty() && !has_cold {
                 return Ok(AssetDossier::default());
             }
 
-            let qres = this.execute_plan_hot_and_cold_for_scope_with_cancel(
+            let qres = this.execute_plan_live_hot_and_cold_with_cancel(
                 &plan,
-                &active_segs,
+                &active_live,
                 &snap,
                 &rbac,
                 &scope,
                 Some(&cancel),
+                cancel_ctx,
             )?;
             if let Some(ref vm) = vm_ctx {
                 vm.charge_rows(&qres.rows)?;
@@ -481,7 +861,7 @@ impl NanoOcsfBackend {
             .map(str::to_string);
 
         self.run_gated_product_view_blocking("asset_events", move |this, cancel, vm_ctx| {
-            let snap = this.current_snapshot();
+            let (snap, pinned_hot, _stale_warn) = this.refresh_metadata_snapshot_checked_pinned()?;
             let rbac = this.rbac_for_scope_and_tenant(&scope, &snap, tenant_owned.as_deref());
 
             let (ips, hostnames, users) =
@@ -495,27 +875,32 @@ impl NanoOcsfBackend {
             let search = with_time_bounds(ident_filter, Some(start_ms), Some(end_ms));
 
             let capped_limit = limit.min(5_000);
-            let plan = optimize_plan(NplPlan {
-                search,
-                stages: vec![
-                    PipeStage::Sort(vec![SortKey {
-                        field: "event_time_ms".to_string(),
-                        descending: true,
-                    }]),
-                    PipeStage::Head(ASSET_EVENTS_SCAN_CAP),
-                ],
-            });
-            let active_segs = this
-                .resolve_segments_for_query_with_hints_and_cancel(
+            let asset_cap = interactive_view_scan_cap(
+                ASSET_EVENTS_SCAN_CAP,
+                ASSET_EVENTS_MULTI_VM_SCAN_CAP,
+                this.is_multi_vm(),
+            );
+            let pre_open_filter = CiCompiledFilter::compile(&search).ok();
+            let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
+                .as_ref()
+                .map(std::slice::from_ref)
+                .unwrap_or(&[]);
+            let fed_cancel = super::duckdb_pushdown::make_federated_cancel(Some(&cancel));
+            let cancel_ctx = fed_cancel.as_ref().map(|(c, _)| c.query_cancel_ctx());
+
+            let active_live = this
+                .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                    pinned_hot.as_ref(),
                     &snap,
                     &rbac,
                     None,
                     None,
                     Some(start_ms),
                     Some(end_ms),
+                    pre_open_slice,
                     Some(&cancel),
-                )?
-                .segments;
+                    cancel_ctx,
+                )?;
             let has_cold = this.has_overlapping_cold_for_window(
                 &snap,
                 None,
@@ -523,25 +908,148 @@ impl NanoOcsfBackend {
                 Some(end_ms),
                 &rbac,
             );
-            if active_segs.is_empty() && !has_cold {
+            if active_live.is_empty() && !has_cold {
                 return Ok((Vec::new(), 0, AssetFacets::default()));
             }
 
-            let qres = this.execute_plan_hot_and_cold_for_scope_with_cancel(
+            let has_filters = filters.as_ref().is_some_and(asset_filters_active);
+            let page_fetch = offset.saturating_add(capped_limit);
+
+            let format_asset_page_row = |row: BTreeMap<String, Value>, kind: &'static str| -> Value {
+                let mut val = format_ocsf_row_for_ui(&row, true);
+                ensure_uuid_id(&row, &mut val);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("event_kind".to_string(), Value::String(kind.to_string()));
+                }
+                val
+            };
+
+            if !has_filters && page_fetch <= 1_000 {
+                let mut st_counts: BTreeMap<String, u64> = BTreeMap::new();
+                let mut kind_counts: BTreeMap<String, u64> = BTreeMap::new();
+                let mut user_counts: BTreeMap<String, u64> = BTreeMap::new();
+
+                let (page, need_facet_scan, fallback_total) = if page_fetch > 0 {
+                    let page_plan = optimize_plan(NplPlan {
+                        search: search.clone(),
+                        stages: vec![
+                            PipeStage::Sort(vec![SortKey {
+                                field: "event_time_ms".to_string(),
+                                descending: true,
+                            }]),
+                            PipeStage::Head(page_fetch),
+                        ],
+                    });
+                    let page_qres = this.execute_plan_live_hot_and_cold_with_cancel(
+                        &page_plan,
+                        &active_live,
+                        &snap,
+                        &rbac,
+                        &scope,
+                        Some(&cancel),
+                        cancel_ctx,
+                    )?;
+                    if let Some(ref vm) = vm_ctx {
+                        vm.charge_rows(&page_qres.rows)?;
+                    }
+                    let all_rows_fit_in_page = (page_qres.rows.len() < page_fetch
+                        || page_fetch >= asset_cap)
+                        && !page_qres.truncated;
+                    let page_rows_len = page_qres.rows.len() as u64;
+                    let mut formatted_page = Vec::with_capacity(capped_limit.min(page_qres.rows.len()));
+                    for (idx, row) in page_qres.rows.into_iter().enumerate() {
+                        let kind = classify_ocsf_event_kind(&row);
+                        if all_rows_fit_in_page {
+                            if let Some(st) = row_non_empty_str(&row, &["source_type", "_source_type"])
+                            {
+                                *st_counts.entry(st.to_string()).or_insert(0) += 1;
+                            }
+                            *kind_counts.entry(kind.to_string()).or_insert(0) += 1;
+                            if let Some(u) = row_non_empty_str(&row, &["actor.user.name", "user.name"])
+                            {
+                                *user_counts.entry(u.to_string()).or_insert(0) += 1;
+                            }
+                        }
+                        if idx >= offset && formatted_page.len() < capped_limit {
+                            formatted_page.push(format_asset_page_row(row, kind));
+                        }
+                    }
+                    (formatted_page, !all_rows_fit_in_page, page_rows_len)
+                } else {
+                    (Vec::new(), true, 0)
+                };
+
+                let total_count = if need_facet_scan {
+                    let facet_cols = asset_event_facet_columns();
+                    let facet_plan = optimize_plan(NplPlan {
+                        search,
+                        stages: vec![
+                            PipeStage::Sort(vec![SortKey {
+                                field: "event_time_ms".to_string(),
+                                descending: true,
+                            }]),
+                            PipeStage::Head(asset_cap),
+                            PipeStage::Table(facet_cols),
+                        ],
+                    });
+                    let facet_qres = this.execute_plan_live_hot_and_cold_with_cancel(
+                        &facet_plan,
+                        &active_live,
+                        &snap,
+                        &rbac,
+                        &scope,
+                        Some(&cancel),
+                        cancel_ctx,
+                    )?;
+                    if let Some(ref vm) = vm_ctx {
+                        vm.charge_rows(&facet_qres.rows)?;
+                    }
+                    let count = facet_qres.rows.len() as u64;
+                    for row in &facet_qres.rows {
+                        let kind = classify_ocsf_event_kind(row);
+                        if let Some(st) = row_non_empty_str(row, &["source_type", "_source_type"]) {
+                            *st_counts.entry(st.to_string()).or_insert(0) += 1;
+                        }
+                        *kind_counts.entry(kind.to_string()).or_insert(0) += 1;
+                        if let Some(u) = row_non_empty_str(row, &["actor.user.name", "user.name"]) {
+                            *user_counts.entry(u.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                    count
+                } else {
+                    fallback_total
+                };
+
+                let facets = AssetFacets {
+                    source_type: sort_facets(st_counts, 50),
+                    event_kind: sort_facets(kind_counts, 50),
+                    user: sort_facets(user_counts, 50),
+                };
+                return Ok((page, total_count, facets));
+            }
+
+            let plan = optimize_plan(NplPlan {
+                search,
+                stages: vec![
+                    PipeStage::Sort(vec![SortKey {
+                        field: "event_time_ms".to_string(),
+                        descending: true,
+                    }]),
+                    PipeStage::Head(asset_cap),
+                ],
+            });
+            let qres = this.execute_plan_live_hot_and_cold_with_cancel(
                 &plan,
-                &active_segs,
+                &active_live,
                 &snap,
                 &rbac,
                 &scope,
                 Some(&cancel),
+                cancel_ctx,
             )?;
             if let Some(ref vm) = vm_ctx {
                 vm.charge_rows(&qres.rows)?;
             }
-
-            let has_filters = filters
-                .as_ref()
-                .is_some_and(asset_filters_active);
 
             let mut st_counts: BTreeMap<String, u64> = BTreeMap::new();
             let mut kind_counts: BTreeMap<String, u64> = BTreeMap::new();
@@ -572,14 +1080,7 @@ impl NanoOcsfBackend {
                 .into_iter()
                 .skip(offset)
                 .take(capped_limit)
-                .map(|(row, kind)| {
-                    let mut val = format_ocsf_row_for_ui(&row, true);
-                    ensure_uuid_id(&row, &mut val);
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("event_kind".to_string(), Value::String(kind.to_string()));
-                    }
-                    val
-                })
+                .map(|(row, kind)| format_asset_page_row(row, kind))
                 .collect();
 
             let facets = if has_filters {
@@ -637,7 +1138,8 @@ impl NanoOcsfBackend {
         self.run_gated_product_view_blocking(
             "asset_true_time_range",
             move |this, cancel, vm_ctx| {
-                let snap = this.current_snapshot();
+                let (snap, pinned_hot, _stale_warn) =
+                    this.refresh_metadata_snapshot_checked_pinned()?;
                 let rbac = this.rbac_for_scope_and_tenant(&scope, &snap, tenant_owned.as_deref());
 
                 let (ips, hostnames, users) =
@@ -647,61 +1149,102 @@ impl NanoOcsfBackend {
                     return Ok((None, None));
                 };
 
-                let active_segs = this
-                    .resolve_segments_for_query_with_hints_and_cancel(
+                // Enforce `event_time_ms >= 1` so malformed epoch-0 rows never shadow the true
+                // earliest positive `first_seen` timestamp (CRE RC5 P1-2).
+                let positive_filter = with_time_bounds(ident_filter, Some(1), None);
+                let pre_open_filter = CiCompiledFilter::compile(&positive_filter).ok();
+                let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
+                    .as_ref()
+                    .map(std::slice::from_ref)
+                    .unwrap_or(&[]);
+                let fed_cancel = super::duckdb_pushdown::make_federated_cancel(Some(&cancel));
+                let cancel_ctx = fed_cancel.as_ref().map(|(c, _)| c.query_cancel_ctx());
+                let active_live = this
+                    .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                        pinned_hot.as_ref(),
                         &snap,
                         &rbac,
                         None,
                         None,
+                        Some(1),
                         None,
-                        None,
+                        pre_open_slice,
                         Some(&cancel),
-                    )?
-                    .segments;
-                let has_cold = this.has_overlapping_cold_for_window(&snap, None, None, None, &rbac);
-                if active_segs.is_empty() && !has_cold {
+                        cancel_ctx,
+                    )?;
+                let has_cold =
+                    this.has_overlapping_cold_for_window(&snap, None, Some(1), None, &rbac);
+                if active_live.is_empty() && !has_cold {
                     return Ok((None, None));
                 }
 
-                let plan = optimize_plan(NplPlan {
-                    search: ident_filter,
-                    stages: vec![PipeStage::Stats {
-                        aggs: vec![
-                            AggSpec {
-                                func: AggFunc::Min("event_time_ms".to_string()),
-                                alias: "first_ms".to_string(),
-                            },
-                            AggSpec {
-                                func: AggFunc::Max("event_time_ms".to_string()),
-                                alias: "last_ms".to_string(),
-                            },
-                        ],
-                        by: Vec::new(),
-                    }],
+                // Compute exact all-time `[first_seen, last_seen]` via two O(1)-wave `Head(1)`
+                // time-sorted probes instead of an all-segment `Stats { Min, Max }` scan:
+                // newest-first gives exact `last_seen` (and skips the second probe on 0 matches),
+                // oldest-first gives exact `first_seen` in ~1 wave!
+                let ts_col = vec!["event_time_ms".to_string()];
+                let last_plan = optimize_plan(NplPlan {
+                    search: positive_filter.clone(),
+                    stages: vec![
+                        PipeStage::Sort(vec![SortKey {
+                            field: "event_time_ms".to_string(),
+                            descending: true,
+                        }]),
+                        PipeStage::Head(1),
+                        PipeStage::Table(ts_col.clone()),
+                    ],
                 });
-
-                let qres = this.execute_plan_hot_and_cold_for_scope_with_cancel(
-                    &plan,
-                    &active_segs,
+                let last_qres = this.execute_plan_live_hot_and_cold_with_cancel(
+                    &last_plan,
+                    &active_live,
                     &snap,
                     &rbac,
                     &scope,
                     Some(&cancel),
+                    cancel_ctx,
                 )?;
                 if let Some(ref vm) = vm_ctx {
-                    vm.charge_rows(&qres.rows)?;
+                    vm.charge_rows(&last_qres.rows)?;
                 }
-
-                let Some(row) = qres.rows.first() else {
+                let Some(last_row) = last_qres.rows.first() else {
                     return Ok((None, None));
                 };
-                let first = row
-                    .get("first_ms")
+                let last = last_row
+                    .get("event_time_ms")
                     .and_then(json_to_i64)
                     .filter(|&ms| ms > 0)
                     .map(format_rfc3339_secs);
-                let last = row
-                    .get("last_ms")
+                if last.is_none() {
+                    return Ok((None, None));
+                }
+
+                let first_plan = optimize_plan(NplPlan {
+                    search: positive_filter,
+                    stages: vec![
+                        PipeStage::Sort(vec![SortKey {
+                            field: "event_time_ms".to_string(),
+                            descending: false,
+                        }]),
+                        PipeStage::Head(1),
+                        PipeStage::Table(ts_col),
+                    ],
+                });
+                let first_qres = this.execute_plan_live_hot_and_cold_with_cancel(
+                    &first_plan,
+                    &active_live,
+                    &snap,
+                    &rbac,
+                    &scope,
+                    Some(&cancel),
+                    cancel_ctx,
+                )?;
+                if let Some(ref vm) = vm_ctx {
+                    vm.charge_rows(&first_qres.rows)?;
+                }
+                let first = first_qres
+                    .rows
+                    .first()
+                    .and_then(|row| row.get("event_time_ms"))
                     .and_then(json_to_i64)
                     .filter(|&ms| ms > 0)
                     .map(format_rfc3339_secs);
@@ -762,7 +1305,7 @@ impl NanoOcsfBackend {
             .map(str::to_string);
 
         self.run_gated_product_view_blocking("asset_artifacts", move |this, cancel, vm_ctx| {
-            let snap = this.current_snapshot();
+            let (snap, pinned_hot, _stale_warn) = this.refresh_metadata_snapshot_checked_pinned()?;
             let rbac = this.rbac_for_scope_and_tenant(&scope, &snap, tenant_owned.as_deref());
             let default_tenant =
                 nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id();
@@ -777,18 +1320,32 @@ impl NanoOcsfBackend {
             let start_ms = time_range.start.timestamp_millis();
             let end_ms = time_range.end.timestamp_millis();
             let search = with_time_bounds(ident_filter, Some(start_ms), Some(end_ms));
+            let artifacts_cap = interactive_view_scan_cap(
+                ASSET_ARTIFACTS_SCAN_CAP,
+                1_500,
+                this.is_multi_vm(),
+            );
+            let pre_open_filter = CiCompiledFilter::compile(&search).ok();
+            let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
+                .as_ref()
+                .map(std::slice::from_ref)
+                .unwrap_or(&[]);
+            let fed_cancel = super::duckdb_pushdown::make_federated_cancel(Some(&cancel));
+            let cancel_ctx = fed_cancel.as_ref().map(|(c, _)| c.query_cancel_ctx());
 
-            let active_segs = this
-                .resolve_segments_for_query_with_hints_and_cancel(
+            let active_live = this
+                .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                    pinned_hot.as_ref(),
                     &snap,
                     &rbac,
                     None,
                     None,
                     Some(start_ms),
                     Some(end_ms),
+                    pre_open_slice,
                     Some(&cancel),
-                )?
-                .segments;
+                    cancel_ctx,
+                )?;
             let has_cold = this.has_overlapping_cold_for_window(
                 &snap,
                 None,
@@ -796,7 +1353,7 @@ impl NanoOcsfBackend {
                 Some(end_ms),
                 &rbac,
             );
-            if active_segs.is_empty() && !has_cold {
+            if active_live.is_empty() && !has_cold {
                 return Ok(AssetArtifactsResponse::empty(0));
             }
 
@@ -837,18 +1394,19 @@ impl NanoOcsfBackend {
                         field: "event_time_ms".to_string(),
                         descending: true,
                     }]),
-                    PipeStage::Head(ASSET_ARTIFACTS_SCAN_CAP),
+                    PipeStage::Head(artifacts_cap),
                     PipeStage::Table(artifact_cols),
                 ],
             });
 
-            let qres = this.execute_plan_hot_and_cold_for_scope_with_cancel(
+            let qres = this.execute_plan_live_hot_and_cold_with_cancel(
                 &plan,
-                &active_segs,
+                &active_live,
                 &snap,
                 &rbac,
                 &scope,
                 Some(&cancel),
+                cancel_ctx,
             )?;
             if let Some(ref vm) = vm_ctx {
                 vm.charge_rows(&qres.rows)?;
@@ -2486,6 +3044,26 @@ impl NanoOcsfBackend {
         scope: &ScopeSet,
         tenant_id: Option<&str>,
     ) -> Result<nanosiem_core::SearchResponse, SearchError> {
+        self.execute_asset_view_search_for_tenant_with_enrichment_access(
+            req,
+            parsed,
+            asset_info,
+            scope,
+            tenant_id,
+            self.allows_identity_enrichment(),
+        )
+        .await
+    }
+
+    pub async fn execute_asset_view_search_for_tenant_with_enrichment_access(
+        self: &Arc<Self>,
+        req: &SearchRequest,
+        parsed: &nanosiem_core::Query,
+        asset_info: &nanosiem_core::search::query_processing::AssetCommandInfo,
+        scope: &ScopeSet,
+        tenant_id: Option<&str>,
+        allow_identity_enrichment: bool,
+    ) -> Result<nanosiem_core::SearchResponse, SearchError> {
         use nanosiem_core::search::query_processing::extract_asset_identifier_from_query;
         use nanosiem_core::search::{DisplayType, QueryWarningOutput};
         use serde_json::json;
@@ -2526,7 +3104,8 @@ impl NanoOcsfBackend {
             let scope_clone = scope.clone();
             let tenant_for_detect = tenant_owned.clone();
             tokio::task::spawn_blocking(move || {
-                let snap = this.current_snapshot();
+                let (snap, pinned_hot, _stale_warn) =
+                    this.refresh_metadata_snapshot_checked_pinned()?;
                 let now_ms = Utc::now().timestamp_millis();
                 let rbac =
                     this.rbac_for_scope_and_tenant(&scope_clone, &snap, tenant_for_detect.as_deref());
@@ -2534,21 +3113,35 @@ impl NanoOcsfBackend {
                     .map_err(SearchError::ParseError)?;
                 let start_ms = tr.start.timestamp_millis();
                 let end_ms = tr.end.timestamp_millis();
-                let active_segs = this.resolve_segments_for_query(
+                let cancel = this.default_cancel_token();
+                let fed_cancel = super::duckdb_pushdown::make_federated_cancel(cancel);
+                let cancel_ctx = fed_cancel.as_ref().map(|(c, _)| c.query_cancel_ctx());
+                let pre_open_filter = CiCompiledFilter::compile(&compiled.plan.scan_filter).ok();
+                let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
+                    .as_ref()
+                    .map(std::slice::from_ref)
+                    .unwrap_or(&[]);
+                let active_live = this
+                    .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                        pinned_hot.as_ref(),
+                        &snap,
+                        &rbac,
+                        compiled.class_uid_set.as_ref(),
+                        compiled.plan.source_type_hint.as_deref(),
+                        Some(start_ms),
+                        Some(end_ms),
+                        pre_open_slice,
+                        cancel,
+                        cancel_ctx,
+                    )?;
+                let has_cold = this.has_overlapping_cold_for_class_set(
                     &snap,
-                    &rbac,
-                    None,
+                    compiled.class_uid_set.as_ref(),
                     Some(start_ms),
                     Some(end_ms),
-                );
-                let has_cold = this.has_overlapping_cold_for_window(
-                    &snap,
-                    None,
-                    Some(start_ms),
-                    Some(end_ms),
                     &rbac,
                 );
-                if active_segs.is_empty() && !has_cold {
+                if active_live.is_empty() && !has_cold {
                     return Ok(None);
                 }
                 let plan = optimize_plan(NplPlan {
@@ -2561,12 +3154,14 @@ impl NanoOcsfBackend {
                         PipeStage::Head(10),
                     ],
                 });
-                let qres = this.execute_plan_hot_and_cold_for_scope(
+                let qres = this.execute_plan_live_hot_and_cold_with_cancel(
                     &plan,
-                    &active_segs,
+                    &active_live,
                     &snap,
                     &rbac,
                     &scope_clone,
+                    cancel,
+                    cancel_ctx,
                 )?;
                 for row in &qres.rows {
                     for (cand_col, canonical_field) in [
@@ -2688,12 +3283,146 @@ impl NanoOcsfBackend {
         }
 
         // Step 3: Derive observed identities (host/ip/user tuples) from the matched rows
-        // so the dossier header & downstream asset endpoints have rich context.
-        let identities = build_identities_from_events(
+        // and — ONLY when authorized via `enrichments:view` (Fable R1 P1-2) — enrich unique
+        // IPs from ONE `EntityDirectorySnapshot` handle via direct `lookup_ip_at` (NEVER
+        // triggering 50 sequential 30-day segment fallback scans, Fable R1 P2-24).
+        let mut identities = build_identities_from_events(
             &paginated_events,
             &identifier_field,
             &identifier_value,
         );
+        if allow_identity_enrichment && !identities.is_empty() {
+            let identity_ref_dt = effective_range
+                .as_ref()
+                .map(|r| r.end)
+                .unwrap_or(clamped_range.end);
+            let this_snap = Arc::clone(self);
+            let snap = tokio::task::spawn_blocking(move || this_snap.straggler_snapshot())
+                .await
+                .unwrap_or_else(|_| self.store().snapshot());
+            if let Some(ed) = snap.entity_directory.as_deref() {
+                let rbac =
+                    self.rbac_for_scope_and_tenant(scope, &snap, tenant_owned.as_deref());
+                let eff_tenant = self.effective_entity_dir_tenant(tenant_owned.as_deref());
+                let max_age_ms =
+                    nano_spool::storage::entity_directory::configured_entity_dir_max_lease_age_ms();
+                let gdpr_ctx =
+                    crate::load_gdpr_redaction_context(tenant_owned.as_deref()).await;
+
+                // Deduplicate unique `(ip_lower, ref_minute_bucket)` pairs before touching
+                // `EntityDirectorySnapshot` so repeated IPs only resolve once.
+                let mut lookup_cache: std::collections::HashMap<
+                    (String, i64),
+                    Option<nano_spool::storage::entity_directory::ResolvedIpLease>,
+                > = std::collections::HashMap::new();
+                for ident in &identities {
+                    let Some(obj) = ident.as_object() else {
+                        continue;
+                    };
+                    let Some(ip) = obj
+                        .get("ip")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let ref_dt = obj
+                        .get("valid_until")
+                        .and_then(Value::as_str)
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .unwrap_or(identity_ref_dt);
+                    let ref_ms = ref_dt.timestamp_millis();
+                    let cache_key = (ip.to_ascii_lowercase(), ref_ms.div_euclid(60_000));
+                    lookup_cache.entry(cache_key).or_insert_with(|| {
+                        match ed.lookup_ip_at(eff_tenant, ip, ref_ms, max_age_ms, Some(&rbac)) {
+                            nano_spool::storage::entity_directory::EntityIpLookupResult::Hit(
+                                lease,
+                            ) => {
+                                if super::stragglers::scope_denies_source(
+                                    scope,
+                                    lease.source.as_deref().unwrap_or(""),
+                                ) {
+                                    return None;
+                                }
+                                // P2-10a: if ANY identity field or candidate matches a GDPR
+                                // tombstone, drop the entire directory binding.
+                                if let Some((_, ref tombstones, ref salt)) = gdpr_ctx {
+                                    let hits_tombstone = |v: &str| {
+                                        super::pipes::value_matches_gdpr_tombstone(
+                                            v,
+                                            tombstones,
+                                            salt.as_deref(),
+                                        )
+                                    };
+                                    let tainted = hits_tombstone(ip)
+                                        || lease.hostname.as_deref().is_some_and(hits_tombstone)
+                                        || lease.user.as_deref().is_some_and(hits_tombstone)
+                                        || lease.identity_candidates.iter().any(|c| {
+                                            c.hostname.as_deref().is_some_and(hits_tombstone)
+                                                || c.user.as_deref().is_some_and(hits_tombstone)
+                                        });
+                                    if tainted {
+                                        return None;
+                                    }
+                                }
+                                Some(lease)
+                            }
+                            _ => None,
+                        }
+                    });
+                }
+
+                for ident in &mut identities {
+                    let Some(obj) = ident.as_object_mut() else {
+                        continue;
+                    };
+                    let Some(ip) = obj
+                        .get("ip")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    let ref_dt = obj
+                        .get("valid_until")
+                        .and_then(Value::as_str)
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .unwrap_or(identity_ref_dt);
+                    let cache_key = (
+                        ip.to_ascii_lowercase(),
+                        ref_dt.timestamp_millis().div_euclid(60_000),
+                    );
+                    if let Some(Some(lease)) = lookup_cache.get(&cache_key) {
+                        obj.insert(
+                            "identity_source".to_string(),
+                            Value::String(lease.identity_source.clone()),
+                        );
+                        obj.insert(
+                            "identity_confidence".to_string(),
+                            Value::String(lease.identity_confidence.clone()),
+                        );
+                        obj.insert(
+                            "reassignment_suspected".to_string(),
+                            Value::Bool(lease.reassignment_suspected),
+                        );
+                        if let Some(gap) = lease.identity_gap_secs {
+                            obj.insert("identity_gap_secs".to_string(), Value::Number(gap.into()));
+                        }
+                        if !lease.identity_candidates.is_empty() {
+                            if let Ok(cands_val) = serde_json::to_value(&lease.identity_candidates)
+                            {
+                                obj.insert("identity_candidates".to_string(), cands_val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let asset_events: Vec<Value> = paginated_events
             .iter()
@@ -2762,16 +3491,21 @@ impl NanoOcsfBackend {
         if let Some(w) = window_clamp_warning {
             asset_warnings.push(w);
         }
-        if total_count >= ASSET_EVENTS_SCAN_CAP as u64 {
+        let asset_events_cap = interactive_view_scan_cap(
+            ASSET_EVENTS_SCAN_CAP,
+            ASSET_EVENTS_MULTI_VM_SCAN_CAP,
+            self.is_multi_vm(),
+        );
+        if total_count >= asset_events_cap as u64 {
             asset_warnings.push(QueryWarningOutput {
                 severity: "warning".to_string(),
                 code: "ASSET_VIEW_SCAN_TRUNCATED".to_string(),
                 message: format!(
-                    "Asset view hit the {ASSET_EVENTS_SCAN_CAP}-event scan cap; facets and pagination may be partial"
+                    "Asset view hit the {asset_events_cap}-event scan cap; facets and pagination may be partial"
                 ),
                 suggestion: Some("Narrow the time picker to inspect a smaller window".to_string()),
                 impact: Some(format!(
-                    "Truncated asset events to the newest {ASSET_EVENTS_SCAN_CAP} events"
+                    "Truncated asset events to the newest {asset_events_cap} events"
                 )),
             });
         }
@@ -2891,7 +3625,7 @@ impl NanoOcsfBackend {
             let has_cold =
                 this.has_overlapping_cold_for_window(&snap, class_hint, start_ms, end_ms, &rbac);
 
-            const TREE_SCAN_CAP: usize = 10_000;
+            let tree_scan_cap: usize = scaled_view_cap(10_000);
             let mut tree_truncated = false;
             let mut rows: Vec<Value> = if active_segs.is_empty() && !has_cold {
                 Vec::new()
@@ -2903,7 +3637,7 @@ impl NanoOcsfBackend {
                             field: "event_time_ms".to_string(),
                             descending: false,
                         }]),
-                        PipeStage::Head(TREE_SCAN_CAP + 1),
+                        PipeStage::Head(tree_scan_cap + 1),
                     ],
                 });
                 if plan.select_all_fields {
@@ -2919,9 +3653,9 @@ impl NanoOcsfBackend {
                     &rbac,
                     &scope_clone,
                 )?;
-                if qres.rows.len() > TREE_SCAN_CAP {
+                if qres.rows.len() > tree_scan_cap {
                     tree_truncated = true;
-                    qres.rows.truncate(TREE_SCAN_CAP);
+                    qres.rows.truncate(tree_scan_cap);
                 }
                 qres.rows
                     .into_iter()
@@ -2946,16 +3680,20 @@ impl NanoOcsfBackend {
                     severity: "warning".to_string(),
                     code: "TREE_SCAN_TRUNCATED".to_string(),
                     message: format!(
-                        "Process tree view hit the {TREE_SCAN_CAP}-event scan cap; tree may be incomplete"
+                        "Process tree view hit the {tree_scan_cap}-event scan cap; tree may be incomplete"
                     ),
                     suggestion: Some(
                         "Narrow the time range or add a host/user/process filter before `| tree`"
                             .to_string(),
                     ),
-                    impact: Some(format!("Truncated tree input to {TREE_SCAN_CAP} events")),
+                    impact: Some(format!("Truncated tree input to {tree_scan_cap} events")),
                 });
             }
-            let runtime = this.build_post_pipe_runtime(&scope_clone, rbac.tenant_id.as_deref());
+            let runtime = this.build_post_pipe_runtime(
+                &scope_clone,
+                rbac.tenant_id.as_deref(),
+                this.allows_identity_enrichment(),
+            );
             if !pre_cmds.is_empty() && !rows.is_empty() {
                 let stages: Vec<super::pipes::PostPipeStage> = pre_cmds
                     .into_iter()
@@ -3133,7 +3871,8 @@ impl NanoOcsfBackend {
             .map(str::to_string);
 
         tokio::task::spawn_blocking(move || {
-            let snap = this.current_snapshot();
+            let (snap, pinned_hot, _stale_warn) =
+                this.refresh_metadata_snapshot_checked_pinned()?;
             let now_ms = Utc::now().timestamp_millis();
             let rbac =
                 this.rbac_for_scope_and_tenant(&scope_clone, &snap, tenant_owned.as_deref());
@@ -3146,38 +3885,68 @@ impl NanoOcsfBackend {
                 _ => start_ms,
             };
 
-            let active_segs =
-                this.resolve_segments_for_query(&snap, &rbac, None, effective_start_ms, end_ms);
-            let has_cold_any = this.has_overlapping_cold_for_window(
-                &snap,
-                None,
-                effective_start_ms,
-                end_ms,
-                &rbac,
-            );
+            let cancel = this.default_cancel_token();
+            let fed_cancel = super::duckdb_pushdown::make_federated_cancel(cancel);
+            let cancel_ctx = fed_cancel.as_ref().map(|(c, _)| c.query_cancel_ctx());
+            let compiled_opt =
+                compile_core_query(&req_clone.query, Some(&req_clone.time_range), now_ms).ok();
+            let explicit_class_set = compiled_opt.as_ref().and_then(|c| c.class_uid_set.clone());
 
-            // Step 1: Resolve seed `(seed_field, seed_value)` from AST or matching rows.
-            let seed = detect_lateral_seed_from_ast(&parsed_clone, &lateral_info).or_else(|| {
-                if active_segs.is_empty() && !has_cold_any {
-                    return None;
+            // Step 1: Resolve seed `(seed_field, seed_value)` from AST first (0 segment opens!),
+            // falling back to a lazy `Head(25)` sample scoped by `explicit_class_set` only when needed.
+            let seed = match detect_lateral_seed_from_ast(&parsed_clone, &lateral_info) {
+                Some(s) => Some(s),
+                None => {
+                    if let Some(compiled) = compiled_opt.as_ref() {
+                        let seed_pre_filter =
+                            CiCompiledFilter::compile(&compiled.plan.scan_filter).ok();
+                        let seed_pre_slice: &[CiCompiledFilter] = seed_pre_filter
+                            .as_ref()
+                            .map(std::slice::from_ref)
+                            .unwrap_or(&[]);
+                        let seed_live = this
+                            .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                                pinned_hot.as_ref(),
+                                &snap,
+                                &rbac,
+                                explicit_class_set.as_ref(),
+                                compiled.plan.source_type_hint.as_deref(),
+                                effective_start_ms,
+                                end_ms,
+                                seed_pre_slice,
+                                cancel,
+                                cancel_ctx,
+                            )?;
+                        let has_cold_seed = this.has_overlapping_cold_for_class_set(
+                            &snap,
+                            explicit_class_set.as_ref(),
+                            effective_start_ms,
+                            end_ms,
+                            &rbac,
+                        );
+                        if seed_live.is_empty() && !has_cold_seed {
+                            None
+                        } else {
+                            let plan = optimize_plan(NplPlan {
+                                search: compiled.plan.scan_filter.clone(),
+                                stages: vec![PipeStage::Head(25)],
+                            });
+                            let qres = this.execute_plan_live_hot_and_cold_with_cancel(
+                                &plan,
+                                &seed_live,
+                                &snap,
+                                &rbac,
+                                &scope_clone,
+                                cancel,
+                                cancel_ctx,
+                            )?;
+                            detect_lateral_seed_from_rows(&qres.rows, &lateral_info)
+                        }
+                    } else {
+                        None
+                    }
                 }
-                let compiled =
-                    compile_core_query(&req_clone.query, Some(&req_clone.time_range), now_ms).ok()?;
-                let plan = optimize_plan(NplPlan {
-                    search: compiled.plan.scan_filter,
-                    stages: vec![PipeStage::Head(25)],
-                });
-                let qres = this
-                    .execute_plan_hot_and_cold_for_scope(
-                        &plan,
-                        &active_segs,
-                        &snap,
-                        &rbac,
-                        &scope_clone,
-                    )
-                    .ok()?;
-                detect_lateral_seed_from_rows(&qres.rows, &lateral_info)
-            });
+            };
 
             let Some((seed_field, seed_value)) = seed else {
                 let method_names: Vec<&str> =
@@ -3253,7 +4022,9 @@ impl NanoOcsfBackend {
                 frontier_hosts.insert(normalize_short_host(&seed_value));
             }
 
-            // Collect candidate lateral events once across authorized 3002/4001/1007 segments.
+            // Candidate lateral OCSF classes (3002 auth / 4001 network / 1007 process).
+            // (Fable P2-2: seed query's `class_uid` scopes seed resolution ONLY, never narrowing
+            // cross-class lateral hop expansion!)
             let mut target_classes: Vec<u32> = Vec::new();
             if want_auth {
                 target_classes.push(3002);
@@ -3264,22 +4035,20 @@ impl NanoOcsfBackend {
             if want_proc {
                 target_classes.push(1007);
             }
-            let lat_segs: Vec<Arc<SegmentReader>> = active_segs
-                .iter()
-                .filter(|s| target_classes.contains(&s.meta().class_uid))
-                .cloned()
-                .collect();
-            let has_cold_lat = target_classes.iter().any(|&cls| {
-                this.has_overlapping_cold_for_window(
-                    &snap,
-                    Some(cls),
-                    effective_start_ms,
-                    end_ms,
-                    &rbac,
-                )
-            });
+            let lat_class_set = ClassUidSet::from_slice(&target_classes);
+            let mut user_seed_classes_vec: Vec<u32> = Vec::new();
+            if want_auth {
+                user_seed_classes_vec.push(3002);
+            }
+            if want_proc {
+                user_seed_classes_vec.push(1007);
+            }
+            let user_seed_class_set = ClassUidSet::from_slice(&user_seed_classes_vec);
+            let net_only_class_set = ClassUidSet::from_slice(&[4001]);
 
-            const LATERAL_HOP_SCAN_CAP: usize = 20_000;
+            let is_multi_vm = this.is_multi_vm();
+            let lateral_hop_scan_cap: usize =
+                interactive_view_scan_cap(20_000, 1_000, is_multi_vm);
             const LATERAL_MAX_EDGES: usize = 5_000;
             const LATERAL_MAX_PUSHDOWN_FRONTIER: usize = 64;
 
@@ -3304,116 +4073,219 @@ impl NanoOcsfBackend {
                 "activity_name".to_string(),
             ];
 
-            // BFS hop expansion pushing seed & active frontier predicates BEFORE `Head(...)`
-            // so high-volume unrelated fleet traffic never starves the lateral graph!
-            let mut all_edges: Vec<NanoLateralEdge> = Vec::new();
-            let mut lateral_truncated = false;
-            if !lat_segs.is_empty() || has_cold_lat {
-                let class_filter_opt: Option<FilterExpr> = match target_classes.len() {
-                    0 => None,
-                    1 => Some(FilterExpr::Compare {
-                        field: "class_uid".to_string(),
-                        op: CmpOp::Eq,
-                        value: target_classes[0].to_string(),
-                    }),
-                    _ => Some(FilterExpr::Or(
-                        target_classes
-                            .iter()
-                            .map(|c| FilterExpr::Compare {
-                                field: "class_uid".to_string(),
-                                op: CmpOp::Eq,
-                                value: c.to_string(),
-                            })
-                            .collect(),
-                    )),
+            let run_lateral_scan = |scan_classes: &ClassUidSet,
+                                    base_filter: &FilterExpr,
+                                    hop_ctx: Option<&nano_spool::query::gear1::QueryCancelContext>|
+             -> Result<Option<nano_spool::query::QueryResult>, SearchError> {
+                if scan_classes.is_empty() {
+                    return Ok(None);
+                }
+                let class_filter_opt = class_uid_set_to_filter(scan_classes);
+                let hop_with_class = match (&class_filter_opt, base_filter) {
+                    (Some(cf), FilterExpr::True) => cf.clone(),
+                    (Some(cf), other) => FilterExpr::And(vec![cf.clone(), other.clone()]),
+                    (None, other) => other.clone(),
                 };
-                for hop in 0..max_hops {
-                    let mut hop_or: Vec<FilterExpr> = Vec::new();
-                    if let Some(ref su) = seed_user {
-                        for col in ["user.name", "actor.user.name"] {
-                            hop_or.push(FilterExpr::Compare {
-                                field: col.to_string(),
-                                op: CmpOp::ContainsIgnoreCase,
-                                value: su.clone(),
-                            });
-                        }
-                    }
-                    let push_frontier = frontier_hosts.len() <= LATERAL_MAX_PUSHDOWN_FRONTIER;
-                    if push_frontier {
-                        for host_or_ip in &frontier_hosts {
-                            for col in [
-                                "device.hostname",
-                                "src_endpoint.hostname",
-                                "src_endpoint.ip",
-                            ] {
-                                hop_or.push(FilterExpr::Compare {
-                                    field: col.to_string(),
-                                    op: CmpOp::ContainsIgnoreCase,
-                                    value: host_or_ip.clone(),
-                                });
-                            }
-                        }
-                    }
-                    let base_hop_filter = if push_frontier && !hop_or.is_empty() {
-                        if hop_or.len() == 1 {
-                            hop_or.pop().unwrap()
-                        } else {
-                            FilterExpr::Or(hop_or)
-                        }
-                    } else {
-                        FilterExpr::True
-                    };
-                    let hop_with_class = match (&class_filter_opt, base_hop_filter) {
-                        (Some(cf), FilterExpr::True) => cf.clone(),
-                        (Some(cf), other) => FilterExpr::And(vec![cf.clone(), other]),
-                        (None, other) => other,
-                    };
-                    let search = with_time_bounds(hop_with_class, effective_start_ms, end_ms);
-                    let plan = optimize_plan(NplPlan {
-                        search,
-                        stages: vec![
-                            PipeStage::Sort(vec![SortKey {
-                                field: "event_time_ms".to_string(),
-                                descending: false,
-                            }]),
-                            PipeStage::Head(LATERAL_HOP_SCAN_CAP + 1),
-                            PipeStage::Table(lat_cols.clone()),
-                        ],
-                    });
-                    let mut qres = this.execute_plan_hot_and_cold_for_scope(
-                        &plan,
-                        &lat_segs,
+                let search = with_time_bounds(hop_with_class, effective_start_ms, end_ms);
+                let pre_open_hop = CiCompiledFilter::compile(&search).ok();
+                let pre_open_hop_slice: &[CiCompiledFilter] = pre_open_hop
+                    .as_ref()
+                    .map(std::slice::from_ref)
+                    .unwrap_or(&[]);
+                let hop_live = this
+                    .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                        pinned_hot.as_ref(),
                         &snap,
                         &rbac,
-                        &scope_clone,
+                        Some(scan_classes),
+                        None,
+                        effective_start_ms,
+                        end_ms,
+                        pre_open_hop_slice,
+                        cancel,
+                        hop_ctx,
                     )?;
-                    if qres.rows.len() > LATERAL_HOP_SCAN_CAP {
-                        lateral_truncated = true;
-                        qres.rows.truncate(LATERAL_HOP_SCAN_CAP);
-                    }
+                let has_cold_hop = this.has_overlapping_cold_for_class_set(
+                    &snap,
+                    Some(scan_classes),
+                    effective_start_ms,
+                    end_ms,
+                    &rbac,
+                );
+                if hop_live.is_empty() && !has_cold_hop {
+                    return Ok(None);
+                }
+                let plan = optimize_plan(NplPlan {
+                    search,
+                    stages: vec![
+                        PipeStage::Sort(vec![SortKey {
+                            field: "event_time_ms".to_string(),
+                            descending: false,
+                        }]),
+                        PipeStage::Head(lateral_hop_scan_cap + 1),
+                        PipeStage::Table(lat_cols.clone()),
+                    ],
+                });
+                let qres = this.execute_plan_live_hot_and_cold_with_cancel(
+                    &plan,
+                    &hop_live,
+                    &snap,
+                    &rbac,
+                    &scope_clone,
+                    cancel,
+                    hop_ctx,
+                )?;
+                Ok(Some(qres))
+            };
 
-                    let mut hop_edges: Vec<NanoLateralEdge> = Vec::new();
-                    for row in &qres.rows {
-                        let Some(edge) =
-                            extract_nano_lateral_edge(row, hop, want_auth, want_net, want_proc)
-                        else {
-                            continue;
-                        };
-                        let matches_hop = if let Some(ref su) = seed_user {
-                            edge.user.eq_ignore_ascii_case(su)
-                                || (!frontier_hosts.is_empty()
-                                    && (frontier_hosts.contains(&normalize_short_host(&edge.src_host))
-                                        || frontier_hosts
-                                            .contains(&edge.src_ip.to_ascii_lowercase())))
-                        } else {
-                            let s_host = normalize_short_host(&edge.src_host);
-                            let s_ip = edge.src_ip.to_ascii_lowercase();
-                            frontier_hosts.contains(&s_host) || frontier_hosts.contains(&s_ip)
-                        };
-                        if matches_hop {
-                            hop_edges.push(edge);
-                        }
+            // BFS hop expansion pushing bloom-prunable seed & active frontier predicates BEFORE
+            // `Head(...)` so high-volume unrelated fleet traffic never starves the lateral graph!
+            let mut all_edges: Vec<NanoLateralEdge> = Vec::new();
+            let mut lateral_truncated = false;
+            let mut lateral_budget_truncated = false;
+            if !lat_class_set.is_empty() {
+                for hop in 0..max_hops {
+                    if cancel.is_some_and(super::agentlane::AgentLaneCancelToken::is_cancelled) {
+                        return Err(SearchError::Cancelled);
                     }
+                    // Hop 0 already scanned `seed_user` across the full window; subsequent hops
+                    // expand only newly discovered `frontier_hosts` instead of re-scanning the
+                    // entire corpus for the same user `max_hops - 1` redundant times!
+                    let hop_seed_user = (hop == 0).then_some(seed_user.as_deref()).flatten();
+                    if hop_seed_user.is_none() && frontier_hosts.is_empty() {
+                        break;
+                    }
+                    if hop > 0
+                        && is_multi_vm
+                        && !all_edges.is_empty()
+                        && started.elapsed()
+                            >= std::time::Duration::from_secs(LATERAL_MULTI_VM_SOFT_STOP_SECS)
+                    {
+                        lateral_truncated = true;
+                        lateral_budget_truncated = true;
+                        break;
+                    }
+                    let push_frontier = frontier_hosts.len() <= LATERAL_MAX_PUSHDOWN_FRONTIER;
+                    let base_hop_filter = build_lateral_hop_filter(
+                        hop_seed_user,
+                        &frontier_hosts,
+                        push_frontier,
+                    );
+
+                    // Bound secondary hops (`hop > 0`) on Multi-VM once Hop 0 has yielded edges
+                    // using an isolated child `QueryCancelContext` bridged via
+                    // `register_scoped_interrupt`.
+                    let (hop_cancel_owned, _hop_interrupt_guard) =
+                        if hop > 0 && is_multi_vm && !all_edges.is_empty() {
+                            let (child, guard) = make_soft_budget_child_cancel_ctx(
+                                started,
+                                LATERAL_MULTI_VM_TOTAL_BUDGET_SECS,
+                                LATERAL_MULTI_VM_MIN_HOP_BUDGET_SECS,
+                                cancel,
+                                cancel_ctx,
+                            );
+                            (Some(child), guard)
+                        } else {
+                            (None, None)
+                        };
+                    let effective_hop_ctx = hop_cancel_owned.as_ref().or(cancel_ctx);
+
+                    let collect_hop_edges =
+                        |qres_opt: Option<nano_spool::query::QueryResult>,
+                         truncated_flag: &mut bool|
+                         -> Vec<NanoLateralEdge> {
+                            let Some(mut qres) = qres_opt else {
+                                return Vec::new();
+                            };
+                            *truncated_flag |= qres.truncated;
+                            if qres.rows.len() > lateral_hop_scan_cap {
+                                *truncated_flag = true;
+                                qres.rows.truncate(lateral_hop_scan_cap);
+                            }
+                            let mut edges: Vec<NanoLateralEdge> = Vec::new();
+                            for row in &qres.rows {
+                                let Some(edge) = extract_nano_lateral_edge(
+                                    row, hop, want_auth, want_net, want_proc,
+                                ) else {
+                                    continue;
+                                };
+                                let matches_hop = if let Some(su) = hop_seed_user {
+                                    edge.user.eq_ignore_ascii_case(su)
+                                        || (!frontier_hosts.is_empty()
+                                            && (frontier_hosts
+                                                .contains(&normalize_short_host(&edge.src_host))
+                                                || frontier_hosts
+                                                    .contains(&edge.src_ip.to_ascii_lowercase())))
+                                } else {
+                                    let s_host = normalize_short_host(&edge.src_host);
+                                    let s_ip = edge.src_ip.to_ascii_lowercase();
+                                    frontier_hosts.contains(&s_host)
+                                        || frontier_hosts.contains(&s_ip)
+                                };
+                                if matches_hop {
+                                    edges.push(edge);
+                                }
+                            }
+                            edges
+                        };
+
+                    // On Multi-VM Hop 0 for a pure user seed (`frontier_hosts` empty), query auth
+                    // (3002) and process (1007) classes first to avoid opening thousands of
+                    // user-less remote network-flow (4001) segments unnecessarily; fall back to
+                    // 4001 if zero edges matched on 3002/1007. Single-VM keeps a single combined
+                    // scan because local cached schemas prune user-less 4001 segments at 0 opens.
+                    let hop_edges_res: Result<Vec<NanoLateralEdge>, SearchError> =
+                        if is_multi_vm
+                            && hop == 0
+                            && hop_seed_user.is_some()
+                            && frontier_hosts.is_empty()
+                            && !user_seed_class_set.is_empty()
+                        {
+                            let mut edges = collect_hop_edges(
+                                run_lateral_scan(
+                                    &user_seed_class_set,
+                                    &base_hop_filter,
+                                    effective_hop_ctx,
+                                )?,
+                                &mut lateral_truncated,
+                            );
+                            if edges.is_empty() && want_net {
+                                edges = collect_hop_edges(
+                                    run_lateral_scan(
+                                        &net_only_class_set,
+                                        &base_hop_filter,
+                                        effective_hop_ctx,
+                                    )?,
+                                    &mut lateral_truncated,
+                                );
+                            }
+                            Ok(edges)
+                        } else {
+                            run_lateral_scan(&lat_class_set, &base_hop_filter, effective_hop_ctx)
+                                .map(|q| collect_hop_edges(q, &mut lateral_truncated))
+                        };
+
+                    let hop_edges = match hop_edges_res {
+                        Ok(edges) => edges,
+                        Err(SearchError::QueryTimeout(_))
+                            if hop > 0
+                                && is_multi_vm
+                                && !all_edges.is_empty()
+                                && hop_cancel_owned.as_ref().is_some_and(
+                                    nano_spool::query::gear1::QueryCancelContext::is_timed_out,
+                                )
+                                && !cancel.is_some_and(
+                                    super::agentlane::AgentLaneCancelToken::is_cancelled,
+                                )
+                                && !cancel_ctx
+                                    .is_some_and(nano_spool::query::gear1::QueryCancelContext::is_aborted) =>
+                        {
+                            lateral_truncated = true;
+                            lateral_budget_truncated = true;
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    };
                     if hop_edges.is_empty() {
                         break;
                     }
@@ -3444,7 +4316,7 @@ impl NanoOcsfBackend {
                         all_edges.truncate(LATERAL_MAX_EDGES);
                         break;
                     }
-                    if frontier_hosts.is_empty() && seed_user.is_none() {
+                    if frontier_hosts.is_empty() {
                         break;
                     }
                 }
@@ -3493,12 +4365,19 @@ impl NanoOcsfBackend {
 
             let mut warnings: Vec<nanosiem_core::search::QueryWarningOutput> = Vec::new();
             if lateral_truncated {
+                let message = if lateral_budget_truncated {
+                    format!(
+                        "Lateral movement secondary-hop expansion reached the interactive Multi-VM time budget ({LATERAL_MULTI_VM_TOTAL_BUDGET_SECS}s) or scan/edge limits ({lateral_hop_scan_cap} rows/hop, {LATERAL_MAX_EDGES} edges); deeper hops may be incomplete"
+                    )
+                } else {
+                    format!(
+                        "Lateral movement expansion hit scan/edge limits ({lateral_hop_scan_cap} rows/hop or {LATERAL_MAX_EDGES} edges); graph may be incomplete"
+                    )
+                };
                 warnings.push(nanosiem_core::search::QueryWarningOutput {
                     severity: "warning".to_string(),
                     code: "LATERAL_SCAN_TRUNCATED".to_string(),
-                    message: format!(
-                        "Lateral movement expansion hit scan/edge limits ({LATERAL_HOP_SCAN_CAP} rows/hop or {LATERAL_MAX_EDGES} edges); graph may be incomplete"
-                    ),
+                    message,
                     suggestion: Some(
                         "Narrow the time window, reduce `max_hops`, or restrict `method=`".to_string(),
                     ),
@@ -3527,11 +4406,17 @@ impl NanoOcsfBackend {
                     lookup_provider: lookup_provider.as_deref(),
                     subsearch_runner: None,
                 };
-                let runtime = this.build_post_pipe_runtime(&scope_clone, rbac.tenant_id.as_deref());
+                let runtime = this.build_post_pipe_runtime(
+                &scope_clone,
+                rbac.tenant_id.as_deref(),
+                this.allows_identity_enrichment(),
+            );
                 let pp = super::pipes::with_scoped_post_pipe_runtime(runtime, || {
-                    super::pipes::execute_post_pipeline(edge_rows, &stages, &ctx)
+                    super::backend::with_optional_post_pipe_cancel(cancel, || {
+                        super::pipes::execute_post_pipeline(edge_rows, &stages, &ctx)
+                    })
                 })
-                .map_err(SearchError::QueryError)?;
+                .map_err(super::backend::map_post_pipeline_error)?;
                 warnings.extend(pp.warnings);
                 edge_rows = pp.rows;
             }
@@ -3598,7 +4483,7 @@ impl NanoOcsfBackend {
             .map(str::to_string);
 
         tokio::task::spawn_blocking(move || {
-            const CLOUD_SCAN_CAP: usize = 20_000;
+            let cloud_scan_cap: usize = scaled_view_cap(20_000);
             let (rows, cloud_truncated) = this.scan_cloud_rows_for_tenant_sync(
                 Some(&req_clone.query),
                 &req_clone.time_range,
@@ -3607,7 +4492,7 @@ impl NanoOcsfBackend {
                 cloud_info.principal.as_deref(),
                 &scope_clone,
                 tenant_owned.as_deref(),
-                CLOUD_SCAN_CAP,
+                cloud_scan_cap,
             )?;
 
             let total_count = rows.len() as u64;
@@ -3618,12 +4503,12 @@ impl NanoOcsfBackend {
                     severity: "warning".to_string(),
                     code: "CLOUD_VIEW_SCAN_TRUNCATED".to_string(),
                     message: format!(
-                        "Cloud activity view hit the {CLOUD_SCAN_CAP}-event scan cap; summary counts may be partial"
+                        "Cloud activity view hit the {cloud_scan_cap}-event scan cap; summary counts may be partial"
                     ),
                     suggestion: Some(
                         "Narrow the time window or filter by `account=` / `principal=`".to_string(),
                     ),
-                    impact: Some(format!("Truncated cloud input to {CLOUD_SCAN_CAP} events")),
+                    impact: Some(format!("Truncated cloud input to {cloud_scan_cap} events")),
                 }]
             });
 
@@ -3684,7 +4569,8 @@ impl NanoOcsfBackend {
             .map(str::to_string);
 
         tokio::task::spawn_blocking(move || {
-            let snap = this.current_snapshot();
+            let (snap, pinned_hot, _stale_warn) =
+                this.refresh_metadata_snapshot_checked_pinned()?;
             let now_ms = Utc::now().timestamp_millis();
             let rbac =
                 this.rbac_for_scope_and_tenant(&scope_clone, &snap, tenant_owned.as_deref());
@@ -3693,17 +4579,20 @@ impl NanoOcsfBackend {
 
             let (axis, literal_indicators, feed_name, feed_arg, lookup_table) =
                 extract_retro_spec(&parsed_clone);
-            let indicators = this.resolve_retro_indicators_sync(
+            let resolved = this.resolve_retro_indicators_sync(
                 &literal_indicators,
                 feed_name.as_deref(),
                 feed_arg.as_deref(),
                 lookup_table.as_deref(),
                 &snap,
+                pinned_hot.as_ref(),
                 &rbac,
                 &scope_clone,
                 start_ms,
                 end_ms,
             );
+            let indicators = resolved.indicators;
+            let total_available_indicators = resolved.total_available;
             let submode = match axis {
                 nanosiem_core::query::RetroAxis::Asset | nanosiem_core::query::RetroAxis::User => {
                     "pivot"
@@ -3722,52 +4611,82 @@ impl NanoOcsfBackend {
                 None
             };
 
-            const RETRO_SCAN_CAP: usize = 10_000;
-            let active_segs =
-                this.resolve_segments_for_query(&snap, &rbac, None, start_ms, end_ms);
-            let has_cold =
-                this.has_overlapping_cold_for_window(&snap, None, start_ms, end_ms, &rbac);
+            let retro_scan_cap: usize =
+                interactive_view_scan_cap(10_000, 1_000, this.is_multi_vm());
+            let cancel = this.default_cancel_token();
+            let fed_cancel = super::duckdb_pushdown::make_federated_cancel(cancel);
+            let cancel_ctx = fed_cancel.as_ref().map(|(c, _)| c.query_cancel_ctx());
             let mut matched_rows: Vec<BTreeMap<String, Value>> = Vec::new();
             let mut retro_truncated = false;
-            let mut retro_indicators_truncated = false;
-            if (!active_segs.is_empty() || has_cold) && !indicators.is_empty() {
-                // Hunt up to `RETRO_MAX_INDICATORS` indicators in batches until the hit cap;
-                // anything beyond is flagged (`RETRO_INDICATORS_TRUNCATED`), never dropped silently.
-                let hunted: Vec<String> =
-                    indicators.iter().take(RETRO_MAX_INDICATORS).cloned().collect();
-                retro_indicators_truncated = indicators.len() > hunted.len();
-                // Fable rc15 P2-3: every hunted indicator in ONE hot + cold pass (a row is
-                // fetched once however many indicators it matches, so nothing double-counts).
-                if let Some(obs_filter) = retro_indicator_filter(&hunted) {
+            let retro_resolved_truncated = resolved.truncated;
+            let retro_indicators_truncated = resolved.indicators_truncated;
+            let retro_source_error = resolved.source_error.clone();
+            let total_available_exact = resolved.total_available_exact;
+            if !indicators.is_empty() {
+                // Fable P2-2: Scan ALL resolved indicators (up to `RETRO_SCAN_MAX_INDICATORS`)
+                // across ALL OCSF classes in ONE hot + cold pass using compact type-partitioned
+                // `InSet` branches + narrow `Table` projection so `| retro` stays 100% in Gear-1
+                // Pure Rust over lazy waves without narrowing away cross-class IOC hits!
+                if let Some(obs_filter) = retro_indicator_scan_filter(&indicators) {
                     let search = with_time_bounds(obs_filter, start_ms, end_ms);
-                    let plan = optimize_plan(NplPlan {
-                        search,
-                        stages: vec![
-                            PipeStage::Sort(vec![SortKey {
-                                field: "event_time_ms".to_string(),
-                                descending: true,
-                            }]),
-                            PipeStage::Head(RETRO_SCAN_CAP + 1),
-                        ],
-                    });
-                    let qres = this.execute_plan_hot_and_cold_for_scope(
-                        &plan,
-                        &active_segs,
+                    let pre_open_filter = CiCompiledFilter::compile(&search).ok();
+                    let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
+                        .as_ref()
+                        .map(std::slice::from_ref)
+                        .unwrap_or(&[]);
+                    let active_live = this
+                        .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                            pinned_hot.as_ref(),
+                            &snap,
+                            &rbac,
+                            None,
+                            None,
+                            start_ms,
+                            end_ms,
+                            pre_open_slice,
+                            cancel,
+                            cancel_ctx,
+                        )?;
+                    let has_cold = this.has_overlapping_cold_for_window(
                         &snap,
+                        None,
+                        start_ms,
+                        end_ms,
                         &rbac,
-                        &scope_clone,
-                    )?;
-                    retro_truncated |= qres.truncated;
-                    matched_rows = qres.rows;
+                    );
+                    if !active_live.is_empty() || has_cold {
+                        let plan = optimize_plan(NplPlan {
+                            search,
+                            stages: vec![
+                                PipeStage::Sort(vec![SortKey {
+                                    field: "event_time_ms".to_string(),
+                                    descending: true,
+                                }]),
+                                PipeStage::Head(retro_scan_cap + 1),
+                                PipeStage::Table(retro_view_projection_columns()),
+                            ],
+                        });
+                        let qres = this.execute_plan_live_hot_and_cold_with_cancel(
+                            &plan,
+                            &active_live,
+                            &snap,
+                            &rbac,
+                            &scope_clone,
+                            cancel,
+                            cancel_ctx,
+                        )?;
+                        retro_truncated |= qres.truncated;
+                        matched_rows = qres.rows;
+                    }
                 }
-                if matched_rows.len() > RETRO_SCAN_CAP {
+                if matched_rows.len() > retro_scan_cap {
                     retro_truncated = true;
                     matched_rows.sort_by(|x, y| {
                         let tx = x.get("event_time_ms").and_then(json_to_i64).unwrap_or(0);
                         let ty = y.get("event_time_ms").and_then(json_to_i64).unwrap_or(0);
                         ty.cmp(&tx)
                     });
-                    matched_rows.truncate(RETRO_SCAN_CAP);
+                    matched_rows.truncate(retro_scan_cap);
                 }
             }
 
@@ -3799,7 +4718,11 @@ impl NanoOcsfBackend {
             let distinct_hosts = host_counts.len() as u64;
             let distinct_users = user_counts.len() as u64;
             let verdict = if total_hits == 0 {
-                "not_seen"
+                if retro_source_error.is_some() {
+                    "unavailable"
+                } else {
+                    "not_seen"
+                }
             } else if distinct_hosts <= 2 {
                 "rare"
             } else if distinct_hosts <= 10 {
@@ -3826,6 +4749,8 @@ impl NanoOcsfBackend {
             });
             top_entities.truncate(20);
 
+            let summary_indicators: Vec<&String> =
+                indicators.iter().take(RETRO_NO_HITS_DISPLAY_CAP).collect();
             let marker = json!({
                 "_display_type": "retro",
                 "_retro_submode": submode,
@@ -3835,7 +4760,8 @@ impl NanoOcsfBackend {
                 "_retro_feed_arg": feed_arg,
                 "_retro_lookup": lookup_table,
                 "_retro_summary": {
-                    "indicators": indicators,
+                    "indicators": summary_indicators,
+                    "indicators_scanned": indicators.len(),
                     "total_hits": total_hits,
                     "distinct_hosts": distinct_hosts,
                     "distinct_users": distinct_users,
@@ -3848,39 +4774,66 @@ impl NanoOcsfBackend {
             });
 
             let mut retro_warning_list = Vec::new();
+            if let Some(ref src_err) = retro_source_error {
+                retro_warning_list.push(nanosiem_core::search::QueryWarningOutput {
+                    severity: "warning".to_string(),
+                    code: "RETRO_INDICATOR_SOURCE_UNAVAILABLE".to_string(),
+                    message: format!(
+                        "One or more indicator sources failed while loading retro indicators ({src_err}); results are incomplete"
+                    ),
+                    suggestion: Some(
+                        "Verify enrichment feed files and PostgreSQL connectivity, then re-run the retro hunt"
+                            .to_string(),
+                    ),
+                    impact: Some(
+                        "Indicator list may be missing or incomplete; zero hits must not be treated as clean"
+                            .to_string(),
+                    ),
+                });
+            }
             if retro_truncated {
                 retro_warning_list.push(nanosiem_core::search::QueryWarningOutput {
                     severity: "warning".to_string(),
                     code: "RETRO_SCAN_TRUNCATED".to_string(),
                     message: format!(
-                        "Retro IOC hunt hit the {RETRO_SCAN_CAP}-hit scan cap; hit counts and verdict may be partial"
+                        "Retro IOC hunt hit the {retro_scan_cap}-hit scan cap; hit counts and verdict may be partial"
                     ),
                     suggestion: Some(
                         "Narrow the time window or hunt fewer indicators per query".to_string(),
                     ),
-                    impact: Some(format!("Truncated retro matches to {RETRO_SCAN_CAP} events")),
+                    impact: Some(format!("Truncated retro matches to {retro_scan_cap} events")),
                 });
             }
             if retro_indicators_truncated {
+                let scanned_n = indicators.len();
+                let omitted = total_available_indicators.saturating_sub(scanned_n);
+                let (msg, impact) = if total_available_exact && omitted > 0 {
+                    (
+                        format!(
+                            "Only the first {scanned_n} of {total_available_indicators} indicators were hunted"
+                        ),
+                        format!("{omitted} indicators were not searched"),
+                    )
+                } else {
+                    (
+                        format!("Hunted only the first {scanned_n} (more indicators available)"),
+                        "Additional indicators beyond the scan cap were not searched".to_string(),
+                    )
+                };
                 retro_warning_list.push(nanosiem_core::search::QueryWarningOutput {
                     severity: "warning".to_string(),
                     code: "RETRO_INDICATORS_TRUNCATED".to_string(),
-                    message: format!(
-                        "Only the first {RETRO_MAX_INDICATORS} of {} indicators were hunted",
-                        indicators.len()
-                    ),
+                    message: msg,
                     suggestion: Some("Split the indicator list into smaller hunts".to_string()),
-                    impact: Some(format!(
-                        "{} indicators were not searched",
-                        indicators.len() - RETRO_MAX_INDICATORS
-                    )),
+                    impact: Some(impact),
                 });
             }
             let retro_warnings = (!retro_warning_list.is_empty()).then_some(retro_warning_list);
 
-            let truncated = nanosiem_core::search::compute_truncated_from_warnings(
-                retro_warnings.as_deref(),
-            );
+            let truncated = retro_resolved_truncated
+                || nanosiem_core::search::compute_truncated_from_warnings(
+                    retro_warnings.as_deref(),
+                );
             Ok(nanosiem_core::SearchResponse {
                 results: vec![marker],
                 total_count: total_hits.max(1),
@@ -3949,7 +4902,8 @@ impl NanoOcsfBackend {
             .map(str::to_string);
 
         tokio::task::spawn_blocking(move || {
-            let snap = this.current_snapshot();
+            let (snap, pinned_hot, _stale_warn) =
+                this.refresh_metadata_snapshot_checked_pinned()?;
             let now_ms = Utc::now().timestamp_millis();
             let rbac =
                 this.rbac_for_scope_and_tenant(&scope_clone, &snap, tenant_owned.as_deref());
@@ -3961,71 +4915,86 @@ impl NanoOcsfBackend {
             let current_end_ms = end_ms_opt.unwrap_or(now_ms);
             let lookback_start_ms = current_start_ms - lookback_days * 86_400_000;
 
-            let entity = resolve_baseline_entity(&parsed_clone, &baseline_info).or_else(|| {
-                let has_cold = this.has_overlapping_cold_for_window(
-                    &snap,
-                    None,
-                    Some(current_start_ms),
-                    Some(current_end_ms),
-                    &rbac,
-                );
-                let compiled =
-                    compile_core_query(&req_clone.query, Some(&req_clone.time_range), now_ms)
-                        .ok()?;
-                let plan = optimize_plan(NplPlan {
-                    search: compiled.plan.scan_filter,
-                    stages: vec![PipeStage::Head(10)],
-                });
-                let qres = if !this.has_multi_vm_catalog() {
-                    let live = this.filter_live_segments_for_query(
-                        &snap,
-                        &rbac,
-                        None,
-                        None,
-                        Some(current_start_ms),
-                        Some(current_end_ms),
-                        &[],
-                    );
-                    if live.is_empty() && !has_cold {
-                        return None;
-                    }
-                    this.execute_plan_live_hot_and_cold(&plan, &live, &snap, &rbac, &scope_clone)
-                        .ok()?
-                } else {
-                    let segs = this.resolve_segments_for_query(
-                        &snap,
-                        &rbac,
-                        None,
-                        Some(current_start_ms),
-                        Some(current_end_ms),
-                    );
-                    if segs.is_empty() && !has_cold {
-                        return None;
-                    }
-                    this.execute_plan_hot_and_cold_for_scope(
-                        &plan,
-                        &segs,
-                        &snap,
-                        &rbac,
-                        &scope_clone,
-                    )
-                    .ok()?
-                };
-                for row in &qres.rows {
-                    if let Some(h) =
-                        row_non_empty_str(row, &["device.hostname", "src_endpoint.hostname"])
-                    {
-                        return Some(("host".to_string(), h.to_string()));
-                    }
-                    if let Some(u) = row_non_empty_str(row, &["actor.user.name", "user.name"]) {
-                        return Some(("user".to_string(), u.to_string()));
-                    }
-                    if let Some(ip) = row_non_empty_str(row, &["src_endpoint.ip"]) {
-                        return Some(("ip".to_string(), ip.to_string()));
+            let cancel = this.default_cancel_token();
+            let fed_cancel = super::duckdb_pushdown::make_federated_cancel(cancel);
+            let cancel_ctx = fed_cancel.as_ref().map(|(c, _)| c.query_cancel_ctx());
+            let compiled_opt =
+                compile_core_query(&req_clone.query, Some(&req_clone.time_range), now_ms).ok();
+            let explicit_class_set = compiled_opt.as_ref().and_then(|c| c.class_uid_set.clone());
+
+            let entity = match resolve_baseline_entity(&parsed_clone, &baseline_info) {
+                Some(e) => Some(e),
+                None => {
+                    if let Some(compiled) = compiled_opt.as_ref() {
+                        let pre_open_filter =
+                            CiCompiledFilter::compile(&compiled.plan.scan_filter).ok();
+                        let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
+                            .as_ref()
+                            .map(std::slice::from_ref)
+                            .unwrap_or(&[]);
+                        let live = this
+                            .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                                pinned_hot.as_ref(),
+                                &snap,
+                                &rbac,
+                                explicit_class_set.as_ref(),
+                                compiled.plan.source_type_hint.as_deref(),
+                                Some(current_start_ms),
+                                Some(current_end_ms),
+                                pre_open_slice,
+                                cancel,
+                                cancel_ctx,
+                            )?;
+                        let has_cold = this.has_overlapping_cold_for_class_set(
+                            &snap,
+                            explicit_class_set.as_ref(),
+                            Some(current_start_ms),
+                            Some(current_end_ms),
+                            &rbac,
+                        );
+                        if live.is_empty() && !has_cold {
+                            None
+                        } else {
+                            let plan = optimize_plan(NplPlan {
+                                search: compiled.plan.scan_filter.clone(),
+                                stages: vec![PipeStage::Head(10)],
+                            });
+                            let qres = this.execute_plan_live_hot_and_cold_with_cancel(
+                                &plan,
+                                &live,
+                                &snap,
+                                &rbac,
+                                &scope_clone,
+                                cancel,
+                                cancel_ctx,
+                            )?;
+                            let mut found = None;
+                            for row in &qres.rows {
+                                if let Some(h) = row_non_empty_str(
+                                    row,
+                                    &["device.hostname", "src_endpoint.hostname"],
+                                ) {
+                                    found = Some(("host".to_string(), h.to_string()));
+                                    break;
+                                }
+                                if let Some(u) =
+                                    row_non_empty_str(row, &["actor.user.name", "user.name"])
+                                {
+                                    found = Some(("user".to_string(), u.to_string()));
+                                    break;
+                                }
+                                if let Some(ip) = row_non_empty_str(row, &["src_endpoint.ip"]) {
+                                    found = Some(("ip".to_string(), ip.to_string()));
+                                    break;
+                                }
+                            }
+                            found
+                        }
+                    } else {
+                        None
                     }
                 }
-                None
-            });
+            };
 
             let Some((entity_type, entity_value)) = entity else {
                 return Err(SearchError::BadRequest(
@@ -4044,8 +5013,14 @@ impl NanoOcsfBackend {
                 return Err(SearchError::BadRequest("Invalid baseline entity".to_string()));
             };
 
-            const BASELINE_CURRENT_CAP: usize = 50_000;
-            const BASELINE_LOOKBACK_CAP: usize = 100_000;
+            let is_multi_vm = this.is_multi_vm();
+            // Aggregated `(dim_cols) -> (_cnt, _first_ms)` tuples are narrow, so keep the current
+            // tuple cap up to `GEAR1_MAX_TIME_TOPK_HEAD - 1` (`65_535`, Fable RC5 P2-1) while
+            // keeping the raw lookback wave scan bounded on Multi-VM (`2_000`).
+            let baseline_current_cap: usize =
+                GEAR1_MAX_TIME_TOPK_HEAD.saturating_sub(1);
+            let baseline_lookback_cap: usize =
+                interactive_view_scan_cap(100_000, 2_000, is_multi_vm);
 
             let dim_specs: Vec<(&str, &[&str])> = vec![
                 ("process_name", &["process.name", "actor.process.name"]),
@@ -4063,9 +5038,11 @@ impl NanoOcsfBackend {
             });
 
             // Project ONLY `event_time_ms` + active baseline dimension columns (never `SELECT *`),
-            // and scan the current window and lookback window separately with `entity_filter` pushed
-            // down BEFORE `Head(...)` so 90-day history can NEVER starve current-window anomalies!
+            // and scan ALL OCSF classes across current & lookback windows separately with
+            // `entity_filter` pushed down BEFORE aggregation / `Head(...)` (Fable P2-2: seed
+            // `class_uid` scopes entity resolution only, never dropping cross-class dimensions!).
             let mut baseline_cols: Vec<String> = vec!["event_time_ms".to_string()];
+            let mut current_dim_cols: Vec<String> = Vec::new();
             for (dim_label, cols) in &dim_specs {
                 if wanted_dims
                     .as_ref()
@@ -4074,15 +5051,32 @@ impl NanoOcsfBackend {
                     for &c in *cols {
                         if !baseline_cols.iter().any(|existing| existing == c) {
                             baseline_cols.push(c.to_string());
+                            current_dim_cols.push(c.to_string());
                         }
                     }
                 }
             }
 
             let mut baseline_truncated = false;
-            let mut rows: Vec<BTreeMap<String, Value>> = Vec::new();
+            let mut baseline_seg_sampled = false;
+            let mut baseline_budget_truncated = false;
+            let mut baseline_segs_scanned: usize = 0;
+            let mut baseline_segs_total: usize = 0;
+            // dim_label -> value -> (current_count, first_seen_ms) folded incrementally per wave
+            // so Multi-VM wave execution uses O(unique dimension values) memory rather than
+            // buffering duplicate tuple rows across waves.
+            let mut current_per_dim: BTreeMap<&str, BTreeMap<String, (u64, i64)>> = BTreeMap::new();
+            let mut lookback_rows: Vec<BTreeMap<String, Value>> = Vec::new();
+            let pre_open_entity = CiCompiledFilter::compile(&entity_filter).ok();
+            let pre_open_entity_slice: &[CiCompiledFilter] = pre_open_entity
+                .as_ref()
+                .map(std::slice::from_ref)
+                .unwrap_or(&[]);
 
-            // 1. Current window `[current_start_ms .. current_end_ms]` (newest first, bounded waves).
+            // 1. Current window `[current_start_ms .. current_end_ms]`: aggregate distinct
+            //    dimension tuples via `Stats { count(), min(event_time_ms) }` (up to `65_535`
+            //    distinct tuples) so high-volume routine flows collapse in place instead of
+            //    truncating rare first-sightings behind a newest-N raw row cap!
             let has_cold_current = this.has_overlapping_cold_for_window(
                 &snap,
                 None,
@@ -4090,7 +5084,7 @@ impl NanoOcsfBackend {
                 Some(current_end_ms),
                 &rbac,
             );
-            {
+            if !current_dim_cols.is_empty() {
                 let search = with_time_bounds(
                     entity_filter.clone(),
                     Some(current_start_ms),
@@ -4099,61 +5093,194 @@ impl NanoOcsfBackend {
                 let plan = optimize_plan(NplPlan {
                     search,
                     stages: vec![
+                        PipeStage::Stats {
+                            aggs: vec![
+                                AggSpec {
+                                    func: AggFunc::Count,
+                                    alias: "_cnt".to_string(),
+                                },
+                                AggSpec {
+                                    func: AggFunc::Min("event_time_ms".to_string()),
+                                    alias: "_first_ms".to_string(),
+                                },
+                            ],
+                            by: current_dim_cols,
+                        },
                         PipeStage::Sort(vec![SortKey {
-                            field: "event_time_ms".to_string(),
+                            field: "_cnt".to_string(),
                             descending: true,
                         }]),
-                        PipeStage::Head(BASELINE_CURRENT_CAP + 1),
-                        PipeStage::Table(baseline_cols.clone()),
+                        PipeStage::Head(baseline_current_cap + 1),
                     ],
                 });
-                let maybe_qres = if !this.has_multi_vm_catalog() {
-                    let current_live = this.filter_live_segments_for_query(
+                let current_live = this
+                    .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                        pinned_hot.as_ref(),
                         &snap,
                         &rbac,
                         None,
                         None,
                         Some(current_start_ms),
                         Some(current_end_ms),
-                        &[],
-                    );
-                    if !current_live.is_empty() || has_cold_current {
-                        Some(this.execute_plan_live_hot_and_cold(
-                            &plan,
-                            &current_live,
-                            &snap,
-                            &rbac,
-                            &scope_clone,
-                        )?)
-                    } else {
-                        None
-                    }
+                        pre_open_entity_slice,
+                        cancel,
+                        cancel_ctx,
+                    )?;
+                baseline_segs_total = current_live.len();
+                let (mut current_waves, seg_sampled) = if is_multi_vm {
+                    stratify_baseline_segments_into_waves_by_key(
+                        current_live,
+                        BASELINE_MULTI_VM_MAX_STATS_SEGMENTS,
+                        BASELINE_MULTI_VM_WAVE_SEGMENTS,
+                        |seg| {
+                            let m = seg.meta();
+                            (m.class_uid, m.max_event_time_ms, m.segment_id.clone())
+                        },
+                    )
+                } else if current_live.is_empty() {
+                    (Vec::new(), false)
                 } else {
-                    let current_segs = this.resolve_segments_for_query(
-                        &snap,
-                        &rbac,
-                        None,
-                        Some(current_start_ms),
-                        Some(current_end_ms),
-                    );
-                    if !current_segs.is_empty() || has_cold_current {
-                        Some(this.execute_plan_hot_and_cold_for_scope(
-                            &plan,
-                            &current_segs,
-                            &snap,
-                            &rbac,
-                            &scope_clone,
-                        )?)
+                    (vec![current_live], false)
+                };
+                if current_waves.is_empty() && has_cold_current {
+                    current_waves.push(Vec::new());
+                }
+                baseline_truncated |= seg_sampled;
+                baseline_seg_sampled |= seg_sampled;
+
+                // Scan overlapping cold Parquet segments ONCE on wave 0 only (never double-count
+                // cold rows across secondary Multi-VM hot-segment waves). Construct the empty-cold
+                // snapshot in O(1) without deep-cloning `snap.segments` or `snap.cold_segments`.
+                let hot_only_snap: Option<nano_spool::storage::live_store::LiveStoreSnapshot> =
+                    if current_waves.len() > 1 && !snap.cold_segments.is_empty() {
+                        Some(nano_spool::storage::live_store::LiveStoreSnapshot {
+                            generation: snap.generation,
+                            segments: Vec::new(),
+                            cold_segments: Vec::new(),
+                            cold_tier: snap.cold_tier.clone(),
+                            stats: snap.stats.clone(),
+                            prevalence: snap.prevalence.clone(),
+                            prevalence_index: snap.prevalence_index.clone(),
+                            entity_directory: snap.entity_directory.clone(),
+                            total_rows: snap.total_rows,
+                        })
                     } else {
                         None
+                    };
+
+                for (wave_idx, wave) in current_waves.iter().enumerate() {
+                    if let Some(ctx) = cancel_ctx {
+                        ctx.check()
+                            .map_err(|e| super::backend::map_nano_execution_error(e, cancel))?;
                     }
-                };
-                if let Some(mut qres) = maybe_qres {
-                    if qres.rows.len() > BASELINE_CURRENT_CAP {
+                    if cancel.is_some_and(super::agentlane::AgentLaneCancelToken::is_cancelled) {
+                        return Err(SearchError::Cancelled);
+                    }
+                    if is_multi_vm
+                        && wave_idx > 0
+                        && started.elapsed()
+                            >= std::time::Duration::from_secs(BASELINE_MULTI_VM_SOFT_STOP_SECS)
+                    {
                         baseline_truncated = true;
-                        qres.rows.truncate(BASELINE_CURRENT_CAP);
+                        baseline_budget_truncated = true;
+                        break;
                     }
-                    rows.extend(qres.rows);
+
+                    // Bound secondary Multi-VM waves (`wave_idx > 0`) with an isolated child
+                    // `QueryCancelContext` bridged via `register_scoped_interrupt`.
+                    let (wave_cancel_owned, _wave_interrupt_guard) = if is_multi_vm && wave_idx > 0 {
+                        let (child, guard) = make_soft_budget_child_cancel_ctx(
+                            started,
+                            BASELINE_MULTI_VM_TOTAL_BUDGET_SECS,
+                            BASELINE_MULTI_VM_MIN_WAVE_BUDGET_SECS,
+                            cancel,
+                            cancel_ctx,
+                        );
+                        (Some(child), guard)
+                    } else {
+                        (None, None)
+                    };
+                    let effective_wave_ctx = wave_cancel_owned.as_ref().or(cancel_ctx);
+                    let wave_snap = if wave_idx == 0 {
+                        snap.as_ref()
+                    } else {
+                        hot_only_snap.as_ref().unwrap_or(snap.as_ref())
+                    };
+
+                    let wave_res = this.execute_plan_live_hot_and_cold_with_cancel(
+                        &plan,
+                        wave,
+                        wave_snap,
+                        &rbac,
+                        &scope_clone,
+                        cancel,
+                        effective_wave_ctx,
+                    );
+                    let mut qres = match wave_res {
+                        Ok(r) => r,
+                        Err(SearchError::QueryTimeout(_))
+                            if is_multi_vm
+                                && wave_idx > 0
+                                && wave_cancel_owned.as_ref().is_some_and(
+                                    nano_spool::query::gear1::QueryCancelContext::is_timed_out,
+                                )
+                                && !cancel.is_some_and(
+                                    super::agentlane::AgentLaneCancelToken::is_cancelled,
+                                )
+                                && !cancel_ctx.is_some_and(
+                                    nano_spool::query::gear1::QueryCancelContext::is_aborted,
+                                ) =>
+                        {
+                            baseline_truncated = true;
+                            baseline_budget_truncated = true;
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    };
+
+                    baseline_segs_scanned = baseline_segs_scanned.saturating_add(wave.len());
+                    baseline_truncated |= qres.truncated;
+                    if qres.rows.len() > baseline_current_cap {
+                        baseline_truncated = true;
+                        qres.rows.truncate(baseline_current_cap);
+                    }
+                    for row in &qres.rows {
+                        let cnt = row
+                            .get("_cnt")
+                            .and_then(json_to_i64)
+                            .unwrap_or(0)
+                            .max(0) as u64;
+                        if cnt == 0 {
+                            continue;
+                        }
+                        let Some(ts) = row.get("_first_ms").and_then(json_to_i64) else {
+                            continue;
+                        };
+                        for (dim_label, cols) in &dim_specs {
+                            if let Some(ref wanted) = wanted_dims {
+                                if !wanted.contains(*dim_label) {
+                                    continue;
+                                }
+                            }
+                            let Some(val) = row_non_empty_scalar(row, cols) else {
+                                continue;
+                            };
+                            if val == "-" || val == "--" || val == "0" {
+                                continue;
+                            }
+                            let dim_map = current_per_dim.entry(*dim_label).or_default();
+                            if let Some(entry) = dim_map.get_mut(val.as_ref()) {
+                                entry.0 = entry.0.saturating_add(cnt);
+                                if ts < entry.1 {
+                                    entry.1 = ts;
+                                }
+                            } else if dim_map.len() < baseline_current_cap {
+                                dim_map.insert(val.into_owned(), (cnt, ts));
+                            } else {
+                                baseline_truncated = true;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -4179,57 +5306,39 @@ impl NanoOcsfBackend {
                             field: "event_time_ms".to_string(),
                             descending: true,
                         }]),
-                        PipeStage::Head(BASELINE_LOOKBACK_CAP + 1),
+                        PipeStage::Head(baseline_lookback_cap + 1),
                         PipeStage::Table(baseline_cols),
                     ],
                 });
-                let maybe_qres = if !this.has_multi_vm_catalog() {
-                    let lookback_live = this.filter_live_segments_for_query(
+                let lookback_live = this
+                    .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                        pinned_hot.as_ref(),
                         &snap,
                         &rbac,
                         None,
                         None,
                         Some(lookback_start_ms),
                         Some(lookback_end_ms),
-                        &[],
-                    );
-                    if !lookback_live.is_empty() || has_cold_lookback {
-                        Some(this.execute_plan_live_hot_and_cold(
-                            &plan,
-                            &lookback_live,
-                            &snap,
-                            &rbac,
-                            &scope_clone,
-                        )?)
-                    } else {
-                        None
-                    }
-                } else {
-                    let lookback_segs = this.resolve_segments_for_query(
+                        pre_open_entity_slice,
+                        cancel,
+                        cancel_ctx,
+                    )?;
+                if !lookback_live.is_empty() || has_cold_lookback {
+                    let mut qres = this.execute_plan_live_hot_and_cold_with_cancel(
+                        &plan,
+                        &lookback_live,
                         &snap,
                         &rbac,
-                        None,
-                        Some(lookback_start_ms),
-                        Some(lookback_end_ms),
-                    );
-                    if !lookback_segs.is_empty() || has_cold_lookback {
-                        Some(this.execute_plan_hot_and_cold_for_scope(
-                            &plan,
-                            &lookback_segs,
-                            &snap,
-                            &rbac,
-                            &scope_clone,
-                        )?)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(mut qres) = maybe_qres {
-                    if qres.rows.len() > BASELINE_LOOKBACK_CAP {
+                        &scope_clone,
+                        cancel,
+                        cancel_ctx,
+                    )?;
+                    baseline_truncated |= qres.truncated;
+                    if qres.rows.len() > baseline_lookback_cap {
                         baseline_truncated = true;
-                        qres.rows.truncate(BASELINE_LOOKBACK_CAP);
+                        qres.rows.truncate(baseline_lookback_cap);
                     }
-                    rows.extend(qres.rows);
+                    lookback_rows = qres.rows;
                 }
             }
 
@@ -4238,21 +5347,21 @@ impl NanoOcsfBackend {
             // dim_label -> value -> (seen_in_lookback, current_count, first_seen_ms)
             let mut per_dim: BTreeMap<&str, BTreeMap<String, (bool, u64, i64)>> = BTreeMap::new();
 
-            for row in &rows {
+            for row in &lookback_rows {
                 let Some(ts) = row.get("event_time_ms").and_then(json_to_i64) else {
                     continue;
                 };
-                let in_lookback = ts < current_start_ms;
-                if in_lookback {
-                    lookback_hours.insert(ts.div_euclid(3_600_000));
+                if ts >= current_start_ms {
+                    continue;
                 }
+                lookback_hours.insert(ts.div_euclid(3_600_000));
                 for (dim_label, cols) in &dim_specs {
                     if let Some(ref wanted) = wanted_dims {
                         if !wanted.contains(*dim_label) {
                             continue;
                         }
                     }
-                    let Some(val) = row_non_empty_str(row, cols) else {
+                    let Some(val) = row_non_empty_scalar(row, cols) else {
                         continue;
                     };
                     if val == "-" || val == "--" || val == "0" {
@@ -4261,13 +5370,20 @@ impl NanoOcsfBackend {
                     let entry = per_dim
                         .entry(*dim_label)
                         .or_default()
-                        .entry(val.to_string())
+                        .entry(val.into_owned())
                         .or_insert((false, 0, ts));
-                    if in_lookback {
-                        entry.0 = true;
-                    } else {
-                        entry.1 += 1;
+                    entry.0 = true;
+                    if ts < entry.2 {
+                        entry.2 = ts;
                     }
+                }
+            }
+
+            for (dim_label, vals) in current_per_dim {
+                let dim_map = per_dim.entry(dim_label).or_default();
+                for (val, (cnt, ts)) in vals {
+                    let entry = dim_map.entry(val).or_insert((false, 0, ts));
+                    entry.1 = entry.1.saturating_add(cnt);
                     if ts < entry.2 {
                         entry.2 = ts;
                     }
@@ -4339,16 +5455,35 @@ impl NanoOcsfBackend {
             }
 
             let baseline_warnings = baseline_truncated.then(|| {
+                let message = if baseline_budget_truncated {
+                    format!(
+                        "Baseline current-window scan reached the interactive Multi-VM time budget (soft gate {BASELINE_MULTI_VM_SOFT_STOP_SECS}s / wave limit {BASELINE_MULTI_VM_TOTAL_BUDGET_SECS}s) after scanning {baseline_segs_scanned}/{baseline_segs_total} remote segments (stratified across classes and time bounds); results may be incomplete"
+                    )
+                } else if baseline_seg_sampled {
+                    format!(
+                        "Baseline current-window scan was stratified across {baseline_segs_scanned}/{baseline_segs_total} remote segments (current={baseline_current_cap} distinct tuples, lookback={baseline_lookback_cap} rows); results may be incomplete"
+                    )
+                } else {
+                    format!(
+                        "Baseline scan exceeded per-window caps (current={baseline_current_cap} distinct tuples, lookback={baseline_lookback_cap} rows); results may be incomplete"
+                    )
+                };
                 vec![nanosiem_core::search::QueryWarningOutput {
                     severity: "warning".to_string(),
                     code: "BASELINE_SCAN_TRUNCATED".to_string(),
-                    message: format!(
-                        "Baseline scan exceeded per-window row caps (current={BASELINE_CURRENT_CAP}, lookback={BASELINE_LOOKBACK_CAP}); results may be incomplete"
-                    ),
+                    message,
                     suggestion: Some(
                         "Reduce baseline `window=` lookback or filter to specific `dims=`".to_string(),
                     ),
-                    impact: Some("Baseline evaluation hit per-window row cap".to_string()),
+                    impact: Some(if baseline_budget_truncated {
+                        "Baseline evaluation stopped early at the Multi-VM interactive time budget"
+                            .to_string()
+                    } else if baseline_seg_sampled {
+                        "Baseline evaluation sampled current-window segments on Multi-VM"
+                            .to_string()
+                    } else {
+                        "Baseline evaluation hit per-window row cap".to_string()
+                    }),
                 }]
             });
 
@@ -5303,7 +6438,11 @@ impl NanoOcsfBackend {
                 lookup_provider: lookup_provider.as_deref(),
                 subsearch_runner: Some(&sub_runner),
             };
-            let runtime = self.build_post_pipe_runtime(scope, rbac.tenant_id.as_deref());
+            let runtime = self.build_post_pipe_runtime(
+                scope,
+                rbac.tenant_id.as_deref(),
+                self.allows_identity_enrichment(),
+            );
             let pp = super::pipes::with_scoped_post_pipe_runtime(runtime, || {
                 super::backend::with_optional_post_pipe_cancel(cancel, || {
                     super::pipes::execute_post_pipeline(working_rows, &stages, &ctx)
@@ -6361,6 +7500,143 @@ fn json_to_f64_finite(v: &Value) -> Option<f64> {
 const OCSF_CLOUD_CLASSES: &[u32] = &[6003, 3001, 3002, 3003, 3004, 3005, 3006, 6001, 6002];
 const MAX_CLOUD_VIEW_HOURS: i64 = 168;
 
+/// Columns projected by [`NanoOcsfBackend::scan_cloud_rows_for_tenant_sync_with_cancel`] for
+/// `| cloud`, `/api/search/cloud-overview`, `/api/search/cloud-dossier`, `/api/search/cloud-events`,
+/// `/api/search/cloud-user-timeline`, and `/api/search/cloud-entity-pivot`.
+///
+/// Explicitly excludes multi-KB raw blobs (`raw_data`, `unmapped_tail`) so 20k–25k cloud rows
+/// stay well within the 128 MiB view memory budget (preventing HTTP 413 `VIEW_TOO_LARGE`).
+const CLOUD_VIEW_PROJECTION_COLUMNS: &[&str] = &[
+    "_id",
+    "id",
+    "metadata.uid",
+    "metadata.log_source",
+    "metadata.product.name",
+    "metadata.product.vendor_name",
+    "event_time_ms",
+    "time",
+    "class_uid",
+    "activity_id",
+    "activity_name",
+    "source_type",
+    "status",
+    "status_id",
+    "status_code",
+    "status_detail",
+    "severity",
+    "severity_id",
+    "message",
+    "cloud.provider",
+    "cloud.region",
+    "cloud.account.uid",
+    "cloud.account.name",
+    "api.service.name",
+    "api.operation",
+    "api.response.code",
+    "api.response.error",
+    "api.response.message",
+    "http_response.code",
+    "http_request.user_agent",
+    "actor.user.name",
+    "actor.user.email_addr",
+    "actor.user.uid",
+    "actor.user.type",
+    "actor.session.is_mfa",
+    "actor.session.uid",
+    "user.name",
+    "user.email_addr",
+    "user.uid",
+    "src_endpoint.ip",
+    "src_endpoint.hostname",
+    "dst_endpoint.uid",
+    "dst_endpoint.ip",
+    "resources",
+    "resources.uid",
+    "resources.name",
+    "resources.type",
+    "resource.uid",
+    "resource.name",
+    "resource.type",
+];
+
+/// Pushed-down `FilterExpr` strict superset of [`is_cloud_row_ocsf`], applied BEFORE `Head` and
+/// row materialization so non-cloud Windows AD `class_uid=3002` rows never burn the cloud scan
+/// cap or bloat view memory.
+fn cloud_row_scan_predicate() -> FilterExpr {
+    let mut branches = vec![
+        FilterExpr::InSet {
+            field: "class_uid".to_string(),
+            values: Arc::new(vec![
+                "6001".to_string(),
+                "6002".to_string(),
+                "6003".to_string(),
+            ]),
+        },
+        FilterExpr::Compare {
+            field: "cloud.provider".to_string(),
+            op: CmpOp::Neq,
+            value: String::new(),
+        },
+        FilterExpr::Compare {
+            field: "cloud.account.uid".to_string(),
+            op: CmpOp::Neq,
+            value: String::new(),
+        },
+        FilterExpr::Compare {
+            field: "cloud.account.name".to_string(),
+            op: CmpOp::Neq,
+            value: String::new(),
+        },
+        FilterExpr::Compare {
+            field: "cloud.region".to_string(),
+            op: CmpOp::Neq,
+            value: String::new(),
+        },
+        FilterExpr::Compare {
+            field: "api.service.name".to_string(),
+            op: CmpOp::Neq,
+            value: String::new(),
+        },
+    ];
+    for kw in ["cloud", "aws", "gcp", "azure", "entra", "okta", "iam"] {
+        branches.push(FilterExpr::Compare {
+            field: "source_type".to_string(),
+            op: CmpOp::ContainsIgnoreCase,
+            value: kw.to_string(),
+        });
+    }
+    FilterExpr::Or(branches)
+}
+
+/// Pushed-down `FilterExpr` strict superset of [`cloud_row_provider`] equality so filtering by
+/// `provider="aws"` prunes other cloud providers before `Head`.
+fn cloud_provider_scan_predicate(want_prov_lc: &str) -> FilterExpr {
+    let mut branches = vec![FilterExpr::Compare {
+        field: "cloud.provider".to_string(),
+        op: CmpOp::ContainsIgnoreCase,
+        value: want_prov_lc.to_string(),
+    }];
+    let st_keywords: &[&str] = match want_prov_lc {
+        "aws" => &["aws", "cloudtrail"],
+        "gcp" => &["gcp", "google"],
+        "azure" => &["azure", "entra", "o365"],
+        "okta" => &["okta"],
+        _ => &[],
+    };
+    for &kw in st_keywords {
+        branches.push(FilterExpr::Compare {
+            field: "source_type".to_string(),
+            op: CmpOp::ContainsIgnoreCase,
+            value: kw.to_string(),
+        });
+    }
+    if branches.len() == 1 {
+        branches.pop().unwrap()
+    } else {
+        FilterExpr::Or(branches)
+    }
+}
+
 /// Mythos f040: the Detection Finding gate for investigation views. Non-finding rows pass; a
 /// `class_uid = 2004` row needs `detections:view` AND fail-closed origin provenance under the
 /// caller's source scope (identical to `finding_origin_visible_row` on the search path).
@@ -6570,17 +7846,142 @@ fn cloud_row_error_code(row: &BTreeMap<String, Value>) -> Option<String> {
         .or_else(|| cloud_row_is_failed(row).then(|| "FAILURE".to_string()))
 }
 
+/// Extract all `(uid, name, type)` tuples from an OCSF cloud row.
+///
+/// Handles:
+/// 1. OCSF `resources[]` JSON arrays (both `Value::Array` of objects and JSON-encoded strings)
+///    as materialized by `nano-spool` (plus single-object `"resources"` / `"resource"`).
+/// 2. Flat scalar fields (`resources.uid`/`name`/`type`, `resource.uid`/`name`/`type`,
+///    `dst_endpoint.uid`) and flattened Dremel string-array leaves (`resources.uid: [...]`).
+fn cloud_row_resources(row: &BTreeMap<String, Value>) -> Vec<(String, String, String)> {
+    let extract_obj = |obj: &serde_json::Map<String, Value>| -> Option<(String, String, String)> {
+        let non_empty = |k: &str| -> Option<String> {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let mut uid = non_empty("uid").unwrap_or_default();
+        let mut name = non_empty("name").unwrap_or_default();
+        let rtype = non_empty("type")
+            .or_else(|| non_empty("type_name"))
+            .unwrap_or_default();
+        if uid.is_empty() && !name.is_empty() {
+            uid = name.clone();
+        }
+        if name.is_empty() && !uid.is_empty() {
+            name = uid.clone();
+        }
+        if uid.is_empty() && name.is_empty() && rtype.is_empty() {
+            None
+        } else {
+            Some((uid, name, rtype))
+        }
+    };
+
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for key in ["resources", "resource"] {
+        if let Some(val) = row.get(key) {
+            match val {
+                Value::Array(arr) => {
+                    for item in arr {
+                        if let Some(obj) = item.as_object() {
+                            if let Some(tup) = extract_obj(obj) {
+                                out.push(tup);
+                            }
+                        }
+                    }
+                }
+                Value::Object(obj) => {
+                    if let Some(tup) = extract_obj(obj) {
+                        out.push(tup);
+                    }
+                }
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.starts_with('[') {
+                        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+                            for item in &arr {
+                                if let Some(obj) = item.as_object() {
+                                    if let Some(tup) = extract_obj(obj) {
+                                        out.push(tup);
+                                    }
+                                }
+                            }
+                        }
+                    } else if trimmed.starts_with('{') {
+                        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+                            if let Some(tup) = extract_obj(&obj) {
+                                out.push(tup);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
+    // Fallback: flattened scalar or Dremel string-array leaf columns (`resources.uid`, etc.).
+    let collect_leaf = |keys: &[&str]| -> Vec<String> {
+        for &k in keys {
+            if let Some(v) = row.get(k) {
+                match v {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            return vec![t.to_string()];
+                        }
+                    }
+                    Value::Array(arr) => {
+                        let vals: Vec<String> = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        if !vals.is_empty() {
+                            return vals;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Vec::new()
+    };
+
+    let uids = collect_leaf(&["resources.uid", "resource.uid", "dst_endpoint.uid"]);
+    let names = collect_leaf(&["resources.name", "resource.name"]);
+    let types = collect_leaf(&["resources.type", "resource.type"]);
+    let max_len = uids.len().max(names.len()).max(types.len());
+    for i in 0..max_len {
+        let mut uid = uids.get(i).cloned().unwrap_or_default();
+        let mut name = names.get(i).cloned().unwrap_or_default();
+        let rtype = types.get(i).cloned().unwrap_or_default();
+        if uid.is_empty() && !name.is_empty() {
+            uid = name.clone();
+        }
+        if name.is_empty() && !uid.is_empty() {
+            name = uid.clone();
+        }
+        if !uid.is_empty() || !name.is_empty() || !rtype.is_empty() {
+            out.push((uid, name, rtype));
+        }
+    }
+    out
+}
+
 fn cloud_row_resource_fields(row: &BTreeMap<String, Value>) -> (String, String, String) {
-    let rid = row_non_empty_str(row, &["resources.uid", "resource.uid", "dst_endpoint.uid"])
-        .unwrap_or("")
-        .to_string();
-    let rname = row_non_empty_str(row, &["resources.name", "resource.name"])
-        .unwrap_or(&rid)
-        .to_string();
-    let rtype = row_non_empty_str(row, &["resources.type", "resource.type"])
-        .unwrap_or("")
-        .to_string();
-    (rid, rname, rtype)
+    cloud_row_resources(row)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 fn cloud_row_to_ui_event(row: &BTreeMap<String, Value>) -> Value {
@@ -6690,24 +8091,37 @@ fn row_matches_cloud_filters(row: &BTreeMap<String, Value>, f: &CloudEventFilter
     if !in_list(&f.cloud_account_ids, &cloud_row_account(row)) {
         return false;
     }
-    let (res_id, res_name, res_type) = cloud_row_resource_fields(row);
-    if !in_list(&f.resource_types, &res_type) {
-        return false;
+    let row_resources = cloud_row_resources(row);
+    if let Some(ref allowed_types) = f.resource_types {
+        if !allowed_types.is_empty() {
+            let matches_type = if row_resources.is_empty() {
+                in_list(&f.resource_types, "")
+            } else {
+                row_resources
+                    .iter()
+                    .any(|(_, _, rtype)| in_list(&f.resource_types, rtype))
+            };
+            if !matches_type {
+                return false;
+            }
+        }
     }
     if !in_list(&f.change_types, cloud_row_change_type(row)) {
         return false;
     }
     if let Some(needle) = f.search_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let nl = needle.to_ascii_lowercase();
-        let haystacks = [
+        let mut haystacks = vec![
             cloud_row_operation(row),
             cloud_row_user(row),
             row_non_empty_str(row, &["src_endpoint.ip"]).unwrap_or("").to_string(),
-            res_id,
-            res_name,
             row_non_empty_str(row, &["message"]).unwrap_or("").to_string(),
             row_non_empty_str(row, &["http_request.user_agent"]).unwrap_or("").to_string(),
         ];
+        for (res_id, res_name, _) in row_resources {
+            haystacks.push(res_id);
+            haystacks.push(res_name);
+        }
         if !haystacks.iter().any(|h| h.to_ascii_lowercase().contains(&nl)) {
             return false;
         }
@@ -6814,12 +8228,13 @@ impl NanoOcsfBackend {
         cancel: Option<&super::agentlane::AgentLaneCancelToken>,
         vm_ctx: Option<&ViewMemoryBlockingCtx>,
     ) -> Result<(Vec<BTreeMap<String, Value>>, bool), SearchError> {
+        let cancel = cancel.or_else(|| self.default_cancel_token());
         if cancel.is_some_and(|c| c.is_cancelled()) {
             return Err(SearchError::Cancelled);
         }
-        let snap = self.current_snapshot();
+        let (snap, pinned_hot, _stale_warn) = self.refresh_metadata_snapshot_checked_pinned()?;
         let now_ms = Utc::now().timestamp_millis();
-        let mut rbac = self.rbac_for_scope_and_tenant(scope, &snap, tenant_id);
+        let rbac = self.rbac_for_scope_and_tenant(scope, &snap, tenant_id);
 
         let clamped_end = time_range.end;
         let max_span = Duration::hours(MAX_CLOUD_VIEW_HOURS);
@@ -6832,8 +8247,14 @@ impl NanoOcsfBackend {
         let (start_ms, end_ms) = resolve_time_range_ms(Some(&clamped_tr), now_ms)
             .map_err(SearchError::BadRequest)?;
 
+        let provider_norm = provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
         let mut filters: Vec<FilterExpr> = Vec::new();
         let mut class_hint: Option<u32> = None;
+        let mut class_set: Option<ClassUidSet> = None;
 
         if let Some(q) = query_opt.map(str::trim).filter(|s| !s.is_empty() && *s != "*") {
             let compiled = compile_core_query(q, Some(&clamped_tr), now_ms)
@@ -6842,6 +8263,20 @@ impl NanoOcsfBackend {
                 filters.push(compiled.plan.scan_filter);
             }
             class_hint = compiled.plan.class_uid_hint;
+            class_set = compiled.class_uid_set;
+        }
+        if class_hint.is_none() && class_set.is_none() {
+            // Restrict both hot and cold scans to cloud-capable OCSF classes and push a strict
+            // superset of `is_cloud_row_ocsf` BEFORE `Head(cap + 1)` so non-cloud `class_uid=3002`
+            // Windows AD events are pruned before cap counting or row materialization!
+            filters.push(FilterExpr::InSet {
+                field: "class_uid".to_string(),
+                values: Arc::new(OCSF_CLOUD_CLASSES.iter().map(|c| c.to_string()).collect()),
+            });
+            filters.push(cloud_row_scan_predicate());
+        }
+        if let Some(ref want_prov) = provider_norm {
+            filters.push(cloud_provider_scan_predicate(want_prov));
         }
         if let Some(acct) = account.map(str::trim).filter(|s| !s.is_empty()) {
             filters.push(FilterExpr::Or(vec![
@@ -6889,87 +8324,105 @@ impl NanoOcsfBackend {
         };
         let scan_filter = with_time_bounds(scan_filter, start_ms, end_ms);
 
-        // Select segments belonging to cloud OCSF classes (or explicit class_hint).
-        let all_segs = self
-            .resolve_segments_for_query_with_hints_and_cancel(
+        // Select segments lazily using full `ClassUidSet` (defaulting to `OCSF_CLOUD_CLASSES`
+        // when `class_hint`/`class_set` is absent so `* | cloud` NEVER opens `4001` segments!).
+        let has_explicit_class_filter = class_hint.is_some() || class_set.is_some();
+        let effective_class_set = class_set
+            .or_else(|| class_hint.map(ClassUidSet::from_single))
+            .unwrap_or_else(|| ClassUidSet::from_slice(OCSF_CLOUD_CLASSES));
+        let pre_open_filter = CiCompiledFilter::compile(&scan_filter).ok();
+        let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
+            .as_ref()
+            .map(std::slice::from_ref)
+            .unwrap_or(&[]);
+        let fed_cancel = super::duckdb_pushdown::make_federated_cancel(cancel);
+        let cancel_ctx = fed_cancel.as_ref().map(|(c, _)| c.query_cancel_ctx());
+        let active_live = self
+            .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                pinned_hot.as_ref(),
                 &snap,
                 &rbac,
-                class_hint,
+                Some(&effective_class_set),
                 None,
                 start_ms,
                 end_ms,
+                pre_open_slice,
                 cancel,
-            )?
-            .segments;
-        // Mythos f040: a caller-supplied query can steer this scan at Detection Finding
-        // (`class_uid = 2004`) segments; apply the SAME zero-rewrite fail-closed origin-provenance
-        // mask filter the signals/search paths use (and the `detections:view` gate) before reading.
-        let all_segs =
-            filter_2004_segments_with_masks(&all_segs, &mut rbac, scope, true, cancel, true)?;
-        let active_segs: Vec<Arc<SegmentReader>> = if class_hint.is_some() {
-            all_segs
-        } else {
-            all_segs
-                .into_iter()
-                .filter(|seg| OCSF_CLOUD_CLASSES.contains(&seg.meta().class_uid))
-                .collect()
-        };
-        let has_cold =
-            self.has_overlapping_cold_for_window(&snap, class_hint, start_ms, end_ms, &rbac);
+                cancel_ctx,
+            )?;
+        let has_cold = self.has_overlapping_cold_for_class_set(
+            &snap,
+            Some(&effective_class_set),
+            start_ms,
+            end_ms,
+            &rbac,
+        );
 
-        if active_segs.is_empty() && !has_cold {
+        if active_live.is_empty() && !has_cold {
             return Ok((Vec::new(), false));
         }
 
-        let mut plan = optimize_plan(NplPlan {
+        // Project ONLY columns needed by cloud views (`| cloud`, cloud-overview, cloud-dossier,
+        // cloud-events, cloud-user-timeline, cloud-entity-pivot), omitting multi-KB `raw_data` and
+        // `unmapped_tail` so 20k-25k cloud rows never exceed the 128 MiB view memory budget.
+        // Mythos f040 + CRE P1-10: `execute_plan_live_hot_and_cold_with_cancel` enforces the
+        // zero-rewrite fail-closed `class_uid = 2004` origin-provenance mask filter and
+        // `detections:view` gate; include 2004 provenance columns whenever `effective_class_set`
+        // allows 2004 AND either hot OR cold 2004 segments overlap.
+        let includes_2004 = effective_class_set.matches(2004)
+            && (active_live.iter().any(|seg| seg.meta().class_uid == 2004)
+                || self.has_overlapping_cold_for_window(&snap, Some(2004), start_ms, end_ms, &rbac));
+        let mut projection: Vec<String> = CLOUD_VIEW_PROJECTION_COLUMNS
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+        if includes_2004 {
+            for col in [
+                "finding_info.uid",
+                "finding_info.data_sources",
+                "evidences",
+                "unmapped.origin_source_types",
+                "unmapped.origin_source_types_csv",
+                "unmapped_tail",
+            ] {
+                projection.push(col.to_string());
+            }
+        }
+
+        let effective_cap = cap.min(GEAR1_MAX_TIME_TOPK_HEAD.saturating_sub(1));
+        let plan = optimize_plan(NplPlan {
             search: scan_filter,
             stages: vec![
                 PipeStage::Sort(vec![SortKey {
                     field: "event_time_ms".to_string(),
                     descending: true,
                 }]),
-                PipeStage::Head(cap + 1),
+                PipeStage::Head(effective_cap + 1),
+                PipeStage::Table(projection),
             ],
         });
-        // Mythos f040: the provenance columns the row-level 2004 check reads.
-        if plan.select_all_fields {
-            for col in [
-                "class_uid",
-                "source_type",
-                "evidences",
-                "finding_info.data_sources",
-                "unmapped.origin_source_types",
-                "unmapped.origin_source_types_csv",
-                "unmapped_tail",
-            ] {
-                plan.required_columns.insert(col.to_string());
-                plan.pre_join_columns.insert(col.to_string());
-            }
-        }
-        let qres = self.execute_plan_hot_and_cold_for_scope_with_cancel(
+        let qres = self.execute_plan_live_hot_and_cold_with_cancel(
             &plan,
-            &active_segs,
+            &active_live,
             &snap,
             &rbac,
             scope,
             cancel,
+            cancel_ctx,
         )?;
         if let Some(ctx) = vm_ctx {
             ctx.charge_rows(&qres.rows)?;
         }
-        let truncated = qres.rows.len() > cap;
-        let provider_norm = provider
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase());
+        let truncated = qres.rows.len() > effective_cap;
 
-        let mut rows: Vec<BTreeMap<String, Value>> = Vec::with_capacity(qres.rows.len().min(cap));
-        for row in qres.rows.into_iter().take(cap) {
+        let mut rows: Vec<BTreeMap<String, Value>> =
+            Vec::with_capacity(qres.rows.len().min(effective_cap));
+        for row in qres.rows.into_iter().take(effective_cap) {
             // Mythos f040: row-level origin provenance (cold segments, mixed segments).
             if !investigation_row_visible(&row, scope) {
                 continue;
             }
-            if class_hint.is_none() && !is_cloud_row_ocsf(&row) {
+            if !has_explicit_class_filter && !is_cloud_row_ocsf(&row) {
                 continue;
             }
             if let Some(ref want_prov) = provider_norm {
@@ -7006,7 +8459,7 @@ impl NanoOcsfBackend {
             .map(str::to_string);
 
         self.run_gated_product_view_blocking("cloud_overview", move |this, cancel, vm_ctx| {
-            const OVERVIEW_SCAN_CAP: usize = 25_000;
+            let overview_scan_cap: usize = scaled_view_cap(25_000);
             let (rows, _) = this.scan_cloud_rows_for_tenant_sync_with_cancel(
                 None,
                 &tr,
@@ -7015,7 +8468,7 @@ impl NanoOcsfBackend {
                 None,
                 &scope,
                 tenant_owned.as_deref(),
-                OVERVIEW_SCAN_CAP,
+                overview_scan_cap,
                 Some(cancel.as_ref()),
                 vm_ctx.as_ref(),
             )?;
@@ -7532,7 +8985,7 @@ impl NanoOcsfBackend {
             .map(str::to_string);
 
         self.run_gated_product_view_blocking("cloud_dossier", move |this, cancel, vm_ctx| {
-            const DOSSIER_SCAN_CAP: usize = 20_000;
+            let dossier_scan_cap: usize = scaled_view_cap(20_000);
             let (raw_rows, _) = this.scan_cloud_rows_for_tenant_sync_with_cancel(
                 None,
                 &tr,
@@ -7541,7 +8994,7 @@ impl NanoOcsfBackend {
                 Some(&principal),
                 &scope,
                 tenant_owned.as_deref(),
-                DOSSIER_SCAN_CAP,
+                dossier_scan_cap,
                 Some(cancel.as_ref()),
                 vm_ctx.as_ref(),
             )?;
@@ -7574,12 +9027,13 @@ impl NanoOcsfBackend {
                     {
                         return false;
                     }
-                    let (_, _, rtype) = cloud_row_resource_fields(r);
                     if !facets.resource_types.is_empty()
-                        && !facets
-                            .resource_types
-                            .iter()
-                            .any(|rt| rt.eq_ignore_ascii_case(&rtype))
+                        && !cloud_row_resources(r).iter().any(|(_, _, rtype)| {
+                            facets
+                                .resource_types
+                                .iter()
+                                .any(|rt| rt.eq_ignore_ascii_case(rtype))
+                        })
                     {
                         return false;
                     }
@@ -7647,7 +9101,11 @@ impl NanoOcsfBackend {
                 let ua = row_non_empty_str(row, &["http_request.user_agent"])
                     .unwrap_or("")
                     .to_string();
-                let (res_id, res_name, res_type) = cloud_row_resource_fields(row);
+                let row_resources = cloud_row_resources(row);
+                let (res_id, res_name, _res_type) = row_resources
+                    .first()
+                    .cloned()
+                    .unwrap_or_default();
                 let mfa = row.get("actor.session.is_mfa").and_then(Value::as_bool);
                 let failed = cloud_row_is_failed(row);
                 let denied = cloud_row_is_denied(row);
@@ -7700,8 +9158,12 @@ impl NanoOcsfBackend {
                 if !acct.is_empty() {
                     *acct_facets.entry(acct.clone()).or_insert(0) += 1;
                 }
-                if !res_type.is_empty() {
-                    *rtype_facets.entry(res_type.clone()).or_insert(0) += 1;
+                let mut seen_rtypes: Vec<&str> = Vec::with_capacity(row_resources.len());
+                for (_, _, rtype) in &row_resources {
+                    if !rtype.is_empty() && !seen_rtypes.contains(&rtype.as_str()) {
+                        seen_rtypes.push(rtype.as_str());
+                        *rtype_facets.entry(rtype.clone()).or_insert(0) += 1;
+                    }
                 }
                 if !ctype.is_empty() {
                     *ctype_facets.entry(ctype.to_string()).or_insert(0) += 1;
@@ -7725,20 +9187,22 @@ impl NanoOcsfBackend {
                     }
                     act.2 |= sensitive;
                 }
-                if !res_id.is_empty() {
-                    let re = res_stats.entry(res_id.clone()).or_insert_with(|| {
-                        (
-                            res_type.clone(),
-                            acct.clone(),
-                            0,
-                            ts_ms,
-                            BTreeSet::new(),
-                        )
-                    });
-                    re.2 += 1;
-                    re.3 = re.3.max(ts_ms);
-                    if !op.is_empty() {
-                        re.4.insert(op.clone());
+                for (rid, _, rtype) in &row_resources {
+                    if !rid.is_empty() {
+                        let re = res_stats.entry(rid.clone()).or_insert_with(|| {
+                            (
+                                rtype.clone(),
+                                acct.clone(),
+                                0,
+                                ts_ms,
+                                BTreeSet::new(),
+                            )
+                        });
+                        re.2 += 1;
+                        re.3 = re.3.max(ts_ms);
+                        if !op.is_empty() {
+                            re.4.insert(op.clone());
+                        }
                     }
                 }
                 let rel = (ts_ms - start_ms).clamp(0, span_ms - 1);
@@ -8097,7 +9561,7 @@ impl NanoOcsfBackend {
             .map(str::to_string);
 
         self.run_gated_product_view_blocking("cloud_events", move |this, cancel, vm_ctx| {
-            const CLOUD_EVENTS_SCAN_CAP: usize = 20_000;
+            let cloud_events_scan_cap: usize = scaled_view_cap(20_000);
             let (rows, _) = this.scan_cloud_rows_for_tenant_sync_with_cancel(
                 Some(&query_str),
                 &tr,
@@ -8106,7 +9570,7 @@ impl NanoOcsfBackend {
                 None,
                 &scope,
                 tenant_owned.as_deref(),
-                CLOUD_EVENTS_SCAN_CAP,
+                cloud_events_scan_cap,
                 Some(cancel.as_ref()),
                 vm_ctx.as_ref(),
             )?;
@@ -8125,7 +9589,7 @@ impl NanoOcsfBackend {
                 let svc = cloud_row_service(&row);
                 let reg = cloud_row_region(&row);
                 let acct = cloud_row_account(&row);
-                let (_, _, rtype) = cloud_row_resource_fields(&row);
+                let row_resources = cloud_row_resources(&row);
                 let ctype = cloud_row_change_type(&row);
 
                 if !prov.is_empty() {
@@ -8140,8 +9604,12 @@ impl NanoOcsfBackend {
                 if !acct.is_empty() {
                     *accounts.entry(acct).or_insert(0) += 1;
                 }
-                if !rtype.is_empty() {
-                    *res_types.entry(rtype).or_insert(0) += 1;
+                let mut seen_rtypes: Vec<String> = Vec::with_capacity(row_resources.len());
+                for (_, _, rtype) in row_resources {
+                    if !rtype.is_empty() && !seen_rtypes.contains(&rtype) {
+                        seen_rtypes.push(rtype.clone());
+                        *res_types.entry(rtype).or_insert(0) += 1;
+                    }
                 }
                 if !ctype.is_empty() {
                     *change_types.entry(ctype.to_string()).or_insert(0) += 1;
@@ -8174,17 +9642,18 @@ impl NanoOcsfBackend {
                 > = BTreeMap::new();
                 for r in &matched {
                     let ts_ms = r.get("event_time_ms").and_then(json_to_i64).unwrap_or(0);
-                    let (rid, rname, rtype) = cloud_row_resource_fields(r);
                     let ctype = cloud_row_change_type(r);
-                    if !rid.is_empty() {
-                        let e = res_map.entry(rid).or_insert_with(|| {
-                            (rname, rtype, 0, ts_ms, ts_ms, BTreeSet::new())
-                        });
-                        e.2 += 1;
-                        e.3 = e.3.min(ts_ms);
-                        e.4 = e.4.max(ts_ms);
-                        if !ctype.is_empty() {
-                            e.5.insert(ctype.to_string());
+                    for (rid, rname, rtype) in cloud_row_resources(r) {
+                        if !rid.is_empty() {
+                            let e = res_map.entry(rid).or_insert_with(|| {
+                                (rname, rtype, 0, ts_ms, ts_ms, BTreeSet::new())
+                            });
+                            e.2 += 1;
+                            e.3 = e.3.min(ts_ms);
+                            e.4 = e.4.max(ts_ms);
+                            if !ctype.is_empty() {
+                                e.5.insert(ctype.to_string());
+                            }
                         }
                     }
                     let u = cloud_row_user(r);
@@ -8442,10 +9911,9 @@ impl NanoOcsfBackend {
                     "user" => cloud_row_user(r).eq_ignore_ascii_case(&ev),
                     "ip" => row_non_empty_str(r, &["src_endpoint.ip"])
                         .is_some_and(|ip| ip.eq_ignore_ascii_case(&ev)),
-                    "resource" => {
-                        let (rid, rname, _) = cloud_row_resource_fields(r);
-                        rid.eq_ignore_ascii_case(&ev) || rname.eq_ignore_ascii_case(&ev)
-                    }
+                    "resource" => cloud_row_resources(r)
+                        .iter()
+                        .any(|(rid, rname, _)| rid.eq_ignore_ascii_case(&ev) || rname.eq_ignore_ascii_case(&ev)),
                     _ => false,
                 })
                 .collect();
@@ -8486,9 +9954,10 @@ impl NanoOcsfBackend {
                     if let Some(ip) = row_non_empty_str(r, &["src_endpoint.ip"]) {
                         *xref_ips.entry(ip.to_string()).or_insert(0) += 1;
                     }
-                    let (rid, _, _) = cloud_row_resource_fields(r);
-                    if !rid.is_empty() {
-                        *xref_resources.entry(rid).or_insert(0) += 1;
+                    for (rid, _, _) in cloud_row_resources(r) {
+                        if !rid.is_empty() {
+                            *xref_resources.entry(rid).or_insert(0) += 1;
+                        }
                     }
                     cloud_row_to_ui_event(r)
                 })
@@ -8538,8 +10007,10 @@ impl NanoOcsfBackend {
     }
 
     /// Resolve retro-hunt indicators from literal `ioc=`, `ioc in lookup("tbl")`, and
-    /// `ioc in feed("arg")` (via PG `ioc_enrichments` / `custom_enrichment_results`,
-    /// `lookup_provider`, and live nanostore enrichment metadata).
+    /// `ioc in feed("arg")` (via enrichment feeds dir, PG `ioc_list_indicators` /
+    /// `ioc_enrichments` / `custom_enrichment_results`, `lookup_provider`, and live nanostore
+    /// enrichment metadata). Never silently drops indicators: returns `truncated = true` whenever
+    /// any source or the scan ceiling is exceeded.
     #[allow(clippy::too_many_arguments)]
     fn resolve_retro_indicators_sync(
         &self,
@@ -8548,12 +10019,17 @@ impl NanoOcsfBackend {
         feed_arg: Option<&str>,
         lookup_table: Option<&str>,
         snap: &LiveStoreSnapshot,
+        pinned_hot: Option<&super::backend::PinnedMultiVmCatalogView>,
         rbac: &RbacScope,
         scope: &ScopeSet,
         start_ms: Option<i64>,
         end_ms: Option<i64>,
-    ) -> Vec<String> {
+    ) -> ResolvedRetroIndicators {
+        let max_scan = effective_retro_scan_max_indicators();
         let mut out: BTreeSet<String> = BTreeSet::new();
+        let mut source_truncated = false;
+        let mut source_errors: Vec<String> = Vec::new();
+
         for ind in literal_indicators {
             let trimmed = ind.trim();
             if !trimmed.is_empty() {
@@ -8577,12 +10053,20 @@ impl NanoOcsfBackend {
                                 };
                                 if !s.is_empty() {
                                     out.insert(s);
+                                    if out.len() > max_scan {
+                                        source_truncated = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
                     } else {
                         for ind in extract_indicators_from_lookup_rows(indexed.rows()) {
                             out.insert(ind);
+                            if out.len() > max_scan {
+                                source_truncated = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -8593,7 +10077,7 @@ impl NanoOcsfBackend {
         if let Some(fname) = feed_name.map(str::trim).filter(|s| !s.is_empty()) {
             let farg = feed_arg.map(str::trim).unwrap_or("");
             // 2a. Resolve directly from enrichment feeds dir (`ioc_lists.json`, `platform_ioc.json`,
-            //     `custom_<name>.json`, `ioc.json`) with live expiry enforcement.
+            //     `custom_<name>.json`, `ioc.json`) with live expiry enforcement and truncation signal.
             let feeds_dir = super::adapter::resolve_enrichment_feeds_dir_from_env().unwrap_or_else(
                 || {
                     self.store()
@@ -8601,7 +10085,15 @@ impl NanoOcsfBackend {
                         .join(nanosiem_core::enrichment::nano_feeds::NANO_ENRICHMENT_FEEDS_SUBDIR)
                 },
             );
-            for ind in super::adapter::load_ioc_values_from_feeds_dir(&feeds_dir, fname, farg) {
+            let (feed_vals, feed_truncated, feed_err) =
+                super::adapter::load_ioc_values_from_feeds_dir_detailed(&feeds_dir, fname, farg);
+            if feed_truncated {
+                source_truncated = true;
+            }
+            if let Some(err) = feed_err {
+                source_errors.push(err);
+            }
+            for ind in feed_vals {
                 let t = ind.trim();
                 if !t.is_empty() {
                     out.insert(t.to_string());
@@ -8624,11 +10116,14 @@ impl NanoOcsfBackend {
                         } else {
                             (fname_owned.clone(), farg_owned.clone())
                         };
+                        let pg_limit = i64::try_from(max_scan.saturating_add(1)).unwrap_or(i64::MAX);
                         let fetch = async move {
                             let mut found = Vec::new();
+                            let mut errors: Vec<String> = Vec::new();
+                            let mut timed_out = false;
                             if !list_target.is_empty() {
-                                if let Ok(Ok(rows)) = tokio::time::timeout(
-                                    std::time::Duration::from_secs(3),
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
                                     sqlx::query_scalar::<_, String>(
                                         r#"SELECT DISTINCT i.value
                                            FROM ioc_list_indicators i
@@ -8642,21 +10137,43 @@ impl NanoOcsfBackend {
                                                       SELECT 1 FROM unnest(i.tags) AS t
                                                       WHERE lower(t) = $2
                                                   ))
-                                           LIMIT 500"#,
+                                           LIMIT $3"#,
                                     )
                                     .bind(&list_target)
                                     .bind(&list_subfilter)
+                                    .bind(pg_limit)
                                     .fetch_all(&pool),
                                 )
                                 .await
                                 {
-                                    found.extend(rows);
+                                    Ok(Ok(rows)) => found.extend(rows),
+                                    Ok(Err(e)) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            list = %list_target,
+                                            "retro indicator PG ioc_list_indicators query failed"
+                                        );
+                                        errors.push(format!(
+                                            "postgres ioc_list_indicators query failed: {e}"
+                                        ));
+                                    }
+                                    Err(_) => {
+                                        tracing::warn!(
+                                            list = %list_target,
+                                            "retro indicator PG ioc_list_indicators query timed out"
+                                        );
+                                        errors.push(
+                                            "postgres ioc_list_indicators query timed out after 5s"
+                                                .to_string(),
+                                        );
+                                        timed_out = true;
+                                    }
                                 }
                             }
-                            if found.is_empty() {
+                            if found.is_empty() && !timed_out {
                                 let pattern = format!("%{farg_owned}%");
-                                if let Ok(Ok(rows)) = tokio::time::timeout(
-                                    std::time::Duration::from_secs(3),
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
                                     sqlx::query_scalar::<_, String>(
                                         r#"SELECT DISTINCT ioc_value
                                            FROM ioc_enrichments
@@ -8664,50 +10181,103 @@ impl NanoOcsfBackend {
                                              AND ($2 = '' OR lower(coalesce(malware_family, '')) LIKE $3
                                                   OR lower(coalesce(threat_type, '')) LIKE $3
                                                   OR lower(coalesce(tags::text, '')) LIKE $3)
-                                           LIMIT 500"#,
+                                           LIMIT $4"#,
                                     )
                                     .bind(&fname_owned)
                                     .bind(&farg_owned)
                                     .bind(&pattern)
+                                    .bind(pg_limit)
                                     .fetch_all(&pool),
                                 )
                                 .await
                                 {
-                                    found.extend(rows);
+                                    Ok(Ok(rows)) => found.extend(rows),
+                                    Ok(Err(e)) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            feed = %fname_owned,
+                                            "retro indicator PG ioc_enrichments query failed"
+                                        );
+                                        errors.push(format!(
+                                            "postgres ioc_enrichments query failed: {e}"
+                                        ));
+                                    }
+                                    Err(_) => {
+                                        tracing::warn!(
+                                            feed = %fname_owned,
+                                            "retro indicator PG ioc_enrichments query timed out"
+                                        );
+                                        errors.push(
+                                            "postgres ioc_enrichments query timed out after 5s"
+                                                .to_string(),
+                                        );
+                                        timed_out = true;
+                                    }
                                 }
                             }
-                            if found.is_empty() {
-                                if let Ok(Ok(rows)) = tokio::time::timeout(
-                                    std::time::Duration::from_secs(3),
+                            if found.is_empty() && !timed_out {
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
                                     sqlx::query_scalar::<_, String>(
                                         r#"SELECT DISTINCT key_value
                                            FROM custom_enrichment_results
                                            WHERE lower(enrichment_name) = $1
                                               OR ($2 != '' AND lower(enrichment_name) = $2)
-                                           LIMIT 500"#,
+                                           LIMIT $3"#,
                                     )
                                     .bind(&fname_owned)
                                     .bind(&farg_owned)
+                                    .bind(pg_limit)
                                     .fetch_all(&pool),
                                 )
                                 .await
                                 {
-                                    found.extend(rows);
+                                    Ok(Ok(rows)) => found.extend(rows),
+                                    Ok(Err(e)) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            feed = %fname_owned,
+                                            "retro indicator PG custom_enrichment_results query failed"
+                                        );
+                                        errors.push(format!(
+                                            "postgres custom_enrichment_results query failed: {e}"
+                                        ));
+                                    }
+                                    Err(_) => {
+                                        tracing::warn!(
+                                            feed = %fname_owned,
+                                            "retro indicator PG custom_enrichment_results query timed out"
+                                        );
+                                        errors.push(
+                                            "postgres custom_enrichment_results query timed out after 5s"
+                                                .to_string(),
+                                        );
+                                    }
                                 }
                             }
-                            found
+                            (found, errors)
                         };
                         let in_rt = tokio::runtime::Handle::try_current().is_ok();
                         let is_multi = tokio::runtime::Handle::try_current()
                             .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
                             .unwrap_or(false);
-                        let pg_inds = if !in_rt {
+                        let (pg_inds, pg_errs) = if !in_rt {
                             handle.block_on(fetch)
                         } else if is_multi {
                             tokio::task::block_in_place(|| handle.block_on(fetch))
                         } else {
-                            Vec::new()
+                            (
+                                Vec::new(),
+                                vec![
+                                    "postgres indicator fallback unavailable on current-thread runtime"
+                                        .to_string(),
+                                ],
+                            )
                         };
+                        source_errors.extend(pg_errs);
+                        if pg_inds.len() > max_scan {
+                            source_truncated = true;
+                        }
                         for ind in pg_inds {
                             let t = ind.trim();
                             if !t.is_empty() {
@@ -8735,98 +10305,168 @@ impl NanoOcsfBackend {
 
             // 2d. Fall back to nanostore events tagged with matching OCSF `enrichments[]` metadata.
             if out.is_empty() {
-                let active_segs =
-                    self.resolve_segments_for_query(snap, rbac, None, start_ms, end_ms);
-                if !active_segs.is_empty() {
-                    let needle = if !farg.is_empty() { farg } else { fname };
-                    let needle_lc = needle.to_ascii_lowercase();
-                    let feed_filter = FilterExpr::Or(vec![
-                        FilterExpr::ArrayElemMatch {
-                            array_path: "enrichments".to_string(),
-                            predicates: vec![(
-                                "provider".to_string(),
-                                CmpOp::Contains,
-                                needle.to_string(),
-                            )],
-                        },
-                        FilterExpr::ArrayElemMatch {
-                            array_path: "enrichments".to_string(),
-                            predicates: vec![(
-                                "name".to_string(),
-                                CmpOp::Contains,
-                                needle.to_string(),
-                            )],
-                        },
-                        FilterExpr::Compare {
-                            field: "enrichments.provider".to_string(),
-                            op: CmpOp::Contains,
-                            value: needle.to_string(),
-                        },
-                        FilterExpr::Compare {
-                            field: "enrichments.name".to_string(),
-                            op: CmpOp::Contains,
-                            value: needle.to_string(),
-                        },
-                    ]);
+                let needle = if !farg.is_empty() { farg } else { fname };
+                let needle_lc = needle.to_ascii_lowercase();
+                let feed_filter = FilterExpr::Or(vec![
+                    FilterExpr::ArrayElemMatch {
+                        array_path: "enrichments".to_string(),
+                        predicates: vec![(
+                            "provider".to_string(),
+                            CmpOp::Contains,
+                            needle.to_string(),
+                        )],
+                    },
+                    FilterExpr::ArrayElemMatch {
+                        array_path: "enrichments".to_string(),
+                        predicates: vec![(
+                            "name".to_string(),
+                            CmpOp::Contains,
+                            needle.to_string(),
+                        )],
+                    },
+                    FilterExpr::Compare {
+                        field: "enrichments.provider".to_string(),
+                        op: CmpOp::Contains,
+                        value: needle.to_string(),
+                    },
+                    FilterExpr::Compare {
+                        field: "enrichments.name".to_string(),
+                        op: CmpOp::Contains,
+                        value: needle.to_string(),
+                    },
+                ]);
+                let search = with_time_bounds(feed_filter, start_ms, end_ms);
+                let pre_open_filter = CiCompiledFilter::compile(&search).ok();
+                let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
+                    .as_ref()
+                    .map(std::slice::from_ref)
+                    .unwrap_or(&[]);
+                let cancel = self.default_cancel_token();
+                let fed_cancel = super::duckdb_pushdown::make_federated_cancel(cancel);
+                let cancel_ctx = fed_cancel.as_ref().map(|(c, _)| c.query_cancel_ctx());
+                let active_live = match self
+                    .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                        pinned_hot,
+                        snap,
+                        rbac,
+                        None,
+                        None,
+                        start_ms,
+                        end_ms,
+                        pre_open_slice,
+                        cancel,
+                        cancel_ctx,
+                    ) {
+                    Ok(segs) => segs,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            feed = %fname,
+                            "retro indicator nanostore enrichments fallback resolve failed"
+                        );
+                        source_errors.push(format!(
+                            "nanostore enrichments fallback scan failed: {err}"
+                        ));
+                        Vec::new()
+                    }
+                };
+                let has_cold =
+                    self.has_overlapping_cold_for_window(snap, None, start_ms, end_ms, rbac);
+                if !active_live.is_empty() || has_cold {
+                    let enr_head_cap = RETRO_MAX_INDICATORS.min(max_scan);
                     let plan = optimize_plan(NplPlan {
-                        search: with_time_bounds(feed_filter, start_ms, end_ms),
-                        stages: vec![PipeStage::Head(500)],
+                        search,
+                        stages: vec![PipeStage::Head(enr_head_cap.saturating_add(1))],
                     });
-                    if let Ok(qres) = self.execute_plan_hot_and_cold_for_scope(
+                    match self.execute_plan_live_hot_and_cold_with_cancel(
                         &plan,
-                        &active_segs,
+                        &active_live,
                         snap,
                         rbac,
                         scope,
+                        cancel,
+                        cancel_ctx,
                     ) {
-                        for row in &qres.rows {
-                            let mut extracted_any = false;
-                            if let Some(Value::Array(enrs)) = row.get("enrichments") {
-                                for enr in enrs {
-                                    let Some(obj) = enr.as_object() else {
-                                        continue;
-                                    };
-                                    let matches_provider = obj
-                                        .get("provider")
-                                        .and_then(|v| v.as_str())
-                                        .is_some_and(|s| s.to_ascii_lowercase().contains(&needle_lc));
-                                    let matches_name = obj
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .is_some_and(|s| s.to_ascii_lowercase().contains(&needle_lc));
-                                    if matches_provider || matches_name {
-                                        if let Some(val) = obj
-                                            .get("value")
+                        Ok(qres) => {
+                            if qres.rows.len() > enr_head_cap || qres.truncated {
+                                source_truncated = true;
+                            }
+                            for row in qres.rows.iter().take(enr_head_cap) {
+                                let mut extracted_any = false;
+                                if let Some(Value::Array(enrs)) = row.get("enrichments") {
+                                    for enr in enrs {
+                                        let Some(obj) = enr.as_object() else {
+                                            continue;
+                                        };
+                                        let matches_provider = obj
+                                            .get("provider")
                                             .and_then(|v| v.as_str())
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            out.insert(val.to_string());
-                                            extracted_any = true;
+                                            .is_some_and(|s| {
+                                                s.to_ascii_lowercase().contains(&needle_lc)
+                                            });
+                                        let matches_name = obj
+                                            .get("name")
+                                            .and_then(|v| v.as_str())
+                                            .is_some_and(|s| {
+                                                s.to_ascii_lowercase().contains(&needle_lc)
+                                            });
+                                        if matches_provider || matches_name {
+                                            if let Some(val) = obj
+                                                .get("value")
+                                                .and_then(|v| v.as_str())
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                out.insert(val.to_string());
+                                                extracted_any = true;
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if !extracted_any {
-                                if let Some(val) = row_non_empty_str(
-                                    row,
-                                    &[
-                                        "enrichments.value",
-                                        "dst_endpoint.ip",
-                                        "query.hostname",
-                                        "file.hashes.sha256",
-                                    ],
-                                ) {
-                                    out.insert(val.to_string());
+                                if !extracted_any {
+                                    if let Some(val) = row_non_empty_str(
+                                        row,
+                                        &[
+                                            "enrichments.value",
+                                            "dst_endpoint.ip",
+                                            "query.hostname",
+                                            "file.hashes.sha256",
+                                        ],
+                                    ) {
+                                        out.insert(val.to_string());
+                                    }
                                 }
                             }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                feed = %fname,
+                                "retro indicator nanostore enrichments fallback scan failed"
+                            );
+                            source_errors.push(format!(
+                                "nanostore enrichments fallback scan failed: {err}"
+                            ));
                         }
                     }
                 }
             }
         }
 
-        out.into_iter().take(500).collect()
+        let source_error = (!source_errors.is_empty()).then(|| source_errors.join("; "));
+        let total_available = out.len();
+        let cap_hit = total_available > max_scan;
+        let indicators_truncated = source_truncated || cap_hit;
+        let truncated = indicators_truncated || source_error.is_some();
+        let indicators: Vec<String> = out.into_iter().take(max_scan).collect();
+        ResolvedRetroIndicators {
+            indicators,
+            total_available,
+            total_available_exact: !source_truncated,
+            indicators_truncated,
+            truncated,
+            source_error,
+        }
     }
 
     /// Execute the companion IOC retro-hunt rollup (`POST /api/search/retro`) directly over
@@ -8848,7 +10488,8 @@ impl NanoOcsfBackend {
             .map(str::to_string);
 
         self.run_gated_product_view_blocking("retro_view", move |this, cancel, vm_ctx| {
-            let snap = this.current_snapshot();
+            let (snap, pinned_hot, _stale_warn) =
+                this.refresh_metadata_snapshot_checked_pinned()?;
             let now_ms = Utc::now().timestamp_millis();
             let rbac =
                 this.rbac_for_scope_and_tenant(&scope_clone, &snap, tenant_owned.as_deref());
@@ -8866,17 +10507,20 @@ impl NanoOcsfBackend {
                 parsed_axis
             };
 
-            let indicators = this.resolve_retro_indicators_sync(
+            let resolved = this.resolve_retro_indicators_sync(
                 &literal_indicators,
                 feed_name.as_deref(),
                 feed_arg.as_deref(),
                 lookup_table.as_deref(),
                 &snap,
+                pinned_hot.as_ref(),
                 &rbac,
                 &scope_clone,
                 start_ms,
                 end_ms,
             );
+            let indicators = resolved.indicators;
+            let total_available_indicators = resolved.total_available;
             if cancel.is_cancelled() {
                 return Err(SearchError::Cancelled);
             }
@@ -8948,34 +10592,38 @@ impl NanoOcsfBackend {
                 }
             }
 
-            // Every indicator is matched, in batches, against the OCSF observable columns (no
-            // silent 200-IOC cap). Anything beyond `RETRO_MAX_INDICATORS` / the row budget is
-            // reported in the response's SQL note rather than dropped silently.
+            // Every resolved indicator (up to `RETRO_SCAN_MAX_INDICATORS`, matching `adapter.rs`
+            // full-feed scan ceiling) is hunted in ONE hot + cold pass via type-partitioned
+            // `InSet` branches. Anything beyond the scan ceiling / row budget is explicitly
+            // reported in the SQL note rather than dropped silently.
             let scanned_indicators: Vec<String> = indicators
                 .iter()
                 .map(|i| i.trim().to_string())
                 .filter(|i| !i.is_empty())
-                .take(RETRO_MAX_INDICATORS)
                 .collect();
-            let indicators_capped = indicators
-                .iter()
-                .filter(|i| !i.trim().is_empty())
-                .count()
-                > scanned_indicators.len();
+            let indicators_capped = resolved.indicators_truncated;
+            let total_available_exact = resolved.total_available_exact;
+            let source_error = resolved.source_error.clone();
+            let row_budget = effective_retro_view_row_budget();
             let mut rows_capped = false;
             let mut matched_rows: Vec<BTreeMap<String, Value>> = Vec::new();
             if (!active_segs.is_empty() || has_cold) && !scanned_indicators.is_empty() {
                 let mut projection: Vec<String> =
                     RETRO_OBSERVABLE_COLUMNS.iter().map(|c| c.to_string()).collect();
                 projection.extend(
-                    ["event_time_ms", "device.hostname", "src_endpoint.hostname"]
-                        .into_iter()
-                        .map(String::from),
+                    [
+                        "event_time_ms",
+                        "device.hostname",
+                        "src_endpoint.hostname",
+                        "src_endpoint.port",
+                        "dst_endpoint.port",
+                    ]
+                    .into_iter()
+                    .map(String::from),
                 );
-                // Fable rc15 P2-3: ONE hot + cold pass over every scanned indicator (one
-                // `InSet` per observable column), not up to 50 sequential batch scans. Each row
-                // is fetched once however many indicators it matches.
-                if let Some(obs_filter) = retro_indicator_filter(&scanned_indicators) {
+                // ONE hot + cold pass over every scanned indicator via type-partitioned `InSet`
+                // branches (never silently capping feeds at 500).
+                if let Some(obs_filter) = retro_indicator_scan_filter(&scanned_indicators) {
                     let plan = optimize_plan(NplPlan {
                         search: with_time_bounds(obs_filter, start_ms, end_ms),
                         stages: vec![
@@ -8983,7 +10631,7 @@ impl NanoOcsfBackend {
                                 field: "event_time_ms".to_string(),
                                 descending: true,
                             }]),
-                            PipeStage::Head(RETRO_VIEW_ROW_BUDGET + 1),
+                            PipeStage::Head(row_budget.saturating_add(1)),
                             PipeStage::Table(projection),
                         ],
                     });
@@ -8995,9 +10643,9 @@ impl NanoOcsfBackend {
                         &scope_clone,
                         Some(cancel.as_ref()),
                     )?;
-                    if qres.rows.len() > RETRO_VIEW_ROW_BUDGET || qres.truncated {
+                    if qres.rows.len() > row_budget || qres.truncated {
                         rows_capped = true;
-                        qres.rows.truncate(RETRO_VIEW_ROW_BUDGET);
+                        qres.rows.truncate(row_budget);
                     }
                     if let Some(ref ctx) = vm_ctx {
                         ctx.charge_rows(&qres.rows)?;
@@ -9005,20 +10653,36 @@ impl NanoOcsfBackend {
                     matched_rows = qres.rows;
                 }
             }
-            if indicators_capped || rows_capped {
+            if indicators_capped || rows_capped || source_error.is_some() {
                 tracing::warn!(
-                    indicators = indicators.len(),
+                    indicators = total_available_indicators,
                     scanned = scanned_indicators.len(),
                     rows_capped,
-                    "retro view: partial results (indicator or row cap reached)"
+                    source_error = source_error.as_deref().unwrap_or(""),
+                    "retro view: partial/degraded results (indicator cap, row cap, or source error)"
                 );
             }
 
-            // Index per-indicator and per-entity statistics.
-            let norm_ind_map: HashMap<String, String> = indicators
-                .iter()
-                .map(|i| (i.trim().to_ascii_lowercase(), i.trim().to_string()))
-                .collect();
+            // Index per-indicator and per-entity statistics. Map every normalized observable ->
+            // ALL matching canonical indicators (including multiple ThreatFox `ip:port` entries
+            // sharing the same bare IP!) so a second `ip:port` on the same IP is never shadowed
+            // into `no_hits`.
+            let mut norm_ind_map: HashMap<String, Vec<String>> =
+                HashMap::with_capacity(scanned_indicators.len());
+            let mut push_ind_mapping = |key: String, canonical: &String| {
+                let list = norm_ind_map.entry(key).or_default();
+                if !list.iter().any(|existing| existing == canonical) {
+                    list.push(canonical.clone());
+                }
+            };
+            for ind in &scanned_indicators {
+                push_ind_mapping(ind.to_ascii_lowercase(), ind);
+            }
+            for ind in &scanned_indicators {
+                if let Some(bare_ip) = super::adapter::extract_ip_from_ip_port(ind) {
+                    push_ind_mapping(bare_ip.to_ascii_lowercase(), ind);
+                }
+            }
 
             struct IndAgg {
                 hits: u64,
@@ -9045,43 +10709,74 @@ impl NanoOcsfBackend {
                 let user = row_non_empty_str(row, &["actor.user.name", "user.name"])
                     .map(str::to_string);
                 let ip = row_non_empty_str(row, &["src_endpoint.ip"]).map(str::to_string);
+                let src_port = row
+                    .get("src_endpoint.port")
+                    .and_then(json_to_i64)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0);
+                let dst_port = row
+                    .get("dst_endpoint.port")
+                    .and_then(json_to_i64)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0);
 
                 let mut matched_inds_in_row: BTreeSet<String> = BTreeSet::new();
                 for &ocsf_col in RETRO_OBSERVABLE_COLUMNS {
+                    let event_port = match ocsf_col {
+                        "src_endpoint.ip" => src_port,
+                        "dst_endpoint.ip" => dst_port,
+                        _ => None,
+                    };
                     // Array leaves (`file.hashes.value`, ...) carry several values per cell.
                     for val in row_cell_strs(row, ocsf_col) {
                         let lc = val.trim().to_ascii_lowercase();
-                        let Some(canonical_ind) = norm_ind_map.get(&lc) else {
+                        let Some(candidates) = norm_ind_map.get(&lc) else {
                             continue;
                         };
-                        matched_inds_in_row.insert(canonical_ind.clone());
-                        let agg = per_ind.entry(canonical_ind.clone()).or_insert_with(|| IndAgg {
-                            hits: 0,
-                            hosts: BTreeSet::new(),
-                            users: BTreeSet::new(),
-                            entity_hits: HashMap::new(),
-                            field_hits: BTreeMap::new(),
-                            first_ms: None,
-                            last_ms: None,
-                        });
-                        agg.hits += 1;
-                        *agg.field_hits.entry(ocsf_col.to_string()).or_insert(0) += 1;
-                        if let Some(ts) = ts_ms {
-                            agg.first_ms = min_opt(agg.first_ms, ts);
-                            agg.last_ms = max_opt(agg.last_ms, ts);
-                        }
-                        if let Some(ref h) = host {
-                            agg.hosts.insert(h.clone());
-                            env_hosts.insert(h.to_ascii_lowercase());
-                            *agg.entity_hits
-                                .entry((h.clone(), "asset".to_string()))
-                                .or_insert(0) += 1;
-                        }
-                        if let Some(ref u) = user {
-                            agg.users.insert(u.clone());
-                            *agg.entity_hits
-                                .entry((u.clone(), "user".to_string()))
-                                .or_insert(0) += 1;
+                        for canonical_ind in candidates {
+                            // For `ip:port` entries indexed under their bare IP: when the event
+                            // reports a non-zero port on that endpoint, require port match; when
+                            // the event has no port (or port 0), fall back to crediting all
+                            // `ip:port` indicators sharing that bare IP.
+                            if !canonical_ind.eq_ignore_ascii_case(&lc) {
+                                if let (Some(ep), Some((_, ind_port))) = (
+                                    event_port,
+                                    super::adapter::extract_ip_and_port(canonical_ind),
+                                ) {
+                                    if ep != ind_port {
+                                        continue;
+                                    }
+                                }
+                            }
+                            matched_inds_in_row.insert(canonical_ind.clone());
+                            let agg = per_ind.entry(canonical_ind.clone()).or_insert_with(|| IndAgg {
+                                hits: 0,
+                                hosts: BTreeSet::new(),
+                                users: BTreeSet::new(),
+                                entity_hits: HashMap::new(),
+                                field_hits: BTreeMap::new(),
+                                first_ms: None,
+                                last_ms: None,
+                            });
+                            agg.hits += 1;
+                            *agg.field_hits.entry(ocsf_col.to_string()).or_insert(0) += 1;
+                            if let Some(ts) = ts_ms {
+                                agg.first_ms = min_opt(agg.first_ms, ts);
+                                agg.last_ms = max_opt(agg.last_ms, ts);
+                            }
+                            if let Some(ref h) = host {
+                                agg.hosts.insert(h.clone());
+                                env_hosts.insert(h.to_ascii_lowercase());
+                                *agg.entity_hits
+                                    .entry((h.clone(), "asset".to_string()))
+                                    .or_insert(0) += 1;
+                            }
+                            if let Some(ref u) = user {
+                                agg.users.insert(u.clone());
+                                *agg.entity_hits
+                                    .entry((u.clone(), "user".to_string()))
+                                    .or_insert(0) += 1;
+                            }
                         }
                     }
                 }
@@ -9114,25 +10809,112 @@ impl NanoOcsfBackend {
                 RetroVerdict::from_ratio(distinct_hosts as f64 / total_hosts as f64)
             };
 
-            let mut note = format!(
-                "-- nano-ocsf retro submode={submode} axis={} indicators={} scanned={}",
-                effective_axis.as_str(),
-                indicators.len(),
-                scanned_indicators.len()
-            );
+            let mut retro_warnings: Vec<nanosiem_core::search::QueryWarningOutput> = Vec::new();
+            if let Some(ref src_err) = source_error {
+                retro_warnings.push(nanosiem_core::search::QueryWarningOutput {
+                    severity: "warning".to_string(),
+                    code: "RETRO_INDICATOR_SOURCE_UNAVAILABLE".to_string(),
+                    message: format!(
+                        "One or more indicator sources failed while loading retro indicators ({src_err}); results are incomplete"
+                    ),
+                    suggestion: Some(
+                        "Verify enrichment feed files and PostgreSQL connectivity, then re-run the retro hunt"
+                            .to_string(),
+                    ),
+                    impact: Some(
+                        "Indicator list may be missing or incomplete; zero hits must not be treated as clean"
+                            .to_string(),
+                    ),
+                });
+            }
             if indicators_capped {
+                let scanned_n = scanned_indicators.len();
+                let omitted = total_available_indicators.saturating_sub(scanned_n);
+                let (msg, impact) = if total_available_exact && omitted > 0 {
+                    (
+                        format!(
+                            "Only the first {scanned_n} of {total_available_indicators} indicators were hunted"
+                        ),
+                        format!("{omitted} indicators were not searched"),
+                    )
+                } else {
+                    (
+                        format!("Hunted only the first {scanned_n} (more indicators available)"),
+                        "Additional indicators beyond the scan cap were not searched".to_string(),
+                    )
+                };
+                retro_warnings.push(nanosiem_core::search::QueryWarningOutput {
+                    severity: "warning".to_string(),
+                    code: "RETRO_INDICATORS_TRUNCATED".to_string(),
+                    message: msg,
+                    suggestion: Some("Split the indicator list into smaller hunts".to_string()),
+                    impact: Some(impact),
+                });
+            }
+            if rows_capped {
+                retro_warnings.push(nanosiem_core::search::QueryWarningOutput {
+                    severity: "warning".to_string(),
+                    code: "RETRO_SCAN_TRUNCATED".to_string(),
+                    message: format!(
+                        "Retro IOC hunt hit the {row_budget}-row scan budget; hit counts are lower bounds and unmatched indicators cannot be confirmed as zero-hit"
+                    ),
+                    suggestion: Some(
+                        "Narrow the time window or hunt fewer indicators per query".to_string(),
+                    ),
+                    impact: Some(format!(
+                        "Truncated matched events to {row_budget} rows; no_hits omitted"
+                    )),
+                });
+            }
+
+            let is_partial = resolved.truncated || rows_capped;
+            let indicators_truncated_opt = indicators_capped.then_some(true);
+            let rows_truncated_opt = rows_capped.then_some(true);
+            let partial_opt = is_partial.then_some(true);
+            let warnings_opt = (!retro_warnings.is_empty()).then_some(retro_warnings);
+
+            let mut note = if total_available_exact {
+                format!(
+                    "-- nano-ocsf retro submode={submode} axis={} indicators={} scanned={}",
+                    effective_axis.as_str(),
+                    total_available_indicators,
+                    scanned_indicators.len()
+                )
+            } else {
+                format!(
+                    "-- nano-ocsf retro submode={submode} axis={} indicators={}+ scanned={}",
+                    effective_axis.as_str(),
+                    scanned_indicators.len(),
+                    scanned_indicators.len()
+                )
+            };
+            if let Some(ref src_err) = source_error {
                 note.push_str(&format!(
-                    "\n-- PARTIAL: only the first {RETRO_MAX_INDICATORS} indicators were hunted"
+                    "\n-- DEGRADED: indicator source unavailable ({src_err}) (RETRO_INDICATOR_SOURCE_UNAVAILABLE)"
                 ));
+            }
+            if indicators_capped {
+                if total_available_exact && total_available_indicators > scanned_indicators.len() {
+                    note.push_str(&format!(
+                        "\n-- PARTIAL: only the first {} of {} indicators were hunted (RETRO_INDICATORS_TRUNCATED)",
+                        scanned_indicators.len(),
+                        total_available_indicators
+                    ));
+                } else {
+                    note.push_str(&format!(
+                        "\n-- PARTIAL: hunted only the first {} (more indicators available) (RETRO_INDICATORS_TRUNCATED)",
+                        scanned_indicators.len()
+                    ));
+                }
             }
             if rows_capped {
                 note.push_str(&format!(
-                    "\n-- PARTIAL: matched events capped ({RETRO_VIEW_ROW_BUDGET} total); hit counts \
-                     are lower bounds"
+                    "\n-- PARTIAL: matched events capped ({row_budget} total); hit counts \
+                     are lower bounds and no_hits is omitted"
                 ));
             }
             let sql_note =
-                nanosiem_core::search::display_sql::DisplaySql::for_scope(note, &scope_clone);
+                nanosiem_core::search::display_sql::DisplaySql::for_scope(note.clone(), &scope_clone);
 
             match submode {
                 "summary" => {
@@ -9164,7 +10946,11 @@ impl NanoOcsfBackend {
                             }
                             None => (0, 0, None, None, Vec::new(), Vec::new()),
                         };
-                    let verdict = verdict_for(distinct_hosts).as_str().to_string();
+                    let verdict = if hits == 0 && source_error.is_some() {
+                        "unavailable".to_string()
+                    } else {
+                        verdict_for(distinct_hosts).as_str().to_string()
+                    };
                     let source = feed_name
                         .clone()
                         .or_else(|| lookup_table.clone())
@@ -9192,15 +10978,22 @@ impl NanoOcsfBackend {
                         total_indicators: None,
                         rows: None,
                         no_hits: None,
+                        no_hits_total: None,
                         pivot_rows: None,
                         offset: None,
                         limit: None,
                         has_more: None,
+                        indicators_truncated: indicators_truncated_opt,
+                        rows_truncated: rows_truncated_opt,
+                        partial: partial_opt,
+                        warnings: warnings_opt,
                     })
                 }
                 "list" => {
                     let mut list_rows: Vec<RetroListRow> = Vec::new();
                     let mut no_hits: Vec<String> = Vec::new();
+                    let mut no_hits_omitted: usize = 0;
+                    let can_assert_no_hits = !rows_capped && source_error.is_none();
                     for ind in &scanned_indicators {
                         if let Some(a) = per_ind.get(ind) {
                             let hosts = a.hosts.len() as u64;
@@ -9221,10 +11014,27 @@ impl NanoOcsfBackend {
                                 field,
                                 verdict: verdict_for(hosts).as_str().to_string(),
                             });
-                        } else {
-                            no_hits.push(ind.clone());
+                        } else if can_assert_no_hits {
+                            if no_hits.len() < RETRO_NO_HITS_DISPLAY_CAP {
+                                no_hits.push(ind.clone());
+                            } else {
+                                no_hits_omitted += 1;
+                            }
                         }
                     }
+                    let list_sql_note = if can_assert_no_hits && no_hits_omitted > 0 {
+                        let mut full_note = note;
+                        full_note.push_str(&format!(
+                            "\n-- no_hits display capped at {RETRO_NO_HITS_DISPLAY_CAP} ({no_hits_omitted} additional unmatched indicators omitted from response; all {} scanned for hits)",
+                            scanned_indicators.len()
+                        ));
+                        nanosiem_core::search::display_sql::DisplaySql::for_scope(
+                            full_note,
+                            &scope_clone,
+                        )
+                    } else {
+                        sql_note
+                    };
                     match req_clone.sort.as_deref() {
                         Some("hits") => list_rows.sort_by(|a, b| b.hits.cmp(&a.hits)),
                         Some("last_seen") => list_rows.sort_by(|a, b| b.last_seen.cmp(&a.last_seen)),
@@ -9239,19 +11049,31 @@ impl NanoOcsfBackend {
                     let page: Vec<RetroListRow> =
                         list_rows.into_iter().skip(offset).take(limit).collect();
 
+                    let (no_hits_opt, no_hits_total_opt) = if can_assert_no_hits {
+                        let total = no_hits.len().saturating_add(no_hits_omitted);
+                        (Some(no_hits), Some(total))
+                    } else {
+                        (None, None)
+                    };
+
                     Ok(RetroResponse {
                         submode: "list".to_string(),
                         axis: effective_axis.as_str().to_string(),
                         total_hosts,
-                        generated_sql: Some(sql_note),
+                        generated_sql: Some(list_sql_note),
                         indicator: None,
                         total_indicators: Some(total_indicators),
                         rows: Some(page),
-                        no_hits: Some(no_hits),
+                        no_hits: no_hits_opt,
+                        no_hits_total: no_hits_total_opt,
                         pivot_rows: None,
                         offset: Some(offset),
                         limit: Some(limit),
                         has_more: Some(has_more),
+                        indicators_truncated: indicators_truncated_opt,
+                        rows_truncated: rows_truncated_opt,
+                        partial: partial_opt,
+                        warnings: warnings_opt,
                     })
                 }
                 _ => {
@@ -9307,10 +11129,15 @@ impl NanoOcsfBackend {
                         total_indicators: None,
                         rows: None,
                         no_hits: None,
+                        no_hits_total: None,
                         pivot_rows: Some(page),
                         offset: Some(offset),
                         limit: Some(limit),
                         has_more: Some(has_more),
+                        indicators_truncated: indicators_truncated_opt,
+                        rows_truncated: rows_truncated_opt,
+                        partial: partial_opt,
+                        warnings: warnings_opt,
                     })
                 }
             }
@@ -9349,6 +11176,141 @@ fn retro_indicator_filter(indicators: &[String]) -> Option<FilterExpr> {
             })
             .collect(),
     ))
+}
+
+/// Type-partitioned `InSet` retro scan filter across all [`RETRO_OBSERVABLE_COLUMNS`] so
+/// large feeds (10k custom lists / 173k ThreatFox) scan in ONE hot + cold pass without placing
+/// domains/hashes/URLs into IP column hash sets, while also extracting bare IPs from ThreatFox
+/// `ip:port` entries and routing emails to email/user columns.
+fn retro_indicator_scan_filter(indicators: &[String]) -> Option<FilterExpr> {
+    const IP_COLS: &[&str] = &["src_endpoint.ip", "dst_endpoint.ip", "device.ip"];
+    const HOST_COLS: &[&str] = &[
+        "dst_endpoint.hostname",
+        "query.hostname",
+        "http_request.url.hostname",
+    ];
+    const URL_COLS: &[&str] = &["http_request.url.url_string"];
+    const HASH_COLS: &[&str] = &[
+        "file.hashes.sha256",
+        "file.hashes.sha1",
+        "file.hashes.md5",
+        "file.hashes.value",
+        "process.file.hashes.sha256",
+        "process.file.hashes.sha1",
+        "process.file.hashes.md5",
+        "process.file.hashes.value",
+    ];
+    const EMAIL_COLS: &[&str] = &[
+        "actor.user.email_addr",
+        "user.email_addr",
+        "email.from",
+        "email.to",
+    ];
+    const USER_COLS: &[&str] = &[
+        "actor.user.name",
+        "user.name",
+        "actor.user.uid",
+        "user.uid",
+    ];
+
+    let mut ips: Vec<String> = Vec::new();
+    let mut hosts: Vec<String> = Vec::new();
+    let mut urls: Vec<String> = Vec::new();
+    let mut hashes: Vec<String> = Vec::new();
+    let mut emails: Vec<String> = Vec::new();
+    let mut users: Vec<String> = Vec::new();
+
+    let mut seen_ips = std::collections::HashSet::new();
+    let mut seen_hosts = std::collections::HashSet::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    let mut seen_hashes = std::collections::HashSet::new();
+    let mut seen_emails = std::collections::HashSet::new();
+    let mut seen_users = std::collections::HashSet::new();
+
+    let push_uniq = |vec: &mut Vec<String>, set: &mut std::collections::HashSet<String>, val: &str| {
+        let lc = val.to_ascii_lowercase();
+        if set.insert(lc.clone()) {
+            vec.push(lc);
+        }
+    };
+
+    for raw in indicators {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let is_ip_or_cidr = s.parse::<std::net::IpAddr>().is_ok()
+            || s.split_once('/').is_some_and(|(ip, pfx)| {
+                matches!(
+                    (ip.parse::<std::net::IpAddr>(), pfx.parse::<u8>()),
+                    (Ok(std::net::IpAddr::V4(_)), Ok(p)) if p <= 32
+                ) || matches!(
+                    (ip.parse::<std::net::IpAddr>(), pfx.parse::<u8>()),
+                    (Ok(std::net::IpAddr::V6(_)), Ok(p)) if p <= 128
+                )
+            });
+        let is_hex_hash =
+            matches!(s.len(), 32 | 40 | 64 | 128) && s.bytes().all(|b| b.is_ascii_hexdigit());
+
+        // Partition ONLY truly unambiguous types (IPv4/IPv6/CIDR, `ip:port`, `scheme://` URLs,
+        // `local@domain` emails). Ambiguous shapes (hex tokens that could be hashes OR hex UIDs;
+        // dotted non-IP tokens like `john.doe` that could be hostnames OR dotted usernames) MUST
+        // include BOTH their domain/hash bucket AND `USER_COLS` so `ioc="john.doe" | retro` and
+        // hex-UID hunts never silently miss `actor.user.name` / `user.name` / `*.uid`!
+        if is_ip_or_cidr {
+            push_uniq(&mut ips, &mut seen_ips, s);
+            push_uniq(&mut hosts, &mut seen_hosts, s);
+        } else if let Some(bare_ip) = super::adapter::extract_ip_from_ip_port(s) {
+            push_uniq(&mut ips, &mut seen_ips, bare_ip);
+            push_uniq(&mut hosts, &mut seen_hosts, bare_ip);
+            push_uniq(&mut urls, &mut seen_urls, s);
+        } else if s.contains("://") {
+            push_uniq(&mut urls, &mut seen_urls, s);
+        } else if super::adapter::is_email_indicator(s) {
+            push_uniq(&mut emails, &mut seen_emails, s);
+            push_uniq(&mut users, &mut seen_users, s);
+        } else if is_hex_hash {
+            push_uniq(&mut hashes, &mut seen_hashes, s);
+            push_uniq(&mut users, &mut seen_users, s);
+        } else if s.contains('.') && !s.contains('/') && !s.chars().any(char::is_whitespace) {
+            push_uniq(&mut hosts, &mut seen_hosts, s);
+            push_uniq(&mut users, &mut seen_users, s);
+        } else {
+            push_uniq(&mut hosts, &mut seen_hosts, s);
+            push_uniq(&mut urls, &mut seen_urls, s);
+            push_uniq(&mut hashes, &mut seen_hashes, s);
+            push_uniq(&mut emails, &mut seen_emails, s);
+            push_uniq(&mut users, &mut seen_users, s);
+        }
+    }
+
+    let mut ors: Vec<FilterExpr> = Vec::with_capacity(RETRO_OBSERVABLE_COLUMNS.len());
+    let mut push_bucket = |cols: &[&str], vals: Vec<String>| {
+        if vals.is_empty() {
+            return;
+        }
+        let shared = Arc::new(vals);
+        for &col in cols {
+            ors.push(FilterExpr::InSet {
+                field: col.to_string(),
+                values: Arc::clone(&shared),
+            });
+        }
+    };
+    push_bucket(IP_COLS, ips);
+    push_bucket(HOST_COLS, hosts);
+    push_bucket(URL_COLS, urls);
+    push_bucket(HASH_COLS, hashes);
+    push_bucket(EMAIL_COLS, emails);
+    push_bucket(USER_COLS, users);
+
+    if ors.is_empty() {
+        None
+    } else if ors.len() == 1 {
+        ors.pop()
+    } else {
+        Some(FilterExpr::Or(ors))
+    }
 }
 
 fn collect_commands_before_view<F>(
@@ -10290,15 +12252,7 @@ fn build_ocsf_cloud_view_envelope(
             4 => "delete",
             _ => "",
         };
-        let res_id = row_non_empty_str(row, &["resources.uid", "resource.uid", "dst_endpoint.uid"])
-            .unwrap_or("")
-            .to_string();
-        let res_name = row_non_empty_str(row, &["resources.name", "resource.name"])
-            .unwrap_or(&res_id)
-            .to_string();
-        let res_type = row_non_empty_str(row, &["resources.type", "resource.type"])
-            .unwrap_or("")
-            .to_string();
+        let row_resources = cloud_row_resources(row);
         let mfa_used = row.get("actor.session.is_mfa").and_then(Value::as_bool);
 
         if !provider.is_empty() {
@@ -10313,29 +12267,33 @@ fn build_ocsf_cloud_view_envelope(
         if !account.is_empty() {
             *accounts.entry(account.clone()).or_insert(0) += 1;
         }
-        if !res_type.is_empty() {
-            *resource_types.entry(res_type.clone()).or_insert(0) += 1;
-        }
         if !change_type.is_empty() {
             *change_types.entry(change_type.to_string()).or_insert(0) += 1;
         }
 
-        if !res_id.is_empty() {
-            let r = resources.entry(res_id.clone()).or_insert_with(|| {
-                (
-                    res_name.clone(),
-                    res_type.clone(),
-                    0,
-                    ts_ms,
-                    ts_ms,
-                    BTreeSet::new(),
-                )
-            });
-            r.2 += 1;
-            r.3 = r.3.min(ts_ms);
-            r.4 = r.4.max(ts_ms);
-            if !change_type.is_empty() {
-                r.5.insert(change_type.to_string());
+        let mut seen_rtypes: Vec<&str> = Vec::with_capacity(row_resources.len());
+        for (res_id, res_name, res_type) in &row_resources {
+            if !res_type.is_empty() && !seen_rtypes.contains(&res_type.as_str()) {
+                seen_rtypes.push(res_type.as_str());
+                *resource_types.entry(res_type.clone()).or_insert(0) += 1;
+            }
+            if !res_id.is_empty() {
+                let r = resources.entry(res_id.clone()).or_insert_with(|| {
+                    (
+                        res_name.clone(),
+                        res_type.clone(),
+                        0,
+                        ts_ms,
+                        ts_ms,
+                        BTreeSet::new(),
+                    )
+                });
+                r.2 += 1;
+                r.3 = r.3.min(ts_ms);
+                r.4 = r.4.max(ts_ms);
+                if !change_type.is_empty() {
+                    r.5.insert(change_type.to_string());
+                }
             }
         }
 
@@ -10383,6 +12341,17 @@ fn build_ocsf_cloud_view_envelope(
                 obj.insert("src_ip".to_string(), Value::String(src_ip));
                 obj.insert("event_type".to_string(), Value::String(operation));
                 obj.insert("change_type".to_string(), Value::String(change_type.to_string()));
+                if let Some((res_id, res_name, res_type)) = row_resources.first() {
+                    if !res_id.is_empty() {
+                        obj.insert("resource_id".to_string(), Value::String(res_id.clone()));
+                    }
+                    if !res_name.is_empty() {
+                        obj.insert("resource_name".to_string(), Value::String(res_name.clone()));
+                    }
+                    if !res_type.is_empty() {
+                        obj.insert("resource_type".to_string(), Value::String(res_type.clone()));
+                    }
+                }
                 if let Some(mfa) = mfa_used {
                     obj.insert("mfa_used".to_string(), json!(mfa));
                 }
@@ -11749,7 +13718,18 @@ fn build_identities_from_events(
     identifier_field: &str,
     identifier_value: &str,
 ) -> Vec<Value> {
-    let mut grouped: BTreeMap<(String, String, String), (String, String, u64)> = BTreeMap::new();
+    #[derive(Default)]
+    struct IdentityAgg {
+        first_ts: String,
+        last_ts: String,
+        count: u64,
+        identity_source: Option<String>,
+        identity_confidence: Option<String>,
+        reassignment_suspected: bool,
+        identity_gap_secs: Option<i64>,
+        identity_candidates: Option<Value>,
+    }
+    let mut grouped: BTreeMap<(String, String, String), IdentityAgg> = BTreeMap::new();
     for ev in events {
         let Some(obj) = ev.as_object() else {
             continue;
@@ -11787,18 +13767,51 @@ fn build_identities_from_events(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let entry = grouped
-            .entry((ip, host, user))
-            .or_insert_with(|| (ts.clone(), ts.clone(), 0));
+        let entry = grouped.entry((ip, host, user)).or_insert_with(|| IdentityAgg {
+            first_ts: ts.clone(),
+            last_ts: ts.clone(),
+            ..IdentityAgg::default()
+        });
         if !ts.is_empty() {
-            if entry.0.is_empty() || ts < entry.0 {
-                entry.0 = ts.clone();
+            if entry.first_ts.is_empty() || ts < entry.first_ts {
+                entry.first_ts = ts.clone();
             }
-            if entry.1.is_empty() || ts > entry.1 {
-                entry.1 = ts;
+            if entry.last_ts.is_empty() || ts > entry.last_ts {
+                entry.last_ts = ts;
             }
         }
-        entry.2 += 1;
+        entry.count += 1;
+        if entry.identity_source.is_none() {
+            entry.identity_source = obj
+                .get("identity_source")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(conf) = obj
+            .get("identity_confidence")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if entry.identity_confidence.is_none() || conf == "ambiguous" {
+                entry.identity_confidence = Some(conf.to_string());
+            }
+        }
+        if obj
+            .get("reassignment_suspected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            entry.reassignment_suspected = true;
+        }
+        if entry.identity_gap_secs.is_none() {
+            entry.identity_gap_secs = obj.get("identity_gap_secs").and_then(Value::as_i64);
+        }
+        if entry.identity_candidates.is_none() {
+            if let Some(c) = obj.get("identity_candidates").filter(|v| v.is_array()) {
+                entry.identity_candidates = Some(c.clone());
+            }
+        }
     }
 
     if grouped.is_empty() {
@@ -11806,19 +13819,37 @@ fn build_identities_from_events(
     }
 
     let mut rows: Vec<_> = grouped.into_iter().collect();
-    rows.sort_by(|a, b| b.1 .2.cmp(&a.1 .2));
+    rows.sort_by(|a, b| b.1.count.cmp(&a.1.count));
     rows.into_iter()
         .take(50)
-        .map(|((ip, host, user), (first_ts, last_ts, count))| {
-            serde_json::json!({
+        .map(|((ip, host, user), agg)| {
+            let mut val = serde_json::json!({
                 "ip": if ip.is_empty() { Value::Null } else { Value::String(ip) },
                 "hostname": if host.is_empty() { Value::Null } else { Value::String(host) },
                 "mac": Value::Null,
                 "user": if user.is_empty() { Value::Null } else { Value::String(user) },
-                "valid_from": first_ts,
-                "valid_until": last_ts,
-                "observation_count": count,
-            })
+                "valid_from": agg.first_ts,
+                "valid_until": agg.last_ts,
+                "observation_count": agg.count,
+            });
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(src) = agg.identity_source {
+                    obj.insert("identity_source".to_string(), Value::String(src));
+                }
+                if let Some(conf) = agg.identity_confidence {
+                    obj.insert("identity_confidence".to_string(), Value::String(conf));
+                }
+                if agg.reassignment_suspected {
+                    obj.insert("reassignment_suspected".to_string(), Value::Bool(true));
+                }
+                if let Some(gap) = agg.identity_gap_secs {
+                    obj.insert("identity_gap_secs".to_string(), Value::Number(gap.into()));
+                }
+                if let Some(cands) = agg.identity_candidates {
+                    obj.insert("identity_candidates".to_string(), cands);
+                }
+            }
+            val
         })
         .collect()
 }
@@ -12031,12 +14062,11 @@ fn build_asset_identity_filter(
         }
     }
     for user in users {
-        let pat = format!(r"^{}$", regex_escape(user));
         for col in ASSET_USER_IDENTITY_COLUMNS {
             clauses.push(FilterExpr::Compare {
                 field: col.to_string(),
-                op: CmpOp::RegexIgnoreCase,
-                value: pat.clone(),
+                op: CmpOp::Eq,
+                value: user.clone(),
             });
         }
     }
@@ -12044,6 +14074,140 @@ fn build_asset_identity_filter(
         0 => None,
         1 => clauses.pop(),
         _ => Some(FilterExpr::Or(clauses)),
+    }
+}
+
+/// Narrow projection column list for `| asset` facet & count computation (stays 100% in Gear-1
+/// Pure Rust without DuckDB escalation even at `Head(65_535)`). Covers every column accessed by
+/// `classify_ocsf_event_kind` and `AssetFacets`.
+fn asset_event_facet_columns() -> Vec<String> {
+    vec![
+        "event_time_ms".to_string(),
+        "class_uid".to_string(),
+        "category_uid".to_string(),
+        "status_id".to_string(),
+        "dst_endpoint.ip".to_string(),
+        "source_type".to_string(),
+        "_source_type".to_string(),
+        "actor.user.name".to_string(),
+        "user.name".to_string(),
+    ]
+}
+
+/// Narrow projection column list for `| retro` IOC hunt summary (stays 100% in Gear-1 Pure Rust
+/// without DuckDB escalation). Covers every column accessed in `execute_retro_view_search_for_tenant`.
+fn retro_view_projection_columns() -> Vec<String> {
+    vec![
+        "event_time_ms".to_string(),
+        "device.hostname".to_string(),
+        "src_endpoint.hostname".to_string(),
+        "actor.user.name".to_string(),
+        "user.name".to_string(),
+        "source_type".to_string(),
+        "_source_type".to_string(),
+    ]
+}
+
+/// Convert a non-empty [`ClassUidSet`] into a compact `class_uid` [`FilterExpr`] (`Eq` or `InSet`).
+fn class_uid_set_to_filter(set: &ClassUidSet) -> Option<FilterExpr> {
+    let uids = set.as_slice();
+    match uids.len() {
+        0 => None,
+        1 => Some(FilterExpr::Compare {
+            field: "class_uid".to_string(),
+            op: CmpOp::Eq,
+            value: uids[0].to_string(),
+        }),
+        _ => Some(FilterExpr::InSet {
+            field: "class_uid".to_string(),
+            values: Arc::new(uids.iter().map(|c| c.to_string()).collect()),
+        }),
+    }
+}
+
+/// Build a `BinaryFuse16`-prunable BFS hop filter for `| lateral` matching exact post-filter
+/// semantics (`seed_user` via `CmpOp::Eq`, IP frontier entries via shared `Arc` `InSet` across
+/// `src_endpoint.ip` / `device.hostname` / `src_endpoint.hostname`, and hostname frontier entries
+/// via anchored `RegexIgnoreCase(r"^<host>(?:\.|$)")` on `device.hostname` / `src_endpoint.hostname`
+/// so even single-token hostnames satisfy `hir_guarantees_right_boundary_before`).
+fn build_lateral_hop_filter(
+    seed_user: Option<&str>,
+    frontier_hosts: &BTreeSet<String>,
+    push_frontier: bool,
+) -> FilterExpr {
+    let mut hop_or: Vec<FilterExpr> = Vec::new();
+    if let Some(su) = seed_user {
+        for col in ["user.name", "actor.user.name"] {
+            hop_or.push(FilterExpr::Compare {
+                field: col.to_string(),
+                op: CmpOp::Eq,
+                value: su.to_string(),
+            });
+        }
+    }
+    if push_frontier {
+        let mut frontier_ips: Vec<String> = Vec::new();
+        let mut frontier_names: Vec<String> = Vec::new();
+        for host_or_ip in frontier_hosts {
+            if host_or_ip.parse::<std::net::IpAddr>().is_ok() {
+                frontier_ips.push(host_or_ip.clone());
+            } else {
+                frontier_names.push(host_or_ip.clone());
+            }
+        }
+        if !frontier_ips.is_empty() {
+            let shared_ips = Arc::new(frontier_ips);
+            for col in ["src_endpoint.ip", "device.hostname", "src_endpoint.hostname"] {
+                hop_or.push(FilterExpr::InSet {
+                    field: col.to_string(),
+                    values: Arc::clone(&shared_ips),
+                });
+            }
+        }
+        if !frontier_names.is_empty() {
+            // For small/medium frontiers (`<= 30` hostnames, i.e. `<= 60` regexes across 2
+            // columns, safely under `MAX_REGEXES_PER_FILTER = 64`), emit one anchored regex
+            // per hostname so `regex_syntax` never trie-folds sequential names like `host01|host02`
+            // into `host0[12]` and every host gets full `BinaryFuse16` whole-token pruning.
+            // For larger frontiers (`31..=64` hostnames, Fable R2 N-P1-1), combine into
+            // `<= 16`-branch alternations per column (`<= 8` regexes total << 64), falling back
+            // to `FilterExpr::True` if total pattern bytes exceed the regex budget.
+            let chunk_size = if frontier_names.len() <= 30 { 1 } else { 16 };
+            let mut total_pat_bytes = 0usize;
+            for chunk in frontier_names.chunks(chunk_size) {
+                let pat = if chunk.len() == 1 {
+                    format!(r"^{}(?:\.|$)", regex_escape(&chunk[0]))
+                } else {
+                    let alts: Vec<String> = chunk.iter().map(|h| regex_escape(h)).collect();
+                    format!(r"^(?:{})(?:\.|$)", alts.join("|"))
+                };
+                total_pat_bytes = total_pat_bytes.saturating_add(pat.len().saturating_mul(2));
+                if pat.len() > nano_spool::query::filter_eval::MAX_REGEX_PATTERN_BYTES
+                    || total_pat_bytes
+                        > nano_spool::query::filter_eval::MAX_REGEX_TOTAL_PATTERN_BYTES
+                {
+                    // Pattern exceeds regex byte budget: skip frontier pushdown cleanly (let
+                    // post-filter match all rows rather than failing the hop scan).
+                    return FilterExpr::True;
+                }
+                for col in ["device.hostname", "src_endpoint.hostname"] {
+                    hop_or.push(FilterExpr::Compare {
+                        field: col.to_string(),
+                        op: CmpOp::RegexIgnoreCase,
+                        value: pat.clone(),
+                    });
+                }
+            }
+        }
+    }
+    if push_frontier && !hop_or.is_empty() {
+        if hop_or.len() == 1 {
+            hop_or.pop().unwrap()
+        } else {
+            FilterExpr::Or(hop_or)
+        }
+    } else {
+        FilterExpr::True
     }
 }
 
@@ -12842,10 +15006,23 @@ fn build_asset_dossier_from_rows(
 
         // Auth card (OCSF IAM category 3)
         if category_uid == 3 {
+            let raw_status_id = row.get("status_id").and_then(json_to_u64).unwrap_or(0);
+            let effective_status_id = if raw_status_id != 0 {
+                raw_status_id
+            } else {
+                match row_non_empty_str(row, &["status"])
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("success" | "succeeded") => 1,
+                    Some("failure" | "failed" | "fail") => 2,
+                    _ => 0,
+                }
+            };
             let verdict = classify_dossier_auth(
                 u64::from(class_uid),
                 row.get("activity_id").and_then(json_to_u64).unwrap_or(0),
-                row.get("status_id").and_then(json_to_u64).unwrap_or(0),
+                effective_status_id,
                 row.get("logon_type_id").and_then(json_to_u64).unwrap_or(0),
             );
             let is_failure = verdict.failure;
@@ -14461,6 +16638,22 @@ fn row_non_empty_str<'a>(row: &'a BTreeMap<String, Value>, keys: &[&str]) -> Opt
             if !s.is_empty() {
                 return Some(s.as_str());
             }
+        }
+    }
+    None
+}
+
+/// Like [`row_non_empty_str`], also rendering numeric OCSF fields (such as integer
+/// `dst_endpoint.port` in `| baseline`, CRE RC5 P1-1) without dropping `Value::Number`.
+fn row_non_empty_scalar<'a>(
+    row: &'a BTreeMap<String, Value>,
+    keys: &[&str],
+) -> Option<std::borrow::Cow<'a, str>> {
+    for &k in keys {
+        match row.get(k) {
+            Some(Value::String(s)) if !s.is_empty() => return Some(std::borrow::Cow::Borrowed(s)),
+            Some(Value::Number(n)) => return Some(std::borrow::Cow::Owned(n.to_string())),
+            _ => {}
         }
     }
     None
@@ -16698,6 +18891,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_err);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 }
 
 #[cfg(test)]
@@ -17251,6 +19445,7 @@ mod tuning_rollup_and_truncation_tests {
         assert_eq!(m.provenance.source_types(), &["zeek_conn"]);
 
         // 2. Meanwhile `dataset="signals"` hits the REAL 50,000 cap and surfaces structured warnings!
+        let _cap_guard = ScanCapGuard::set(SIGNALS_RISK_SCAN_CAP);
         let req = SearchRequest {
             query: "*".to_string(),
             time_range: TimeRangeInput::new(
@@ -18952,6 +21147,7 @@ mod tuning_rollup_and_truncation_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 }
 
 /// NAN-6140 (lane A): `dataset=risk` parity with the Risk store, Retro OCSF columns, Asset
@@ -19685,6 +21881,2560 @@ mod nan6140_cutover_tests {
                 "restricted scope asset dossier must not read global snap.prevalence"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retro_scans_beyond_500_indicators_and_reports_truncation_when_capped() {
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::search::RetroRequest;
+        use serde_json::json;
+
+        struct RetroCapGuard;
+        impl Drop for RetroCapGuard {
+            fn drop(&mut self) {
+                TEST_RETRO_SCAN_MAX_INDICATORS_OVERRIDE.store(0, Ordering::Relaxed);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_retro_gt500_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts_ms = 1_770_000_000_000i64;
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let dns_rec = vec![OcsfRecord {
+            id: mint_uuidv8(ts_ms, 4003, 1, 1),
+            event_time_ms: ts_ms,
+            ingest_time_ms: ts_ms,
+            class_uid: 4003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "zeek_dns".to_string(),
+            wire_bytes: 128,
+            payload: json!({
+                "class_uid": 4003,
+                "device": { "hostname": "wkstn-dns-01" },
+                "query": { "hostname": "zzz-planted-hit.evil.invalid" }
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+        let (dns_meta, _) = write_segment_atomic_with_sidecar(
+            dir.join("seg_retro_4003.seg"),
+            dns_rec,
+            WriterConfig {
+                segment_id: "seg_retro_4003".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&dns_meta, "seg_retro_4003.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+        let net_rec = vec![OcsfRecord {
+            id: mint_uuidv8(ts_ms + 1_000, 4001, 2, 2),
+            event_time_ms: ts_ms + 1_000,
+            ingest_time_ms: ts_ms + 1_000,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 2,
+            source_type: "zeek_conn".to_string(),
+            wire_bytes: 128,
+            payload: json!({
+                "class_uid": 4001,
+                "device": { "hostname": "wkstn-net-02" },
+                "src_endpoint": { "ip": "10.0.0.10" },
+                "dst_endpoint": { "ip": "1.117.228.117", "port": 8787 }
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+        let (net_meta, _) = write_segment_atomic_with_sidecar(
+            dir.join("seg_retro_4001.seg"),
+            net_rec,
+            WriterConfig {
+                segment_id: "seg_retro_4001".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&net_meta, "seg_retro_4001.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        // Build a 1,200-indicator lookup where both planted hits sort lexicographically AFTER 500
+        // (`0000..`..`1197..`, then `1.117.228.117:8787` and `zzz-planted-hit.evil.invalid`).
+        let mut lkp_rows = Vec::with_capacity(1_200);
+        for i in 0..1_198 {
+            lkp_rows.push(json!({ "indicator": format!("0000-{i:04}.noise.invalid") }));
+        }
+        lkp_rows.push(json!({ "indicator": "1.117.228.117:8787" }));
+        lkp_rows.push(json!({ "indicator": "zzz-planted-hit.evil.invalid" }));
+        let mut lkp_map = HashMap::new();
+        lkp_map.insert("big_iocs".to_string(), lkp_rows);
+        let provider = Arc::new(super::super::pipes::InMemoryLookupProvider::from_map(lkp_map));
+
+        let backend = Arc::new(
+            NanoOcsfBackend::open(&dir)
+                .unwrap()
+                .with_lookup_provider(provider),
+        );
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(ts_ms - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(ts_ms + 60_000).unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        // 1. `| retro` over 1,200 indicators finds BOTH post-500 hits with truncated=false.
+        let q = r#"ioc in lookup("big_iocs") | retro"#;
+        let parsed = nanosiem_core::query::parse_query(q).unwrap();
+        let search_req = SearchRequest {
+            query: q.to_string(),
+            time_range: tr.clone(),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(true),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let search_resp = backend
+            .execute_retro_view_search_for_tenant(&search_req, &parsed, &scope, None)
+            .await
+            .unwrap();
+        assert!(
+            !search_resp.truncated,
+            "1,200 indicators must NOT be truncated: warnings={:?}",
+            search_resp.warnings
+        );
+        assert_eq!(
+            search_resp.results[0]["_retro_summary"]["total_hits"],
+            json!(2),
+            "both indicators sorted after position 500 must be found"
+        );
+        assert_eq!(
+            search_resp.results[0]["_retro_summary"]["indicators_scanned"],
+            json!(1_200)
+        );
+        assert!(
+            search_resp.results[0]["_retro_summary"]["indicators"]
+                .as_array()
+                .unwrap()
+                .len()
+                <= RETRO_NO_HITS_DISPLAY_CAP,
+            "echoed indicator summary list stays bounded for response compactness"
+        );
+
+        // 2. `POST /api/search/retro` (list submode) finds BOTH hits and bounds `no_hits` display.
+        let retro_req = RetroRequest {
+            query: q.to_string(),
+            time_range: tr.clone(),
+            axis: "indicator".to_string(),
+            offset: Some(0),
+            limit: Some(100),
+            sort: None,
+        };
+        let retro_resp = backend
+            .retro_view_for_tenant(&retro_req, &scope, None)
+            .await
+            .unwrap();
+        assert_eq!(retro_resp.total_indicators, Some(2));
+        let hit_vals: BTreeSet<String> = retro_resp
+            .rows
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|r| r.value.clone())
+            .collect();
+        assert!(
+            hit_vals.contains("zzz-planted-hit.evil.invalid"),
+            "domain at index > 500 must hit: {hit_vals:?}"
+        );
+        assert!(
+            hit_vals.contains("1.117.228.117:8787"),
+            "ip:port at index > 500 must hit: {hit_vals:?}"
+        );
+        assert_eq!(
+            retro_resp.no_hits.as_deref().unwrap_or(&[]).len(),
+            RETRO_NO_HITS_DISPLAY_CAP,
+            "no_hits display list must be bounded at RETRO_NO_HITS_DISPLAY_CAP while all 1,200 were scanned"
+        );
+        assert_eq!(
+            retro_resp.no_hits_total,
+            Some(1_198),
+            "no_hits_total must report exact count of unmatched indicators"
+        );
+        assert_eq!(retro_resp.partial, None);
+        assert_eq!(retro_resp.indicators_truncated, None);
+        assert_eq!(retro_resp.rows_truncated, None);
+
+        // 3. When the scan cap IS exceeded, `truncated == true` and `RETRO_INDICATORS_TRUNCATED`
+        //    warning MUST be emitted (never silent drop!), and the sentinel message must say
+        //    "first 600 (more indicators available)" rather than misleading "of 601".
+        let _lock = TEST_RETRO_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = RetroCapGuard;
+        TEST_RETRO_SCAN_MAX_INDICATORS_OVERRIDE.store(600, Ordering::Relaxed);
+        let capped_resp = backend
+            .execute_retro_view_search_for_tenant(&search_req, &parsed, &scope, None)
+            .await
+            .unwrap();
+        assert!(
+            capped_resp.truncated,
+            "exceeding retro indicator scan cap must set truncated=true"
+        );
+        let warns = capped_resp.warnings.as_deref().unwrap_or(&[]);
+        let trunc_warn = warns
+            .iter()
+            .find(|w| w.code == "RETRO_INDICATORS_TRUNCATED")
+            .expect("must emit RETRO_INDICATORS_TRUNCATED warning when cap is exceeded");
+        assert!(
+            trunc_warn
+                .message
+                .contains("first 600 (more indicators available)"),
+            "sentinel truncation message must not say misleading 'of 601': {}",
+            trunc_warn.message
+        );
+        assert!(
+            !trunc_warn.message.contains("601"),
+            "must not leak +1 sentinel count in warning message: {}",
+            trunc_warn.message
+        );
+
+        let capped_retro = backend
+            .retro_view_for_tenant(&retro_req, &scope, None)
+            .await
+            .unwrap();
+        assert_eq!(capped_retro.indicators_truncated, Some(true));
+        assert_eq!(capped_retro.partial, Some(true));
+        let sql_text = serde_json::to_string(&capped_retro.generated_sql).unwrap();
+        assert!(
+            sql_text.contains("RETRO_INDICATORS_TRUNCATED"),
+            "retro companion SQL note must surface RETRO_INDICATORS_TRUNCATED when capped: {sql_text}"
+        );
+        assert!(
+            sql_text.contains("first 600 (more indicators available)"),
+            "retro companion SQL note must say 'first 600 (more indicators available)': {sql_text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cloud_scan_prunes_non_cloud_3002_projects_columns_and_extracts_resources_array() {
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::query::CloudGroupBy;
+        use nanosiem_core::search::query_processing::CloudCommandInfo;
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_cloud_prune_res_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_ms = 1_770_000_000_000i64;
+        let big_raw = "X".repeat(4_096);
+
+        let mut records_6003: Vec<OcsfRecord> = Vec::new();
+        // 3 older AWS CloudTrail class_uid=6003 rows with nested OCSF `resources[]` array.
+        for i in 0..3u64 {
+            let ts = base_ms + (i as i64) * 1_000;
+            records_6003.push(OcsfRecord {
+                id: mint_uuidv8(ts, 6003, 10, i + 1),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 10,
+                source_type: "aws_cloudtrail".to_string(),
+                wire_bytes: 4_500,
+                payload: json!({
+                    "class_uid": 6003,
+                    "activity_id": 3,
+                    "activity_name": "Update",
+                    "status": "Success",
+                    "status_id": 1,
+                    "cloud": {
+                        "provider": "aws",
+                        "region": "us-east-1",
+                        "account": { "uid": "123456789012" }
+                    },
+                    "api": {
+                        "service": { "name": "s3" },
+                        "operation": "PutBucketPolicy"
+                    },
+                    "actor": {
+                        "user": { "name": "alice" },
+                        "session": { "is_mfa": true }
+                    },
+                    "src_endpoint": { "ip": "198.51.100.42" },
+                    "resources": [
+                        {
+                            "uid": "arn:aws:s3:::corp-finance-vault",
+                            "name": "corp-finance-vault",
+                            "type": "AWS::S3::Bucket"
+                        },
+                        {
+                            "uid": "arn:aws:kms:us-east-1:123456789012:key/k-1",
+                            "name": "finance-kms-key",
+                            "type": "AWS::KMS::Key"
+                        }
+                    ],
+                    "raw_data": big_raw
+                }),
+                matched_rule_ids: Vec::new(),
+            });
+        }
+
+        let mut records_3002: Vec<OcsfRecord> = Vec::new();
+        // 1 older Azure Entra ID class_uid=3002 cloud auth event.
+        records_3002.push(OcsfRecord {
+            id: mint_uuidv8(base_ms + 5_000, 3002, 11, 1),
+            event_time_ms: base_ms + 5_000,
+            ingest_time_ms: base_ms + 5_000,
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 11,
+            source_type: "azure_entra".to_string(),
+            wire_bytes: 4_500,
+            payload: json!({
+                "class_uid": 3002,
+                "activity_id": 1,
+                "activity_name": "Logon",
+                "status": "Success",
+                "status_id": 1,
+                "cloud": {
+                    "provider": "azure",
+                    "region": "eastus",
+                    "account": { "uid": "tenant-corp" }
+                },
+                "user": { "name": "bob@corp.example" },
+                "src_endpoint": { "ip": "203.0.113.9" },
+                "raw_data": big_raw
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+        // 60 NEWER non-cloud Windows AD class_uid=3002 events with huge raw_data.
+        // Without pre-Head cloud predicate pushdown, these would completely exhaust cap=10!
+        for i in 0..60u64 {
+            let ts = base_ms + 100_000 + (i as i64) * 1_000;
+            records_3002.push(OcsfRecord {
+                id: mint_uuidv8(ts, 3002, 12, i + 100),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 12,
+                source_type: "windows_security".to_string(),
+                wire_bytes: 4_500,
+                payload: json!({
+                    "class_uid": 3002,
+                    "activity_id": 1,
+                    "status_id": 1,
+                    "device": { "hostname": "dc-01.corp.local" },
+                    "user": { "name": format!("ad_user_{i}") },
+                    "raw_data": big_raw
+                }),
+                matched_rule_ids: Vec::new(),
+            });
+        }
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta_6003, _) = write_segment_atomic_with_sidecar(
+            dir.join("seg_cloud_6003.seg"),
+            records_6003,
+            WriterConfig {
+                segment_id: "seg_cloud_6003".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta_6003, "seg_cloud_6003.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+        let (meta_3002, _) = write_segment_atomic_with_sidecar(
+            dir.join("seg_auth_3002.seg"),
+            records_3002,
+            WriterConfig {
+                segment_id: "seg_auth_3002".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta_3002, "seg_auth_3002.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(base_ms - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(base_ms + 300_000).unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        // 1. Pre-Head pushdown + column projection: cap=10 finds all 4 real cloud rows despite
+        //    60 newer Windows AD 3002 rows, with truncated=false and NO `raw_data` materialized!
+        let (rows, truncated) = backend
+            .scan_cloud_rows_for_tenant_sync(None, &tr, None, None, None, &scope, None, 10)
+            .unwrap();
+        assert!(!truncated, "non-cloud 3002 rows must be pruned BEFORE Head(cap + 1)");
+        assert_eq!(rows.len(), 4, "must return all 3 AWS 6003 + 1 Entra 3002 rows");
+        for row in &rows {
+            assert!(
+                !row.contains_key("raw_data"),
+                "cloud column projection must omit multi-KB raw_data: {:?}",
+                row.keys().collect::<Vec<_>>()
+            );
+            assert!(is_cloud_row_ocsf(row));
+        }
+
+        // 2. `| cloud` envelope populates `_cloud_resources` and `_cloud_summary.resource_type`
+        //    from nested OCSF `resources[]` arrays!
+        let cloud_req = SearchRequest {
+            query: "* | cloud".to_string(),
+            time_range: tr.clone(),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let cloud_info = CloudCommandInfo {
+            group_by: CloudGroupBy::Resource,
+            show_mfa: false,
+            account: None,
+            principal: None,
+        };
+        let cloud_resp = backend
+            .execute_cloud_view_search_for_tenant(&cloud_req, &cloud_info, &scope, None)
+            .await
+            .unwrap();
+        assert_eq!(cloud_resp.total_count, 4);
+        assert!(!cloud_resp.truncated);
+        let env = &cloud_resp.results[0];
+        let res_list = env["_cloud_resources"].as_array().unwrap();
+        assert!(
+            res_list.iter().any(|r| {
+                r["resource_id"] == "arn:aws:s3:::corp-finance-vault"
+                    && r["resource_name"] == "corp-finance-vault"
+                    && r["resource_type"] == "AWS::S3::Bucket"
+                    && r["event_count"] == 3
+            }),
+            "_cloud_resources must extract S3 bucket from OCSF resources[]: {res_list:?}"
+        );
+        assert!(
+            res_list.iter().any(|r| {
+                r["resource_id"] == "arn:aws:kms:us-east-1:123456789012:key/k-1"
+                    && r["resource_type"] == "AWS::KMS::Key"
+            }),
+            "_cloud_resources must extract secondary resource from multi-element resources[]: {res_list:?}"
+        );
+        let rtype_facets = env["_cloud_summary"]["resource_type"].as_array().unwrap();
+        assert!(
+            rtype_facets
+                .iter()
+                .any(|f| f["value"] == "AWS::S3::Bucket" && f["count"] == 3),
+            "_cloud_summary.resource_type must include AWS::S3::Bucket: {rtype_facets:?}"
+        );
+
+        // 3. `/api/search/cloud-overview` counts ONLY the 4 cloud rows (zero AD 3002 pollution).
+        let overview = backend
+            .cloud_overview_section_for_tenant(None, None, None, &tr, &scope, None)
+            .await
+            .unwrap();
+        assert_eq!(overview.header.events_total, 4);
+        assert!(overview
+            .header
+            .providers
+            .iter()
+            .any(|p| p.id == "aws" && p.events == 3));
+        assert!(overview
+            .header
+            .providers
+            .iter()
+            .any(|p| p.id == "azure" && p.events == 1));
+
+        // 4. `/api/search/cloud-dossier` populates `top_resources` and `facets.resource_type`!
+        let dossier = backend
+            .cloud_dossier_for_tenant(
+                "alice",
+                None,
+                None,
+                &CloudDossierFacetFilters::default(),
+                &tr,
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            dossier.top_resources.iter().any(|r| {
+                r.arn == "arn:aws:s3:::corp-finance-vault"
+                    && r.r#type == "AWS::S3::Bucket"
+                    && r.changes == 3
+            }),
+            "cloud-dossier top_resources must be populated from OCSF resources[]: {:?}",
+            dossier.top_resources
+        );
+        assert!(
+            dossier
+                .facets
+                .resource_type
+                .iter()
+                .any(|f| f.name == "AWS::S3::Bucket" && f.count == 3),
+            "cloud-dossier resource_type facet must be populated: {:?}",
+            dossier.facets.resource_type
+        );
+
+        // 5. JSON-encoded `resources` string also extracts cleanly.
+        let mut json_str_row = BTreeMap::new();
+        json_str_row.insert(
+            "resources".to_string(),
+            Value::String(
+                r#"[{"uid":"arn:aws:s3:::stringified-bucket","name":"stringified-bucket","type":"AWS::S3::Bucket"}]"#
+                    .to_string(),
+            ),
+        );
+        assert_eq!(
+            cloud_row_resource_fields(&json_str_row),
+            (
+                "arn:aws:s3:::stringified-bucket".to_string(),
+                "stringified-bucket".to_string(),
+                "AWS::S3::Bucket".to_string(),
+            )
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retro_type_partitioning_covers_dotted_usernames_and_hex_uids() {
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use serde_json::json;
+
+        let extract_fields = |filter: FilterExpr| -> BTreeSet<String> {
+            match filter {
+                FilterExpr::Or(branches) => branches
+                    .into_iter()
+                    .filter_map(|b| match b {
+                        FilterExpr::InSet { field, .. } => Some(field),
+                        _ => None,
+                    })
+                    .collect(),
+                FilterExpr::InSet { field, .. } => BTreeSet::from([field]),
+                other => panic!("unexpected retro filter shape: {other:?}"),
+            }
+        };
+
+        // 1. Dotted non-IP token `"john.doe"` MUST cover BOTH host/domain AND user/uid columns.
+        let dotted_fields = extract_fields(
+            retro_indicator_scan_filter(&["john.doe".to_string()]).expect("filter"),
+        );
+        for col in [
+            "actor.user.name",
+            "user.name",
+            "actor.user.uid",
+            "user.uid",
+            "dst_endpoint.hostname",
+            "query.hostname",
+            "http_request.url.hostname",
+        ] {
+            assert!(
+                dotted_fields.contains(col),
+                "ioc=\"john.doe\" | retro filter must cover {col}: {dotted_fields:?}"
+            );
+        }
+        assert!(
+            !dotted_fields.contains("src_endpoint.ip"),
+            "dotted username must not pollute IP columns: {dotted_fields:?}"
+        );
+
+        // 2. 32-char hex token MUST cover BOTH hash columns AND user/uid columns.
+        let hex_uid = "0123456789abcdef0123456789abcdef";
+        let hex_fields = extract_fields(
+            retro_indicator_scan_filter(&[hex_uid.to_string()]).expect("filter"),
+        );
+        for col in [
+            "file.hashes.md5",
+            "file.hashes.value",
+            "process.file.hashes.md5",
+            "actor.user.uid",
+            "user.uid",
+            "actor.user.name",
+            "user.name",
+        ] {
+            assert!(
+                hex_fields.contains(col),
+                "hex token retro filter must cover {col}: {hex_fields:?}"
+            );
+        }
+
+        // 3. End-to-end `ioc="john.doe" | retro` and hex UID hunt match OCSF auth + process rows.
+        let dir = std::env::temp_dir().join(format!(
+            "nano_retro_dotted_user_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts_ms = 1_770_000_000_000i64;
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let auth_recs = vec![OcsfRecord {
+            id: mint_uuidv8(ts_ms, 3002, 1, 1),
+            event_time_ms: ts_ms,
+            ingest_time_ms: ts_ms,
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "okta".to_string(),
+            wire_bytes: 128,
+            payload: json!({
+                "class_uid": 3002,
+                "device": { "hostname": "idp-01" },
+                "user": { "name": "john.doe", "uid": hex_uid }
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+        let (auth_meta, _) = write_segment_atomic_with_sidecar(
+            dir.join("seg_auth_3002.seg"),
+            auth_recs,
+            WriterConfig {
+                segment_id: "seg_auth_3002".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&auth_meta, "seg_auth_3002.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+        let proc_recs = vec![OcsfRecord {
+            id: mint_uuidv8(ts_ms + 1_000, 1007, 2, 2),
+            event_time_ms: ts_ms + 1_000,
+            ingest_time_ms: ts_ms + 1_000,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 2,
+            source_type: "sysmon".to_string(),
+            wire_bytes: 128,
+            payload: json!({
+                "class_uid": 1007,
+                "device": { "hostname": "wkstn-09" },
+                "actor": { "user": { "name": "john.doe" } },
+                "process": { "name": "whoami.exe" }
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+        let (proc_meta, _) = write_segment_atomic_with_sidecar(
+            dir.join("seg_proc_1007.seg"),
+            proc_recs,
+            WriterConfig {
+                segment_id: "seg_proc_1007".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&proc_meta, "seg_proc_1007.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(ts_ms - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(ts_ms + 60_000).unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        let q_user = r#"ioc="john.doe" | retro"#;
+        let parsed_user = nanosiem_core::query::parse_query(q_user).unwrap();
+        let req_user = SearchRequest {
+            query: q_user.to_string(),
+            time_range: tr.clone(),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let resp_user = backend
+            .execute_retro_view_search_for_tenant(&req_user, &parsed_user, &scope, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_user.results[0]["_retro_summary"]["total_hits"],
+            json!(2),
+            "ioc=\"john.doe\" | retro must match both user.name (3002) and actor.user.name (1007)"
+        );
+
+        let retro_user = backend
+            .retro_view_for_tenant(
+                &RetroRequest {
+                    query: q_user.to_string(),
+                    time_range: tr.clone(),
+                    axis: "indicator".to_string(),
+                    offset: Some(0),
+                    limit: Some(50),
+                    sort: None,
+                },
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            retro_user.indicator.as_ref().map(|i| i.hits),
+            Some(2),
+            "RetroResponse summary must count both john.doe hits"
+        );
+
+        let q_hex = format!(r#"ioc="{hex_uid}" | retro"#);
+        let parsed_hex = nanosiem_core::query::parse_query(&q_hex).unwrap();
+        let resp_hex = backend
+            .execute_retro_view_search_for_tenant(
+                &SearchRequest {
+                    query: q_hex,
+                    ..req_user
+                },
+                &parsed_hex,
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_hex.results[0]["_retro_summary"]["total_hits"],
+            json!(1),
+            "32-hex UID retro hunt must match user.uid"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retro_indicator_source_failure_sets_truncated_and_emits_unavailable_warning() {
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_retro_src_err_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let feeds_dir = dir.join(nanosiem_core::enrichment::nano_feeds::NANO_ENRICHMENT_FEEDS_SUBDIR);
+        // Creating a directory at `broken_feed.json` guarantees `read_to_string` fails with EISDIR
+        // even when tests run as root!
+        std::fs::create_dir_all(feeds_dir.join("broken_feed.json")).unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let ts_ms = 1_770_000_000_000i64;
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(ts_ms - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(ts_ms + 60_000).unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        // 1. Feed file I/O error -> truncated=true, verdict="unavailable", RETRO_INDICATOR_SOURCE_UNAVAILABLE!
+        let q_io = r#"ioc in feed("broken_feed") | retro"#;
+        let parsed_io = nanosiem_core::query::parse_query(q_io).unwrap();
+        let req_io = SearchRequest {
+            query: q_io.to_string(),
+            time_range: tr.clone(),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let resp_io = backend
+            .execute_retro_view_search_for_tenant(&req_io, &parsed_io, &scope, None)
+            .await
+            .unwrap();
+        assert!(
+            resp_io.truncated,
+            "feed I/O error must set truncated=true (never clean not_seen)"
+        );
+        assert_eq!(
+            resp_io.results[0]["_retro_summary"]["verdict"],
+            json!("unavailable"),
+            "feed I/O outage must NOT report clean not_seen"
+        );
+        let io_codes: Vec<&str> = resp_io
+            .warnings
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|w| w.code.as_str())
+            .collect();
+        assert!(
+            io_codes.contains(&"RETRO_INDICATOR_SOURCE_UNAVAILABLE"),
+            "must emit RETRO_INDICATOR_SOURCE_UNAVAILABLE on feed I/O failure: {io_codes:?}"
+        );
+
+        let retro_io = backend
+            .retro_view_for_tenant(
+                &RetroRequest {
+                    query: q_io.to_string(),
+                    time_range: tr.clone(),
+                    axis: "indicator".to_string(),
+                    offset: Some(0),
+                    limit: Some(50),
+                    sort: None,
+                },
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retro_io.partial, Some(true));
+        assert_eq!(retro_io.no_hits, None);
+        assert!(
+            retro_io
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "RETRO_INDICATOR_SOURCE_UNAVAILABLE"),
+            "RetroResponse must surface RETRO_INDICATOR_SOURCE_UNAVAILABLE: {:?}",
+            retro_io.warnings
+        );
+
+        // 2. PostgreSQL connection failure during PG fallback -> truncated=true + warning!
+        let dead_pg = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(250))
+            .connect_lazy("postgres://127.0.0.1:1/nanosiem_unreachable")
+            .unwrap();
+        backend.set_pg_pool(dead_pg);
+
+        let q_pg = r#"ioc in feed("pg_only_feed") | retro"#;
+        let parsed_pg = nanosiem_core::query::parse_query(q_pg).unwrap();
+        let resp_pg = backend
+            .execute_retro_view_search_for_tenant(
+                &SearchRequest {
+                    query: q_pg.to_string(),
+                    ..req_io
+                },
+                &parsed_pg,
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            resp_pg.truncated,
+            "PG fallback failure must set truncated=true"
+        );
+        assert_eq!(
+            resp_pg.results[0]["_retro_summary"]["verdict"],
+            json!("unavailable"),
+            "PG outage must NEVER present as clean not_seen"
+        );
+        assert!(
+            resp_pg
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "RETRO_INDICATOR_SOURCE_UNAVAILABLE"),
+            "PG fallback error must emit RETRO_INDICATOR_SOURCE_UNAVAILABLE: {:?}",
+            resp_pg.warnings
+        );
+
+        let retro_pg = backend
+            .retro_view_for_tenant(
+                &RetroRequest {
+                    query: q_pg.to_string(),
+                    time_range: tr,
+                    axis: "indicator".to_string(),
+                    offset: Some(0),
+                    limit: Some(50),
+                    sort: None,
+                },
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retro_pg.partial, Some(true));
+        assert!(
+            retro_pg
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "RETRO_INDICATOR_SOURCE_UNAVAILABLE"),
+            "RetroResponse must emit RETRO_INDICATOR_SOURCE_UNAVAILABLE on PG outage: {:?}",
+            retro_pg.warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retro_rows_truncation_omits_no_hits_and_multi_ip_port_credits_all() {
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use serde_json::json;
+
+        struct RowBudgetGuard;
+        impl Drop for RowBudgetGuard {
+            fn drop(&mut self) {
+                TEST_RETRO_VIEW_ROW_BUDGET_OVERRIDE.store(0, Ordering::Relaxed);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_retro_ip_port_rows_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts_ms = 1_770_000_000_000i64;
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let net_recs = vec![
+            OcsfRecord {
+                id: mint_uuidv8(ts_ms, 4001, 2, 1),
+                event_time_ms: ts_ms,
+                ingest_time_ms: ts_ms,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 2,
+                source_type: "zeek_conn".to_string(),
+                wire_bytes: 128,
+                payload: json!({
+                    "class_uid": 4001,
+                    "device": { "hostname": "wkstn-01" },
+                    "src_endpoint": { "ip": "10.0.0.10" },
+                    "dst_endpoint": { "ip": "1.117.228.117", "port": 8787 }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+            OcsfRecord {
+                id: mint_uuidv8(ts_ms + 1_000, 4001, 2, 2),
+                event_time_ms: ts_ms + 1_000,
+                ingest_time_ms: ts_ms + 1_000,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 2,
+                source_type: "zeek_conn".to_string(),
+                wire_bytes: 128,
+                payload: json!({
+                    "class_uid": 4001,
+                    "device": { "hostname": "wkstn-02" },
+                    "src_endpoint": { "ip": "10.0.0.11" },
+                    "dst_endpoint": { "ip": "1.117.228.117", "port": 4444 }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+            // Portless event -> bare-IP fallback credits BOTH `ip:port` entries sharing the IP.
+            OcsfRecord {
+                id: mint_uuidv8(ts_ms + 2_000, 4001, 2, 3),
+                event_time_ms: ts_ms + 2_000,
+                ingest_time_ms: ts_ms + 2_000,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 2,
+                source_type: "zeek_conn".to_string(),
+                wire_bytes: 128,
+                payload: json!({
+                    "class_uid": 4001,
+                    "device": { "hostname": "wkstn-03" },
+                    "src_endpoint": { "ip": "10.0.0.12" },
+                    "dst_endpoint": { "ip": "1.117.228.117" }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+            // Non-matching port 443 -> must NOT falsely credit :8787 or :4444.
+            OcsfRecord {
+                id: mint_uuidv8(ts_ms + 3_000, 4001, 2, 4),
+                event_time_ms: ts_ms + 3_000,
+                ingest_time_ms: ts_ms + 3_000,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 2,
+                source_type: "zeek_conn".to_string(),
+                wire_bytes: 128,
+                payload: json!({
+                    "class_uid": 4001,
+                    "device": { "hostname": "wkstn-04" },
+                    "src_endpoint": { "ip": "10.0.0.13" },
+                    "dst_endpoint": { "ip": "1.117.228.117", "port": 443 }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+        ];
+        let (net_meta, _) = write_segment_atomic_with_sidecar(
+            dir.join("seg_ip_port_4001.seg"),
+            net_recs,
+            WriterConfig {
+                segment_id: "seg_ip_port_4001".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(
+                    &net_meta,
+                    "seg_ip_port_4001.seg".to_string(),
+                    "l0",
+                ),
+                None,
+            )
+            .unwrap();
+
+        let mut lkp_map = HashMap::new();
+        lkp_map.insert(
+            "multi_ip_port".to_string(),
+            vec![
+                json!({ "indicator": "1.117.228.117:8787" }),
+                json!({ "indicator": "1.117.228.117:4444" }),
+                json!({ "indicator": "198.51.100.99:1234" }),
+            ],
+        );
+        let provider = Arc::new(super::super::pipes::InMemoryLookupProvider::from_map(lkp_map));
+        let backend = Arc::new(
+            NanoOcsfBackend::open(&dir)
+                .unwrap()
+                .with_lookup_provider(provider),
+        );
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(ts_ms - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(ts_ms + 60_000).unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+        let req = RetroRequest {
+            query: r#"ioc in lookup("multi_ip_port") | retro"#.to_string(),
+            time_range: tr,
+            axis: "indicator".to_string(),
+            offset: Some(0),
+            limit: Some(50),
+            sort: None,
+        };
+
+        // 1. Full scan: BOTH `ip:port` indicators sharing `1.117.228.117` are credited (2 hits each:
+        //    1 exact port + 1 portless fallback, NOT port 443), and ONLY the unseen indicator is in `no_hits`.
+        let full = backend.retro_view_for_tenant(&req, &scope, None).await.unwrap();
+        let rows_by_val: HashMap<String, u64> = full
+            .rows
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|r| (r.value.clone(), r.hits))
+            .collect();
+        assert_eq!(
+            rows_by_val.get("1.117.228.117:8787"),
+            Some(&2),
+            "first ip:port must have 2 hits (exact port + portless): {rows_by_val:?}"
+        );
+        assert_eq!(
+            rows_by_val.get("1.117.228.117:4444"),
+            Some(&2),
+            "second ip:port on same IP must NOT be dropped into no_hits: {rows_by_val:?}"
+        );
+        assert_eq!(
+            full.no_hits.as_deref(),
+            Some(&["198.51.100.99:1234".to_string()][..])
+        );
+        assert_eq!(full.no_hits_total, Some(1));
+        assert_eq!(full.rows_truncated, None);
+        assert_eq!(full.partial, None);
+
+        // 2. When the row scan budget is hit (`rows_truncated`), `RetroResponse` MUST set
+        //    `rows_truncated = Some(true)`, `partial = Some(true)`, and omit `no_hits` (`None`)!
+        let _lock = TEST_RETRO_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _budget_guard = RowBudgetGuard;
+        TEST_RETRO_VIEW_ROW_BUDGET_OVERRIDE.store(1, Ordering::Relaxed);
+        let trunc = backend.retro_view_for_tenant(&req, &scope, None).await.unwrap();
+        assert_eq!(trunc.rows_truncated, Some(true));
+        assert_eq!(trunc.partial, Some(true));
+        assert_eq!(
+            trunc.no_hits, None,
+            "rows-truncated retro response must NEVER claim unmatched indicators have zero hits"
+        );
+        assert_eq!(trunc.no_hits_total, None);
+        assert!(
+            trunc
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "RETRO_SCAN_TRUNCATED"),
+            "rows-truncated retro response must include RETRO_SCAN_TRUNCATED warning: {:?}",
+            trunc.warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cloud_resource_type_facets_dedupe_duplicate_types_per_event() {
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::query::CloudGroupBy;
+        use nanosiem_core::search::query_processing::CloudCommandInfo;
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_cloud_facet_dedup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts = 1_770_000_000_000i64;
+        // ONE event touching TWO distinct `AWS::S3::Bucket` resources (plus one KMS key).
+        let recs = vec![OcsfRecord {
+            id: mint_uuidv8(ts, 6003, 10, 1),
+            event_time_ms: ts,
+            ingest_time_ms: ts,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 10,
+            source_type: "aws_cloudtrail".to_string(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 6003,
+                "activity_id": 3,
+                "status": "Success",
+                "status_id": 1,
+                "cloud": { "provider": "aws", "region": "us-east-1", "account": { "uid": "111122223333" } },
+                "api": { "service": { "name": "s3" }, "operation": "CopyObject" },
+                "actor": { "user": { "name": "alice" } },
+                "src_endpoint": { "ip": "198.51.100.7" },
+                "resources": [
+                    { "uid": "arn:aws:s3:::src-bucket", "name": "src-bucket", "type": "AWS::S3::Bucket" },
+                    { "uid": "arn:aws:s3:::dst-bucket", "name": "dst-bucket", "type": "AWS::S3::Bucket" },
+                    { "uid": "arn:aws:kms:us-east-1:111122223333:key/k1", "name": "k1", "type": "AWS::KMS::Key" }
+                ]
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            dir.join("seg_cloud_dedup.seg"),
+            recs,
+            WriterConfig {
+                segment_id: "seg_cloud_dedup".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_cloud_dedup.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(ts - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(ts + 60_000).unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        // 1. `| cloud` envelope facet count for `AWS::S3::Bucket` MUST be 1 (not 2!).
+        let cloud_req = SearchRequest {
+            query: "* | cloud".to_string(),
+            time_range: tr.clone(),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let cloud_resp = backend
+            .execute_cloud_view_search_for_tenant(
+                &cloud_req,
+                &CloudCommandInfo {
+                    group_by: CloudGroupBy::Resource,
+                    show_mfa: false,
+                    account: None,
+                    principal: None,
+                },
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        let rtype_facets = cloud_resp.results[0]["_cloud_summary"]["resource_type"]
+            .as_array()
+            .unwrap();
+        assert!(
+            rtype_facets
+                .iter()
+                .any(|f| f["value"] == "AWS::S3::Bucket" && f["count"] == 1),
+            "| cloud resource_type facet must count 1 event, not 2 resources: {rtype_facets:?}"
+        );
+
+        // 2. `cloud-events` facets MUST count 1 for `AWS::S3::Bucket`.
+        let (_evs, _total, ev_facets, _, _) = backend
+            .cloud_events_paginated_for_tenant("*", &tr, 0, 50, None, &scope, None)
+            .await
+            .unwrap();
+        assert!(
+            ev_facets
+                .resource_type
+                .iter()
+                .any(|(v, c)| v == "AWS::S3::Bucket" && *c == 1),
+            "cloud-events facets.resource_type must dedupe per event: {:?}",
+            ev_facets.resource_type
+        );
+
+        // 3. `cloud-dossier` facets MUST count 1 for `AWS::S3::Bucket`.
+        let dossier = backend
+            .cloud_dossier_for_tenant(
+                "alice",
+                None,
+                None,
+                &CloudDossierFacetFilters::default(),
+                &tr,
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            dossier
+                .facets
+                .resource_type
+                .iter()
+                .any(|f| f.name == "AWS::S3::Bucket" && f.count == 1),
+            "cloud-dossier facets.resource_type must dedupe per event: {:?}",
+            dossier.facets.resource_type
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v262_rc4_bloom_prunable_asset_and_lateral_filters_and_gear1_retention() {
+        use nano_spool::query::filter_eval::CompiledFilter;
+        use nano_spool::query::ExecutionGear;
+
+        // 1. `build_asset_identity_filter` uses `CmpOp::Eq` for users (NOT `RegexIgnoreCase`)
+        //    and compiles to a full `BinaryFuse` pruning plan with zero `AlwaysScan` escape.
+        let user_filter =
+            build_asset_identity_filter(&[], &[], &["alice.secops".to_string()]).unwrap();
+        let FilterExpr::Or(ref branches) = user_filter else {
+            panic!("expected OR across ASSET_USER_IDENTITY_COLUMNS");
+        };
+        assert_eq!(branches.len(), ASSET_USER_IDENTITY_COLUMNS.len());
+        assert!(
+            branches.iter().all(|b| matches!(
+                b,
+                FilterExpr::Compare {
+                    op: CmpOp::Eq,
+                    value,
+                    ..
+                } if value == "alice.secops"
+            )),
+            "all user identity clauses must use CmpOp::Eq for BinaryFuse16 pruning: {branches:?}"
+        );
+        let compiled_user = CompiledFilter::compile(&user_filter).unwrap();
+        assert!(
+            !compiled_user.may_match_stripe_full(|_| false, |_| false, |_| false),
+            "asset user filter must prune empty/non-matching stripes via BinaryFuse"
+        );
+        assert!(
+            compiled_user.may_match_stripe_full(
+                |tok| tok == "alice" || tok == "secops",
+                |val| val == "alice.secops",
+                |_| false,
+            ),
+            "asset user filter must retain stripes containing the user tokens/value"
+        );
+
+        // 2. `build_lateral_hop_filter` emits `CmpOp::Eq` for seed_user, shared-Arc `InSet`
+        //    across ALL THREE columns (`src_endpoint.ip`, `device.hostname`, `src_endpoint.hostname`)
+        //    for frontier IPs, and anchored `RegexIgnoreCase(r"^<host>(?:\.|$)")` for frontier
+        //    hostnames so single-token hostnames (`dc01`) extract raw tokens for BinaryFuse pruning!
+        let mut frontier = BTreeSet::new();
+        frontier.insert("10.2.3.4".to_string());
+        frontier.insert("10.2.3.5".to_string());
+        frontier.insert("wkstn-01".to_string());
+        frontier.insert("dc01".to_string());
+        let hop_filter = build_lateral_hop_filter(Some("alice.secops"), &frontier, true);
+        let FilterExpr::Or(ref hop_branches) = hop_filter else {
+            panic!("expected OR for mixed lateral hop filter: {hop_filter:?}");
+        };
+        assert!(
+            hop_branches.iter().any(|b| matches!(
+                b,
+                FilterExpr::Compare {
+                    field,
+                    op: CmpOp::Eq,
+                    value,
+                } if field == "user.name" && value == "alice.secops"
+            )),
+            "seed_user must use CmpOp::Eq on user.name: {hop_branches:?}"
+        );
+        let mut ip_inset_ptrs = Vec::new();
+        for expected_col in ["src_endpoint.ip", "device.hostname", "src_endpoint.hostname"] {
+            let found = hop_branches.iter().find_map(|b| match b {
+                FilterExpr::InSet { field, values }
+                    if field == expected_col
+                        && values.contains(&"10.2.3.4".to_string())
+                        && values.contains(&"10.2.3.5".to_string()) =>
+                {
+                    Some(Arc::as_ptr(values))
+                }
+                _ => None,
+            });
+            let ptr = found.unwrap_or_else(|| {
+                panic!("IP frontier entries must emit InSet on {expected_col}: {hop_branches:?}")
+            });
+            ip_inset_ptrs.push(ptr);
+        }
+        assert!(
+            ip_inset_ptrs.windows(2).all(|w| w[0] == w[1]),
+            "all 3 IP frontier InSet branches must share one Arc<Vec<String>>"
+        );
+        assert!(
+            hop_branches.iter().any(|b| matches!(
+                b,
+                FilterExpr::Compare {
+                    field,
+                    op: CmpOp::RegexIgnoreCase,
+                    value,
+                } if field == "device.hostname" && value == r"^wkstn-01(?:\.|$)"
+            )),
+            "hostname frontier entries (<=30) must emit per-host anchored RegexIgnoreCase(^host(?:\\.|$)): {hop_branches:?}"
+        );
+        assert!(
+            hop_branches.iter().any(|b| matches!(
+                b,
+                FilterExpr::Compare {
+                    field,
+                    op: CmpOp::RegexIgnoreCase,
+                    value,
+                } if field == "device.hostname" && value == r"^dc01(?:\.|$)"
+            )),
+            "single-token hostname frontier entry must use ^dc01(?:\\.|$): {hop_branches:?}"
+        );
+        let compiled_hop = CompiledFilter::compile(&hop_filter).unwrap();
+        assert!(
+            !compiled_hop.may_match_stripe_full(|_| false, |_| false, |_| false),
+            "lateral hop filter must prune non-matching stripes via BinaryFuse"
+        );
+        assert!(
+            compiled_hop.may_match_stripe_full(
+                |tok| tok == "wkstn" || tok == "01",
+                |_| false,
+                |_| false,
+            ),
+            "lateral hop filter must retain stripes matching anchored hostname tokens"
+        );
+        // Single-token hostname ONLY (`dc01`) MUST extract raw token `"dc01"` and prune empty
+        // stripes (verifying `hir_guarantees_right_boundary_before` on `(?:\.|$)`!).
+        let mut single_tok_frontier = BTreeSet::new();
+        single_tok_frontier.insert("dc01".to_string());
+        let dc01_filter = build_lateral_hop_filter(None, &single_tok_frontier, true);
+        let compiled_dc01 = CompiledFilter::compile(&dc01_filter).unwrap();
+        assert!(
+            !compiled_dc01.may_match_stripe_full(|_| false, |_| false, |_| false),
+            "single-token hostname `dc01` filter must prune non-matching stripes via BinaryFuse"
+        );
+        assert!(
+            compiled_dc01.may_match_stripe_full(|tok| tok == "dc01", |_| false, |_| false),
+            "single-token hostname `dc01` filter must retain stripes containing raw token `dc01`"
+        );
+        assert!(
+            !compiled_dc01.may_match_stripe_full(|tok| tok == "dc02", |_| false, |_| false),
+            "single-token hostname `dc01` filter must prune stripes containing only `dc02`"
+        );
+
+        // 2c. Fable R2 N-P1-1: a 40-hostname (and 64-hostname) frontier (previously 80-128 regexes >
+        //     MAX_REGEXES_PER_FILTER=64) must compile cleanly into <= 8 chunked alternation regexes
+        //     and match/reject hostnames accurately!
+        let mut big_frontier = BTreeSet::new();
+        for i in 0..40 {
+            big_frontier.insert(format!("host{i:02}"));
+        }
+        let big_filter = build_lateral_hop_filter(Some("admin"), &big_frontier, true);
+        let compiled_big = CompiledFilter::compile(&big_filter)
+            .expect("40-hostname lateral frontier must compile well within MAX_REGEXES_PER_FILTER");
+        let matching_row = serde_json::json!({ "device": { "hostname": "HOST39.corp.local" } });
+        let non_matching_row = serde_json::json!({ "device": { "hostname": "host390.corp.local" } });
+        let unrelated_row = serde_json::json!({ "device": { "hostname": "unrelated99.corp.local" } });
+        assert!(compiled_big.eval_json(&matching_row));
+        assert!(!compiled_big.eval_json(&non_matching_row));
+        assert!(!compiled_big.eval_json(&unrelated_row));
+
+        let mut max_frontier = BTreeSet::new();
+        for i in 0..64 {
+            max_frontier.insert(format!("node{i:02}"));
+        }
+        let max_filter = build_lateral_hop_filter(Some("admin"), &max_frontier, true);
+        CompiledFilter::compile(&max_filter)
+            .expect("64-hostname lateral frontier must compile cleanly under MAX_REGEXES_PER_FILTER");
+
+        // 3. Gear-1 Pure Rust retention (zero DuckDB escalation) at the max Gear-1 cap
+        //    `GEAR1_MAX_TIME_TOPK_HEAD - 1` (`65_535`) for retro, baseline, asset facets,
+        //    asset page (`<= 1_000`), and lateral!
+        let max_cap = GEAR1_MAX_TIME_TOPK_HEAD.saturating_sub(1);
+        let retro_plan = optimize_plan(NplPlan {
+            search: FilterExpr::True,
+            stages: vec![
+                PipeStage::Sort(vec![SortKey {
+                    field: "event_time_ms".to_string(),
+                    descending: true,
+                }]),
+                PipeStage::Head(max_cap + 1),
+                PipeStage::Table(retro_view_projection_columns()),
+            ],
+        });
+        assert_eq!(retro_plan.gear, ExecutionGear::Gear1PureRust);
+        assert!(!retro_plan.select_all_fields);
+
+        let asset_facet_plan = optimize_plan(NplPlan {
+            search: user_filter.clone(),
+            stages: vec![
+                PipeStage::Sort(vec![SortKey {
+                    field: "event_time_ms".to_string(),
+                    descending: true,
+                }]),
+                PipeStage::Head(max_cap),
+                PipeStage::Table(asset_event_facet_columns()),
+            ],
+        });
+        assert_eq!(asset_facet_plan.gear, ExecutionGear::Gear1PureRust);
+        assert!(!asset_facet_plan.select_all_fields);
+
+        let asset_page_plan = optimize_plan(NplPlan {
+            search: user_filter,
+            stages: vec![
+                PipeStage::Sort(vec![SortKey {
+                    field: "event_time_ms".to_string(),
+                    descending: true,
+                }]),
+                PipeStage::Head(200),
+            ],
+        });
+        assert_eq!(asset_page_plan.gear, ExecutionGear::Gear1PureRust);
+    }
+
+    #[tokio::test]
+    async fn v262_rc4_multi_vm_exotic_views_lazy_class_pruning_and_decoupled_asset_pagination() {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::catalog::{
+            CatalogSegmentRecord, CatalogTier, InMemorySegmentCatalog, SegmentCatalog,
+            SegmentFormat,
+        };
+        use nano_spool::storage::object_store::{InMemoryObjectStore, ObjectMeta, ObjectStore};
+        use nano_spool::storage::{ColdTierConfig, SegmentWriter, WriterConfig};
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::search::DisplayType;
+
+        struct TrackingObjectStore {
+            inner: InMemoryObjectStore,
+            read_keys: Mutex<Vec<String>>,
+        }
+        impl TrackingObjectStore {
+            fn new() -> Self {
+                Self {
+                    inner: InMemoryObjectStore::new(),
+                    read_keys: Mutex::new(Vec::new()),
+                }
+            }
+            fn take_read_keys(&self) -> Vec<String> {
+                std::mem::take(&mut *self.read_keys.lock().unwrap())
+            }
+        }
+        impl ObjectStore for TrackingObjectStore {
+            fn head(&self, key: &str) -> nano_spool::storage::Result<ObjectMeta> {
+                self.read_keys.lock().unwrap().push(key.to_string());
+                self.inner.head(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                offset: u64,
+                len: usize,
+            ) -> nano_spool::storage::Result<Vec<u8>> {
+                self.read_keys.lock().unwrap().push(key.to_string());
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> nano_spool::storage::Result<Vec<u8>> {
+                self.read_keys.lock().unwrap().push(key.to_string());
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn delete(&self, key: &str) -> nano_spool::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> nano_spool::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "v262_rc4_mvm_exotic_{}",
+            Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = Arc::new(TrackingObjectStore::new());
+        let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::default());
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let lookback_ms = now_ms - 3 * 86_400_000;
+
+        let mk_rec = |ts_ms: i64, class_uid: u32, source: &str, payload: Value, seq: u64| {
+            let st_id = deterministic_source_type_id(source);
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: mint_uuidv8(ts_ms, class_uid, st_id, seq),
+                event_time_ms: ts_ms,
+                ingest_time_ms: ts_ms,
+                class_uid,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: st_id,
+                source_type: source.to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let register_seg = |seg_id: &str,
+                            class_uid: u32,
+                            source: &str,
+                            recs: Vec<OcsfRecord>| {
+            let store = Arc::clone(&store);
+            let catalog = Arc::clone(&catalog);
+            let seg_id = seg_id.to_string();
+            let source = source.to_string();
+            async move {
+                let (bytes, meta) = SegmentWriter::write_to_vec(
+                    recs,
+                    WriterConfig {
+                        segment_id: seg_id.clone(),
+                        tenant_id: "default".to_string(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let key = format!("segments/{seg_id}.seg");
+                let sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&bytes));
+                store.put(&key, &bytes).unwrap();
+                let st_id = deterministic_source_type_id(&source);
+                catalog
+                    .register_segment(CatalogSegmentRecord {
+                        segment_id: seg_id.into(),
+                        node_id: "ingest-0".to_string(),
+                        tier: CatalogTier::Hot,
+                        compaction_level: 1,
+                        format: SegmentFormat::Seg,
+                        object_uri: format!("mem://{key}"),
+                        object_key: key,
+                        class_uid,
+                        ocsf_version: OcsfVersion::V1_10,
+                        min_event_time_ms: meta.min_event_time_ms,
+                        max_event_time_ms: meta.max_event_time_ms,
+                        row_count: meta.row_count,
+                        bytes: bytes.len() as u64,
+                        raw_wire_bytes: meta.raw_wire_bytes,
+                        source_type_ids: vec![st_id],
+                        source_type_names: BTreeMap::from([(st_id, source)]),
+                        tenant_ids: vec!["default".to_string()],
+                        sha256: sha,
+                        created_at_ms: now_ms,
+                        tombstoned_at_ms: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // 4001 Network segment (contains IOC 198.51.100.77, must NOT be opened by class_uid=3002 | lateral, * | cloud, or class_uid=1007 | baseline!)
+        register_seg(
+            "seg_4001_net",
+            4001,
+            "zeek_conn",
+            vec![mk_rec(
+                now_ms - 60_000,
+                4001,
+                "zeek_conn",
+                json!({
+                    "class_uid": 4001,
+                    "time": now_ms - 60_000,
+                    "device": { "hostname": "edge-gw" },
+                    "src_endpoint": { "ip": "10.0.0.10" },
+                    "dst_endpoint": { "ip": "198.51.100.77", "port": 443 },
+                    "actor": { "user": { "name": "netbot" } }
+                }),
+                1,
+            )],
+        )
+        .await;
+
+        // 4003 DNS segment (contains benign noise + one new domain queried by `wkstn-01` to prove
+        // cross-class `| baseline` keeps non-1007 dimensions while `| lateral` & `* | cloud` open 0 4003 segments!)
+        register_seg(
+            "seg_4003_dns",
+            4003,
+            "zeek_dns",
+            vec![
+                mk_rec(
+                    now_ms - 55_000,
+                    4003,
+                    "zeek_dns",
+                    json!({
+                        "class_uid": 4003,
+                        "time": now_ms - 55_000,
+                        "device": { "hostname": "dns-01" },
+                        "query": { "hostname": "benign.example.com" }
+                    }),
+                    2,
+                ),
+                mk_rec(
+                    now_ms - 20_000,
+                    4003,
+                    "zeek_dns",
+                    json!({
+                        "class_uid": 4003,
+                        "time": now_ms - 20_000,
+                        "device": { "hostname": "wkstn-01" },
+                        "query": { "hostname": "exfil-new.evil.test" }
+                    }),
+                    22,
+                ),
+            ],
+        )
+        .await;
+
+        // 3002 Auth segment (2-hop lateral movement for `alice.secops`)
+        register_seg(
+            "seg_3002_auth",
+            3002,
+            "windows_security",
+            vec![
+                mk_rec(
+                    now_ms - 50_000,
+                    3002,
+                    "windows_security",
+                    json!({
+                        "class_uid": 3002,
+                        "time": now_ms - 50_000,
+                        "device": { "hostname": "srv-app01.corp.local" },
+                        "src_endpoint": { "hostname": "wkstn-01.corp.local", "ip": "10.1.1.10" },
+                        "dst_endpoint": { "hostname": "srv-app01.corp.local", "ip": "10.1.2.20" },
+                        "user": { "name": "alice.secops" },
+                        "logon_type_id": 3,
+                        "status": "Success"
+                    }),
+                    3,
+                ),
+                mk_rec(
+                    now_ms - 40_000,
+                    3002,
+                    "windows_security",
+                    json!({
+                        "class_uid": 3002,
+                        "time": now_ms - 40_000,
+                        "device": { "hostname": "dc-01.corp.local" },
+                        "src_endpoint": { "hostname": "srv-app01.corp.local", "ip": "10.1.2.20" },
+                        "dst_endpoint": { "hostname": "dc-01.corp.local", "ip": "10.1.3.30" },
+                        "user": { "name": "alice.secops" },
+                        "logon_type_id": 10,
+                        "status": "Success"
+                    }),
+                    4,
+                ),
+            ],
+        )
+        .await;
+
+        // 6003 Cloud API segment
+        register_seg(
+            "seg_6003_cloud",
+            6003,
+            "aws_cloudtrail",
+            vec![mk_rec(
+                now_ms - 35_000,
+                6003,
+                "aws_cloudtrail",
+                json!({
+                    "class_uid": 6003,
+                    "time": now_ms - 35_000,
+                    "cloud": { "provider": "AWS", "account": { "uid": "123456789012" }, "region": "us-east-1" },
+                    "api": { "operation": "ListBuckets", "service": { "name": "s3" } },
+                    "actor": { "user": { "name": "alice.secops" } }
+                }),
+                5,
+            )],
+        )
+        .await;
+
+        // 1007 Process segments: lookback (normal proc) + current (12 events for decoupled asset pagination + new proc for baseline)
+        register_seg(
+            "seg_1007_lookback",
+            1007,
+            "windows_sysmon",
+            vec![mk_rec(
+                lookback_ms,
+                1007,
+                "windows_sysmon",
+                json!({
+                    "class_uid": 1007,
+                    "time": lookback_ms,
+                    "device": { "hostname": "wkstn-01" },
+                    "actor": { "user": { "name": "alice.secops" } },
+                    "process": { "name": "explorer.exe" }
+                }),
+                6,
+            )],
+        )
+        .await;
+        let mut proc_current = Vec::new();
+        for i in 0..12i64 {
+            proc_current.push(mk_rec(
+                now_ms - 30_000 + i * 1_000,
+                1007,
+                "windows_sysmon",
+                json!({
+                    "class_uid": 1007,
+                    "time": now_ms - 30_000 + i * 1_000,
+                    "device": { "hostname": "wkstn-01" },
+                    "actor": { "user": { "name": "alice.secops" } },
+                    "process": { "name": if i == 11 { "suspicious_tool.exe" } else { "explorer.exe" } }
+                }),
+                100 + i as u64,
+            ));
+        }
+        register_seg("seg_1007_current", 1007, "windows_sysmon", proc_current).await;
+
+        let backend = Arc::new(
+            NanoOcsfBackend::open_with_multi_vm(
+                &dir,
+                catalog,
+                store.clone(),
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+        let tr = TimeRangeInput::new(now - Duration::hours(1), now + Duration::minutes(5));
+        let mk_req = |q: &str| SearchRequest {
+            query: q.to_string(),
+            time_range: tr.clone(),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+
+        // (1) `class_uid=3002 user.name="alice.secops" | lateral` -> preserves cross-class
+        //     lateral scanning across `[3002, 4001, 1007]` (Fable P2-2) while opening 0 non-lateral
+        //     (`seg_4003` / `seg_6003`) remote segments!
+        let _ = store.take_read_keys();
+        let lat_resp = backend
+            .execute_search(
+                &mk_req(r#"class_uid=3002 user.name="alice.secops" | lateral"#),
+                &scope,
+            )
+            .await
+            .unwrap();
+        let lat_reads = store.take_read_keys();
+        assert_eq!(lat_resp.display_type, Some(DisplayType::Lateral));
+        assert!(
+            lat_resp.results[0]["_lateral_graph"]["edges"]
+                .as_array()
+                .unwrap()
+                .len()
+                >= 2,
+            "expected >= 2 lateral hops for alice.secops"
+        );
+        assert!(
+            !lat_reads
+                .iter()
+                .any(|k| k.contains("seg_4003") || k.contains("seg_6003")),
+            "| lateral MUST NOT open non-lateral (4003/6003) remote segments, read: {lat_reads:?}"
+        );
+
+        // (2) `* | cloud` -> finds 6003 event and opens 0 non-cloud (4001 / 4003 / 1007) segments!
+        let _ = store.take_read_keys();
+        let cloud_resp = backend.execute_search(&mk_req("* | cloud"), &scope).await.unwrap();
+        let cloud_reads = store.take_read_keys();
+        assert_eq!(cloud_resp.display_type, Some(DisplayType::Cloud));
+        assert_eq!(cloud_resp.results[0]["_cloud_pagination"]["total_count"], json!(1));
+        assert!(
+            !cloud_reads.iter().any(|k| k.contains("seg_4001")
+                || k.contains("seg_4003")
+                || k.contains("seg_1007")),
+            "* | cloud MUST NOT open 4001/4003/1007 remote segments, read: {cloud_reads:?}"
+        );
+        // CRE P1-10: multi-class `class_set` (`class_hint == None`) MUST NOT drop explicit non-cloud
+        // classes via `!is_cloud_row_ocsf(&row)`!
+        let cloud_multi_resp = backend
+            .execute_search(&mk_req("(class_uid=6003 OR class_uid=4001) | cloud"), &scope)
+            .await
+            .unwrap();
+        assert_eq!(cloud_multi_resp.display_type, Some(DisplayType::Cloud));
+        assert_eq!(
+            cloud_multi_resp.results[0]["_cloud_pagination"]["total_count"],
+            json!(2),
+            "multi-class explicit class_set | cloud must preserve both 6003 and 4001 rows"
+        );
+
+        // (3) `class_uid=1007 device.hostname="wkstn-01" | baseline window=7d` -> Fable P2-2:
+        //     seed `class_uid=1007` MUST NOT narrow away cross-class dimensions — flags BOTH new
+        //     `1007` process (`suspicious_tool.exe`) AND new `4003` domain (`exfil-new.evil.test`)!
+        let _ = store.take_read_keys();
+        let base_resp = backend
+            .execute_search(
+                &mk_req(r#"class_uid=1007 device.hostname="wkstn-01" | baseline window=7d"#),
+                &scope,
+            )
+            .await
+            .unwrap();
+        assert_eq!(base_resp.display_type, Some(DisplayType::Baseline));
+        assert!(
+            base_resp
+                .results
+                .iter()
+                .any(|r| r["value"] == "suspicious_tool.exe"),
+            "expected suspicious_tool.exe flagged as new vs 7d lookback: {:?}",
+            base_resp.results
+        );
+        assert!(
+            base_resp
+                .results
+                .iter()
+                .any(|r| r["value"] == "exfil-new.evil.test"),
+            "expected cross-class 4003 domain exfil-new.evil.test flagged by | baseline: {:?}",
+            base_resp.results
+        );
+
+        // (4) `class_uid=3002 ioc="198.51.100.77" | retro` -> Fable P2-2: hunts across ALL
+        //     classes regardless of seed `class_uid` and finds the IOC hit in `seg_4001_net`!
+        let _ = store.take_read_keys();
+        let retro_resp = backend
+            .execute_search(
+                &mk_req(r#"class_uid=3002 ioc="198.51.100.77" | retro"#),
+                &scope,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retro_resp.display_type, Some(DisplayType::Retro));
+        assert_eq!(retro_resp.results[0]["_retro_summary"]["total_hits"], json!(1));
+        assert_eq!(
+            retro_resp.results[0]["_retro_summary"]["distinct_hosts"],
+            json!(1)
+        );
+
+        // (5) Decoupled `asset_events_paginated` (page_fetch=5 < 12 total -> runs Gear-1 page +
+        //     Gear-1 narrow-projected facet query) matches full-page parity (`limit=200`).
+        let (page5, total5, facets5) = backend
+            .asset_events_paginated("user", "alice.secops", &[], &tr, 0, 5, None, &scope)
+            .await
+            .unwrap();
+        let (page200, total200, facets200) = backend
+            .asset_events_paginated("user", "alice.secops", &[], &tr, 0, 200, None, &scope)
+            .await
+            .unwrap();
+        assert_eq!(page5.len(), 5);
+        assert_eq!(total5, total200);
+        assert!(total5 >= 12, "expected >= 12 events for alice.secops, got {total5}");
+        assert_eq!(page200.len(), total200 as usize);
+        assert_eq!(facets5.source_type, facets200.source_type);
+        assert_eq!(facets5.event_kind, facets200.event_kind);
+        assert_eq!(facets5.user, facets200.user);
+
+        // (6) `asset_true_time_range` two-probe exact `[first_seen, last_seen]` + 0-match exit,
+        //     lazy `asset_dossier` & `asset_artifacts`, and `interactive_view_scan_cap` bounds.
+        assert_eq!(interactive_view_scan_cap(50_000, 5_000, true), 5_000);
+        assert_eq!(interactive_view_scan_cap(2_000, 5_000, true), 2_000);
+        assert!(interactive_view_scan_cap(50_000, 5_000, false) >= 50_000);
+        assert!(interactive_view_scan_cap(100_000, 10_000, false) < GEAR1_MAX_TIME_TOPK_HEAD);
+
+        let (first_seen, last_seen) = backend
+            .asset_true_time_range("user", "alice.secops", &[], &scope)
+            .await
+            .unwrap();
+        assert!(first_seen.is_some() && last_seen.is_some());
+        assert!(
+            first_seen.as_deref().unwrap() <= last_seen.as_deref().unwrap(),
+            "first_seen ({first_seen:?}) must be <= last_seen ({last_seen:?})"
+        );
+        let (none_first, none_last) = backend
+            .asset_true_time_range("src_ip", "198.51.100.254", &[], &scope)
+            .await
+            .unwrap();
+        assert!(none_first.is_none() && none_last.is_none());
+
+        let dossier = backend
+            .asset_dossier("user", "alice.secops", &[], &tr, &scope)
+            .await
+            .unwrap();
+        assert!(dossier.auth.success + dossier.auth.failure >= 1);
+        let arts = backend
+            .asset_artifacts("src_host", "wkstn-01", &[], &tr, 100, 5, &scope)
+            .await
+            .unwrap();
+        assert!(
+            arts.domains.iter().any(|d| d.artifact == "exfil-new.evil.test"),
+            "lazy asset_artifacts must surface cross-class DNS artifact: {:?}",
+            arts.domains
+        );
+
+        // (7) `stratify_baseline_segments_by_key` unit checks: no-op below cap & cap==0,
+        //     rare-class preservation + newest/oldest/middle majority coverage above cap,
+        //     balanced multi-class non-underfill (`5 x 60` -> exact `160`), `rem_slots == 2`
+        //     newest+oldest endpoints, and isolated child cancel-context non-poisoning.
+        let small: Vec<(u32, i64, String)> = (0..10)
+            .map(|i| (4001u32, 1_000 + i, format!("seg-{i:04}")))
+            .collect();
+        let (small_out, small_trunc) =
+            stratify_baseline_segments_by_key(small.clone(), 160, |x| x.clone());
+        assert!(!small_trunc);
+        assert_eq!(small_out.len(), 10);
+        let (disabled_out, disabled_trunc) =
+            stratify_baseline_segments_by_key(small, 0, |x| x.clone());
+        assert!(!disabled_trunc);
+        assert_eq!(disabled_out.len(), 10);
+
+        let mut burst: Vec<(u32, i64, String)> = (0..1_700i64)
+            .map(|i| (4001u32, 10_000 + i, format!("net-{i:04}")))
+            .collect();
+        burst.push((1007, 10_005, "proc-0".to_string()));
+        burst.push((3002, 10_006, "auth-0".to_string()));
+        burst.push((4003, 10_007, "dns-0".to_string()));
+        burst.push((6003, 10_008, "cloud-0".to_string()));
+        let (burst_out, burst_trunc) =
+            stratify_baseline_segments_by_key(burst, 160, |x| x.clone());
+        assert!(burst_trunc);
+        assert_eq!(burst_out.len(), 160);
+        let ids: std::collections::HashSet<&str> =
+            burst_out.iter().map(|x| x.2.as_str()).collect();
+        assert_eq!(ids.len(), 160, "stratified selection must contain zero duplicates");
+        for rare in ["proc-0", "auth-0", "dns-0", "cloud-0"] {
+            assert!(ids.contains(rare), "missing rare-class segment {rare}");
+        }
+        assert!(ids.contains("net-0000"), "missing oldest majority segment");
+        assert!(ids.contains("net-1699"), "missing newest majority segment");
+        assert!(
+            burst_out.iter().any(|x| x.0 == 4001 && (400..1_300).contains(&(x.1 - 10_000))),
+            "missing middle strided majority segment"
+        );
+
+        // Balanced 5-class input (`5 x 60 = 300`, cap `160`) MUST fill all 160 slots (no underfill!).
+        let mut balanced: Vec<(u32, i64, String)> = Vec::new();
+        for cls in [1007u32, 3002, 4001, 4003, 6003] {
+            for i in 0..60i64 {
+                balanced.push((cls, 20_000 + i, format!("b{cls}-{i:03}")));
+            }
+        }
+        let (bal_out, bal_trunc) =
+            stratify_baseline_segments_by_key(balanced, 160, |x| x.clone());
+        assert!(bal_trunc);
+        assert_eq!(bal_out.len(), 160, "balanced multi-class must fill full budget");
+        let bal_ids: std::collections::HashSet<&str> =
+            bal_out.iter().map(|x| x.2.as_str()).collect();
+        assert_eq!(bal_ids.len(), 160);
+        for cls in [1007u32, 3002, 4001, 4003, 6003] {
+            assert!(bal_out.iter().any(|x| x.0 == cls), "missing balanced class {cls}");
+        }
+
+        // Single-class `rem_slots == 2` keeps newest (`9`) AND oldest (`0`) endpoints.
+        let ten: Vec<(u32, i64, String)> = (0..10i64)
+            .map(|i| (4001u32, 100 + i, format!("t-{i}")))
+            .collect();
+        let (two_out, two_trunc) = stratify_baseline_segments_by_key(ten, 2, |x| x.clone());
+        assert!(two_trunc);
+        assert_eq!(two_out.len(), 2);
+        let two_ids: std::collections::HashSet<&str> =
+            two_out.iter().map(|x| x.2.as_str()).collect();
+        assert!(two_ids.contains("t-0") && two_ids.contains("t-9"));
+
+        // (8) `stratify_baseline_segments_into_waves_by_key`: Wave 0 ALONE (<= 24 segments)
+        //     must retain 100% of rare OCSF classes plus newest, oldest, and middle majority
+        //     segments; union across all waves is an exact disjoint partition of the capped set.
+        let mut wave_burst: Vec<(u32, i64, String)> = (0..1_700i64)
+            .map(|i| (4001u32, 10_000 + i, format!("wnet-{i:04}")))
+            .collect();
+        wave_burst.push((1007, 10_005, "wproc-0".to_string()));
+        wave_burst.push((3002, 10_006, "wauth-0".to_string()));
+        wave_burst.push((4003, 10_007, "wdns-0".to_string()));
+        wave_burst.push((6003, 10_008, "wcloud-0".to_string()));
+        let (waves, waves_sampled) = stratify_baseline_segments_into_waves_by_key(
+            wave_burst,
+            BASELINE_MULTI_VM_MAX_STATS_SEGMENTS,
+            BASELINE_MULTI_VM_WAVE_SEGMENTS,
+            |x| x.clone(),
+        );
+        assert!(waves_sampled);
+        assert!(!waves.is_empty());
+        assert_eq!(waves[0].len(), BASELINE_MULTI_VM_WAVE_SEGMENTS);
+        assert!(waves.iter().all(|w| !w.is_empty() && w.len() <= BASELINE_MULTI_VM_WAVE_SEGMENTS));
+        let wave0_ids: std::collections::HashSet<&str> =
+            waves[0].iter().map(|x| x.2.as_str()).collect();
+        for rare in ["wproc-0", "wauth-0", "wdns-0", "wcloud-0"] {
+            assert!(wave0_ids.contains(rare), "wave 0 missing rare-class segment {rare}");
+        }
+        assert!(wave0_ids.contains("wnet-0000"), "wave 0 missing oldest majority segment");
+        assert!(wave0_ids.contains("wnet-1699"), "wave 0 missing newest majority segment");
+        assert!(
+            waves[0]
+                .iter()
+                .any(|x| x.0 == 4001 && (300..1_400).contains(&(x.1 - 10_000))),
+            "wave 0 missing middle strided majority segment"
+        );
+        let total_wave_items: usize = waves.iter().map(Vec::len).sum();
+        assert_eq!(total_wave_items, BASELINE_MULTI_VM_MAX_STATS_SEGMENTS);
+        let all_wave_ids: std::collections::HashSet<&str> =
+            waves.iter().flatten().map(|x| x.2.as_str()).collect();
+        assert_eq!(
+            all_wave_ids.len(),
+            BASELINE_MULTI_VM_MAX_STATS_SEGMENTS,
+            "stratified waves must form a duplicate-free disjoint partition"
+        );
+
+        // Between wave_size and max_segments (60 segments): not sampled, exact 60-item partition.
+        let medium: Vec<(u32, i64, String)> = (0..60i64)
+            .map(|i| (4001u32, 50_000 + i, format!("med-{i:02}")))
+            .collect();
+        let (med_waves, med_sampled) = stratify_baseline_segments_into_waves_by_key(
+            medium,
+            BASELINE_MULTI_VM_MAX_STATS_SEGMENTS,
+            BASELINE_MULTI_VM_WAVE_SEGMENTS,
+            |x| x.clone(),
+        );
+        assert!(!med_sampled);
+        assert_eq!(med_waves.len(), 3);
+        let med_ids: std::collections::HashSet<&str> =
+            med_waves.iter().flatten().map(|x| x.2.as_str()).collect();
+        assert_eq!(med_ids.len(), 60);
+        assert!(
+            med_waves[0].iter().any(|x| x.2 == "med-00")
+                && med_waves[0].iter().any(|x| x.2 == "med-59"),
+            "medium wave 0 must cover oldest and newest endpoints"
+        );
+
+        // Balanced 5-class wave partition: Wave 0 covers all 5 classes and zero segments are lost.
+        let mut bal_wave_in: Vec<(u32, i64, String)> = Vec::new();
+        for cls in [1007u32, 3002, 4001, 4003, 6003] {
+            for i in 0..60i64 {
+                bal_wave_in.push((cls, 20_000 + i, format!("bw{cls}-{i:03}")));
+            }
+        }
+        let (bal_waves, bal_waves_sampled) = stratify_baseline_segments_into_waves_by_key(
+            bal_wave_in,
+            BASELINE_MULTI_VM_MAX_STATS_SEGMENTS,
+            BASELINE_MULTI_VM_WAVE_SEGMENTS,
+            |x| x.clone(),
+        );
+        assert!(bal_waves_sampled);
+        for cls in [1007u32, 3002, 4001, 4003, 6003] {
+            assert!(
+                bal_waves[0].iter().any(|x| x.0 == cls),
+                "balanced wave 0 missing class {cls}"
+            );
+        }
+        let bal_all_ids: std::collections::HashSet<&str> =
+            bal_waves.iter().flatten().map(|x| x.2.as_str()).collect();
+        assert_eq!(bal_all_ids.len(), BASELINE_MULTI_VM_MAX_STATS_SEGMENTS);
+
+        // Boundary cases: empty input, wave_size=0, wave_size=1, max_segments=0, and 11 minority
+        // classes (> wave_size/3 = 8) all landing in Wave 0 alongside majority endpoints.
+        let (empty_w, empty_s) = stratify_baseline_segments_into_waves_by_key(
+            Vec::<(u32, i64, String)>::new(),
+            160,
+            24,
+            |x| x.clone(),
+        );
+        assert!(empty_w.is_empty() && !empty_s);
+
+        let five: Vec<(u32, i64, String)> = (0..5i64)
+            .map(|i| (4001u32, 1_000 + i, format!("f-{i}")))
+            .collect();
+        let (w0, s0) = stratify_baseline_segments_into_waves_by_key(five.clone(), 0, 0, |x| x.clone());
+        assert!(!s0 && w0.len() == 1 && w0[0].len() == 5);
+        let (w1, s1) = stratify_baseline_segments_into_waves_by_key(five, 0, 1, |x| x.clone());
+        assert!(!s1 && w1.len() == 5 && w1.iter().all(|w| w.len() == 1));
+
+        let mut eleven_min: Vec<(u32, i64, String)> = (0..100i64)
+            .map(|i| (4001u32, 30_000 + i, format!("maj-{i:03}")))
+            .collect();
+        let minority_classes = [1001u32, 1005, 1007, 2004, 3001, 3002, 3003, 4002, 4003, 6001, 6003];
+        for cls in minority_classes {
+            eleven_min.push((cls, 30_010, format!("min-{cls}")));
+        }
+        let (em_waves, em_sampled) = stratify_baseline_segments_into_waves_by_key(
+            eleven_min,
+            BASELINE_MULTI_VM_MAX_STATS_SEGMENTS,
+            BASELINE_MULTI_VM_WAVE_SEGMENTS,
+            |x| x.clone(),
+        );
+        assert!(!em_sampled);
+        assert_eq!(em_waves[0].len(), BASELINE_MULTI_VM_WAVE_SEGMENTS);
+        for cls in minority_classes {
+            assert!(
+                em_waves[0].iter().any(|x| x.0 == cls),
+                "11-minority wave 0 missing minority class {cls}"
+            );
+        }
+        assert!(em_waves[0].iter().any(|x| x.2 == "maj-000"), "11-minority wave 0 missing oldest majority");
+        assert!(em_waves[0].iter().any(|x| x.2 == "maj-099"), "11-minority wave 0 missing newest majority");
+
+        // Isolated child cancel context: soft timeout NEVER poisons outer token, while outer
+        // cancellation immediately forwards into the child context.
+        let outer_tok = super::super::agentlane::AgentLaneCancelToken::new();
+        let child_soft = nano_spool::query::gear1::QueryCancelContext::new();
+        let _guard_soft = {
+            let c = child_soft.clone();
+            outer_tok.register_scoped_interrupt(move || c.cancel())
+        };
+        child_soft.trigger_timeout();
+        assert!(child_soft.is_timed_out());
+        assert!(
+            !outer_tok.is_cancelled(),
+            "child soft timeout must NEVER poison outer AgentLaneCancelToken"
+        );
+
+        let child_outer = nano_spool::query::gear1::QueryCancelContext::new();
+        let _guard_outer = {
+            let c = child_outer.clone();
+            outer_tok.register_scoped_interrupt(move || c.cancel())
+        };
+        outer_tok.cancel();
+        assert!(
+            child_outer.is_cancelled(),
+            "outer AgentLaneCancelToken cancel must immediately propagate to child context"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v262_rc7_multi_vm_baseline_multi_wave_and_cold_dedup() {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::catalog::{
+            CatalogSegmentRecord, CatalogTier, InMemorySegmentCatalog, SegmentCatalog,
+            SegmentFormat,
+        };
+        use nano_spool::storage::live_store::{
+            run_cold_tier_cycle_coordinated, ColdTierOptions, LiveOcsfStore,
+            ManifestCoordinator, ManifestSegmentEntry,
+        };
+        use nano_spool::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use nano_spool::storage::{
+            ColdTierConfig, ColdTierFormat, SegmentWriter, WriterConfig, TIER_L2,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::search::DisplayType;
+
+        let dir = std::env::temp_dir().join(format!(
+            "v262_rc7_mvm_baseline_waves_{}",
+            Uuid::now_v7()
+        ));
+        let seed_dir = dir.join("cold_seed_data");
+        let cold_dir = dir.join("cold_seed_store");
+        let mvm_dir = dir.join("mvm_data");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        std::fs::create_dir_all(&cold_dir).unwrap();
+        std::fs::create_dir_all(&mvm_dir).unwrap();
+
+        let now_ms = Utc::now().timestamp_millis();
+        let current_start_ms = now_ms - 2 * 3_600_000;
+        let mk_rec = |ts_ms: i64, class_uid: u32, source: &str, payload: Value, seq: u64| {
+            let st_id = deterministic_source_type_id(source);
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: mint_uuidv8(ts_ms, class_uid, st_id, seq),
+                event_time_ms: ts_ms,
+                ingest_time_ms: ts_ms,
+                class_uid,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: st_id,
+                source_type: source.to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        // Export one real cold Parquet segment containing 3 rows inside the current 2h window
+        // (earliest `first_seen` at `now_ms - 90m`, dst `198.51.100.99`) so Multi-VM multi-wave
+        // execution MUST scan it ONCE on Wave 0 and NEVER double-count it on Wave 1.
+        let cold_earliest_ms = now_ms - 90 * 60_000;
+        let cold_recs = vec![
+            mk_rec(
+                cold_earliest_ms,
+                4001,
+                "zeek_conn",
+                serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": {"ip": "10.251.0.99"},
+                    "dst_endpoint": {"ip": "198.51.100.99", "port": 4444},
+                }),
+                1,
+            ),
+            mk_rec(
+                cold_earliest_ms + 1_000,
+                4001,
+                "zeek_conn",
+                serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": {"ip": "10.251.0.99"},
+                    "dst_endpoint": {"ip": "198.51.100.99", "port": 4444},
+                }),
+                2,
+            ),
+            mk_rec(
+                cold_earliest_ms + 2_000,
+                4001,
+                "zeek_conn",
+                serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": {"ip": "10.251.0.99"},
+                    "dst_endpoint": {"ip": "198.51.100.99", "port": 4444},
+                }),
+                3,
+            ),
+        ];
+        let coord = ManifestCoordinator::open(&seed_dir).unwrap();
+        let seg_path = seed_dir.join("rc7_cold_baseline.seg");
+        let cold_meta = SegmentWriter::write_to_file(
+            &seg_path,
+            cold_recs,
+            WriterConfig {
+                segment_id: "rc7_cold_baseline".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(
+                    &cold_meta,
+                    "rc7_cold_baseline.seg".to_string(),
+                    TIER_L2,
+                ),
+                None,
+            )
+            .unwrap();
+        let cold_seed_cfg = ColdTierConfig::local(&cold_dir, 0, 90)
+            .with_format(ColdTierFormat::Parquet);
+        let cold_seed_store = cold_seed_cfg.build_object_store().unwrap().unwrap();
+        let tier_rep = run_cold_tier_cycle_coordinated(
+            &coord,
+            &cold_seed_cfg,
+            cold_seed_store.as_ref(),
+            &ColdTierOptions::from_config(&cold_seed_cfg, 0),
+            now_ms + 120_000,
+        )
+        .unwrap();
+        assert_eq!(tier_rep.segments_tiered, 1);
+        let seed_snap = LiveOcsfStore::open_with_cold_tier(&seed_dir, cold_seed_cfg)
+            .unwrap()
+            .snapshot();
+        let cold_ref = seed_snap.cold_segments[0].clone();
+        let cold_pq_bytes = cold_seed_store.get_all(&cold_ref.object_key).unwrap();
+
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::default());
+        store.put(&cold_ref.object_key, &cold_pq_bytes).unwrap();
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: cold_ref.segment_id.clone(),
+                node_id: "compactor-0".to_string(),
+                tier: CatalogTier::Cold,
+                compaction_level: 2,
+                format: SegmentFormat::Parquet,
+                object_uri: format!("mem://{}", cold_ref.object_key),
+                object_key: cold_ref.object_key.clone(),
+                class_uid: cold_ref.class_uid,
+                ocsf_version: cold_ref.ocsf_version,
+                min_event_time_ms: cold_ref.min_event_time_ms,
+                max_event_time_ms: cold_ref.max_event_time_ms,
+                row_count: cold_ref.row_count,
+                bytes: cold_ref.bytes,
+                raw_wire_bytes: cold_ref.raw_wire_bytes,
+                source_type_ids: cold_ref.source_type_ids.clone(),
+                source_type_names: cold_ref.source_type_names.clone(),
+                tenant_ids: cold_ref.tenant_ids.clone(),
+                sha256: cold_ref.sha256.clone(),
+                created_at_ms: cold_ref.tiered_at_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        let register_hot = |seg_id: String, class_uid: u32, source: &str, recs: Vec<OcsfRecord>| {
+            let store = Arc::clone(&store);
+            let catalog = Arc::clone(&catalog);
+            let source = source.to_string();
+            async move {
+                let (bytes, meta) = SegmentWriter::write_to_vec(
+                    recs,
+                    WriterConfig {
+                        segment_id: seg_id.clone(),
+                        tenant_id: "default".to_string(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let key = format!("segments/{seg_id}.seg");
+                let sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&bytes));
+                store.put(&key, &bytes).unwrap();
+                let st_id = deterministic_source_type_id(&source);
+                catalog
+                    .register_segment(CatalogSegmentRecord {
+                        segment_id: seg_id.into(),
+                        node_id: "ingest-0".to_string(),
+                        tier: CatalogTier::Hot,
+                        compaction_level: 1,
+                        format: SegmentFormat::Seg,
+                        object_uri: format!("mem://{key}"),
+                        object_key: key,
+                        class_uid,
+                        ocsf_version: OcsfVersion::V1_10,
+                        min_event_time_ms: meta.min_event_time_ms,
+                        max_event_time_ms: meta.max_event_time_ms,
+                        row_count: meta.row_count,
+                        bytes: bytes.len() as u64,
+                        raw_wire_bytes: meta.raw_wire_bytes,
+                        source_type_ids: vec![st_id],
+                        source_type_names: BTreeMap::from([(st_id, source)]),
+                        tenant_ids: vec!["default".to_string()],
+                        sha256: sha,
+                        created_at_ms: now_ms,
+                        tombstoned_at_ms: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // 26 hot 4001 segments in the current 2h window -> forces 2 Multi-VM waves (24 + 2)!
+        // Each contributes 1 row to `198.51.100.99` -> exact total with 3 cold rows = 29 (NOT 32!).
+        for i in 0..26i64 {
+            let ts = now_ms - (60 - i) * 60_000;
+            register_hot(
+                format!("rc7_hot_net_{i:02}"),
+                4001,
+                "zeek_conn",
+                vec![mk_rec(
+                    ts,
+                    4001,
+                    "zeek_conn",
+                    serde_json::json!({
+                        "class_uid": 4001,
+                        "src_endpoint": {"ip": "10.251.0.99"},
+                        "dst_endpoint": {"ip": "198.51.100.99", "port": 4444},
+                    }),
+                    100 + i as u64,
+                )],
+            )
+            .await;
+        }
+        // 1 minority 1007 hot segment in the current 2h window.
+        register_hot(
+            "rc7_hot_proc_00".to_string(),
+            1007,
+            "sysmon",
+            vec![mk_rec(
+                now_ms - 10 * 60_000,
+                1007,
+                "sysmon",
+                serde_json::json!({
+                    "class_uid": 1007,
+                    "device": {"ip": "10.251.0.99"},
+                    "process": {"name": "rc7_beacon.exe"},
+                }),
+                500,
+            )],
+        )
+        .await;
+        // 15 distinct past hours in lookback `[current_start_ms - 7d .. current_start_ms - 1]`
+        // for `10.251.0.99 -> 8.8.8.8` -> guarantees `coverage: "full"`!
+        let lookback_recs: Vec<OcsfRecord> = (1..=15i64)
+            .map(|h| {
+                mk_rec(
+                    current_start_ms - h * 3_600_000 - 30_000,
+                    4001,
+                    "zeek_conn",
+                    serde_json::json!({
+                        "class_uid": 4001,
+                        "src_endpoint": {"ip": "10.251.0.99"},
+                        "dst_endpoint": {"ip": "8.8.8.8", "port": 53},
+                    }),
+                    1_000 + h as u64,
+                )
+            })
+            .collect();
+        register_hot("rc7_lookback_00".to_string(), 4001, "zeek_conn", lookback_recs).await;
+
+        let cold_cfg = ColdTierConfig::local(dir.join("mvm_cold_cache"), 7, 90);
+        let backend = Arc::new(
+            NanoOcsfBackend::open_with_multi_vm(&mvm_dir, catalog, store, cold_cfg).unwrap(),
+        );
+        let req = SearchRequest {
+            query: r#"src_endpoint.ip="10.251.0.99" | baseline window=7d"#.to_string(),
+            time_range: TimeRangeInput::new(
+                chrono::DateTime::from_timestamp_millis(current_start_ms).unwrap(),
+                chrono::DateTime::from_timestamp_millis(now_ms + 60_000).unwrap(),
+            ),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let resp = backend
+            .execute_search(&req, &ScopeSet::unrestricted())
+            .await
+            .unwrap();
+        assert_eq!(resp.display_type, Some(DisplayType::Baseline));
+        assert!(
+            !resp.truncated,
+            "27 hot segments (< 160 cap) must complete across 2 waves without truncation: {:?}",
+            resp.warnings
+        );
+        let dest_ip_row = resp
+            .results
+            .iter()
+            .find(|r| r["dimension"] == "dest_ip" && r["value"] == "198.51.100.99")
+            .expect("missing new dest_ip 198.51.100.99 across Multi-VM waves");
+        assert_eq!(
+            dest_ip_row["count"].as_u64(),
+            Some(29),
+            "26 hot segments across 2 waves + 3 cold Parquet rows MUST sum to 29 (zero cold double-counting!)"
+        );
+        assert_eq!(dest_ip_row["coverage"].as_str(), Some("full"));
+        assert_eq!(
+            dest_ip_row["first_seen"].as_str(),
+            Some(format_epoch_ms_rfc3339(cold_earliest_ms).as_str()),
+            "first_seen must preserve earliest timestamp across cold + multi-wave hot segments"
+        );
+        assert!(
+            resp.results
+                .iter()
+                .any(|r| r["dimension"] == "process_name" && r["value"] == "rc7_beacon.exe"),
+            "minority 1007 process_name must be preserved in Multi-VM Wave 0"
+        );
+        assert!(
+            !resp.results.iter().any(|r| r["value"] == "8.8.8.8"),
+            "lookback-known destination 8.8.8.8 must not appear as new"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

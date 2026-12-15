@@ -14,6 +14,7 @@ mod ast;
 pub(crate) mod clickhouse_sql_gen;
 pub mod complexity;
 pub mod generated_sql_tripwire;
+pub mod impact_analysis;
 pub(crate) mod command_outputs;
 mod parser;
 pub(crate) use parser::search_wildcards_to_like;
@@ -105,6 +106,10 @@ pub use parser::strip_comments;
 pub fn has_outer_time_modifiers(query: &str) -> bool {
     !parser::extract_time_modifier_tokens(&parser::strip_comments(query)).is_empty()
 }
+pub use impact_analysis::{
+    deterministic_rewrite_npl, extract_query_field_refs, query_matches_parser_scope,
+    QueryFieldRefs,
+};
 pub use pretty_print::PrettyPrint;
 pub use sql_gen::{SqlGenError, TimeRange};
 pub use time_bins::{resolve_timechart_bins, round_span_for_bins};

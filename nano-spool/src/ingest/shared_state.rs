@@ -671,12 +671,19 @@ impl fmt::Debug for PgSharedIngestState {
 }
 
 /// Default max PostgreSQL connections for [`PgSharedIngestState`] (D30-16).
+#[cfg(test)]
 const DEFAULT_SHARED_STATE_MAX_CONNECTIONS: u32 = 4;
 
+#[cfg(test)]
 fn parse_shared_state_max_connections(raw: Option<&str>) -> u32 {
-    raw.and_then(|s| s.trim().parse::<u32>().ok())
+    parse_shared_state_max_connections_with_default(raw, DEFAULT_SHARED_STATE_MAX_CONNECTIONS)
+}
+
+fn parse_shared_state_max_connections_with_default(raw: Option<&str>, default: u32) -> u32 {
+    raw.filter(|s| !nano_budget::is_auto_or_empty(s))
+        .and_then(|s| s.trim().parse::<u32>().ok())
         .map(|v| v.clamp(1, 64))
-        .unwrap_or(DEFAULT_SHARED_STATE_MAX_CONNECTIONS)
+        .unwrap_or_else(|| default.clamp(1, 64))
 }
 
 fn is_pg_insufficient_privilege_code(code: Option<&str>) -> bool {
@@ -796,10 +803,11 @@ impl PgSharedIngestState {
 
     /// Connect and create the tables. Safe to call from inside or outside a runtime.
     pub fn connect(url: &str) -> Result<Self> {
-        let max_conns = parse_shared_state_max_connections(
+        let max_conns = parse_shared_state_max_connections_with_default(
             std::env::var("NANO_SHARED_STATE_MAX_CONNECTIONS")
                 .ok()
                 .as_deref(),
+            nano_budget::RuntimeResourceBudget::detect().pg_pool_max_connections(),
         );
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1529,12 +1537,37 @@ mod tests {
             "PG_SCHEMA must create idx_nanostore_ingest_quota_window"
         );
 
-        // 2. Pool cap defaults to 4 and clamps 1..=64.
+        // 2. Pool cap defaults to 4 (or caller-supplied nano-budget default) and clamps 1..=64.
         assert_eq!(parse_shared_state_max_connections(None), 4);
         assert_eq!(parse_shared_state_max_connections(Some("bad")), 4);
         assert_eq!(parse_shared_state_max_connections(Some("0")), 1);
         assert_eq!(parse_shared_state_max_connections(Some("12")), 12);
         assert_eq!(parse_shared_state_max_connections(Some("500")), 64);
+        assert_eq!(parse_shared_state_max_connections_with_default(None, 16), 16);
+        assert_eq!(
+            parse_shared_state_max_connections_with_default(Some(""), 16),
+            16
+        );
+        assert_eq!(
+            parse_shared_state_max_connections_with_default(Some("auto"), 16),
+            16
+        );
+        assert_eq!(
+            parse_shared_state_max_connections_with_default(Some(" AUTO "), 32),
+            32
+        );
+        assert_eq!(
+            parse_shared_state_max_connections_with_default(Some("12"), 32),
+            12
+        );
+        assert_eq!(
+            parse_shared_state_max_connections_with_default(Some("0"), 32),
+            1
+        );
+        assert_eq!(
+            parse_shared_state_max_connections_with_default(Some("500"), 32),
+            64
+        );
 
         // 3. InMemorySharedIngestState prunes expired `idem` and orphaned `owned` entries.
         let s = InMemorySharedIngestState::new();

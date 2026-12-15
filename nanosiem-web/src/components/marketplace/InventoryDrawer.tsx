@@ -3,10 +3,11 @@ import type { ReactNode } from 'react';
 import { DetailSheet } from '@/components/ui/detail-sheet';
 import { Button } from '@/components/ui/button';
 import { inventoryAction, inventoryReason, type InventoryItem } from '@/lib/api/marketplace-inventory';
-import { capabilityLabel, executionStageLabel, humanizeEnum, inventoryHealthLabel } from '@/lib/marketplace-labels';
+import { bulkFeedSupportsIpGeoReplacement, getBulkFeedSpec } from '@/lib/api/marketplace';
+import { capabilityLabel, executionBackendLabel, executionStageLabel, humanizeEnum, inventoryHealthLabel } from '@/lib/marketplace-labels';
 import { formatUTCCompact } from '@/lib/date-utils';
 import { BundleFeedStatus } from './BundleFeedStatus';
-import { SandboxBadge } from './InventoryCard';
+import { MetaBadge, SandboxBadge } from './InventoryCard';
 
 export interface InventoryDrawerActions {
   onInstall?: () => void;
@@ -27,9 +28,11 @@ export function InventoryDrawer({ item, onClose, busy, entitlement, actions }: {
 }) {
   const { onInstall, onToggle, onConfigure, onConnect, onEdit, onUninstall } = actions;
   const btn = 'h-7 text-[11.5px]';
+  const bulkFeedSpec = item.entry ? getBulkFeedSpec(item.entry) : null;
+  const supportsIpGeoReplace = item.entry ? bulkFeedSupportsIpGeoReplacement(item.entry) : false;
   return <DetailSheet open onOpenChange={open => { if (!open) onClose(); }} size="md" breadcrumb={['Marketplace', humanizeEnum(item.kind)]}
     title={item.name} description={item.description || inventoryReason(item)}
-    meta={<span className="font-mono">{item.id} · {inventoryHealthLabel(item.effective_health)}</span>}
+    meta={<span className="font-mono inline-flex items-center gap-1.5 flex-wrap">{item.id} · {inventoryHealthLabel(item.effective_health)}{item.entry?.execution_backend === 'bulk_feed' && <MetaBadge><span data-testid="bulk-feed-badge">{executionBackendLabel('bulk_feed')}</span></MetaBadge>}</span>}
     footer={<>
       {item.installed && onUninstall && <Button size="sm" variant="outline" className={`${btn} mr-auto`} disabled={busy} onClick={onUninstall}>Uninstall</Button>}
       {item.can_edit && onEdit && <Button size="sm" variant="outline" className={btn} disabled={busy} onClick={onEdit}>Edit provider</Button>}
@@ -43,6 +46,19 @@ export function InventoryDrawer({ item, onClose, busy, entitlement, actions }: {
       <dt className="text-muted-foreground">Item</dt><dd className="font-mono break-all">{item.id}</dd>
       <dt className="text-muted-foreground">Category</dt><dd>{humanizeEnum(item.category)}</dd>
       <dt className="text-muted-foreground">Execution</dt><dd className="font-mono">{executionStageLabel(item.execution_stage)}</dd>
+      {bulkFeedSpec?.slot && (
+        <>
+          <dt className="text-muted-foreground">Feed slot</dt>
+          <dd className="font-mono">
+            {bulkFeedSpec.slot}
+            {supportsIpGeoReplace && (
+              <span className="ml-1.5 inline-flex items-center rounded-sm border border-primary/30 bg-primary/10 px-1.5 py-px text-[10px] text-primary">
+                can replace ip_geo
+              </span>
+            )}
+          </dd>
+        </>
+      )}
       <dt className="text-muted-foreground">Health</dt><dd>{item.reason ? `${inventoryHealthLabel(item.effective_health)} · ${inventoryReason(item)}` : inventoryHealthLabel(item.effective_health)}</dd>
       {item.sandbox && <><dt className="text-muted-foreground">Sandbox</dt><dd data-testid="inventory-sandbox">
         <SandboxBadge item={item} />

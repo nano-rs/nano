@@ -900,6 +900,10 @@ export function useAuth(): AuthContextType {
   return context;
 }
 
+export function useAuthOptional(): AuthContextType | undefined {
+  return useContext(AuthContext);
+}
+
 // ============================================================================
 // Utility: Get OIDC state for callback handling
 // ============================================================================

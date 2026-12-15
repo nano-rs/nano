@@ -13,10 +13,24 @@ const EXECUTION_STAGE_LABELS: Record<string, string> = {
   tenant_scheduled_publication: 'Scheduled refresh',
   identity_directory_sync: 'Directory sync',
   scheduled_pull: 'Scheduled pull',
+  declarative_bulk_feed: 'Declarative Bulk Feed',
 };
 
 export function executionStageLabel(stage: string | null | undefined): string {
   return own(EXECUTION_STAGE_LABELS, stage) ?? 'Enrichment';
+}
+
+const EXECUTION_BACKEND_LABELS: Record<string, string> = {
+  bulk_feed: 'Declarative Bulk Feed',
+  deno: 'Wasm Sandbox',
+  native: 'Built-in Native',
+  identity: 'Identity Sync',
+  collector: 'Pull Collector',
+  lookup: 'Declarative Lookup',
+};
+
+export function executionBackendLabel(backend: string | null | undefined): string {
+  return own(EXECUTION_BACKEND_LABELS, backend) ?? (backend ? humanizeEnum(backend) : 'Unknown');
 }
 
 /** `pull` collector delivery: the vendor API the customer connected, never HEC. */
@@ -64,7 +78,7 @@ export function inventoryHealthLabel(health: string): string {
 
 /** Capabilities / categories / enrichment types: known copy, else words. */
 const CAPABILITY_LABELS: Record<string, string> = {
-  ip: 'IP', ip_geo: 'IP geo', ip_asn: 'IP ASN', asn: 'ASN', geo: 'geo', geoip: 'GeoIP',
+  ip: 'IP', ip_geo: 'IP geo', ip_asn: 'IP ASN', ip_context: 'IP context', asn: 'ASN', geo: 'geo', geoip: 'GeoIP',
   ioc: 'IOC', threat_intel: 'threat intel', ip_reputation: 'IP reputation',
   domain_reputation: 'domain reputation', hash_reputation: 'hash reputation',
   tor_exit_nodes: 'Tor exit nodes', identity: 'identity', vulnerability: 'vulnerability',

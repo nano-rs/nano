@@ -909,7 +909,9 @@ pub fn compute_truncated_from_warnings(warnings: Option<&[QueryWarningOutput]>) 
     };
     warnings.iter().any(|w| {
         let code = w.code.trim().to_ascii_uppercase();
-        code.ends_with("_TRUNCATED") || code == "PARTIAL_RESULTS_DEGRADED"
+        code.ends_with("_TRUNCATED")
+            || code == "PARTIAL_RESULTS_DEGRADED"
+            || code == "RETRO_INDICATOR_SOURCE_UNAVAILABLE"
     })
 }
 
@@ -1558,8 +1560,16 @@ pub struct RetroResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<RetroListRow>>,
     /// Indicators with zero hits in the environment (list submode).
+    /// Omitted (`None`) when `rows_truncated == Some(true)` or an indicator
+    /// source was unavailable because unmatched indicators cannot be confirmed
+    /// as zero-hit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_hits: Option<Vec<String>>,
+    /// Exact count of scanned indicators with zero hits (list submode), even
+    /// when `no_hits` is display-capped. Omitted (`None`) when `rows_truncated`
+    /// is `Some(true)` or an indicator source was unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_hits_total: Option<usize>,
 
     // ── pivot submode ──
     /// Entity rows (pivot submode).
@@ -1576,6 +1586,23 @@ pub struct RetroResponse {
     /// Whether more rows exist past this page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_more: Option<bool>,
+
+    // ── truncation & degraded-source status ──
+    /// `true` when the indicator set exceeded the scan/feed ceiling and was truncated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indicators_truncated: Option<bool>,
+    /// `true` when matched events hit the row scan budget so hit counts are
+    /// lower bounds and `no_hits` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_truncated: Option<bool>,
+    /// `true` when the retro hunt ran on partial or degraded data (indicator cap,
+    /// row cap, or indicator source outage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
+    /// Structured warnings (e.g. `RETRO_INDICATOR_SOURCE_UNAVAILABLE`,
+    /// `RETRO_INDICATORS_TRUNCATED`, `RETRO_SCAN_TRUNCATED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<Vec<QueryWarningOutput>>,
 }
 
 /// Request for querying by UDM field

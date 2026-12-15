@@ -232,17 +232,15 @@ pub const STALE_FOLD_AGE_MS: i64 = 8 * DAY_MS;
 /// How long a caller waits for another caller already folding the same segment.
 const INFLIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Cgroup-scaled default fold cache byte budget (`24 MiB` on `<= 5_120 MiB`, `64 MiB` above).
+/// Dynamically scaled default fold cache byte budget (`clamp(4% RAM, 64 MiB, 2 GiB)` via
+/// [`nano_budget::RuntimeResourceBudget::risk_aggregate_max_bytes`]).
 pub fn default_risk_aggregate_max_bytes() -> usize {
-    if nano_spool::sizing::effective_container_memory_mib() <= 5_120 {
-        24 * 1024 * 1024
-    } else {
-        DEFAULT_RISK_AGGREGATE_MAX_BYTES
-    }
+    nano_budget::RuntimeResourceBudget::detect().risk_aggregate_max_bytes()
 }
 
 pub fn max_bytes_from(raw: Option<&str>) -> usize {
-    raw.and_then(|s| s.trim().parse::<usize>().ok())
+    raw.filter(|s| !nano_budget::is_auto_or_empty(s))
+        .and_then(nano_budget::parse_human_memory_bytes)
         .filter(|&n| n > 0)
         .unwrap_or_else(default_risk_aggregate_max_bytes)
 }

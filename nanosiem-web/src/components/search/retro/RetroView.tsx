@@ -33,6 +33,8 @@ import { CachedNotice } from '../CachedNotice';
 import { RetroSummary } from './RetroSummary';
 import { RetroCampaign } from './RetroCampaign';
 import { RetroPivot } from './RetroPivot';
+import { RetroTruncationBanner } from './RetroTruncationBanner';
+import { getRetroCompleteness } from './completeness';
 import { nplExactEquals } from '@/lib/npl-quote';
 import { csvExportFilename, downloadCsv } from '@/lib/csv-download';
 import { OCSF_EXTRA_HOST_IDENTITY_FIELDS, OCSF_EXTRA_USER_IDENTITY_FIELDS } from '@/lib/asset-pivot';
@@ -173,18 +175,20 @@ export function RetroView({
   const axis: RetroAxis = data?.axis ?? marker.axis;
   const active: ViewId = submode === 'pivot' ? (axis === 'user' ? 'user' : 'asset') : (submode as ViewId);
 
+  const completeness = useMemo(() => getRetroCompleteness(data), [data]);
+
   // NAN-1594: once the active view has loaded, background-prefetch the other
   // pivot axes (by asset / by user) so switching tabs is instant. Non-blocking
   // and best-effort; uses the exact rewritten query the pivot will run so the
   // prefetch cache key matches the live fetch (and warms the backend cache too).
   useEffect(() => {
-    if (!data || loading || !timeRange) return;
+    if (!data || loading || !timeRange || completeness.sourceUnavailable) return;
     for (const ax of ['asset', 'user'] as const) {
       if (submode === 'pivot' && axis === ax) continue; // already showing this axis
       prefetchRetro(rewriteRetroQuery(query, ax, marker.indicator), timeRange, ax);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, loading, query, axis, submode, timeRange?.start, timeRange?.end]);
+  }, [data, loading, query, axis, submode, timeRange?.start, timeRange?.end, completeness.sourceUnavailable]);
 
   // Summary (one indicator) and Campaign (a list/feed of indicators) are
   // mutually exclusive on the source — you can't toggle a single IOC into a
@@ -271,7 +275,7 @@ export function RetroView({
         indicator <span className="font-mono text-fg">{marker.indicator ?? data?.indicator?.value ?? ''}</span>
       </span>
     );
-    count = '1 indicator';
+    count = completeness.isPartial ? '1 indicator · partial' : '1 indicator';
   } else if (submode === 'pivot') {
     scope = (
       <span>
@@ -279,7 +283,8 @@ export function RetroView({
       </span>
     );
     const n = data?.rows?.length ?? 0;
-    count = `${n}${hasMore ? '+' : ''} ${axis === 'user' ? 'users' : 'assets'}`;
+    const moreSuffix = hasMore || completeness.rowsTruncated ? '+' : '';
+    count = `${n}${moreSuffix} ${axis === 'user' ? 'users' : 'assets'}${completeness.isPartial ? ' · partial' : ''}`;
   } else {
     scope = (
       <span>
@@ -287,7 +292,15 @@ export function RetroView({
       </span>
     );
     if (data) {
-      count = `${data.rows?.length ?? 0} hit · ${data.total_indicators ?? data.rows?.length ?? 0} total`;
+      const hitCount = data.rows?.length ?? 0;
+      if (completeness.isPartial) {
+        count = `${hitCount.toLocaleString()}${completeness.rowsTruncated ? '+' : ''} hit · partial`;
+      } else if (typeof data.no_hits_total === 'number' && Number.isFinite(data.no_hits_total)) {
+        const totalNoHits = Math.max(data.no_hits_total, data.no_hits?.length ?? 0);
+        count = `${hitCount.toLocaleString()} hit · ${totalNoHits.toLocaleString()} no hits`;
+      } else {
+        count = `${hitCount.toLocaleString()} hit · ${(data.total_indicators ?? hitCount).toLocaleString()} total`;
+      }
     }
   }
 
@@ -306,6 +319,8 @@ export function RetroView({
         onDownload={csv ? () => downloadCsv(csv, csvExportFilename('retro')) : undefined}
       />
 
+      {data && <RetroTruncationBanner data={data} />}
+
       {error && (
         <div className="m-4 rounded-lg border border-[oklch(62%_0.18_28/0.4)] p-4 text-[12px] text-[oklch(72%_0.17_28)]">
           Failed to load retro hunt: {error.message}
@@ -322,14 +337,17 @@ export function RetroView({
         <RetroSummary
           indicator={data.indicator as RetroIndicator}
           totalHosts={data.total_hosts}
+          rowsTruncated={completeness.rowsTruncated}
           onPivot={(id) => openEntity(id, 'asset', data?.indicator?.first_seen, data?.indicator?.last_seen)}
           onOpenIndicator={openIndicatorEvents}
         />
       )}
 
       {data && submode === 'summary' && !data.indicator && (
-        <div className="flex items-center justify-center py-12 text-[12px] font-mono text-fg-3">
-          No retention hits for this indicator.
+        <div className="flex items-center justify-center py-12 px-4 text-center text-[12px] font-mono text-fg-3">
+          {completeness.isPartial
+            ? 'No hits found in partial scan — coverage was incomplete, so this indicator cannot be confirmed clean.'
+            : 'No retention hits for this indicator.'}
         </div>
       )}
 
@@ -338,6 +356,10 @@ export function RetroView({
           rows={(data.rows ?? []) as RetroListRow[]}
           totalIndicators={data.total_indicators ?? data.rows?.length ?? 0}
           noHits={data.no_hits ?? []}
+          noHitsTotal={data.no_hits_total}
+          partial={completeness.isPartial}
+          rowsTruncated={completeness.rowsTruncated}
+          indicatorsTruncated={completeness.indicatorsTruncated}
           totalHosts={data.total_hosts}
           hasMore={hasMore}
           loadingMore={loadingMore}
@@ -350,6 +372,8 @@ export function RetroView({
         <RetroPivot
           axis={axis}
           rows={(data.rows ?? []) as RetroPivotRow[]}
+          partial={completeness.isPartial}
+          rowsTruncated={completeness.rowsTruncated}
           hasMore={hasMore}
           loadingMore={loadingMore}
           onLoadMore={loadMore}

@@ -9666,19 +9666,7 @@ fn select_promoted_cold_scalar_cols(cols: Vec<String>, cap: usize) -> (Vec<Strin
 }
 
 fn segment_may_have_spilled_root_for_export(reader: &SegmentReader) -> bool {
-    let footer = reader.footer();
-    let non_unmapped_scalars = footer
-        .all_scalar_columns
-        .iter()
-        .filter(|c| {
-            !c.starts_with('_')
-                && c.as_str() != crate::storage::UNMAPPED_TAIL_COLUMN
-                && c.as_str() != "unmapped"
-                && !c.starts_with("unmapped.")
-        })
-        .count();
-    let floor = crate::storage::MAX_PROMOTED_NON_UNMAPPED_COLS.saturating_sub(32);
-    non_unmapped_scalars.saturating_add(footer.all_array_paths.len()) >= floor
+    reader.may_have_spilled_root_columns()
 }
 
 fn open_cold_parquet_export_conn(

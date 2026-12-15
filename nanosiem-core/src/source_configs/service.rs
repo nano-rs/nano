@@ -796,6 +796,12 @@ impl SourceConfigService {
                 );
                 if stem_changed && old_path.exists() {
                     let new_path = self.get_config_file_path(&updated.config_type, &updated.name);
+                    // R2-16: Remove companion platform-owned FDR lookups file BEFORE removing
+                    // the main source TOML so an API crash in this window never leaves an
+                    // orphaned `_fdr_lookups_<safe>.toml` referencing a deleted source.
+                    if old_type == "crowdstrike_fdr" {
+                        self.remove_fdr_lookups_file(&old_name).await;
+                    }
                     if let Err(err) = tokio::fs::remove_file(&old_path).await {
                         // Don't fail the update on cleanup error; just warn —
                         // the DB rename has committed and the old file is at
@@ -901,7 +907,18 @@ impl SourceConfigService {
     fn validate_name(name: &str) -> Result<(), SourceConfigServiceError> {
         // Shared with the legacy log-source path (NAN-1371).
         crate::config_safety::validate_config_name(name)
-            .map_err(SourceConfigServiceError::InvalidConfig)
+            .map_err(SourceConfigServiceError::InvalidConfig)?;
+        // R2-16: Reject source names whose Vector-safe stem starts with the reserved
+        // platform companion prefix (`_fdr_lookups_`) so a tenant source cannot collide
+        // with an FDR source's `_fdr_lookups_<safe>.toml` companion file.
+        if Self::safe_name(name).starts_with(crowdstrike_fdr::FDR_LOOKUPS_FILE_PREFIX) {
+            return Err(SourceConfigServiceError::InvalidConfig(format!(
+                "Source configuration name '{}' must not start with reserved prefix '{}'",
+                name,
+                crowdstrike_fdr::FDR_LOOKUPS_FILE_PREFIX
+            )));
+        }
+        Ok(())
     }
 
     /// Per-driver validation of the `connection_config` JSON payload.
@@ -1161,8 +1178,13 @@ impl SourceConfigService {
             self.undeploy_with(id, crate::parsers::unrouted::ReportMode::BINDINGS_NOTES).await?;
         }
 
-        // Remove config file (Vector mode only)
+        // Remove config file (Vector mode only).
+        // R2-16: Remove companion `_fdr_lookups_<safe>.toml` BEFORE the main source file
+        // so an API crash in this window never leaves an orphaned lookups pipeline.
         if !is_nanostore_native_pull_mode() {
+            if config.config_type == "crowdstrike_fdr" {
+                self.remove_fdr_lookups_file(&config.name).await;
+            }
             let config_file = self.get_config_file_path(&config.config_type, &config.name);
             if config_file.exists() {
                 tokio::fs::remove_file(&config_file).await?;
@@ -2495,6 +2517,13 @@ impl SourceConfigService {
             return self.finish_removal(id, &config.name, watch).await;
         }
 
+        // Remove companion platform-owned FDR lookups file FIRST so Vector's
+        // config watcher never briefly sees `_fdr_lookups_<safe>.toml` referencing
+        // a deleted `<safe>_source.lookups` output.
+        if config.config_type == "crowdstrike_fdr" {
+            self.remove_fdr_lookups_file(&config.name).await;
+        }
+
         // Remove config file
         let config_file = self.get_config_file_path(&config.config_type, &config.name);
         if config_file.exists() {
@@ -2923,6 +2952,10 @@ impl SourceConfigService {
         // NAN-4936: tenant values (credential values included, which cannot be
         // rejected) must never expand against the live Vector's secret
         // environment; `$$` reads back as a literal `$` (Azure's `$Default`).
+        // CrowdStrike FDR lookups are emitted separately into a platform-owned
+        // `_fdr_lookups_<safe>.toml` file (with no `[sources.*]` table) by
+        // `sync_fdr_lookups_files`, so this source file never contains live
+        // `${...}` interpolations and passes Vector's `env -i` cold-start guard.
         Ok(super::isolation::escape_env_interpolation(&toml))
     }
 
@@ -3917,6 +3950,17 @@ impl SourceConfigService {
         &self,
         report: crate::parsers::unrouted::ReportMode,
     ) -> Result<(), SourceConfigServiceError> {
+        // Reconcile separate platform-owned `_fdr_lookups_<safe>.toml` files BEFORE
+        // staging/reloading the parser tree so Vector always sees a consistent set of
+        // lookup pipelines matching currently-live `crowdstrike_fdr` sources on disk.
+        // R2-16: Log and continue on error so a companion-file I/O hiccup never aborts
+        // the entire dynamic parser router update.
+        if let Err(err) = self.sync_fdr_lookups_files().await {
+            tracing::warn!(
+                error = %err,
+                "failed to reconcile CrowdStrike FDR lookups companion files; continuing dynamic router update"
+            );
+        }
         let pool = self.repository.pool();
         let mut parsers = crate::parsers::list_effective_deployed_parsers(pool)
             .await
@@ -4028,6 +4072,146 @@ impl SourceConfigService {
             .join("sources")
             .join("configs")
             .join(format!("{}.toml", stem))
+    }
+
+    fn get_fdr_lookups_file_path(&self, name: &str) -> PathBuf {
+        let stem = Self::safe_name(name);
+        self.configs_dir()
+            .join(crowdstrike_fdr::lookups_file_name(&stem))
+    }
+
+    /// Best-effort removal of a platform-owned `_fdr_lookups_<safe>.toml` companion file.
+    /// Verifies the platform header before unlinking so a legacy user-created file can never
+    /// be clobbered, and is always called BEFORE deleting/renaming the main source TOML (R2-16).
+    async fn remove_fdr_lookups_file(&self, name: &str) {
+        let lookups_file = self.get_fdr_lookups_file_path(name);
+        if let Ok(text) = tokio::fs::read_to_string(&lookups_file).await {
+            if text.lines().next() == Some(crowdstrike_fdr::FDR_LOOKUPS_PLATFORM_HEADER) {
+                if let Err(err) = tokio::fs::remove_file(&lookups_file).await {
+                    tracing::warn!(
+                        path = %lookups_file.display(),
+                        error = %err,
+                        "failed to remove CrowdStrike FDR lookups companion file"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Reconcile separate platform-owned `_fdr_lookups_<safe>.toml` files in `sources/configs/`.
+    ///
+    /// Emitted ONLY when an explicit lookups base URL is configured (matching
+    /// `nano-connector/src/service/ingest.rs` precedence, never defaulting to a dead port),
+    /// Vector has not marked FDR lookups disabled via `.nano-fdr-lookups-disabled` (nor has
+    /// `NANO_FDR_LOOKUPS_TOKEN` been explicitly set blank in this process, P2-6 / R3-6),
+    /// AND the corresponding `<safe>.toml` pull-source file exists on disk. Stale platform-owned
+    /// `_fdr_lookups_*.toml` files for undeployed, renamed, deleted, quarantined, or
+    /// token-disabled sources are removed so Vector never retains a dangling `<source>.lookups`
+    /// reference or posts empty `X-Nano-Internal-Token` headers.
+    async fn sync_fdr_lookups_files(&self) -> Result<(), SourceConfigServiceError> {
+        let configs_dir = self.configs_dir();
+        let base_url = crowdstrike_fdr::resolve_lookups_base_url();
+        let deployed = self.repository.list_deployed().await?;
+        let deployed_fdr_names: Vec<String> = deployed
+            .into_iter()
+            .filter(|cfg| cfg.config_type == "crowdstrike_fdr")
+            .map(|cfg| cfg.name)
+            .collect();
+        Self::reconcile_fdr_lookups_files_in_dir(
+            &configs_dir,
+            &deployed_fdr_names,
+            base_url.as_deref(),
+            None,
+        )
+        .await
+    }
+
+    /// Returns `true` when FDR lookups companion files must be suppressed (P2-6 / R3-6):
+    /// either `vector-entrypoint.sh` wrote `.nano-fdr-lookups-disabled` into `configs_dir`
+    /// because Vector started with a blank/unset `NANO_FDR_LOOKUPS_TOKEN`, or this process's
+    /// own `NANO_FDR_LOOKUPS_TOKEN` environment variable is explicitly set to blank/whitespace.
+    pub(crate) fn fdr_lookups_disabled_in_dir(
+        configs_dir: &std::path::Path,
+        env_token: Option<&str>,
+    ) -> bool {
+        if configs_dir
+            .join(crowdstrike_fdr::FDR_LOOKUPS_DISABLED_SENTINEL)
+            .exists()
+        {
+            return true;
+        }
+        env_token.is_some_and(|t| t.trim().is_empty())
+    }
+
+    /// Pure filesystem reconciliation for `_fdr_lookups_<safe>.toml` files inside `configs_dir`.
+    /// `env_token_override` is `None` in production (reads `NANO_FDR_LOOKUPS_TOKEN`) and
+    /// `Some(opt)` in deterministic unit tests.
+    pub(crate) async fn reconcile_fdr_lookups_files_in_dir(
+        configs_dir: &std::path::Path,
+        deployed_fdr_names: &[String],
+        base_url: Option<&str>,
+        env_token_override: Option<Option<&str>>,
+    ) -> Result<(), SourceConfigServiceError> {
+        let env_token_owned = match env_token_override {
+            Some(v) => v.map(str::to_string),
+            None => std::env::var("NANO_FDR_LOOKUPS_TOKEN").ok(),
+        };
+        let disabled = Self::fdr_lookups_disabled_in_dir(configs_dir, env_token_owned.as_deref());
+        let mut wanted: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        if !disabled {
+            if let Some(url) = base_url {
+                for name in deployed_fdr_names {
+                    let safe_name = Self::safe_name(name);
+                    let source_name = format!("{safe_name}_source");
+                    let src_path = configs_dir.join(format!("{safe_name}.toml"));
+                    // Only emit the companion lookups pipeline when the live `<safe>.toml`
+                    // file exists AND still declares `[sources.<safe>_source]` (a cold-start
+                    // quarantined stub replaces `[sources.*]` with `[transforms.*]` and has no
+                    // `.lookups` named output).
+                    let Ok(src_text) = tokio::fs::read_to_string(&src_path).await else {
+                        continue;
+                    };
+                    let expected_source_header = format!("[sources.{source_name}]");
+                    if !src_text.lines().any(|line| line.trim() == expected_source_header) {
+                        continue;
+                    }
+                    let filename = crowdstrike_fdr::lookups_file_name(&safe_name);
+                    let content =
+                        crowdstrike_fdr::render_lookups_pipeline(&safe_name, &source_name, url);
+                    Self::validate_generated_config(&content)?;
+                    tokio::fs::create_dir_all(configs_dir).await?;
+                    crate::parsers::vector_tree_write::write_if_changed(
+                        &configs_dir.join(&filename),
+                        &content,
+                    )
+                    .await?;
+                    wanted.insert(filename);
+                }
+            }
+        }
+
+        if let Ok(mut entries) = tokio::fs::read_dir(configs_dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let file_name = entry.file_name();
+                let name_str = file_name.to_string_lossy();
+                if !name_str.starts_with(crowdstrike_fdr::FDR_LOOKUPS_FILE_PREFIX)
+                    || !name_str.ends_with(".toml")
+                    || wanted.contains(name_str.as_ref())
+                {
+                    continue;
+                }
+                let path = entry.path();
+                // Only remove files carrying the platform header so a tenant-named
+                // source config starting with `_fdr_lookups_` can never be clobbered.
+                if let Ok(text) = tokio::fs::read_to_string(&path).await {
+                    if text.lines().next() == Some(crowdstrike_fdr::FDR_LOOKUPS_PLATFORM_HEADER) {
+                        let _ = tokio::fs::remove_file(&path).await;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Stable identifier stem for a source configuration. System-level

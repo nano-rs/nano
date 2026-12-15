@@ -192,3 +192,149 @@ fn refresh_probe_reads_every_replica_on_a_cluster() {
     assert!(sql.contains("countIf(status != 'Running' AND last_success_time >= toDateTime(?)) AS done"), "{sql}");
     assert_eq!(sql.matches('?').count(), 2);
 }
+
+/// P1-6 + P2-17: BulkFeed `ip_geo` rows MUST be tagged with `BULK_FEED_MARKER` (2)
+/// and commit/withdraw exclusively in `enrichment_slot_commits` so signed `.nanfeed`
+/// `platform_feed_commits` (`ipinfo_lite`) high-water fences and `reclaim()` are never poisoned.
+#[test]
+fn bulk_ip_geo_rows_use_marker_2_and_slot_commits_never_poison_platform_feed_commits() {
+    use crate::enrichment::bulk_feed::{BulkFeedSlot, BulkIpCidrSnapBuilder, IpFeedValue};
+    use std::collections::BTreeMap;
+
+    let mut b = BulkIpCidrSnapBuilder::new(
+        "maxmind_geo",
+        "maxmind",
+        BulkFeedSlot::IpGeo,
+        Some(BulkFeedSlot::IpGeo),
+        vec!["src_endpoint".to_string()],
+        1_770_000_000_000,
+        1_771_000_000_000,
+    );
+    let mut fields = BTreeMap::new();
+    fields.insert("country".to_string(), IpFeedValue::Str("Canada".to_string()));
+    fields.insert("country_code".to_string(), IpFeedValue::Str("CA".to_string()));
+    fields.insert("asn".to_string(), IpFeedValue::Int(64999));
+    fields.insert(
+        "as_name".to_string(),
+        IpFeedValue::Str("Bulk Override AS".to_string()),
+    );
+    b.add_ip_or_cidr("198.51.100.0/24", fields).unwrap();
+    let snap = b.build();
+
+    let (network, view) = snap.iter_cidrs().next().expect("one CIDR row");
+    let key = bulk_feed_storage_key("maxmind_geo", 1_770_000_000_123);
+    assert_eq!(key, "bulk_feed/maxmind_geo/1770000000123");
+
+    let ip_row = build_bulk_ip_geo_row(network, &view, &key, 1_770_000_000_123);
+    assert_eq!(ip_row.platform_feed, BULK_FEED_MARKER);
+    assert_eq!(ip_row.platform_feed, 2, "must not collide with signed platform_feed = 1");
+    assert_eq!(ip_row.network, "198.51.100.0/24");
+    assert_eq!(ip_row.country, "Canada");
+    assert_eq!(ip_row.country_code, "CA");
+    assert_eq!(ip_row.asn, "AS64999");
+    assert_eq!(ip_row.as_name, "Bulk Override AS");
+    assert_eq!(ip_row.source_id, key);
+
+    let commit = build_bulk_ip_geo_commit_row(
+        "maxmind_geo",
+        1_770_000_000_123,
+        &key,
+        Some("ip_geo"),
+        1_770_000_000_123,
+    );
+    assert_eq!(commit.slot, "ip_geo");
+    assert_eq!(commit.slug, "maxmind_geo");
+    assert_eq!(commit.storage_key, key);
+    assert_eq!(commit.replaces_slot, "ip_geo");
+
+    let withdraw = build_bulk_ip_geo_withdraw_row("maxmind_geo", 1_770_000_999_000, 1_770_000_999_000);
+    assert_eq!(withdraw.slot, "ip_geo");
+    assert_eq!(withdraw.slug, "maxmind_geo");
+    assert!(withdraw.storage_key.is_empty(), "empty storage_key cleanly restores signed ipinfo_lite");
+}
+
+/// R2-10: `BulkInstallLease` MUST implement `Drop` directly (mirroring `InstallLease`) so
+/// cancelling or aborting a task mid-load closes the detached PG connection and frees
+/// `INSTALL_LOCK_ID` immediately instead of returning a locked session to the pool.
+#[test]
+fn bulk_install_lease_implements_drop_directly() {
+    #[allow(drop_bounds)]
+    fn assert_direct_drop<T: Drop>() {}
+    assert_direct_drop::<BulkInstallLease>();
+    assert!(std::mem::needs_drop::<BulkInstallLease>());
+}
+
+/// R2-31: `next_platform_commit_sequence` MUST propagate ClickHouse read errors instead of
+/// falling back to `0` (which would write sequence `1`, lose `argMax`, and get reclaimed).
+#[tokio::test]
+async fn next_platform_commit_sequence_propagates_read_errors_and_increments_on_success() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. HTTP 500 error from ClickHouse must propagate as Err (never fallback to 1).
+    let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err_addr = err_listener.local_addr().unwrap();
+    let err_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = err_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 23\r\nConnection: close\r\n\r\nCode: 210. Read failed\n";
+            let _ = stream.write_all(resp).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    let err_client = clickhouse::Client::default().with_url(format!("http://{err_addr}"));
+    let err_loader = ClickHouseLoader::new(err_client.clone(), err_client);
+    let err = err_loader
+        .next_platform_commit_sequence()
+        .await
+        .expect_err("ClickHouse read error must be propagated, not swallowed as 0");
+    assert!(
+        err.to_string().contains("platform_feed_commits max sequence"),
+        "error should carry context: {err:#}"
+    );
+    let _ = err_srv.await;
+
+    // 2. Unreachable ClickHouse endpoint must also return Err.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let dead_client = clickhouse::Client::default().with_url(format!("http://{dead_addr}"));
+    let dead_loader = ClickHouseLoader::new(dead_client.clone(), dead_client);
+    assert!(
+        dead_loader.next_platform_commit_sequence().await.is_err(),
+        "connection error must propagate instead of returning 1"
+    );
+
+    // 3. Successful RowBinaryWithNamesAndTypes u64 response (41) returns 42.
+    let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ok_addr = ok_listener.local_addr().unwrap();
+    let ok_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = ok_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let mut body = Vec::new();
+            body.push(1u8); // 1 column
+            body.push(1u8); // column name len = 1
+            body.extend_from_slice(b"s");
+            body.push(6u8); // column type len = 6
+            body.extend_from_slice(b"UInt64");
+            body.extend_from_slice(&41u64.to_le_bytes());
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    let ok_client = clickhouse::Client::default().with_url(format!("http://{ok_addr}"));
+    let ok_loader = ClickHouseLoader::new(ok_client.clone(), ok_client);
+    let next = ok_loader
+        .next_platform_commit_sequence()
+        .await
+        .expect("valid max(sequence) should succeed");
+    assert_eq!(next, 42);
+    let _ = ok_srv.await;
+}

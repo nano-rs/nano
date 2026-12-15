@@ -41,6 +41,10 @@ use nano_spool::query::gear2_duckdb::{
 use nano_spool::query::{
     build_arrow_batch, record_batches_to_rows_limited, ColumnBuffer, DuckDbConfig, DuckDbExecutor,
 };
+use nano_spool::storage::entity_directory::{
+    configured_entity_dir_max_lease_age_ms, is_fdr_aidmaster_source_name, ExportedIdentityLease,
+    ExportedSensorBinding,
+};
 use nano_spool::storage::live_store::read_stripe_records;
 use nano_spool::storage::{LiveStoreSnapshot, SegmentReader};
 use nano_spool::types::{OcsfRecord, RbacScope};
@@ -284,6 +288,53 @@ pub const OCSF_VIEWS: &[OcsfViewDef] = &[
             "actor.user.name",
             "actor.process.name",
             "activity_id",
+        ],
+    },
+];
+
+/// Read-only Entity Directory DuckDB view name for priority-resolved IP lease timelines
+/// (requires `enrichments:view`; RBAC-filtered and GDPR-redacted).
+pub const ENTITY_DIRECTORY_LEASES_VIEW: &str = "entity_directory_leases";
+
+/// Read-only Entity Directory DuckDB view name for endpoint sensor / CrowdStrike FDR aidmaster
+/// bindings (requires `enrichments:view`; RBAC-filtered and GDPR-redacted).
+pub const ENTITY_DIRECTORY_SENSORS_VIEW: &str = "entity_directory_sensors";
+
+/// Read-only Entity Directory views materialized from `EntityDirectorySnapshot` inside the
+/// locked-down Agent Lane DuckDB sandbox (gated on `enrichments:view`).
+pub const ENTITY_DIRECTORY_VIEWS: &[OcsfViewDef] = &[
+    OcsfViewDef {
+        name: ENTITY_DIRECTORY_LEASES_VIEW,
+        class_uid: None,
+        class_name: "Entity Directory IP Leases",
+        description: "RBAC-filtered, GDPR-redacted time-versioned IP-to-host/user lease eras with non-DHCP [-20m, +20m] reassignment confidence (requires enrichments:view)",
+        key_fields: &[
+            "ip",
+            "hostname",
+            "user",
+            "source",
+            "identity_source",
+            "identity_confidence",
+            "reassignment_suspected",
+            "identity_gap_secs",
+            "priority",
+            "lease_start_ms",
+            "valid_to_ms",
+        ],
+    },
+    OcsfViewDef {
+        name: ENTITY_DIRECTORY_SENSORS_VIEW,
+        class_uid: None,
+        class_name: "Entity Directory Sensors",
+        description: "RBAC-filtered, GDPR-redacted endpoint sensor / CrowdStrike FDR aidmaster bindings (requires enrichments:view)",
+        key_fields: &[
+            "sensor_id",
+            "hostname",
+            "fqdn",
+            "os_name",
+            "source",
+            "observed_at_ms",
+            "is_fdr_aidmaster",
         ],
     },
 ];
@@ -1738,6 +1789,7 @@ fn is_forbidden_function_name(name_lower: &str) -> bool {
 
 fn is_allowed_view_name(name_lower: &str) -> bool {
     OCSF_VIEWS.iter().any(|v| v.name == name_lower)
+        || ENTITY_DIRECTORY_VIEWS.iter().any(|v| v.name == name_lower)
 }
 
 /// Extract CTE names declared in a leading `WITH [RECURSIVE] cte1 AS (...), cte2 AS (...) SELECT ...`.
@@ -2246,6 +2298,25 @@ pub fn sql_references_detection_finding(sql: &str) -> Result<bool, AgentLaneErro
     Ok(views.contains("ocsf_detection_finding"))
 }
 
+/// Returns `true` when `sql` references `entity_directory_leases` or `entity_directory_sensors`.
+/// Used to enforce `enrichments:view` fail-closed before touching `EntityDirectorySnapshot`.
+pub fn sql_references_entity_directory(sql: &str) -> Result<bool, AgentLaneError> {
+    let cleaned = validate_agentlane_sql(sql)?;
+    let (leases, sensors) = referenced_entity_directory_views(&cleaned);
+    Ok(leases || sensors)
+}
+
+fn referenced_entity_directory_views(validated_sql: &str) -> (bool, bool) {
+    let Ok(tokens) = tokenize_sql_strict(validated_sql) else {
+        return (false, false);
+    };
+    let views = extract_referenced_ocsf_views(&tokens);
+    (
+        views.contains(ENTITY_DIRECTORY_LEASES_VIEW),
+        views.contains(ENTITY_DIRECTORY_SENSORS_VIEW),
+    )
+}
+
 /// Derive the exact set of OCSF `class_uid`s required by a validated Agent Lane SQL query (P1-11).
 ///
 /// - Returns `None` when the unified `ocsf_events` view is referenced (all classes eligible).
@@ -2746,6 +2817,10 @@ impl AgentLaneExecutor {
 
     /// Execute a strictly read-only DuckDB SQL query over materialized OCSF `1.10.0` views
     /// backed by `nanostore` segments inside an isolated locked-down DuckDB sandbox.
+    ///
+    /// Fails closed on `entity_directory_*` views (`allow_entity_directory = false`);
+    /// callers that have verified `enrichments:view` must call
+    /// [`Self::execute_sql_with_quota_and_enrichment_access`] explicitly.
     pub async fn execute_sql(
         &self,
         backend: &Arc<NanoOcsfBackend>,
@@ -2759,6 +2834,8 @@ impl AgentLaneExecutor {
 
     /// Execute a strictly read-only DuckDB SQL query enforcing an explicit per-token
     /// [`AgentLaneQuota`] override (P0-5/P2-6).
+    ///
+    /// Fails closed on `entity_directory_*` views (`allow_entity_directory = false`).
     pub async fn execute_sql_with_quota(
         &self,
         backend: &Arc<NanoOcsfBackend>,
@@ -2766,6 +2843,28 @@ impl AgentLaneExecutor {
         req: &AgentLaneSqlRequest,
         scope: &ScopeSet,
         quota_override: Option<&AgentLaneQuota>,
+    ) -> Result<AgentLaneSqlResponse, AgentLaneError> {
+        self.execute_sql_with_quota_and_enrichment_access(
+            backend,
+            principal_id,
+            req,
+            scope,
+            quota_override,
+            false,
+        )
+        .await
+    }
+
+    /// Execute a strictly read-only DuckDB SQL query with explicit `enrichments:view` gating
+    /// for `entity_directory_leases` and `entity_directory_sensors`.
+    pub async fn execute_sql_with_quota_and_enrichment_access(
+        &self,
+        backend: &Arc<NanoOcsfBackend>,
+        principal_id: &str,
+        req: &AgentLaneSqlRequest,
+        scope: &ScopeSet,
+        quota_override: Option<&AgentLaneQuota>,
+        allow_entity_directory: bool,
     ) -> Result<AgentLaneSqlResponse, AgentLaneError> {
         let validated_sql = match validate_agentlane_sql(&req.sql) {
             Ok(s) => s,
@@ -2775,10 +2874,26 @@ impl AgentLaneExecutor {
             }
         };
 
+        let (needs_ed_leases, needs_ed_sensors) =
+            referenced_entity_directory_views(&validated_sql);
+        if !allow_entity_directory && (needs_ed_leases || needs_ed_sensors) {
+            self.rejected_sql.fetch_add(1, Ordering::Relaxed);
+            return Err(AgentLaneError::SqlRejected(
+                "Permission 'enrichments:view' is required to query entity_directory_leases or entity_directory_sensors"
+                    .to_string(),
+            ));
+        }
+
         if let Some(ref tr) = req.time_range {
             tr.validate()
                 .map_err(|e| AgentLaneError::BadRequest(e.to_string()))?;
         }
+
+        let gdpr_ctx = if allow_entity_directory && (needs_ed_leases || needs_ed_sensors) {
+            crate::load_gdpr_redaction_context(backend.tenant_filter()).await
+        } else {
+            None
+        };
 
         let eff_quota = quota_override
             .unwrap_or(&self.quota)
@@ -2873,6 +2988,8 @@ impl AgentLaneExecutor {
                 &scope_clone,
                 &quota,
                 &worker_cancel,
+                allow_entity_directory,
+                gdpr_ctx.as_ref(),
             )?;
             execute_materialized_duckdb_sql_sync(
                 &backend_clone,
@@ -2942,18 +3059,41 @@ impl AgentLaneExecutor {
 
     /// Async live schema builder with explicit per-token quota metadata (`W10-P1-7`: uses
     /// lightweight catalog metadata + bounded per-class column sampling instead of opening every
-    /// remote `.seg` footer cluster-wide!).
+    /// remote `.seg` footer cluster-wide!). Fails closed on `entity_directory_*` views.
     pub async fn build_live_schema_async_with_quota(
         &self,
         backend: &Arc<NanoOcsfBackend>,
         scope: &ScopeSet,
         quota_override: Option<&AgentLaneQuota>,
     ) -> Result<AgentLaneLiveSchema, AgentLaneError> {
+        self.build_live_schema_async_with_quota_and_enrichment_access(
+            backend,
+            scope,
+            quota_override,
+            false,
+        )
+        .await
+    }
+
+    /// Async live schema builder with explicit `enrichments:view` gating for entity directory views.
+    pub async fn build_live_schema_async_with_quota_and_enrichment_access(
+        &self,
+        backend: &Arc<NanoOcsfBackend>,
+        scope: &ScopeSet,
+        quota_override: Option<&AgentLaneQuota>,
+        allow_entity_directory: bool,
+    ) -> Result<AgentLaneLiveSchema, AgentLaneError> {
         let backend = Arc::clone(backend);
         let scope = scope.clone();
         let quota = quota_override.unwrap_or(&self.quota).clone();
         tokio::task::spawn_blocking(move || {
-            build_live_schema_for_backend(&backend, &scope, &quota, Utc::now())
+            build_live_schema_for_backend(
+                &backend,
+                &scope,
+                &quota,
+                Utc::now(),
+                allow_entity_directory,
+            )
         })
         .await
         .map_err(|e| AgentLaneError::Internal(format!("Agent Lane schema worker failed: {e}")))
@@ -2961,12 +3101,29 @@ impl AgentLaneExecutor {
 
     /// Inspect live `nanostore` metadata (0 unpruned remote `.seg` footer storm — `W10-P1-7`)
     /// under fail-closed `ScopeSet` RBAC to produce the live OCSF `1.10.0` schema & Skill Pack.
+    /// Fails closed on `entity_directory_*` views (`allow_entity_directory = false`).
     pub fn build_live_schema(
         &self,
         backend: &NanoOcsfBackend,
         scope: &ScopeSet,
     ) -> AgentLaneLiveSchema {
-        build_live_schema_for_backend(backend, scope, &self.quota, Utc::now())
+        build_live_schema_for_backend(backend, scope, &self.quota, Utc::now(), false)
+    }
+
+    /// Synchronous live schema builder with explicit `enrichments:view` gating.
+    pub fn build_live_schema_with_enrichment_access(
+        &self,
+        backend: &NanoOcsfBackend,
+        scope: &ScopeSet,
+        allow_entity_directory: bool,
+    ) -> AgentLaneLiveSchema {
+        build_live_schema_for_backend(
+            backend,
+            scope,
+            &self.quota,
+            Utc::now(),
+            allow_entity_directory,
+        )
     }
 }
 
@@ -2991,7 +3148,15 @@ struct MaterializedAgentLaneRecords {
     segments_scanned: usize,
     scan_capped: bool,
     warnings: Vec<QueryWarningOutput>,
+    entity_dir_leases: Vec<ExportedIdentityLease>,
+    entity_dir_sensors: Vec<ExportedSensorBinding>,
 }
+
+type GdprRedactionContext = (
+    String,
+    Vec<nanosiem_core::search::external_executor::GdprTombstone>,
+    Option<String>,
+);
 
 #[cfg(test)]
 fn execute_sandboxed_duckdb_sql_sync(
@@ -3003,6 +3168,39 @@ fn execute_sandboxed_duckdb_sql_sync(
     effective_limit: usize,
     cancel: &AgentLaneCancelToken,
 ) -> Result<SqlExecOutput, AgentLaneError> {
+    execute_sandboxed_duckdb_sql_sync_with_options(
+        backend,
+        validated_sql,
+        time_range,
+        scope,
+        quota,
+        effective_limit,
+        cancel,
+        true,
+        None,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn execute_sandboxed_duckdb_sql_sync_with_options(
+    backend: &NanoOcsfBackend,
+    validated_sql: &str,
+    time_range: Option<&TimeRangeInput>,
+    scope: &ScopeSet,
+    quota: &AgentLaneQuota,
+    effective_limit: usize,
+    cancel: &AgentLaneCancelToken,
+    allow_entity_directory: bool,
+    gdpr_ctx: Option<&GdprRedactionContext>,
+) -> Result<SqlExecOutput, AgentLaneError> {
+    let (needs_ed_leases, needs_ed_sensors) = referenced_entity_directory_views(validated_sql);
+    if !allow_entity_directory && (needs_ed_leases || needs_ed_sensors) {
+        return Err(AgentLaneError::SqlRejected(
+            "Permission 'enrichments:view' is required to query entity_directory_leases or entity_directory_sensors"
+                .to_string(),
+        ));
+    }
     let timeout_secs = quota.timeout_secs.max(1);
     let quota = quota.clone().clamped_to_container_sizing();
     // Acquire the DuckDB gate BEFORE Phase-1 record materialization (Carbon #480 #1).
@@ -3020,6 +3218,8 @@ fn execute_sandboxed_duckdb_sql_sync(
         scope,
         &quota,
         cancel,
+        allow_entity_directory,
+        gdpr_ctx,
     )?;
     execute_materialized_duckdb_sql_sync(
         backend,
@@ -3032,6 +3232,7 @@ fn execute_sandboxed_duckdb_sql_sync(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_agentlane_records_sync(
     backend: &NanoOcsfBackend,
     validated_sql: &str,
@@ -3039,6 +3240,8 @@ fn materialize_agentlane_records_sync(
     scope: &ScopeSet,
     quota: &AgentLaneQuota,
     cancel: &AgentLaneCancelToken,
+    allow_entity_directory: bool,
+    gdpr_ctx: Option<&GdprRedactionContext>,
 ) -> Result<MaterializedAgentLaneRecords, AgentLaneError> {
     let timeout_secs = quota.timeout_secs.max(1);
     let check_cancelled = || -> Result<(), AgentLaneError> {
@@ -3410,6 +3613,85 @@ fn materialize_agentlane_records_sync(
         }
     }
 
+    let mut entity_dir_leases: Vec<ExportedIdentityLease> = Vec::new();
+    let mut entity_dir_sensors: Vec<ExportedSensorBinding> = Vec::new();
+    let (needs_ed_leases, needs_ed_sensors) = referenced_entity_directory_views(validated_sql);
+    if allow_entity_directory && (needs_ed_leases || needs_ed_sensors) {
+        if let Some(ed) = snap.entity_directory.as_deref() {
+            let eff_tenant = backend
+                .tenant_filter()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            let scope_allows_src = |src: &str| -> bool {
+                let lc = src.trim().to_ascii_lowercase();
+                if lc.is_empty() {
+                    return !scope.is_restricted();
+                }
+                !scope.deny_set().contains(&lc)
+            };
+            let hits_tombstone = |v: &str| -> bool {
+                if let Some((_, tombstones, salt)) = gdpr_ctx {
+                    super::pipes::value_matches_gdpr_tombstone(v, tombstones, salt.as_deref())
+                } else {
+                    false
+                }
+            };
+            // P3-9: Share one `quota.max_scan_rows` budget across event rows + directory views
+            // so a query joining `ocsf_events`, `entity_directory_leases`, and
+            // `entity_directory_sensors` never materializes 3x `max_scan_rows`.
+            let mut remaining_scan_rows = quota.max_scan_rows.saturating_sub(records.len());
+            if needs_ed_leases {
+                let max_age_ms = configured_entity_dir_max_lease_age_ms();
+                let lease_min = start_ms.unwrap_or_else(|| now_ms.saturating_sub(30 * 86_400_000));
+                let lease_max = end_ms.unwrap_or(now_ms);
+                let mut exported = ed.export_priority_resolved_leases(
+                    eff_tenant,
+                    lease_min,
+                    lease_max,
+                    max_age_ms,
+                    Some(&rbac),
+                );
+                exported.retain(|l| scope_allows_src(&l.source));
+                // Fable R2-6: Drop the ENTIRE lease row whenever any identity field matches a
+                // GDPR Art. 17 tombstone (matching `cutover.rs` and `/api/identity/resolve`) so
+                // an erased subject's IP-to-host binding is never leaked in SQL views.
+                if gdpr_ctx.is_some() {
+                    exported.retain(|l| {
+                        !(hits_tombstone(&l.ip)
+                            || hits_tombstone(&l.hostname)
+                            || hits_tombstone(&l.user))
+                    });
+                }
+                if exported.len() > remaining_scan_rows {
+                    exported.truncate(remaining_scan_rows);
+                    scan_capped = true;
+                }
+                remaining_scan_rows = remaining_scan_rows.saturating_sub(exported.len());
+                entity_dir_leases = exported;
+            }
+            if needs_ed_sensors {
+                let mut sensors = ed.export_sensor_bindings(eff_tenant, Some(&rbac));
+                sensors.retain(|s| scope_allows_src(&s.source));
+                // Fable R2-6: Drop the ENTIRE sensor row whenever any identity field matches a
+                // GDPR Art. 17 tombstone so sensor-to-host bindings of an erased subject are
+                // completely omitted from SQL views.
+                if gdpr_ctx.is_some() {
+                    sensors.retain(|s| {
+                        !(hits_tombstone(&s.sensor_id)
+                            || hits_tombstone(&s.hostname)
+                            || s.fqdn.as_deref().is_some_and(&hits_tombstone))
+                    });
+                }
+                if sensors.len() > remaining_scan_rows {
+                    sensors.truncate(remaining_scan_rows);
+                    scan_capped = true;
+                }
+                entity_dir_sensors = sensors;
+            }
+        }
+    }
+
     let extra_col_list: Vec<String> = extra_cols.into_iter().collect();
     Ok(MaterializedAgentLaneRecords {
         records,
@@ -3417,6 +3699,8 @@ fn materialize_agentlane_records_sync(
         segments_scanned,
         scan_capped,
         warnings,
+        entity_dir_leases,
+        entity_dir_sensors,
     })
 }
 
@@ -3443,8 +3727,13 @@ fn execute_materialized_duckdb_sql_sync(
         segments_scanned,
         scan_capped,
         mut warnings,
+        entity_dir_leases,
+        entity_dir_sensors,
     } = materialized;
-    let rows_scanned = records.len();
+    let rows_scanned = records
+        .len()
+        .saturating_add(entity_dir_leases.len())
+        .saturating_add(entity_dir_sensors.len());
 
     /// RAII guard ensuring sandboxed DuckDB C++ arenas are released via `malloc_trim(0)` on EVERY
     /// return/error/unwind path (Carbon #480 #1).
@@ -3540,6 +3829,10 @@ fn execute_materialized_duckdb_sql_sync(
         }
     }
 
+    // Materialize RBAC-filtered, GDPR-redacted Entity Directory read-only tables
+    // (`entity_directory_leases` and `entity_directory_sensors`).
+    materialize_entity_directory_tables(executor, entity_dir_leases, entity_dir_sensors, check_cancelled)?;
+
     // P0-1: FAIL CLOSED on `SET lock_configuration = true;` so no query can ever mutate settings.
     executor
         .query_arrow_batches("SET lock_configuration = true")
@@ -3608,6 +3901,177 @@ fn is_internal_segment_col(col: &str) -> bool {
         col,
         "_id" | "_json_meta" | "unmapped_tail" | "source_type_id"
     )
+}
+
+fn build_entity_directory_leases_schema() -> Schema {
+    Schema::new(vec![
+        Field::new("ip", DataType::Utf8, false),
+        Field::new("hostname", DataType::Utf8, false),
+        Field::new("user", DataType::Utf8, false),
+        Field::new("source", DataType::Utf8, false),
+        Field::new("identity_source", DataType::Utf8, false),
+        Field::new("identity_confidence", DataType::Utf8, false),
+        Field::new("reassignment_suspected", DataType::Boolean, false),
+        Field::new("identity_gap_secs", DataType::Int64, true),
+        Field::new("priority", DataType::Int64, false),
+        Field::new("lease_start_ms", DataType::Int64, false),
+        Field::new("valid_to_ms", DataType::Int64, false),
+    ])
+}
+
+fn build_entity_directory_sensors_schema() -> Schema {
+    Schema::new(vec![
+        Field::new("sensor_id", DataType::Utf8, false),
+        Field::new("hostname", DataType::Utf8, false),
+        Field::new("fqdn", DataType::Utf8, false),
+        Field::new("os_name", DataType::Utf8, false),
+        Field::new("source", DataType::Utf8, false),
+        Field::new("observed_at_ms", DataType::Int64, false),
+        Field::new("is_fdr_aidmaster", DataType::Boolean, false),
+    ])
+}
+
+fn materialize_entity_directory_tables<F>(
+    executor: &DuckDbExecutor,
+    leases: Vec<ExportedIdentityLease>,
+    sensors: Vec<ExportedSensorBinding>,
+    check_cancelled: F,
+) -> Result<(), AgentLaneError>
+where
+    F: Fn() -> Result<(), AgentLaneError>,
+{
+    const CHUNK_ROWS: usize = 8_192;
+
+    let leases_schema = build_entity_directory_leases_schema();
+    let mut lease_stream = executor
+        .begin_table_stream(ENTITY_DIRECTORY_LEASES_VIEW, &leases_schema)
+        .map_err(|e| {
+            AgentLaneError::Internal(format!(
+                "Failed creating {ENTITY_DIRECTORY_LEASES_VIEW} table: {e}"
+            ))
+        })?;
+    if !leases.is_empty() {
+        let mut queue = VecDeque::from(leases);
+        while !queue.is_empty() {
+            check_cancelled()?;
+            let take = queue.len().min(CHUNK_ROWS);
+            let chunk: Vec<ExportedIdentityLease> = queue.drain(..take).collect();
+            let n = chunk.len();
+            let mut ips = Vec::with_capacity(n);
+            let mut hostnames = Vec::with_capacity(n);
+            let mut users = Vec::with_capacity(n);
+            let mut sources = Vec::with_capacity(n);
+            let mut id_sources = Vec::with_capacity(n);
+            let mut id_confs = Vec::with_capacity(n);
+            let mut reassigned = Vec::with_capacity(n);
+            let mut gap_secs = Vec::with_capacity(n);
+            let mut priorities = Vec::with_capacity(n);
+            let mut lease_starts = Vec::with_capacity(n);
+            let mut valid_tos = Vec::with_capacity(n);
+            for l in chunk {
+                ips.push(l.ip);
+                hostnames.push(l.hostname);
+                users.push(l.user);
+                sources.push(l.source);
+                id_sources.push(l.identity_source);
+                id_confs.push(l.identity_confidence);
+                reassigned.push(l.reassignment_suspected);
+                gap_secs.push(l.identity_gap_secs);
+                priorities.push(i64::from(l.priority));
+                lease_starts.push(l.lease_start_ms);
+                valid_tos.push(l.valid_to_ms);
+            }
+            let batch = build_arrow_batch(vec![
+                ("ip".to_string(), ColumnBuffer::Utf8(ips)),
+                ("hostname".to_string(), ColumnBuffer::Utf8(hostnames)),
+                ("user".to_string(), ColumnBuffer::Utf8(users)),
+                ("source".to_string(), ColumnBuffer::Utf8(sources)),
+                ("identity_source".to_string(), ColumnBuffer::Utf8(id_sources)),
+                ("identity_confidence".to_string(), ColumnBuffer::Utf8(id_confs)),
+                ("reassignment_suspected".to_string(), ColumnBuffer::Bool(reassigned)),
+                ("identity_gap_secs".to_string(), ColumnBuffer::OptInt64(gap_secs)),
+                ("priority".to_string(), ColumnBuffer::Int64(priorities)),
+                ("lease_start_ms".to_string(), ColumnBuffer::Int64(lease_starts)),
+                ("valid_to_ms".to_string(), ColumnBuffer::Int64(valid_tos)),
+            ])
+            .map_err(|e| {
+                AgentLaneError::Internal(format!(
+                    "Failed building Arrow batch for {ENTITY_DIRECTORY_LEASES_VIEW}: {e}"
+                ))
+            })?;
+            lease_stream.append_batch(batch).map_err(|e| {
+                AgentLaneError::Internal(format!(
+                    "Failed appending batch to {ENTITY_DIRECTORY_LEASES_VIEW}: {e}"
+                ))
+            })?;
+        }
+    }
+    lease_stream.finish().map_err(|e| {
+        AgentLaneError::Internal(format!(
+            "Failed finalizing {ENTITY_DIRECTORY_LEASES_VIEW} table: {e}"
+        ))
+    })?;
+
+    let sensors_schema = build_entity_directory_sensors_schema();
+    let mut sensor_stream = executor
+        .begin_table_stream(ENTITY_DIRECTORY_SENSORS_VIEW, &sensors_schema)
+        .map_err(|e| {
+            AgentLaneError::Internal(format!(
+                "Failed creating {ENTITY_DIRECTORY_SENSORS_VIEW} table: {e}"
+            ))
+        })?;
+    if !sensors.is_empty() {
+        let mut queue = VecDeque::from(sensors);
+        while !queue.is_empty() {
+            check_cancelled()?;
+            let take = queue.len().min(CHUNK_ROWS);
+            let chunk: Vec<ExportedSensorBinding> = queue.drain(..take).collect();
+            let n = chunk.len();
+            let mut sensor_ids = Vec::with_capacity(n);
+            let mut hostnames = Vec::with_capacity(n);
+            let mut fqdns = Vec::with_capacity(n);
+            let mut os_names = Vec::with_capacity(n);
+            let mut sources = Vec::with_capacity(n);
+            let mut observed_ats = Vec::with_capacity(n);
+            let mut is_fdrs = Vec::with_capacity(n);
+            for s in chunk {
+                let is_fdr = is_fdr_aidmaster_source_name(&s.source);
+                sensor_ids.push(s.sensor_id);
+                hostnames.push(s.hostname);
+                fqdns.push(s.fqdn.unwrap_or_default());
+                os_names.push(s.os_name.unwrap_or_default());
+                sources.push(s.source);
+                observed_ats.push(s.observed_at_ms);
+                is_fdrs.push(is_fdr);
+            }
+            let batch = build_arrow_batch(vec![
+                ("sensor_id".to_string(), ColumnBuffer::Utf8(sensor_ids)),
+                ("hostname".to_string(), ColumnBuffer::Utf8(hostnames)),
+                ("fqdn".to_string(), ColumnBuffer::Utf8(fqdns)),
+                ("os_name".to_string(), ColumnBuffer::Utf8(os_names)),
+                ("source".to_string(), ColumnBuffer::Utf8(sources)),
+                ("observed_at_ms".to_string(), ColumnBuffer::Int64(observed_ats)),
+                ("is_fdr_aidmaster".to_string(), ColumnBuffer::Bool(is_fdrs)),
+            ])
+            .map_err(|e| {
+                AgentLaneError::Internal(format!(
+                    "Failed building Arrow batch for {ENTITY_DIRECTORY_SENSORS_VIEW}: {e}"
+                ))
+            })?;
+            sensor_stream.append_batch(batch).map_err(|e| {
+                AgentLaneError::Internal(format!(
+                    "Failed appending batch to {ENTITY_DIRECTORY_SENSORS_VIEW}: {e}"
+                ))
+            })?;
+        }
+    }
+    sensor_stream.finish().map_err(|e| {
+        AgentLaneError::Internal(format!(
+            "Failed finalizing {ENTITY_DIRECTORY_SENSORS_VIEW} table: {e}"
+        ))
+    })?;
+
+    Ok(())
 }
 
 fn build_ocsf_events_schema(extra_cols: &[String]) -> Schema {
@@ -3836,17 +4300,32 @@ fn build_live_schema_for_backend(
     scope: &ScopeSet,
     quota: &AgentLaneQuota,
     now: DateTime<Utc>,
+    allow_entity_directory: bool,
 ) -> AgentLaneLiveSchema {
     let meta_snap = backend.refresh_metadata_snapshot();
     let rbac = backend.scope_set_to_rbac_for_snapshot(scope, &meta_snap);
     let remote_catalog = backend.multi_vm_hot_catalog();
     if remote_catalog.is_empty() {
-        return build_live_schema_from_snapshot(&meta_snap, &rbac, scope, quota, now);
+        return build_live_schema_from_snapshot(
+            &meta_snap,
+            &rbac,
+            scope,
+            quota,
+            now,
+            allow_entity_directory,
+        );
     }
 
     // Start from local-only segments + cold segments (0 remote `.seg` reads!), then merge
     // lightweight Multi-VM hot catalog metadata and bounded per-class column samples.
-    let mut base = build_live_schema_from_snapshot(&meta_snap, &rbac, scope, quota, now);
+    let mut base = build_live_schema_from_snapshot(
+        &meta_snap,
+        &rbac,
+        scope,
+        quota,
+        now,
+        allow_entity_directory,
+    );
     let local_ids: BTreeSet<String> = meta_snap
         .segments
         .iter()
@@ -4048,7 +4527,7 @@ fn build_live_schema_for_backend(
         })
         .collect();
 
-    let views: Vec<AgentLaneViewInfo> = OCSF_VIEWS
+    let mut views: Vec<AgentLaneViewInfo> = OCSF_VIEWS
         .iter()
         .filter(|v| !(scope.signals_denied() && v.class_uid == Some(2004)))
         .map(|v| {
@@ -4064,6 +4543,9 @@ fn build_live_schema_for_backend(
             }
         })
         .collect();
+    if allow_entity_directory {
+        append_entity_directory_view_infos(&mut views, &meta_snap, &rbac, scope, now.timestamp_millis());
+    }
 
     let time_coverage = LiveTimeCoverage {
         min_event_time_ms: global_min,
@@ -4071,11 +4553,12 @@ fn build_live_schema_for_backend(
         min_time: global_min.map(format_epoch_ms_rfc3339),
         max_time: global_max.map(format_epoch_ms_rfc3339),
     };
-    let skill_pack = build_ocsf_1_10_skill_pack(
+    let skill_pack = build_ocsf_1_10_skill_pack_with_enrichment_access(
         &active_source_types,
         &active_classes,
         &time_coverage,
         quota,
+        allow_entity_directory,
     );
 
     base.total_segments = total_segments;
@@ -4089,12 +4572,124 @@ fn build_live_schema_for_backend(
     base
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EntityDirViewCountCacheKey {
+    snapshot_sha256: String,
+    revision: String,
+    built_at_ms: i64,
+    erasure_generation: u64,
+    total_entries: usize,
+    tenant_id: String,
+    max_age_ms: i64,
+    minute_bucket: i64,
+}
+
+fn cached_entity_directory_view_counts(
+    ed: &nano_spool::storage::entity_directory::EntityDirectorySnapshot,
+    eff_tenant: &str,
+    rbac: &RbacScope,
+    now_ms: i64,
+) -> (u64, u64) {
+    // Fast path: empty directory needs zero export allocations.
+    if ed.is_empty() {
+        return (0, 0);
+    }
+    let max_age_ms = configured_entity_dir_max_lease_age_ms();
+    let cacheable =
+        rbac.allowed_source_type_ids.is_none() && rbac.denied_source_type_ids.is_empty();
+    let cache_key = cacheable.then(|| EntityDirViewCountCacheKey {
+        snapshot_sha256: ed.snapshot_sha256().to_string(),
+        revision: ed.revision().to_string(),
+        built_at_ms: ed.built_at_ms(),
+        erasure_generation: ed.erasure_generation(),
+        total_entries: ed.total_entries(),
+        tenant_id: eff_tenant.to_string(),
+        max_age_ms,
+        minute_bucket: now_ms.div_euclid(60_000),
+    });
+
+    static COUNT_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<EntityDirViewCountCacheKey, (u64, u64)>>,
+    > = std::sync::OnceLock::new();
+    const MAX_COUNT_CACHE_ENTRIES: usize = 256;
+
+    if let Some(ref key) = cache_key {
+        let cache = COUNT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(&counts) = guard.get(key) {
+                return counts;
+            }
+        }
+    }
+
+    let lease_min = now_ms.saturating_sub(30 * 86_400_000);
+    let leases = ed
+        .export_priority_resolved_leases(eff_tenant, lease_min, now_ms, max_age_ms, Some(rbac))
+        .len() as u64;
+    let sensors = ed.export_sensor_bindings(eff_tenant, Some(rbac)).len() as u64;
+    let counts = (leases, sensors);
+
+    if let Some(key) = cache_key {
+        let cache = COUNT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_COUNT_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, counts);
+        }
+    }
+
+    counts
+}
+
+fn append_entity_directory_view_infos(
+    views: &mut Vec<AgentLaneViewInfo>,
+    snap: &LiveStoreSnapshot,
+    rbac: &RbacScope,
+    scope: &ScopeSet,
+    now_ms: i64,
+) {
+    // P3-7: Compute per-view row counts strictly from the caller's tenant slice (never
+    // `ed.total_entries()` across all tenants), cached per content-addressed snapshot + tenant
+    // so repeated schema introspection avoids exporting/cloning the full tenant directory.
+    // Keep 0 for source-restricted principals.
+    let (leases_count, sensors_count) = if !scope.is_restricted() {
+        if let Some(ed) = snap.entity_directory.as_deref() {
+            let eff_tenant = rbac
+                .tenant_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            cached_entity_directory_view_counts(ed, eff_tenant, rbac, now_ms)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+    for v in ENTITY_DIRECTORY_VIEWS {
+        let row_count = match v.name {
+            ENTITY_DIRECTORY_LEASES_VIEW => leases_count,
+            ENTITY_DIRECTORY_SENSORS_VIEW => sensors_count,
+            _ => 0,
+        };
+        views.push(AgentLaneViewInfo {
+            name: v.name.to_string(),
+            class_uid: v.class_uid,
+            description: v.description.to_string(),
+            row_count,
+        });
+    }
+}
+
 fn build_live_schema_from_snapshot(
     snap: &LiveStoreSnapshot,
     rbac: &RbacScope,
     scope: &ScopeSet,
     quota: &AgentLaneQuota,
     now: DateTime<Utc>,
+    allow_entity_directory: bool,
 ) -> AgentLaneLiveSchema {
     struct SourceAcc {
         row_count: u64,
@@ -4399,7 +4994,7 @@ fn build_live_schema_from_snapshot(
         })
         .collect();
 
-    let views: Vec<AgentLaneViewInfo> = OCSF_VIEWS
+    let mut views: Vec<AgentLaneViewInfo> = OCSF_VIEWS
         .iter()
         .filter(|v| !(scope.signals_denied() && v.class_uid == Some(2004)))
         .map(|v| {
@@ -4415,6 +5010,9 @@ fn build_live_schema_from_snapshot(
             }
         })
         .collect();
+    if allow_entity_directory {
+        append_entity_directory_view_infos(&mut views, snap, rbac, scope, now.timestamp_millis());
+    }
 
     let mut seen_cols = BTreeSet::new();
     let mut promoted_columns: Vec<AgentLaneColumnSpec> = CANONICAL_PROMOTED_COLUMNS
@@ -4447,11 +5045,12 @@ fn build_live_schema_from_snapshot(
         max_time: global_max.map(format_epoch_ms_rfc3339),
     };
 
-    let skill_pack = build_ocsf_1_10_skill_pack(
+    let skill_pack = build_ocsf_1_10_skill_pack_with_enrichment_access(
         &active_source_types,
         &active_classes,
         &time_coverage,
         quota,
+        allow_entity_directory,
     );
 
     AgentLaneLiveSchema {
@@ -4479,11 +5078,32 @@ fn build_live_schema_from_snapshot(
 
 /// Generate a concise, ready-to-drop OCSF `1.10.0` `SKILL.md` + JSON query examples pack
 /// grounded in the live `nanostore` inventory.
+///
+/// Fails closed on `entity_directory_*` views (`allow_entity_directory = false`).
 pub fn build_ocsf_1_10_skill_pack(
     active_source_types: &[LiveSourceTypeInfo],
     active_classes: &[LiveOcsfClassInfo],
     time_coverage: &LiveTimeCoverage,
     quota: &AgentLaneQuota,
+) -> AgentLaneSkillPack {
+    build_ocsf_1_10_skill_pack_with_enrichment_access(
+        active_source_types,
+        active_classes,
+        time_coverage,
+        quota,
+        false,
+    )
+}
+
+/// Generate the OCSF `1.10.0` `SKILL.md` + JSON query examples pack, conditionally including the
+/// `entity_directory_*` views section & example ONLY when `allow_entity_directory` is `true`
+/// (Fable R1 P3-8).
+pub fn build_ocsf_1_10_skill_pack_with_enrichment_access(
+    active_source_types: &[LiveSourceTypeInfo],
+    active_classes: &[LiveOcsfClassInfo],
+    time_coverage: &LiveTimeCoverage,
+    quota: &AgentLaneQuota,
+    allow_entity_directory: bool,
 ) -> AgentLaneSkillPack {
     let mut md = String::with_capacity(3072);
     md.push_str("---\n");
@@ -4553,10 +5173,22 @@ pub fn build_ocsf_1_10_skill_pack(
     md.push_str("1. **Use OCSF 1.10.0 dotted paths only** (never legacy UDM field names). In DuckDB SQL, wrap dotted column names in double quotes: `\"src_endpoint.ip\"`, `\"process.cmd_line\"`, `\"actor.user.name\"`.\n");
     md.push_str("2. **Class-aware identity placement**: Authentication (`class_uid=3002`, `ocsf_authentication`) stores the account in `user.name`; Process (`1007`), File (`1001`), Network (`4001`), and API (`6003`) store the initiator in `actor.user.name`.\n");
     md.push_str("3. **Compare OCSF enums by integer code**: `status_id` (`1` Success, `2` Failure), `disposition_id` (`1` Allowed, `2` Blocked), `action_id` (`1` Allowed, `2` Denied), `logon_type_id` (`2` Interactive, `3` Network, `10` Remote Interactive).\n");
-    md.push_str("4. **Read-only SQL sandbox**: Single `SELECT` or `WITH ... SELECT` only against materialized `ocsf_*` views. No DDL/DML, no `;` multi-statements, no comments, no file/URL table functions (`read_parquet`, `read_csv`, `httpfs`). Always pass `time_range` and `LIMIT`.\n");
-    md.push_str("5. **Unpromoted fields**: Extract arbitrary nested OCSF attributes via `json_extract_string(raw_event_json, '$.path.to.field')`.\n");
+    if allow_entity_directory {
+        md.push_str("4. **Read-only SQL sandbox**: Single `SELECT` or `WITH ... SELECT` only against materialized `ocsf_*` and `entity_directory_*` views. No DDL/DML, no `;` multi-statements, no comments, no file/URL table functions (`read_parquet`, `read_csv`, `httpfs`). Always pass `time_range` and `LIMIT`.\n");
+    } else {
+        md.push_str("4. **Read-only SQL sandbox**: Single `SELECT` or `WITH ... SELECT` only against materialized `ocsf_*` views. No DDL/DML, no `;` multi-statements, no comments, no file/URL table functions (`read_parquet`, `read_csv`, `httpfs`). Always pass `time_range` and `LIMIT`.\n");
+    }
+    md.push_str("5. **Unpromoted fields**: Extract arbitrary nested OCSF attributes via `json_extract_string(raw_event_json, '$.path.to.field')`.\n\n");
 
-    let examples = vec![
+    if allow_entity_directory {
+        md.push_str("### Entity Directory Views (`enrichments:view`)\n\n");
+        md.push_str("RBAC-filtered, GDPR-redacted read-only views backed by `EntityDirectorySnapshot`:\n");
+        md.push_str("- `entity_directory_leases`: `(ip, hostname, user, source, identity_source, identity_confidence, reassignment_suspected, identity_gap_secs, priority, lease_start_ms, valid_to_ms)` — time-versioned IP-to-host/user leases.\n");
+        md.push_str("- `entity_directory_sensors`: `(sensor_id, hostname, fqdn, os_name, source, observed_at_ms, is_fdr_aidmaster)` — endpoint sensor & CrowdStrike FDR `aidmaster` bindings.\n");
+        md.push_str("- **Non-DHCP IP reassignment guard (`[-20m, +20m]`)**: Non-DHCP observations (`fdr_aidmaster`, `edr_observed`, `auth_observed`, `network_observed`) are NOT real-time lease grants like DHCP. Whenever `reassignment_suspected = true` or `identity_confidence` is `'ambiguous'` / `'low'`, inspect `entity_directory_leases` across `[T - 20m, T + 20m]` (or `identity_candidates` from `| resolve_identity`) and corroborate with process/auth/sensor evidence before attributing an event to a single host.\n");
+    }
+
+    let mut examples = vec![
         AgentLaneQueryExample {
             title: "Top failed authentications by account and source IP (nPL)".to_string(),
             mode: "npl".to_string(),
@@ -4588,6 +5220,14 @@ pub fn build_ocsf_1_10_skill_pack(
             description: "Audits cloud control-plane calls over `ocsf_api_activity` (6003).".to_string(),
         },
     ];
+    if allow_entity_directory {
+        examples.push(AgentLaneQueryExample {
+            title: "Audit IP leases and suspected non-DHCP reassignments (DuckDB SQL)".to_string(),
+            mode: "sql".to_string(),
+            query: "SELECT ip, hostname, user, identity_source, identity_confidence, reassignment_suspected, identity_gap_secs FROM entity_directory_leases ORDER BY lease_start_ms DESC LIMIT 50".to_string(),
+            description: "Inspects RBAC-filtered, GDPR-redacted Entity Directory IP leases with non-DHCP [-20m, +20m] reassignment confidence flags (requires enrichments:view).".to_string(),
+        });
+    }
 
     AgentLaneSkillPack {
         name: "nano-agentlane-ocsf-1.10".to_string(),
@@ -6088,9 +6728,11 @@ mod tests {
             raw_resp.warnings
         );
 
-        // 2. One-row aggregate (`stats count()`) over the same degraded store MUST STILL set partial=true + warning!
+        // 2. One-row Tier-B aggregate (`stats count() by user.name`) over the same degraded store
+        //    MUST STILL set partial=true + warning! (Unfiltered `stats count()` is now answered in
+        //    0-open Tier-A header-only mode directly from Multi-VM catalog metadata.)
         let agg_req = AgentLaneNplRequest {
-            query: "class_uid=3002 | stats count()".to_string(),
+            query: "class_uid=3002 | stats count() by user.name".to_string(),
             time_range: None,
             limit: Some(10),
             dataset: None,
@@ -6235,5 +6877,659 @@ mod hunt_entity_column_tests {
             "disarmed interrupt callbacks must be pruned on registration"
         );
         drop(active);
+    }
+
+    #[test]
+    fn entity_directory_duckdb_views_enforce_permissions_rbac_and_gdpr_redaction() {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::entity_directory::{
+            save_entity_directory_snapshot, EntityDirectoryBuilder, IdentityIpIntervalObservation,
+            IdentitySensorObservation, SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_EDR_DEVICE,
+            FDR_AIDMASTER_SOURCE_NAME,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_agentlane_ed_views_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let t_now = Utc::now().timestamp_millis();
+        let mut builder = EntityDirectoryBuilder::new(30);
+        let fdr_stid = deterministic_source_type_id(FDR_AIDMASTER_SOURCE_NAME);
+        let secret_stid = deterministic_source_type_id("hr_secret_edr");
+        let mut names = BTreeMap::new();
+        names.insert(fdr_stid, FDR_AIDMASTER_SOURCE_NAME.to_string());
+        names.insert(secret_stid, "hr_secret_edr".to_string());
+        let sidecar = SegmentIdentitySidecar {
+            segment_id: "seg-al-ed".to_string(),
+            tenant_id: "default".to_string(),
+            min_event_time_ms: t_now - 3_600_000,
+            max_event_time_ms: t_now,
+            source_type_names: names,
+            sid_bindings: Vec::new(),
+            sensor_bindings: vec![
+                IdentitySensorObservation {
+                    sensor_id: "aid-pub-01".to_string(),
+                    hostname: "wkstn-erased".to_string(),
+                    fqdn: Some("wkstn-erased.corp.local".to_string()),
+                    os_name: Some("Windows 11".to_string()),
+                    source_type_id: fdr_stid,
+                    observed_at_ms: t_now - 60_000,
+                },
+                IdentitySensorObservation {
+                    sensor_id: "aid-pub-clean".to_string(),
+                    hostname: "wkstn-bob".to_string(),
+                    fqdn: Some("wkstn-bob.corp.local".to_string()),
+                    os_name: Some("Windows 11".to_string()),
+                    source_type_id: fdr_stid,
+                    observed_at_ms: t_now - 45_000,
+                },
+                IdentitySensorObservation {
+                    sensor_id: "aid-secret-02".to_string(),
+                    hostname: "hr-vault-01".to_string(),
+                    fqdn: None,
+                    os_name: Some("Linux".to_string()),
+                    source_type_id: secret_stid,
+                    observed_at_ms: t_now - 30_000,
+                },
+            ],
+            ip_intervals: vec![
+                IdentityIpIntervalObservation {
+                    ip: "10.44.1.10".parse().unwrap(),
+                    hostname: Some("wkstn-erased".to_string()),
+                    user: Some("alice.erased".to_string()),
+                    source_type_id: fdr_stid,
+                    priority: ENTITY_DIR_PRIORITY_EDR_DEVICE,
+                    valid_from_ms: t_now - 600_000,
+                    valid_to_ms: t_now - 600_000,
+                },
+                IdentityIpIntervalObservation {
+                    ip: "10.44.1.10".parse().unwrap(),
+                    hostname: Some("wkstn-bob".to_string()),
+                    user: Some("bob".to_string()),
+                    source_type_id: fdr_stid,
+                    priority: ENTITY_DIR_PRIORITY_EDR_DEVICE,
+                    valid_from_ms: t_now - 120_000,
+                    valid_to_ms: t_now - 120_000,
+                },
+                IdentityIpIntervalObservation {
+                    ip: "10.44.9.9".parse().unwrap(),
+                    hostname: Some("hr-vault-01".to_string()),
+                    user: Some("hr_admin".to_string()),
+                    source_type_id: secret_stid,
+                    priority: ENTITY_DIR_PRIORITY_EDR_DEVICE,
+                    valid_from_ms: t_now - 120_000,
+                    valid_to_ms: t_now - 120_000,
+                },
+            ],
+        };
+        builder.fold_sidecar(&sidecar);
+        let snap = builder.build_snapshot(t_now, 0, "rev-al-ed".to_string());
+        save_entity_directory_snapshot(&dir, &snap).unwrap();
+
+        let backend = NanoOcsfBackend::open(&dir).unwrap();
+        let quota = AgentLaneQuota::default();
+        let cancel = AgentLaneCancelToken::new();
+
+        // 1. SQL detection helper & enrichments:view gating fail closed!
+        let lease_sql = "SELECT ip, hostname, user, identity_source, identity_confidence, reassignment_suspected FROM entity_directory_leases ORDER BY lease_start_ms ASC LIMIT 10";
+        assert!(sql_references_entity_directory(lease_sql).unwrap());
+        assert!(!sql_references_entity_directory("SELECT * FROM ocsf_events LIMIT 5").unwrap());
+        let denied = execute_sandboxed_duckdb_sql_sync_with_options(
+            &backend,
+            lease_sql,
+            None,
+            &ScopeSet::unrestricted(),
+            &quota,
+            10,
+            &cancel,
+            false,
+            None,
+        );
+        assert!(matches!(denied, Err(AgentLaneError::SqlRejected(_))));
+
+        // 2. RBAC filters out denied source `hr_secret_edr` AND GDPR redacts erased PII before DuckDB!
+        let restricted = ScopeSet::from_denied(["hr_secret_edr".to_string()].into_iter().collect());
+        let gdpr_ctx: GdprRedactionContext = (
+            "default".to_string(),
+            vec![
+                nanosiem_core::search::external_executor::GdprTombstone {
+                    tenant_id: "default".to_string(),
+                    subject_identifier: "wkstn-erased".to_string(),
+                    subject_hash: None,
+                    subject_type: "hostname".to_string(),
+                    request_id: uuid::Uuid::nil(),
+                },
+                nanosiem_core::search::external_executor::GdprTombstone {
+                    tenant_id: "default".to_string(),
+                    subject_identifier: "alice.erased".to_string(),
+                    subject_hash: None,
+                    subject_type: "username".to_string(),
+                    request_id: uuid::Uuid::nil(),
+                },
+            ],
+            None,
+        );
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(t_now - 3_600_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(t_now + 60_000).unwrap(),
+        );
+        let out = execute_sandboxed_duckdb_sql_sync_with_options(
+            &backend,
+            lease_sql,
+            Some(&tr),
+            &restricted,
+            &quota,
+            10,
+            &cancel,
+            true,
+            Some(&gdpr_ctx),
+        )
+        .unwrap();
+        assert_eq!(
+            out.row_count, 1,
+            "both denied hr_secret_edr lease and GDPR-tombstoned lease must be omitted completely: {:?}",
+            out.rows
+        );
+        assert!(
+            out.rows
+                .iter()
+                .all(|r| r.get("ip").and_then(Value::as_str) != Some("10.44.9.9")),
+            "denied source IP must not leak into entity_directory_leases"
+        );
+        assert!(
+            out.rows.iter().all(|r| {
+                r.get("hostname").and_then(Value::as_str) != Some("wkstn-erased")
+                    && r.get("user").and_then(Value::as_str) != Some("alice.erased")
+            }),
+            "GDPR erased hostname/user row must be dropped completely before DuckDB materialization"
+        );
+        assert!(
+            out.rows
+                .iter()
+                .any(|r| r.get("reassignment_suspected") == Some(&Value::Bool(true))
+                    && r.get("identity_source").and_then(Value::as_str) == Some("fdr_aidmaster")),
+            "expected reassignment_suspected=true with identity_source=fdr_aidmaster, got {:?}",
+            out.rows
+        );
+
+        // 3. Sensor view returns FDR aidmaster flag, filters RBAC, and drops GDPR-tombstoned rows!
+        let sensor_sql =
+            "SELECT sensor_id, hostname, is_fdr_aidmaster FROM entity_directory_sensors LIMIT 10";
+        let sout = execute_sandboxed_duckdb_sql_sync_with_options(
+            &backend,
+            sensor_sql,
+            Some(&tr),
+            &restricted,
+            &quota,
+            10,
+            &cancel,
+            true,
+            Some(&gdpr_ctx),
+        )
+        .unwrap();
+        assert_eq!(sout.row_count, 1);
+        assert_eq!(
+            sout.rows[0].get("sensor_id").and_then(Value::as_str),
+            Some("aid-pub-clean")
+        );
+        assert_eq!(
+            sout.rows[0].get("is_fdr_aidmaster"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            sout.rows[0].get("hostname").and_then(Value::as_str),
+            Some("wkstn-bob")
+        );
+
+        // 4. Schema fails closed by default (P1-1 / P3-8) and documents both views in
+        // `views`, `skill_pack.skill_markdown`, and `skill_pack.examples` ONLY when
+        // `allow_entity_directory = true`.
+        let exec = AgentLaneExecutor::new(quota);
+        let default_schema = exec.build_live_schema(&backend, &ScopeSet::unrestricted());
+        assert!(!default_schema
+            .views
+            .iter()
+            .any(|v| v.name == ENTITY_DIRECTORY_LEASES_VIEW || v.name == ENTITY_DIRECTORY_SENSORS_VIEW));
+        assert!(!default_schema
+            .skill_pack
+            .skill_markdown
+            .contains("entity_directory_leases"));
+        assert!(!default_schema
+            .skill_pack
+            .examples
+            .iter()
+            .any(|e| e.query.contains("entity_directory_leases")));
+
+        let schema =
+            exec.build_live_schema_with_enrichment_access(&backend, &ScopeSet::unrestricted(), true);
+        assert!(schema
+            .views
+            .iter()
+            .any(|v| v.name == ENTITY_DIRECTORY_LEASES_VIEW));
+        assert!(schema
+            .views
+            .iter()
+            .any(|v| v.name == ENTITY_DIRECTORY_SENSORS_VIEW));
+        assert!(schema
+            .skill_pack
+            .skill_markdown
+            .contains("entity_directory_leases"));
+        assert!(schema
+            .skill_pack
+            .skill_markdown
+            .contains("entity_directory_sensors"));
+        assert!(schema
+            .skill_pack
+            .examples
+            .iter()
+            .any(|e| e.query.contains("entity_directory_leases")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fable_p1_1_p3_7_p3_9_default_wrappers_fail_closed_tenant_row_counts_and_shared_scan_budget() {
+        use nano_spool::storage::entity_directory::{
+            save_entity_directory_snapshot, EntityDirectoryBuilder, IdentityIpIntervalObservation,
+            IdentitySensorObservation, SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_DHCP,
+            FDR_AIDMASTER_SOURCE_NAME,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "fable_ed_security_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let dhcp_id = 1u16;
+        let fdr_id = 2u16;
+
+        let mut builder = EntityDirectoryBuilder::new(90);
+        // Tenant A: 2 leases + 1 sensor
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: "tenant_a".to_string(),
+            source_type_names: BTreeMap::from([
+                (dhcp_id, "dhcp".to_string()),
+                (fdr_id, FDR_AIDMASTER_SOURCE_NAME.to_string()),
+            ]),
+            ip_intervals: vec![
+                IdentityIpIntervalObservation {
+                    ip: "10.1.0.1".parse().unwrap(),
+                    hostname: Some("a-host-1".to_string()),
+                    user: Some("alice".to_string()),
+                    source_type_id: dhcp_id,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    valid_from_ms: now_ms - 60_000,
+                    valid_to_ms: now_ms,
+                },
+                IdentityIpIntervalObservation {
+                    ip: "10.1.0.2".parse().unwrap(),
+                    hostname: Some("a-host-2".to_string()),
+                    user: Some("aaron".to_string()),
+                    source_type_id: dhcp_id,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    valid_from_ms: now_ms - 60_000,
+                    valid_to_ms: now_ms,
+                },
+            ],
+            sensor_bindings: vec![IdentitySensorObservation {
+                sensor_id: "aid-a-1".to_string(),
+                hostname: "a-host-1".to_string(),
+                fqdn: None,
+                os_name: Some("Linux".to_string()),
+                source_type_id: fdr_id,
+                observed_at_ms: now_ms,
+            }],
+            ..Default::default()
+        });
+        // Tenant B: 3 leases + 2 sensors
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: "tenant_b".to_string(),
+            source_type_names: BTreeMap::from([
+                (dhcp_id, "dhcp".to_string()),
+                (fdr_id, FDR_AIDMASTER_SOURCE_NAME.to_string()),
+            ]),
+            ip_intervals: vec![
+                IdentityIpIntervalObservation {
+                    ip: "10.2.0.1".parse().unwrap(),
+                    hostname: Some("b-host-1".to_string()),
+                    user: Some("bob".to_string()),
+                    source_type_id: dhcp_id,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    valid_from_ms: now_ms - 60_000,
+                    valid_to_ms: now_ms,
+                },
+                IdentityIpIntervalObservation {
+                    ip: "10.2.0.2".parse().unwrap(),
+                    hostname: Some("b-host-2".to_string()),
+                    user: Some("beth".to_string()),
+                    source_type_id: dhcp_id,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    valid_from_ms: now_ms - 60_000,
+                    valid_to_ms: now_ms,
+                },
+                IdentityIpIntervalObservation {
+                    ip: "10.2.0.3".parse().unwrap(),
+                    hostname: Some("b-host-3".to_string()),
+                    user: Some("ben".to_string()),
+                    source_type_id: dhcp_id,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    valid_from_ms: now_ms - 60_000,
+                    valid_to_ms: now_ms,
+                },
+            ],
+            sensor_bindings: vec![
+                IdentitySensorObservation {
+                    sensor_id: "aid-b-1".to_string(),
+                    hostname: "b-host-1".to_string(),
+                    fqdn: None,
+                    os_name: None,
+                    source_type_id: fdr_id,
+                    observed_at_ms: now_ms,
+                },
+                IdentitySensorObservation {
+                    sensor_id: "aid-b-2".to_string(),
+                    hostname: "b-host-2".to_string(),
+                    fqdn: None,
+                    os_name: None,
+                    source_type_id: fdr_id,
+                    observed_at_ms: now_ms,
+                },
+            ],
+            ..Default::default()
+        });
+        let snap = builder.build_snapshot(now_ms, 0, "rev1".to_string());
+        save_entity_directory_snapshot(&dir, &snap).unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let backend_a = backend.for_tenant(Some("tenant_a".to_string()));
+        let backend_b = backend.for_tenant(Some("tenant_b".to_string()));
+        let backend_c = backend.for_tenant(Some("tenant_c".to_string()));
+        let exec = AgentLaneExecutor::new(AgentLaneQuota::from_env());
+
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(now_ms - 3_600_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(now_ms + 60_000).unwrap(),
+        );
+        let req = AgentLaneSqlRequest {
+            sql: "SELECT ip, hostname FROM entity_directory_leases LIMIT 10".to_string(),
+            time_range: Some(tr.clone()),
+            limit: Some(10),
+        };
+
+        // P1-1: default `execute_sql` and `execute_sql_with_quota` MUST fail closed!
+        assert!(matches!(
+            exec.execute_sql(&backend_a, "u1", &req, &ScopeSet::unrestricted()).await,
+            Err(AgentLaneError::SqlRejected(ref m)) if m.contains("enrichments:view")
+        ));
+        assert!(matches!(
+            exec.execute_sql_with_quota(&backend_a, "u1", &req, &ScopeSet::unrestricted(), None).await,
+            Err(AgentLaneError::SqlRejected(ref m)) if m.contains("enrichments:view")
+        ));
+        // Explicit `allow_entity_directory = true` succeeds and returns tenant_a rows only.
+        let allowed_resp = exec
+            .execute_sql_with_quota_and_enrichment_access(
+                &backend_a,
+                "u1",
+                &req,
+                &ScopeSet::unrestricted(),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed_resp.row_count, 2);
+
+        // P3-7: schema `row_count` is strictly tenant-scoped (never `ed.total_entries()`).
+        let schema_a = exec
+            .build_live_schema_async_with_quota_and_enrichment_access(
+                &backend_a,
+                &ScopeSet::unrestricted(),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let leases_a = schema_a
+            .views
+            .iter()
+            .find(|v| v.name == ENTITY_DIRECTORY_LEASES_VIEW)
+            .unwrap()
+            .row_count;
+        let sensors_a = schema_a
+            .views
+            .iter()
+            .find(|v| v.name == ENTITY_DIRECTORY_SENSORS_VIEW)
+            .unwrap()
+            .row_count;
+        assert_eq!(leases_a, 2);
+        assert_eq!(sensors_a, 1);
+
+        let schema_b = exec.build_live_schema_with_enrichment_access(
+            &backend_b,
+            &ScopeSet::unrestricted(),
+            true,
+        );
+        assert_eq!(
+            schema_b
+                .views
+                .iter()
+                .find(|v| v.name == ENTITY_DIRECTORY_LEASES_VIEW)
+                .unwrap()
+                .row_count,
+            3
+        );
+        assert_eq!(
+            schema_b
+                .views
+                .iter()
+                .find(|v| v.name == ENTITY_DIRECTORY_SENSORS_VIEW)
+                .unwrap()
+                .row_count,
+            2
+        );
+
+        let schema_c = exec.build_live_schema_with_enrichment_access(
+            &backend_c,
+            &ScopeSet::unrestricted(),
+            true,
+        );
+        assert_eq!(
+            schema_c
+                .views
+                .iter()
+                .find(|v| v.name == ENTITY_DIRECTORY_LEASES_VIEW)
+                .unwrap()
+                .row_count,
+            0
+        );
+        assert_eq!(
+            schema_c
+                .views
+                .iter()
+                .find(|v| v.name == ENTITY_DIRECTORY_SENSORS_VIEW)
+                .unwrap()
+                .row_count,
+            0
+        );
+
+        // P3-9: shared `max_scan_rows` budget across leases + sensors (budget=4 vs 3 leases + 2 sensors).
+        let mut tight_quota = AgentLaneQuota::from_env();
+        tight_quota.max_scan_rows = 4;
+        let cancel = AgentLaneCancelToken::new();
+        let join_sql = "SELECT l.ip, s.sensor_id FROM entity_directory_leases l CROSS JOIN entity_directory_sensors s LIMIT 20";
+        let out = execute_sandboxed_duckdb_sql_sync_with_options(
+            &backend_b,
+            join_sql,
+            Some(&tr),
+            &ScopeSet::unrestricted(),
+            &tight_quota,
+            20,
+            &cancel,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.rows_scanned <= 4,
+            "shared max_scan_rows budget must cap total scanned rows to 4, got {}",
+            out.rows_scanned
+        );
+        assert!(
+            out.partial || out.truncated,
+            "expected partial/truncated when leases+sensors exceed max_scan_rows"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fable_r2_6_tombstoned_lease_and_sensor_rows_are_completely_omitted_from_sql_views() {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::entity_directory::{
+            save_entity_directory_snapshot, EntityDirectoryBuilder, IdentityIpIntervalObservation,
+            IdentitySensorObservation, SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_DHCP,
+            FDR_AIDMASTER_SOURCE_NAME,
+        };
+
+        let dir = std::env::temp_dir().join(format!("fable_r2_6_gdpr_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t_now = Utc::now().timestamp_millis();
+        let dhcp_id = deterministic_source_type_id("dhcp");
+        let fdr_id = deterministic_source_type_id(FDR_AIDMASTER_SOURCE_NAME);
+
+        let mut builder = EntityDirectoryBuilder::new(90);
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: "default".to_string(),
+            source_type_names: BTreeMap::from([
+                (dhcp_id, "dhcp".to_string()),
+                (fdr_id, FDR_AIDMASTER_SOURCE_NAME.to_string()),
+            ]),
+            sensor_bindings: vec![
+                IdentitySensorObservation {
+                    sensor_id: "sensor-erased".to_string(),
+                    hostname: "host-erased-01".to_string(),
+                    fqdn: Some("host-erased-01.corp.local".to_string()),
+                    os_name: Some("Linux".to_string()),
+                    source_type_id: fdr_id,
+                    observed_at_ms: t_now - 60_000,
+                },
+                IdentitySensorObservation {
+                    sensor_id: "sensor-clean".to_string(),
+                    hostname: "host-clean-01".to_string(),
+                    fqdn: Some("host-clean-01.corp.local".to_string()),
+                    os_name: Some("Linux".to_string()),
+                    source_type_id: fdr_id,
+                    observed_at_ms: t_now - 60_000,
+                },
+            ],
+            ip_intervals: vec![
+                // Only `user` is tombstoned — its `ip` and `hostname` are NOT tombstoned, yet the
+                // ENTIRE row MUST be omitted so the erased subject's IP-to-host binding never leaks!
+                IdentityIpIntervalObservation {
+                    ip: "10.55.0.10".parse().unwrap(),
+                    hostname: Some("laptop-linked-to-erased-user".to_string()),
+                    user: Some("erased.subject".to_string()),
+                    source_type_id: dhcp_id,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    valid_from_ms: t_now - 120_000,
+                    valid_to_ms: t_now,
+                },
+                IdentityIpIntervalObservation {
+                    ip: "10.55.0.20".parse().unwrap(),
+                    hostname: Some("laptop-clean".to_string()),
+                    user: Some("clean.user".to_string()),
+                    source_type_id: dhcp_id,
+                    priority: ENTITY_DIR_PRIORITY_DHCP,
+                    valid_from_ms: t_now - 120_000,
+                    valid_to_ms: t_now,
+                },
+            ],
+            ..Default::default()
+        });
+        let snap = builder.build_snapshot(t_now, 0, "rev-r26".to_string());
+        save_entity_directory_snapshot(&dir, &snap).unwrap();
+
+        let backend = NanoOcsfBackend::open(&dir).unwrap();
+        let quota = AgentLaneQuota::default();
+        let cancel = AgentLaneCancelToken::new();
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(t_now - 3_600_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(t_now + 60_000).unwrap(),
+        );
+        let gdpr_ctx: GdprRedactionContext = (
+            "default".to_string(),
+            vec![
+                nanosiem_core::search::external_executor::GdprTombstone {
+                    tenant_id: "default".to_string(),
+                    subject_identifier: "erased.subject".to_string(),
+                    subject_hash: None,
+                    subject_type: "username".to_string(),
+                    request_id: uuid::Uuid::nil(),
+                },
+                nanosiem_core::search::external_executor::GdprTombstone {
+                    tenant_id: "default".to_string(),
+                    subject_identifier: "host-erased-01".to_string(),
+                    subject_hash: None,
+                    subject_type: "hostname".to_string(),
+                    request_id: uuid::Uuid::nil(),
+                },
+            ],
+            None,
+        );
+
+        let lease_out = execute_sandboxed_duckdb_sql_sync_with_options(
+            &backend,
+            "SELECT ip, hostname, user FROM entity_directory_leases ORDER BY ip ASC LIMIT 10",
+            Some(&tr),
+            &ScopeSet::unrestricted(),
+            &quota,
+            10,
+            &cancel,
+            true,
+            Some(&gdpr_ctx),
+        )
+        .unwrap();
+        assert_eq!(
+            lease_out.row_count, 1,
+            "tombstoned lease row must be dropped completely, not field-redacted: {:?}",
+            lease_out.rows
+        );
+        assert_eq!(lease_out.rows[0]["ip"], "10.55.0.20");
+        assert_eq!(lease_out.rows[0]["hostname"], "laptop-clean");
+        assert!(
+            lease_out
+                .rows
+                .iter()
+                .all(|r| r["ip"] != "10.55.0.10" && r["hostname"] != "laptop-linked-to-erased-user"),
+            "erased subject's IP-to-host binding must never appear in entity_directory_leases"
+        );
+
+        let sensor_out = execute_sandboxed_duckdb_sql_sync_with_options(
+            &backend,
+            "SELECT sensor_id, hostname, fqdn FROM entity_directory_sensors ORDER BY sensor_id ASC LIMIT 10",
+            Some(&tr),
+            &ScopeSet::unrestricted(),
+            &quota,
+            10,
+            &cancel,
+            true,
+            Some(&gdpr_ctx),
+        )
+        .unwrap();
+        assert_eq!(
+            sensor_out.row_count, 1,
+            "tombstoned sensor row must be dropped completely, not field-redacted: {:?}",
+            sensor_out.rows
+        );
+        assert_eq!(sensor_out.rows[0]["sensor_id"], "sensor-clean");
+        assert!(
+            sensor_out.rows.iter().all(|r| r["sensor_id"] != "sensor-erased"),
+            "erased host's sensor_id binding must never appear in entity_directory_sensors"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

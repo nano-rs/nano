@@ -59,9 +59,10 @@
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
         "tests/enterprise/ui/test_deep_soar.py::test_deep_soar_pack_browsing_and_install",
-        "tests/enterprise/ui/test_soar_capabilities_layout.py::test_capability_cells_keep_their_chips_inside"
+        "tests/enterprise/ui/test_soar_capabilities_layout.py::test_capability_cells_keep_their_chips_inside",
+        "tests/enterprise/ui/test_v262_soar_custom_pack_editor.py::test_v262_custom_pack_editor_create_validate_edit_and_delete_ui"
       ],
-      "note": "test_deep_soar_pack_browsing_and_install and test_capability_cells_keep_their_chips_inside (NAN-5759 crowded-catalog layout) need the soar-lab catalog signer: they run under `scripts/e2e.sh run soar ui` and SKIP on a plain `run ui` / `run enterprise` stack. Only the page smoke covers this route there.",
+      "note": "test_deep_soar_pack_browsing_and_install and test_capability_cells_keep_their_chips_inside (NAN-5759 crowded-catalog layout) need the soar-lab catalog signer: they run under `scripts/e2e.sh run soar ui` and SKIP on a plain `run ui` / `run enterprise` stack. Only the page smoke and custom-pack editor tests cover this route there.",
       "edition": "enterprise"
     },
     "/automation/flows": {
@@ -1048,7 +1049,9 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_etch_auto_heal_toggle_and_restore"
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_etch_auto_heal_toggle_and_restore",
+        "tests/ui/test_v262_etch_impact_proposals.py::test_v262_etch_impact_policy_and_proposals_queue_ui",
+        "tests/ui/test_v262_etch_impact_proposals.py::test_v262_etch_proposal_sheet_diff_migrate_approve_and_rollback_ui"
       ]
     },
     "/settings/search": {
@@ -1428,6 +1431,13 @@
         "tests/ui/test_deep_dashboards.py::test_time_range_refresh_autorefresh_and_drilldown",
         "tests/ui/test_deep_dashboards.py::test_panel_open_in_search_carries_the_query"
       ]
+    },
+    "action:etch.impact-proposals": {
+      "tests": [
+        "tests/ui/test_v262_etch_impact_proposals.py::test_v262_etch_impact_policy_and_proposals_queue_ui",
+        "tests/ui/test_v262_etch_impact_proposals.py::test_v262_etch_proposal_sheet_diff_migrate_approve_and_rollback_ui"
+      ],
+      "note": "v2.6.2: nano/etch breaking change impact policy, proposals review queue (EtchSettings), and EtchProposalSheet diff/migrate/approve/rollback flows."
     },
     "action:help.get-support-flyout": {
       "tests": [
@@ -2130,6 +2140,17 @@
       "tests": [
         "tests/enterprise/ui/test_v2034_soar_case_steps.py::test_v2034_soar_case_steps_authored_tested_and_run_live"
       ]
+    },
+    "action:soar.custom-pack-editor": {
+      "tests": [
+        "tests/enterprise/ui/test_v262_soar_custom_pack_editor.py::test_v262_custom_pack_editor_create_validate_edit_and_delete_ui",
+        "tests/enterprise/ui/test_v262_soar_custom_pack_editor.py::test_v262_pivt_pack_launcher_and_egress_allowlist_cards_ui"
+      ],
+      "launchers": [
+        "menuitem:enterprise/components/pivt/commands/registry.ts:@pack"
+      ],
+      "edition": "enterprise",
+      "note": "v2.6.2: Custom HTTP SOAR Action Pack YAML editor (CustomPackSheet + ActionPackYamlEditor), @pack pivt launcher, and Yes/No egress allowlist confirmation cards."
     },
     "action:soar.email-approval-default": {
       "tests": [

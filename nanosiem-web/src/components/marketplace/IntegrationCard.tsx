@@ -123,8 +123,16 @@ export function IntegrationCard({ entry, onOpen, onInstall, airGap = false, onIm
         <MonoSwatch ch={monogram} tone={tone} size={38} />
         <div className="flex-1 min-w-0">
           <div className="text-[13.5px] font-semibold text-foreground leading-tight truncate">{entry.name}</div>
-          <div className="flex items-center gap-1.5 mt-1 text-[10.5px] font-mono text-muted-foreground uppercase tracking-[0.08em]">
+          <div className="flex items-center gap-1.5 mt-1 text-[10.5px] font-mono text-muted-foreground uppercase tracking-[0.08em] flex-wrap">
             <span style={{ color: tone }}>{CATEGORY_LABEL[entry.category] || humanizeEnum(entry.category)}</span>
+            {entry.execution_backend === 'bulk_feed' && (
+              <span
+                data-testid="bulk-feed-badge"
+                className="inline-flex items-center h-[15px] px-1 rounded-sm border border-primary/30 bg-primary/10 text-primary text-[9.5px] normal-case tracking-normal"
+              >
+                Declarative Bulk Feed
+              </span>
+            )}
           </div>
         </div>
         {/* Air-gap mode: every card carries a connectivity signal instead of

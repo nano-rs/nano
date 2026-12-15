@@ -18,12 +18,12 @@ use nanosiem_core::audit::{
 };
 use nanosiem_core::auth::permissions;
 use nanosiem_core::marketplace::{
-    load_covered_provider_slugs, partition_recommended_providers, ArtifactCoverage, CatalogFilter,
-    CatalogStats, CollectorManifestFields, ConfigureRequest, CoverageState, CreateMarketplaceRepo,
-    CredentialFieldDef, EnrichmentMarketplaceRepo, EnrichmentStatus, InstallRequest,
-    MarketplaceCatalogEntry, MarketplaceCoverage, MarketplaceCoverageService,
-    MarketplaceInstallService, MarketplaceManifest, MarketplaceRepository,
-    MarketplaceSyncService, RepoBrowseEntry, UpdateMarketplaceRepo,
+    load_covered_provider_slugs, partition_recommended_providers, ArtifactCoverage,
+    BulkFeedInstallState, CatalogFilter, CatalogStats, CollectorManifestFields, ConfigureRequest,
+    CoverageState, CreateMarketplaceRepo, CredentialFieldDef, EnrichmentMarketplaceRepo,
+    EnrichmentStatus, InstallRequest, MarketplaceCatalogEntry, MarketplaceCoverage,
+    MarketplaceCoverageService, MarketplaceInstallService, MarketplaceManifest,
+    MarketplaceRepository, MarketplaceSyncService, RepoBrowseEntry, UpdateMarketplaceRepo,
 };
 use nanosiem_core::typeid::TypeIdParam;
 use serde::Serialize;
@@ -54,6 +54,47 @@ fn may_return_marketplace_code(auth: &AuthContext) -> bool {
 fn require_marketplace_code_read(auth: &AuthContext) -> Result<(), ApiError> {
     ensure_permission(auth, permissions::ENRICHMENTS_VIEW)?;
     ensure_permission(auth, permissions::ENRICHMENTS_CODE)
+}
+
+/// R3-10: Binding a vault `connection_id` on BulkFeed install or configure requires
+/// `credentials:edit` (plus `credentials:use`) in addition to `enrichments:configure`,
+/// matching Lookup Table ingestion's vault-binding security rule (`403 Forbidden` if missing).
+fn ensure_bulk_feed_connection_bind_permission(
+    auth: &AuthContext,
+    connection_id: Option<uuid::Uuid>,
+) -> Result<(), ApiError> {
+    ensure_permission(auth, permissions::ENRICHMENTS_CONFIGURE)?;
+    if connection_id.is_some() {
+        ensure_permission(auth, permissions::CREDENTIALS_USE)?;
+        ensure_permission(auth, permissions::CREDENTIALS_EDIT)?;
+    }
+    Ok(())
+}
+
+/// R2-33: Sensitive `bulk_feed_install` fields (`connection_id`, `last_sync_error`)
+/// must not be disclosed to plain `enrichments:view` callers; restrict them to
+/// principals who can configure bulk feeds (`enrichments:configure`) or view
+/// vault credentials (`credentials:view`).
+fn may_view_bulk_feed_sensitive_state(auth: &AuthContext) -> bool {
+    auth.has_permission(permissions::ENRICHMENTS_CONFIGURE)
+        || auth.has_permission(permissions::CREDENTIALS_VIEW)
+}
+
+fn redact_catalog_entry_for_caller(
+    auth: &AuthContext,
+    entry: MarketplaceCatalogEntry,
+) -> MarketplaceCatalogEntry {
+    let mut entry = entry.redacted_with_code_access(may_return_marketplace_code(auth));
+    if !may_view_bulk_feed_sensitive_state(auth) {
+        if let Some(ref mut install) = entry.bulk_feed_install {
+            install.connection_id = None;
+            install.last_sync_error = None;
+        }
+        if entry.execution_backend == "bulk_feed" {
+            entry.last_error = None;
+        }
+    }
+    entry
 }
 
 // =============================================================================
@@ -118,15 +159,16 @@ pub async fn list_catalog(
     ensure_permission(&auth, permissions::ENRICHMENTS_VIEW)?;
 
     let repo = MarketplaceRepository::new(state.pool.clone());
-    let entries = repo.list_catalog(&filter).await?;
+    let mut entries = repo.list_catalog(&filter).await?;
+    MarketplaceInstallService::hydrate_bulk_feed_install_states(&state.pool, &mut entries).await?;
     let stats = repo.get_catalog_stats().await?;
 
-    // NAN-2069: one unfiltered call returned every published enrichment's
-    // `config.auth_config` in cleartext. Mask before serializing.
-    let include_code = may_return_marketplace_code(&auth);
+    // NAN-2069 + R2-33: mask secret config, conditionally strip source code, and
+    // redact `bulk_feed_install.{connection_id, last_sync_error}` unless caller can
+    // configure bulk feeds or view credentials.
     let entries: Vec<MarketplaceCatalogEntry> = entries
         .into_iter()
-        .map(|entry| entry.redacted_with_code_access(include_code))
+        .map(|entry| redact_catalog_entry_for_caller(&auth, entry))
         .collect();
 
     Ok(Json(ListCatalogResponse {
@@ -156,10 +198,9 @@ pub async fn get_catalog_entry(
     ensure_permission(&auth, permissions::ENRICHMENTS_VIEW)?;
 
     let repo = MarketplaceRepository::new(state.pool.clone());
-    let entry = repo.get_catalog_entry(&slug).await?;
-    Ok(Json(entry.redacted_with_code_access(
-        may_return_marketplace_code(&auth),
-    )))
+    let mut entry = repo.get_catalog_entry(&slug).await?;
+    MarketplaceInstallService::hydrate_bulk_feed_install_state(&state.pool, &mut entry).await?;
+    Ok(Json(redact_catalog_entry_for_caller(&auth, entry)))
 }
 
 /// Install an enrichment from the catalog
@@ -171,6 +212,7 @@ pub async fn get_catalog_entry(
     request_body = InstallRequest,
     responses(
         (status = 200, description = "Enrichment installed", body = MarketplaceCatalogEntry),
+        (status = 403, description = "Forbidden"),
         // NAN-2343: both of these are ApiError::ValidationError, which renders
         // 422 — "Credential required" was documented as 400 and never was.
         (status = 422, description = "Credential required, or a credential value failed validation"),
@@ -185,10 +227,9 @@ pub async fn install_enrichment(
     Path(slug): Path<String>,
     Json(request): Json<InstallRequest>,
 ) -> Result<Json<MarketplaceCatalogEntry>, ApiError> {
-    ensure_permission(&auth, permissions::ENRICHMENTS_CONFIGURE)?;
+    ensure_bulk_feed_connection_bind_permission(&auth, request.connection_id)?;
 
     let service = MarketplaceInstallService::new(state.pool.clone());
-    #[cfg_attr(not(feature = "enterprise"), allow(unused_mut))]
     let mut entry = service.install(&slug, &request, auth.user_id()).await?;
 
     // NAN-5284: an official lookup installs as its threat-intel provider
@@ -215,6 +256,41 @@ pub async fn install_enrichment(
         entry = MarketplaceRepository::new(state.pool.clone()).get_catalog_entry(&slug).await?;
     }
 
+    // P1-7: kick off an initial sync automatically on install for BulkFeeds when
+    // credentials are provided or auth is `none` (skipped in air-gap mode).
+    if entry.execution_backend == "bulk_feed"
+        && !state.config.airgap
+        && MarketplaceInstallService::should_auto_sync_bulk_feed_on_install(&entry, &request)
+    {
+        match service.try_claim_bulk_feed_sync(&entry.slug).await {
+            Ok(Some(claimed_at)) => {
+                let install_service = MarketplaceInstallService::new(state.pool.clone());
+                let slug_spawn = entry.slug.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = install_service
+                        .run_claimed_bulk_feed_sync(&slug_spawn, claimed_at)
+                        .await
+                    {
+                        tracing::error!(
+                            slug = %slug_spawn,
+                            error = %e,
+                            "Initial BulkFeed sync on install failed"
+                        );
+                    }
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    slug = %entry.slug,
+                    error = %e,
+                    "Could not claim initial BulkFeed sync on install; scheduler will pick it up"
+                );
+            }
+        }
+    }
+    MarketplaceInstallService::hydrate_bulk_feed_install_state(&state.pool, &mut entry).await?;
+
     state.emit_audit(
         AuditEvent::builder(AuditSource::Marketplace, MARKETPLACE_INSTALLED)
             .actor(Some(auth.user_id()), None)
@@ -224,9 +300,7 @@ pub async fn install_enrichment(
             .build(),
     );
 
-    Ok(Json(entry.redacted_with_code_access(
-        may_return_marketplace_code(&auth),
-    )))
+    Ok(Json(redact_catalog_entry_for_caller(&auth, entry)))
 }
 
 /// Uninstall an enrichment
@@ -238,6 +312,7 @@ pub async fn install_enrichment(
     responses(
         (status = 200, description = "Enrichment uninstalled", body = MarketplaceCatalogEntry),
         (status = 400, description = "Not installed"),
+        (status = 409, description = "Conflict — a sync is currently in progress for this enrichment"),
     ),
     security(("api_key" = []))
 )]
@@ -266,7 +341,8 @@ pub async fn uninstall_enrichment(
     }
 
     let service = MarketplaceInstallService::new(state.pool.clone());
-    let entry = service.uninstall(&slug).await?;
+    let mut entry = service.uninstall(&slug).await?;
+    MarketplaceInstallService::hydrate_bulk_feed_install_state(&state.pool, &mut entry).await?;
 
     state.emit_audit(
         AuditEvent::builder(AuditSource::Marketplace, MARKETPLACE_UNINSTALLED)
@@ -277,9 +353,7 @@ pub async fn uninstall_enrichment(
             .build(),
     );
 
-    Ok(Json(entry.redacted_with_code_access(
-        may_return_marketplace_code(&auth),
-    )))
+    Ok(Json(redact_catalog_entry_for_caller(&auth, entry)))
 }
 
 /// Configure an installed enrichment (credentials, config, enable/disable)
@@ -291,11 +365,12 @@ pub async fn uninstall_enrichment(
     request_body = ConfigureRequest,
     responses(
         (status = 200, description = "Enrichment configured", body = MarketplaceCatalogEntry),
+        (status = 403, description = "Forbidden"),
         // NAN-2343: a credential value that fails validation (e.g. a
         // download_url that is not a parseable http/https URL) is rejected
         // here rather than persisted and surfaced later as a sync failure.
         (status = 422, description = "A credential value failed validation"),
-        (status = 409, description = "Enabling or crediting a feed nano's signed platform feed bundle provides (NAN-4959)"),
+        (status = 409, description = "Enabling or crediting a feed nano's signed platform feed bundle provides (NAN-4959), a BulkFeed sync is in progress, or the target slot is already replaced"),
         (status = 404, description = "Not found"),
     ),
     security(("api_key" = []))
@@ -307,7 +382,7 @@ pub async fn configure_enrichment(
     Path(slug): Path<String>,
     Json(request): Json<ConfigureRequest>,
 ) -> Result<Json<MarketplaceCatalogEntry>, ApiError> {
-    ensure_permission(&auth, permissions::ENRICHMENTS_CONFIGURE)?;
+    ensure_bulk_feed_connection_bind_permission(&auth, request.connection_id)?;
 
     let repo = MarketplaceRepository::new(state.pool.clone());
 
@@ -344,7 +419,8 @@ pub async fn configure_enrichment(
 
     // Handle credential update if provided
     let creds_updated = request.credentials.is_some();
-    let is_lookup = repo.get_catalog_entry(&slug).await?.execution_backend == "lookup";
+    let existing_entry = repo.get_catalog_entry(&slug).await?;
+    let is_lookup = existing_entry.execution_backend == "lookup";
     if let (Some(credentials), false) = (&request.credentials, is_lookup) {
         let install_service = MarketplaceInstallService::new(state.pool.clone());
         install_service
@@ -352,7 +428,28 @@ pub async fn configure_enrichment(
             .await?;
     }
 
-    let entry = repo
+    // R2-9: Apply bulk_feed lifecycle/withdraw changes BEFORE mutating `marketplace_catalog`
+    // so a failed ClickHouse/NanoStore withdrawal or sync-in-progress conflict leaves both
+    // tables consistent and retryable.
+    if existing_entry.execution_backend == "bulk_feed"
+        && (request.connection_id.is_some()
+            || request.clear_connection_id
+            || request.replaces_slot.is_some()
+            || request.enabled.is_some())
+    {
+        let install_service = MarketplaceInstallService::new(state.pool.clone());
+        install_service
+            .configure_bulk_feed(
+                &slug,
+                request.connection_id,
+                request.clear_connection_id,
+                request.replaces_slot.as_ref().map(|inner| inner.as_deref()),
+                request.enabled,
+            )
+            .await?;
+    }
+
+    let mut entry = repo
         .update_catalog_config(
             &slug,
             request.config.as_ref(),
@@ -361,6 +458,7 @@ pub async fn configure_enrichment(
             None,
         )
         .await?;
+    MarketplaceInstallService::hydrate_bulk_feed_install_state(&state.pool, &mut entry).await?;
 
     // Propagate enabled flag to the underlying source so the scheduler respects it
     if let Some(enabled) = request.enabled {
@@ -423,9 +521,7 @@ pub async fn configure_enrichment(
             .build(),
     );
 
-    Ok(Json(entry.redacted_with_code_access(
-        may_return_marketplace_code(&auth),
-    )))
+    Ok(Json(redact_catalog_entry_for_caller(&auth, entry)))
 }
 
 /// Update an installed enrichment to the latest version
@@ -448,8 +544,25 @@ pub async fn update_enrichment(
 ) -> Result<Json<MarketplaceCatalogEntry>, ApiError> {
     ensure_permission(&auth, permissions::ENRICHMENTS_CONFIGURE)?;
 
+    // P3-5 + R3-10: re-verify `credentials:use` and `credentials:edit` if updating a BulkFeed
+    // whose spec changed while bound to a vault `connection_id` (prevents spec URL changes from
+    // retargeting a secret without credential-edit permission).
+    let repo = MarketplaceRepository::new(state.pool.clone());
+    let current = repo.get_catalog_entry(&slug).await?;
+    if current.execution_backend == "bulk_feed"
+        && MarketplaceInstallService::bulk_feed_spec_changed_with_connection(
+            &state.pool,
+            &current,
+        )
+        .await?
+    {
+        ensure_permission(&auth, permissions::CREDENTIALS_USE)?;
+        ensure_permission(&auth, permissions::CREDENTIALS_EDIT)?;
+    }
+
     let service = MarketplaceInstallService::new(state.pool.clone());
-    let entry = service.update(&slug).await?;
+    let mut entry = service.update(&slug).await?;
+    MarketplaceInstallService::hydrate_bulk_feed_install_state(&state.pool, &mut entry).await?;
 
     state.emit_audit(
         AuditEvent::builder(AuditSource::Marketplace, MARKETPLACE_UPDATED)
@@ -461,9 +574,7 @@ pub async fn update_enrichment(
             .build(),
     );
 
-    Ok(Json(entry.redacted_with_code_access(
-        may_return_marketplace_code(&auth),
-    )))
+    Ok(Json(redact_catalog_entry_for_caller(&auth, entry)))
 }
 
 /// Trigger data sync for an installed enrichment
@@ -493,7 +604,8 @@ pub async fn sync_enrichment(
     let api_key_name = auth.api_key_name.clone();
 
     let repo = MarketplaceRepository::new(state.pool.clone());
-    let entry = repo.get_catalog_entry(&slug).await?;
+    let mut entry = repo.get_catalog_entry(&slug).await?;
+    MarketplaceInstallService::hydrate_bulk_feed_install_state(&state.pool, &mut entry).await?;
 
     // NAN-4959: IPinfo Lite, ThreatFox and Tor refresh only from nano's signed
     // platform feed bundle (Check now / Import file), never a direct pull.
@@ -561,6 +673,41 @@ pub async fn sync_enrichment(
                 }
             });
         }
+        "bulk_feed" => {
+            if entry
+                .bulk_feed_install
+                .as_ref()
+                .and_then(|install| install.connection_id)
+                .is_some()
+            {
+                ensure_permission(&auth, permissions::CREDENTIALS_USE)?;
+            }
+            if !entry.enabled {
+                return Err(ApiError::BadRequest(format!(
+                    "BulkFeed '{}' is disabled",
+                    entry.slug
+                )));
+            }
+            // P1-8: atomically claim `running` BEFORE spawning so concurrent clicks /
+            // scheduler ticks return 409 Conflict instead of multiplying RAM.
+            let install_service = MarketplaceInstallService::new(state.pool.clone());
+            let Some(claimed_at) = install_service.try_claim_bulk_feed_sync(&entry.slug).await?
+            else {
+                return Err(ApiError::Conflict(format!(
+                    "BulkFeed '{}' sync is already running",
+                    entry.slug
+                )));
+            };
+            let slug_spawn = entry.slug.clone();
+            tokio::spawn(async move {
+                if let Err(e) = install_service
+                    .run_claimed_bulk_feed_sync(&slug_spawn, claimed_at)
+                    .await
+                {
+                    tracing::error!(slug = %slug_spawn, error = %e, "Declarative BulkFeed sync failed");
+                }
+            });
+        }
         _ => {
             return Err(ApiError::BadRequest(format!(
                 "Unknown execution backend: {}",
@@ -603,7 +750,9 @@ pub async fn get_enrichment_status(
     ensure_permission(&auth, permissions::ENRICHMENTS_VIEW)?;
 
     let repo = MarketplaceRepository::new(state.pool.clone());
-    let entry = repo.get_catalog_entry(&slug).await?;
+    let mut entry = repo.get_catalog_entry(&slug).await?;
+    MarketplaceInstallService::hydrate_bulk_feed_install_state(&state.pool, &mut entry).await?;
+    let entry = redact_catalog_entry_for_caller(&auth, entry);
 
     Ok(Json(EnrichmentStatus {
         slug: entry.slug,
@@ -696,9 +845,20 @@ pub async fn export_enrichment(
         config_fields: collector.config_fields,
         allowed_domain_suffixes: collector.allowed_domain_suffixes,
         streams: collector.streams,
-        // NAN-5284: an official lookup round-trips as its connector runtime.
-        runtime: (entry.execution_backend == "lookup").then(|| "connector".to_string()),
+        // NAN-5284: an official lookup round-trips as its connector runtime;
+        // declarative BulkFeeds round-trip with `runtime: bulk_feed`.
+        runtime: if entry.execution_backend == "lookup" {
+            Some("connector".to_string())
+        } else if entry.execution_backend == "bulk_feed" {
+            Some("bulk_feed".to_string())
+        } else {
+            None
+        },
         connector_spec: (entry.execution_backend == "lookup").then(|| "connector.yaml".to_string()),
+        bulk_feed: (entry.execution_backend == "bulk_feed").then(|| "bulk_feed.yaml".to_string()),
+        bulk_feed_spec: (entry.execution_backend == "bulk_feed")
+            .then(|| entry.config.0.get("bulk_feed_spec").cloned())
+            .flatten(),
     };
 
     let manifest_yaml = serde_yaml::to_string(&manifest)
@@ -1448,6 +1608,165 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn bulk_feed_sensitive_fields_redacted_for_view_only_callers() {
+        let conn_id = uuid::Uuid::now_v7();
+        let make_entry = || MarketplaceCatalogEntry {
+            slug: "spur_anon_res".to_string(),
+            execution_backend: "bulk_feed".to_string(),
+            last_error: Some("upstream 401 unauthorized".to_string()),
+            bulk_feed_install: Some(BulkFeedInstallState {
+                slug: "spur_anon_res".to_string(),
+                connection_id: Some(conn_id),
+                slot: "ip_context".to_string(),
+                replaces_slot: Some("ip_geo".to_string()),
+                enabled: true,
+                last_sync_at: None,
+                last_sync_status: Some("failed".to_string()),
+                last_sync_error: Some("upstream 401 unauthorized".to_string()),
+                last_record_count: 1200,
+            }),
+            ..Default::default()
+        };
+
+        // Plain `enrichments:view` (JWT and API key) MUST NOT see connection_id or sync errors.
+        for auth in [
+            jwt_auth(&[permissions::ENRICHMENTS_VIEW]),
+            jwt_auth(&[permissions::ENRICHMENTS_VIEW, permissions::ENRICHMENTS_CODE]),
+            api_key_auth(&[permissions::ENRICHMENTS_VIEW]),
+            api_key_auth(&[permissions::ENRICHMENTS_VIEW, permissions::ENRICHMENTS_CODE]),
+        ] {
+            assert!(!may_view_bulk_feed_sensitive_state(&auth));
+            let redacted = redact_catalog_entry_for_caller(&auth, make_entry());
+            let install = redacted
+                .bulk_feed_install
+                .as_ref()
+                .expect("non-sensitive install state remains visible");
+            assert_eq!(install.connection_id, None);
+            assert_eq!(install.last_sync_error, None);
+            assert_eq!(redacted.last_error, None);
+            // Non-sensitive fields remain intact.
+            assert_eq!(install.slot, "ip_context");
+            assert_eq!(install.replaces_slot.as_deref(), Some("ip_geo"));
+            assert_eq!(install.last_sync_status.as_deref(), Some("failed"));
+            assert_eq!(install.last_record_count, 1200);
+        }
+
+        // Callers with `enrichments:configure` or `credentials:view` retain full state.
+        for auth in [
+            jwt_auth(&[permissions::ENRICHMENTS_VIEW, permissions::ENRICHMENTS_CONFIGURE]),
+            jwt_auth(&[permissions::ENRICHMENTS_VIEW, permissions::CREDENTIALS_VIEW]),
+            api_key_auth(&[permissions::ENRICHMENTS_VIEW, permissions::ENRICHMENTS_CONFIGURE]),
+            api_key_auth(&[permissions::ENRICHMENTS_VIEW, permissions::CREDENTIALS_VIEW]),
+        ] {
+            assert!(may_view_bulk_feed_sensitive_state(&auth));
+            let full = redact_catalog_entry_for_caller(&auth, make_entry());
+            let install = full.bulk_feed_install.as_ref().unwrap();
+            assert_eq!(install.connection_id, Some(conn_id));
+            assert_eq!(
+                install.last_sync_error.as_deref(),
+                Some("upstream 401 unauthorized")
+            );
+            assert_eq!(
+                full.last_error.as_deref(),
+                Some("upstream 401 unauthorized")
+            );
+        }
+    }
+
+    #[test]
+    fn r3_10_bulk_feed_connection_bind_requires_credentials_edit_not_just_use() {
+        let conn_id = uuid::Uuid::now_v7();
+
+        // 1. Omitting `connection_id` requires only `enrichments:configure`.
+        for auth in [
+            jwt_auth(&[permissions::ENRICHMENTS_CONFIGURE]),
+            api_key_auth(&[permissions::ENRICHMENTS_CONFIGURE]),
+        ] {
+            ensure_bulk_feed_connection_bind_permission(&auth, None)
+                .expect("without connection_id, enrichments:configure suffices");
+        }
+
+        // 2. Binding a `connection_id` with `credentials:use` alone MUST fail with 403 mentioning `credentials:edit`.
+        for auth in [
+            jwt_auth(&[permissions::ENRICHMENTS_CONFIGURE, permissions::CREDENTIALS_USE]),
+            api_key_auth(&[permissions::ENRICHMENTS_CONFIGURE, permissions::CREDENTIALS_USE]),
+        ] {
+            let err = ensure_bulk_feed_connection_bind_permission(&auth, Some(conn_id))
+                .expect_err("credentials:use alone must not bind a bulk-feed connection_id");
+            assert!(
+                matches!(err, ApiError::Forbidden(ref m) if m.contains(permissions::CREDENTIALS_EDIT)),
+                "expected 403 requiring credentials:edit, got {err:?}"
+            );
+        }
+
+        // 3. `credentials:edit` without `credentials:use` or without `enrichments:configure` also fails closed.
+        for auth in [
+            jwt_auth(&[permissions::ENRICHMENTS_CONFIGURE, permissions::CREDENTIALS_EDIT]),
+            api_key_auth(&[permissions::ENRICHMENTS_CONFIGURE, permissions::CREDENTIALS_EDIT]),
+        ] {
+            let err = ensure_bulk_feed_connection_bind_permission(&auth, Some(conn_id))
+                .expect_err("credentials:edit without credentials:use must not bind");
+            assert!(
+                matches!(err, ApiError::Forbidden(ref m) if m.contains(permissions::CREDENTIALS_USE)),
+                "expected 403 requiring credentials:use, got {err:?}"
+            );
+        }
+        for auth in [
+            jwt_auth(&[permissions::CREDENTIALS_USE, permissions::CREDENTIALS_EDIT]),
+            api_key_auth(&[permissions::CREDENTIALS_USE, permissions::CREDENTIALS_EDIT]),
+        ] {
+            let err = ensure_bulk_feed_connection_bind_permission(&auth, Some(conn_id))
+                .expect_err("missing enrichments:configure must fail closed");
+            assert!(
+                matches!(err, ApiError::Forbidden(ref m) if m.contains(permissions::ENRICHMENTS_CONFIGURE)),
+                "expected 403 requiring enrichments:configure, got {err:?}"
+            );
+        }
+
+        // 4. Full capability set (`enrichments:configure` + `credentials:use` + `credentials:edit`) passes.
+        for auth in [
+            jwt_auth(&[
+                permissions::ENRICHMENTS_CONFIGURE,
+                permissions::CREDENTIALS_USE,
+                permissions::CREDENTIALS_EDIT,
+            ]),
+            api_key_auth(&[
+                permissions::ENRICHMENTS_CONFIGURE,
+                permissions::CREDENTIALS_USE,
+                permissions::CREDENTIALS_EDIT,
+            ]),
+        ] {
+            ensure_bulk_feed_connection_bind_permission(&auth, Some(conn_id))
+                .expect("credentials:edit + credentials:use + enrichments:configure must pass");
+        }
+
+        // 5. Source invariant: both `install_enrichment` and `configure_enrichment` call
+        // `ensure_bulk_feed_connection_bind_permission(&auth, request.connection_id)` before service work.
+        let src = include_str!("marketplace.rs");
+        let install_start = src.find("pub async fn install_enrichment(").unwrap();
+        let install_end = src[install_start..].find("/// Uninstall an enrichment").unwrap() + install_start;
+        let install_body = &src[install_start..install_end];
+        let bind_pos = install_body
+            .find("ensure_bulk_feed_connection_bind_permission(&auth, request.connection_id)")
+            .expect("install_enrichment must enforce bulk-feed connection bind permission");
+        let svc_pos = install_body
+            .find("MarketplaceInstallService::new")
+            .expect("install service call");
+        assert!(bind_pos < svc_pos);
+
+        let cfg_start = src.find("pub async fn configure_enrichment(").unwrap();
+        let cfg_end = src[cfg_start..].find("/// Update an installed enrichment").unwrap() + cfg_start;
+        let cfg_body = &src[cfg_start..cfg_end];
+        let cfg_bind_pos = cfg_body
+            .find("ensure_bulk_feed_connection_bind_permission(&auth, request.connection_id)")
+            .expect("configure_enrichment must enforce bulk-feed connection bind permission");
+        let cfg_repo_pos = cfg_body
+            .find("MarketplaceRepository::new")
+            .expect("configure repo call");
+        assert!(cfg_bind_pos < cfg_repo_pos);
+    }
 }
 
 // The enterprise preview endpoint registers through `MarketplacePreviewApiDoc`
@@ -1480,6 +1799,7 @@ mod tests {
         MessageResponse,
         ExportResponse,
         MarketplaceCatalogEntry,
+        BulkFeedInstallState,
         EnrichmentMarketplaceRepo,
         CatalogStats,
         EnrichmentStatus,

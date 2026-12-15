@@ -54,6 +54,41 @@ use super::{
     ReportExecutionAuthorization,
 };
 
+tokio::task_local! {
+    /// Fail-closed task-local flag governing whether raw SQL (`entity_directory_*` views)
+    /// and piped identity enrichment (`| resolve_identity`, `| asset`) may read
+    /// `EntityDirectorySnapshot` inside the current async task (Fable R1 P1-1 / P1-2 / P2-9).
+    static ENRICHMENT_VIEWS_ALLOWED: bool;
+}
+
+/// Bind an explicit `enrichments:view` grant for the duration of `fut`.
+pub async fn with_enrichment_views_access<F, T>(allowed: bool, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    ENRICHMENT_VIEWS_ALLOWED.scope(allowed, fut).await
+}
+
+/// Return whether the active async task explicitly holds `enrichments:view`.
+///
+/// Always fails closed (`false`) outside a [`with_enrichment_views_access`] scope.
+pub fn current_enrichment_views_access() -> bool {
+    ENRICHMENT_VIEWS_ALLOWED.try_with(|v| *v).unwrap_or(false)
+}
+
+/// R2-14: compute effective `enrichments:view` access for one report execution.
+///
+/// - Scheduled runs (`requester_can_view_enrichments == None`): strictly bound to
+///   the live owner/editor DB check (`owner_allows`), never ambient `true`.
+/// - Manual runs (`requester_can_view_enrichments == Some(req)`): requires BOTH the
+///   report owner/editor AND the authenticated manual requester to hold `enrichments:view`.
+pub(crate) fn effective_report_enrichment_views_access(
+    owner_allows: bool,
+    requester_can_view_enrichments: Option<bool>,
+) -> bool {
+    owner_allows && requester_can_view_enrichments.unwrap_or(true)
+}
+
 /// Max result rows fetched for a SEARCH report on large (>5 GiB) hosts.
 /// Bounds ClickHouse/NanoStore work and artifact size; the byte cap bounds the
 /// rest. A search returning exactly this many rows with more matching flags the
@@ -239,6 +274,8 @@ struct ExecutionOutput {
     source_types_complete: bool,
     /// NAN-2066: whether the authorized source snapshot executed raw SQL.
     requires_search_sql: bool,
+    /// P2-4 (R2-14): whether the authorized source snapshot required `enrichments:view`.
+    requires_enrichments_view: bool,
 }
 
 /// F-31: authorization predicate for downloading (or seeing the artifact
@@ -495,13 +532,15 @@ impl ReportService {
     /// spawning and SHEDS with [`ReportError::Busy`] when saturated, so repeated
     /// "Run now" clicks cannot pile up unbounded 50k-row executions.
     ///
-    /// The requester's SQL capability is frozen with the trigger and checked
-    /// again against the exact dashboard snapshot used by the spawned run. This
-    /// closes a dashboard nPL-to-SQL change between handler preflight and work.
+    /// The requester's SQL and `enrichments:view` capabilities are frozen with
+    /// the trigger and checked again against the exact dashboard snapshot used
+    /// by the spawned run. This closes a dashboard edit race between handler
+    /// preflight and work (NAN-2065, R2-14).
     pub async fn trigger_now(
         &self,
         id: Uuid,
         requester_can_search_sql: bool,
+        requester_can_view_enrichments: bool,
     ) -> Result<Uuid, ReportError> {
         let def = self.get_definition(id).await?;
 
@@ -515,7 +554,14 @@ impl ReportService {
         tokio::spawn(async move {
             let _permit = permit; // held for the run's lifetime
             let _ = svc
-                .execute_isolated(def, run_id, "manual", Some(requester_can_search_sql), None)
+                .execute_isolated(
+                    def,
+                    run_id,
+                    "manual",
+                    Some(requester_can_search_sql),
+                    Some(requester_can_view_enrichments),
+                    None,
+                )
                 .await;
         });
         Ok(run_id)
@@ -533,6 +579,7 @@ impl ReportService {
         // `Some` only for a request-triggered run; schedules authorize their
         // owner directly and have no separate requester identity.
         requester_can_search_sql: Option<bool>,
+        requester_can_view_enrichments: Option<bool>,
         fence: Option<(String, i64)>,
     ) -> ExecOutcome {
         let definition_id = def.id;
@@ -545,6 +592,7 @@ impl ReportService {
                 run_id,
                 triggered_by,
                 requester_can_search_sql,
+                requester_can_view_enrichments,
                 fence_ref,
             )
             .await
@@ -599,9 +647,10 @@ impl ReportService {
         def: &ReportDefinition,
         run_id: Uuid,
         triggered_by: &str,
-        // See `trigger_now`: this is checked against `authorization`, the exact
+        // See `trigger_now`: checked against `authorization`, the exact
         // source snapshot subsequently consumed by `produce`.
         requester_can_search_sql: Option<bool>,
+        requester_can_view_enrichments: Option<bool>,
         fence: Option<(&str, i64)>,
     ) -> Result<(), ReportError> {
         let started = Instant::now();
@@ -626,54 +675,83 @@ impl ReportService {
                     crate::auth::permissions::SEARCH_SQL
                 )))
             }
+            Ok(authorization)
+                if authorization.requires_enrichments_view()
+                    && requester_can_view_enrichments == Some(false) =>
+            {
+                Err(ReportError::AuthorizationDenied(format!(
+                    "manual report requester does not have required permission {}; run skipped",
+                    crate::auth::permissions::ENRICHMENTS_VIEW
+                )))
+            }
             Ok(authorization) => match self.owner_scope(def).await {
                 Err(e) => Err(e),
                 Ok(scope) => match self.owner_tenant(def).await {
                     Err(e) => Err(e),
-                    Ok(tenant_id) => {
-                        // NAN-5612: an owner without detections:view cannot run a
-                        // dataset=signals report (the search service refuses it).
-                        let scope = scope.with_signals_denied(authorization.signals_denied());
-                        // NAN-3222: the run executes as its owner, so an owner
-                        // query naming a hidden source is audited like a member
-                        // search (rate limited; the run is unchanged).
-                        let audit_scope = self.denied_source_audit.as_ref().and_then(|sink| {
-                            crate::search::denied_source_audit::DeniedSourceAuditScope::new(
-                                def.owner_id,
-                                None,
-                                scope.deny_set(),
-                                "reports/run",
-                                None,
-                                crate::audit::ClientContext::default(),
-                                sink.clone(),
-                            )
-                        });
-                        // Bind the report's authoritative tenant task-locally across every
-                        // SearchService call (search, companion provenance, dashboard panels)
-                        // so nanostore segment isolation and GDPR Art. 17 redaction hold
-                        // even inside spawned manual & scheduled report worker tasks.
-                        let produce = crate::search::external_executor::with_gdpr_tenant(
-                            tenant_id,
-                            self.produce(def, &scope, &authorization),
-                        );
-                        let produced = match audit_scope {
-                            Some(audit_scope) => {
-                                tokio::time::timeout(
-                                    timeout,
-                                    crate::search::denied_source_audit::with_scope(
-                                        Arc::new(audit_scope),
-                                        produce,
+                    Ok(tenant_id) => match self.owner_allows_enrichment_views(def).await {
+                        Err(e) => Err(e),
+                        Ok(owner_allows_enrichment_views) => {
+                            let allow_enrichment_views = effective_report_enrichment_views_access(
+                                owner_allows_enrichment_views,
+                                requester_can_view_enrichments,
+                            );
+                            if authorization.requires_enrichments_view() && !allow_enrichment_views
+                            {
+                                Err(ReportError::AuthorizationDenied(format!(
+                                    "report execution requires permission {}; run skipped",
+                                    crate::auth::permissions::ENRICHMENTS_VIEW
+                                )))
+                            } else {
+                                // NAN-5612: an owner without detections:view cannot run a
+                                // dataset=signals report (the search service refuses it).
+                                let scope = scope.with_signals_denied(authorization.signals_denied());
+                                // NAN-3222: the run executes as its owner, so an owner
+                                // query naming a hidden source is audited like a member
+                                // search (rate limited; the run is unchanged).
+                                let audit_scope =
+                                    self.denied_source_audit.as_ref().and_then(|sink| {
+                                        crate::search::denied_source_audit::DeniedSourceAuditScope::new(
+                                            def.owner_id,
+                                            None,
+                                            scope.deny_set(),
+                                            "reports/run",
+                                            None,
+                                            crate::audit::ClientContext::default(),
+                                            sink.clone(),
+                                        )
+                                    });
+                                // Bind the report's authoritative tenant and `enrichments:view` grant
+                                // task-locally across every SearchService call (search, SQL panels,
+                                // companion provenance, dashboard panels) so nanostore segment
+                                // isolation, entity-directory RBAC, and GDPR Art. 17 redaction hold
+                                // even inside spawned manual & scheduled report worker tasks.
+                                let produce = crate::search::external_executor::with_gdpr_tenant(
+                                    tenant_id,
+                                    with_enrichment_views_access(
+                                        allow_enrichment_views,
+                                        self.produce(def, &scope, &authorization),
                                     ),
-                                )
-                                .await
+                                );
+                                let produced = match audit_scope {
+                                    Some(audit_scope) => {
+                                        tokio::time::timeout(
+                                            timeout,
+                                            crate::search::denied_source_audit::with_scope(
+                                                Arc::new(audit_scope),
+                                                produce,
+                                            ),
+                                        )
+                                        .await
+                                    }
+                                    None => tokio::time::timeout(timeout, produce).await,
+                                };
+                                match produced {
+                                    Ok(res) => res,
+                                    Err(_) => Err(ReportError::Timeout),
+                                }
                             }
-                            None => tokio::time::timeout(timeout, produce).await,
-                        };
-                        match produced {
-                            Ok(res) => res,
-                            Err(_) => Err(ReportError::Timeout),
                         }
-                    }
+                    },
                 },
             },
         };
@@ -696,6 +774,7 @@ impl ReportService {
                         out.source_types_complete,
                         out.requires_search_sql,
                         true,
+                        Some(out.requires_enrichments_view),
                     )
                     .await?;
                 if !stored {
@@ -808,6 +887,58 @@ impl ReportService {
         let default_tenant =
             crate::search::external_executor::resolve_default_gdpr_tenant_id();
         resolve_authorized_report_tenant(def.tenant_id.as_deref(), &roles, &default_tenant)
+    }
+
+    /// Resolve whether the report owner (and last non-owner query editor, if any) currently holds
+    /// `enrichments:view` (fail-closed on DB errors).
+    async fn owner_allows_enrichment_views(
+        &self,
+        def: &ReportDefinition,
+    ) -> Result<bool, ReportError> {
+        let user_has_perm = |user_id: Uuid, who: &'static str| async move {
+            sqlx::query_scalar::<_, bool>(
+                r#"
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM user_groups ug
+                    INNER JOIN group_roles gr ON ug.group_id = gr.group_id
+                    INNER JOIN role_permissions rp ON gr.role_id = rp.role_id
+                    WHERE ug.user_id = $1
+                      AND rp.permission_id = $2
+                )
+                "#,
+            )
+            .bind(user_id)
+            .bind(crate::auth::permissions::ENRICHMENTS_VIEW)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| {
+                ReportError::Execution(format!(
+                    "could not resolve the report {who}'s enrichment permissions ({e}); \
+                     failing closed — the report was not run"
+                ))
+            })
+        };
+
+        if !user_has_perm(def.owner_id, "owner").await? {
+            return Ok(false);
+        }
+        let editor: Option<Uuid> =
+            sqlx::query_scalar("SELECT query_edited_by FROM report_definitions WHERE id = $1")
+                .bind(def.id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| {
+                    ReportError::Execution(format!(
+                        "could not resolve the report query editor ({e}); \
+                         failing closed — the report was not run"
+                    ))
+                })?
+                .flatten();
+        if let Some(editor) = editor.filter(|e| *e != def.owner_id) {
+            return user_has_perm(editor, "query editor").await;
+        }
+        Ok(true)
     }
 
     /// F-31: snapshot the global restricted-`source_type` registry (best-effort,
@@ -930,8 +1061,12 @@ impl ReportService {
         scope: &ScopeSet,
         authorization: &ReportExecutionAuthorization,
     ) -> Result<ExecutionOutput, ReportError> {
+        let requires_enrichments_view = authorization.requires_enrichments_view();
         match def.source_type {
-            ReportSourceType::Search => self.produce_search(def, scope).await,
+            ReportSourceType::Search => {
+                self.produce_search(def, scope, requires_enrichments_view)
+                    .await
+            }
             ReportSourceType::Dashboard => {
                 let dashboard_authorization =
                     authorization.dashboard_authorization().ok_or_else(|| {
@@ -945,6 +1080,7 @@ impl ReportService {
                     scope,
                     dashboard_authorization.dashboard(),
                     dashboard_authorization.requires_search_sql(),
+                    requires_enrichments_view,
                 )
                 .await
             }
@@ -955,6 +1091,7 @@ impl ReportService {
         &self,
         def: &ReportDefinition,
         scope: &ScopeSet,
+        requires_enrichments_view: bool,
     ) -> Result<ExecutionOutput, ReportError> {
         let query = def
             .source_query
@@ -1054,6 +1191,7 @@ impl ReportService {
             source_types: source_types.into_iter().collect(),
             source_types_complete: complete,
             requires_search_sql: false,
+            requires_enrichments_view,
         })
     }
 
@@ -1063,6 +1201,7 @@ impl ReportService {
         scope: &ScopeSet,
         dashboard: &Dashboard,
         requires_search_sql: bool,
+        requires_enrichments_view: bool,
     ) -> Result<ExecutionOutput, ReportError> {
         let now = Utc::now();
         let start = now - chrono::Duration::seconds(def.time_range_seconds.max(1));
@@ -1122,6 +1261,7 @@ impl ReportService {
             source_types: union.into_iter().collect(),
             source_types_complete: all_complete,
             requires_search_sql,
+            requires_enrichments_view,
         })
     }
 
@@ -1382,6 +1522,7 @@ impl ReportService {
                 claimed.definition,
                 run_id,
                 "schedule",
+                None,
                 None,
                 Some((node_id.to_string(), generation)),
             )
@@ -1780,5 +1921,21 @@ mod memory_scaling_tests {
         assert_eq!(default_result_row_cap_for_mem_mib(Some(5_120)), 20_000);
         assert_eq!(default_result_row_cap_for_mem_mib(Some(8_192)), 50_000);
         assert_eq!(default_result_row_cap_for_mem_mib(None), 50_000);
+    }
+
+    #[tokio::test]
+    async fn fable_p1_1_enrichment_views_task_local_defaults_fail_closed() {
+        assert!(!current_enrichment_views_access());
+        let allowed = with_enrichment_views_access(true, async {
+            assert!(current_enrichment_views_access());
+            with_enrichment_views_access(false, async {
+                assert!(!current_enrichment_views_access());
+                true
+            })
+            .await
+        })
+        .await;
+        assert!(allowed);
+        assert!(!current_enrichment_views_access());
     }
 }

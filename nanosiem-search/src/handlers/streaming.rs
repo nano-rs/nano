@@ -136,15 +136,25 @@ pub async fn search_stream(
         .as_ref()
         .map(|n| n.background_jobs().interactive_handoff())
         .unwrap_or_else(|| state.background_jobs.config().interactive_handoff);
+    let allow_identity_enrichment = auth
+        .claims
+        .has_permission(nanosiem_core::auth::permissions::ENRICHMENTS_VIEW);
     let handoff_jobs = state.background_jobs.clone();
-    let handoff_nano = state.nano_ocsf.clone();
+    let handoff_nano = state
+        .nano_ocsf
+        .as_ref()
+        .map(|n| n.with_identity_enrichment(allow_identity_enrichment));
     let handoff_tenant = auth.explicit_tenant_id();
     let handoff_search = state.search.clone();
     let handoff_request: SearchRequest;
     let handoff_scope = scope.clone();
     let user_id = auth.claims.sub;
 
-    if let Some(nano) = state.nano_ocsf.clone() {
+    if let Some(nano) = state
+        .nano_ocsf
+        .as_ref()
+        .map(|n| n.with_identity_enrichment(allow_identity_enrichment))
+    {
         if resolved_lanes.downgraded_from_priority0 {
             nano.lane_controller().record_elevation_denied();
         }
@@ -189,17 +199,22 @@ pub async fn search_stream(
         let caller_tenant = auth.explicit_tenant_id();
         let probes_hidden_source = parsed_query.names_denied_source(scope.deny_set());
 
+        let uses_identity_enrichment =
+            crate::nano_ocsf::backend::query_uses_identity_enrichment(&request.query);
+
         if accept_async
             && !progressive
             && !probes_hidden_source
+            && !uses_identity_enrichment
             && crate::cache::reads_result_cache(bypass, explicit_use_cache)
         {
             let now = chrono::Utc::now();
-            if let Some(job) = nano.background_jobs().settled_reuse(
+            if let Some(job) = nano.background_jobs().settled_reuse_with_enrichment(
                 &request,
                 user_id,
                 caller_tenant.as_deref(),
                 &scope,
+                allow_identity_enrichment,
                 now,
             ) {
                 record_search_query("nano_ocsf_stream_settled_reuse", 0.0, true);
@@ -219,6 +234,7 @@ pub async fn search_stream(
         let cacheable = !is_priority0
             && !progressive
             && !probes_hidden_source
+            && !uses_identity_enrichment
             && parsed_query.nano_query_cacheable();
         let nano_key = super::search::nano_search_cache_key(
             &request,
@@ -362,6 +378,15 @@ pub async fn search_stream(
             let scope_for_stream = scope.clone();
             let search_svc = state.search.clone();
             let priority = resolved_lanes.admission_priority;
+            let (admission_lane, effective_query_lane) = nano
+                .resolve_interactive_admission_and_query_lane(
+                    &request,
+                    parsed_query.as_ast(),
+                    &scope,
+                    caller_tenant.as_deref(),
+                    resolved_lanes.query_lane,
+                    priority,
+                );
             // CP-11: Coalesce concurrent identical `/api/search/stream` requests through the
             // shared `nano_inflight_searches()` singleflight registry (strictly respecting
             // tenant, full RBAC ScopeSet, normalized query, exact time_range, priority,
@@ -509,7 +534,12 @@ pub async fn search_stream(
                                 {
                                     Some(
                                         controller
-                                            .acquire(&req_id, admission_user, priority)
+                                            .acquire_in_lane(
+                                                &req_id,
+                                                admission_user,
+                                                priority,
+                                                admission_lane,
+                                            )
                                             .await
                                             .map_err(|err| {
                                                 SearchError::AdmissionDenied(err.to_string())
@@ -524,14 +554,15 @@ pub async fn search_stream(
                                 );
 
                                 let exec_res = nano
-                                    .execute_search_with_cancel_tenant_lanes_and_progress(
+                                    .execute_search_with_preclassified_lane(
                                         &req,
                                         &scope_for_stream,
                                         Some(request_cancel),
                                         caller_tenant.as_deref(),
-                                        resolved_lanes.query_lane,
+                                        effective_query_lane,
                                         resolved_lanes.search_lane,
                                         Some(std::sync::Arc::clone(&meta.progress)),
+                                        None,
                                     )
                                     .await;
                                 match exec_res {
@@ -1964,5 +1995,185 @@ mod tests {
                 "streaming cache must skip degraded warning `{degraded_code}`"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn r2_2_search_stream_propagates_enrichments_view_for_resolve_identity() {
+        use axum::response::IntoResponse;
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::entity_directory::{
+            save_entity_directory_snapshot, EntityDirectoryBuilder, IdentityIpIntervalObservation,
+            SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_DHCP,
+        };
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::{auth::permissions, auth::types::TokenClaims, DualPool};
+        use std::collections::BTreeMap;
+
+        let dir = std::env::temp_dir().join(format!("fable_r2_2_stream_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let dhcp_id = deterministic_source_type_id("dhcp");
+        let mut builder = EntityDirectoryBuilder::new(90);
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: "default".to_string(),
+            source_type_names: BTreeMap::from([(dhcp_id, "dhcp".to_string())]),
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: "10.77.0.9".parse().unwrap(),
+                hostname: Some("stream-exec-laptop".to_string()),
+                user: Some("stream.bob".to_string()),
+                source_type_id: dhcp_id,
+                priority: ENTITY_DIR_PRIORITY_DHCP,
+                valid_from_ms: now_ms - 60_000,
+                valid_to_ms: now_ms,
+            }],
+            ..Default::default()
+        });
+        let snap = builder.build_snapshot(now_ms, 0, "rev-stream".to_string());
+        save_entity_directory_snapshot(&dir, &snap).unwrap();
+
+        let seg_path = dir.join("ev.seg");
+        let fw_id = deterministic_source_type_id("firewall");
+        let payload = serde_json::json!({
+            "class_uid": 4001,
+            "src_endpoint": { "ip": "10.77.0.9" }
+        });
+        let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &seg_path,
+            vec![OcsfRecord {
+                id: mint_uuidv8(now_ms - 10_000, 4001, 1, 1),
+                event_time_ms: now_ms - 10_000,
+                ingest_time_ms: now_ms,
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: fw_id,
+                source_type: "firewall".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }],
+            WriterConfig {
+                segment_id: "ev".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ManifestCoordinator::open(&dir)
+            .unwrap()
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "ev.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(crate::nano_ocsf::NanoOcsfBackend::open(&dir).unwrap());
+        let pool = DualPool::new_lazy_standalone("postgres://unused@127.0.0.1:1/nanosiem").unwrap();
+        let state =
+            SearchState::new_standalone(pool, crate::AuthState::disabled(), Arc::clone(&backend))
+                .await;
+
+        let mk_auth = |with_enrichments_view: bool| -> crate::AuthContext {
+            let mut perms = vec![permissions::SEARCH_EXECUTE.to_string()];
+            if with_enrichments_view {
+                perms.push(permissions::ENRICHMENTS_VIEW.to_string());
+            }
+            crate::AuthContext::from_jwt(TokenClaims {
+                sid: None,
+                iss: "nanosiem".to_string(),
+                aud: "nanosiem-search".to_string(),
+                sub: uuid::Uuid::now_v7(),
+                roles: Vec::new(),
+                permissions: perms,
+                exp: i64::MAX,
+                iat: 0,
+                jti: uuid::Uuid::now_v7(),
+                purpose: "access".to_string(),
+            })
+        };
+
+        let mk_req = || SearchRequest {
+            query: "class_uid=4001 | resolve_identity src_endpoint.ip".to_string(),
+            time_range: TimeRangeInput::new(
+                chrono::DateTime::<Utc>::from_timestamp_millis(now_ms - 3_600_000).unwrap(),
+                chrono::DateTime::<Utc>::from_timestamp_millis(now_ms + 60_000).unwrap(),
+            ),
+            limit: Some(10),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+
+        // 1. Authorized streaming caller (`enrichments:view`) receives resolved hostname + user!
+        let (_, sse_allowed) = search_stream(
+            State(state.clone()),
+            Extension(mk_auth(true)),
+            crate::cache::CacheBypass(true),
+            super::super::background_jobs::AcceptAsync(false),
+            axum::http::HeaderMap::new(),
+            super::super::search::SearchBody {
+                request: mk_req(),
+                explicit_use_cache: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        let allowed_body = String::from_utf8(
+            axum::body::to_bytes(sse_allowed.into_response().into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            allowed_body.contains("stream-exec-laptop") && allowed_body.contains("stream.bob"),
+            "authorized /api/search/stream must return resolved identity fields: {allowed_body}"
+        );
+        assert!(
+            !allowed_body.contains("RESOLVE_IDENTITY_UNAVAILABLE"),
+            "authorized /api/search/stream must not emit RESOLVE_IDENTITY_UNAVAILABLE: {allowed_body}"
+        );
+
+        // 2. Unauthorized streaming caller (no `enrichments:view`) fails closed!
+        let (_, sse_denied) = search_stream(
+            State(state.clone()),
+            Extension(mk_auth(false)),
+            crate::cache::CacheBypass(true),
+            super::super::background_jobs::AcceptAsync(false),
+            axum::http::HeaderMap::new(),
+            super::super::search::SearchBody {
+                request: mk_req(),
+                explicit_use_cache: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        let denied_body = String::from_utf8(
+            axum::body::to_bytes(sse_denied.into_response().into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !denied_body.contains("stream-exec-laptop") && !denied_body.contains("stream.bob"),
+            "unauthorized /api/search/stream must not leak resolved identity fields: {denied_body}"
+        );
+        assert!(
+            denied_body.contains("RESOLVE_IDENTITY_UNAVAILABLE"),
+            "unauthorized /api/search/stream must emit RESOLVE_IDENTITY_UNAVAILABLE: {denied_body}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

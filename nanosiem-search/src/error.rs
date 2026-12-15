@@ -59,6 +59,12 @@ pub enum SearchError {
     #[error("{0}")]
     JobNotReady(String),
 
+    /// Stored results for an identity-enrichment search job were invalidated by
+    /// a subsequent GDPR Art. 17 erasure (Fable R3-13 / P2-3). Returns `410 Gone`
+    /// directing the caller to re-run the query.
+    #[error("{0}")]
+    JobResultsInvalidated(String),
+
     /// NAN-3282: a product view needs more memory than its per-request
     /// budget. 413: narrow the window.
     #[error("{0}")]
@@ -275,6 +281,7 @@ impl SearchError {
             SearchError::AdmissionDenied(_) => "ADMISSION_DENIED",
             SearchError::Cancelled => "QUERY_CANCELLED",
             SearchError::JobNotReady(_) => "JOB_NOT_READY",
+            SearchError::JobResultsInvalidated(_) => "JOB_RESULTS_INVALIDATED",
             SearchError::ViewTooLarge(_) => "VIEW_TOO_LARGE",
             SearchError::ViewMemoryBusy(_) => "VIEW_MEMORY_BUSY",
             SearchError::ResourceExhausted(_) => "RESOURCE_EXHAUSTED",
@@ -299,6 +306,7 @@ impl SearchError {
             // gets a distinct, stable status" convention (429 there).
             SearchError::Cancelled => StatusCode::CONFLICT,
             SearchError::JobNotReady(_) => StatusCode::CONFLICT,
+            SearchError::JobResultsInvalidated(_) => StatusCode::GONE,
             SearchError::ViewTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             SearchError::ViewMemoryBusy(_) => StatusCode::SERVICE_UNAVAILABLE,
             SearchError::ResourceExhausted(_) => StatusCode::SERVICE_UNAVAILABLE,

@@ -3,9 +3,10 @@
 //! NAN-5470: dictionary-identity placeholder resolution and readiness probe.
 
 use super::dict_source_user::{
-    credentials_fingerprint, dictionary_is_stale, readiness_probe_sql, substitute_dict_source_vars,
-    DICT_SOURCE_DICTIONARIES, SELF_FINGERPRINT,
-    DICT_SOURCE_MIGRATION_FILE,
+    credentials_fingerprint, dictionary_is_stale, extract_dictionary_ddl, readiness_probe_sql,
+    substitute_dict_source_vars, BULK_FEED_DICT_SOURCE_DICTIONARIES,
+    BULK_FEED_DICT_SOURCE_MIGRATION_FILE, DICT_SOURCE_DICTIONARIES, DICT_SOURCE_MIGRATION_FILE,
+    MIGRATION_202_DICTIONARIES, SELF_FINGERPRINT,
 };
 use super::ClickHouseMigrator;
 
@@ -70,24 +71,73 @@ fn readiness_probe_authenticates_for_real() {
     assert!(plain.contains("remote('[::1]:9000'"), "{plain}");
 }
 
-/// Migration 202 defines every dictionary in the canonical list, each with
-/// the dictionary placeholders and nothing else as its source login.
+/// Migration 202 defines every pre-205 dictionary, and migration 205 defines
+/// the BulkFeed IP context split dictionaries, each with the dictionary
+/// placeholders and nothing else as its source login (P1-9).
 #[test]
 fn migration_202_redefines_every_dictionary_with_the_dictionary_identity() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../clickhouse")
-        .join(DICT_SOURCE_MIGRATION_FILE);
-    let sql = std::fs::read_to_string(&path).expect("read migration 202");
-    let body = ClickHouseMigrator::strip_sql_line_comments(&sql);
-    for name in DICT_SOURCE_DICTIONARIES {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../clickhouse");
+    let sql_202 = std::fs::read_to_string(dir.join(DICT_SOURCE_MIGRATION_FILE))
+        .expect("read migration 202");
+    let body_202 = ClickHouseMigrator::strip_sql_line_comments(&sql_202);
+    for name in MIGRATION_202_DICTIONARIES {
         assert!(
-            body.contains(&format!("CREATE OR REPLACE DICTIONARY nanosiem.{name}")),
+            body_202.contains(&format!("CREATE OR REPLACE DICTIONARY nanosiem.{name}")),
             "202 must define {name}"
         );
     }
-    assert_eq!(body.matches("CREATE OR REPLACE DICTIONARY").count(), DICT_SOURCE_DICTIONARIES.len());
-    assert_eq!(body.matches("USER '{clickhouse_dict_user}'").count(), DICT_SOURCE_DICTIONARIES.len());
-    assert_eq!(body.matches("PASSWORD '{clickhouse_dict_password}'").count(), DICT_SOURCE_DICTIONARIES.len());
-    assert_eq!(body.matches("COMMENT '{clickhouse_dict_fingerprint}'").count(), DICT_SOURCE_DICTIONARIES.len());
-    assert!(!body.contains("{clickhouse_self_user}"), "no self login left in 202");
+    assert_eq!(
+        body_202.matches("CREATE OR REPLACE DICTIONARY").count(),
+        MIGRATION_202_DICTIONARIES.len()
+    );
+    assert_eq!(
+        body_202.matches("USER '{clickhouse_dict_user}'").count(),
+        MIGRATION_202_DICTIONARIES.len()
+    );
+    assert_eq!(
+        body_202.matches("PASSWORD '{clickhouse_dict_password}'").count(),
+        MIGRATION_202_DICTIONARIES.len()
+    );
+    assert_eq!(
+        body_202.matches("COMMENT '{clickhouse_dict_fingerprint}'").count(),
+        MIGRATION_202_DICTIONARIES.len()
+    );
+    assert!(!body_202.contains("{clickhouse_self_user}"), "no self login left in 202");
+
+    let sql_205 = std::fs::read_to_string(dir.join(BULK_FEED_DICT_SOURCE_MIGRATION_FILE))
+        .expect("read migration 205");
+    let dict_only_205 = extract_dictionary_ddl(&sql_205);
+    for name in BULK_FEED_DICT_SOURCE_DICTIONARIES {
+        assert!(
+            DICT_SOURCE_DICTIONARIES.contains(name),
+            "DICT_SOURCE_DICTIONARIES must include {name} for password rotation"
+        );
+        assert!(
+            dict_only_205.contains(&format!("CREATE OR REPLACE DICTIONARY nanosiem.{name}")),
+            "205 must define {name}"
+        );
+    }
+    assert_eq!(
+        dict_only_205.matches("CREATE OR REPLACE DICTIONARY").count(),
+        BULK_FEED_DICT_SOURCE_DICTIONARIES.len()
+    );
+    assert_eq!(
+        dict_only_205.matches("USER '{clickhouse_dict_user}'").count(),
+        BULK_FEED_DICT_SOURCE_DICTIONARIES.len()
+    );
+    assert_eq!(
+        dict_only_205.matches("PASSWORD '{clickhouse_dict_password}'").count(),
+        BULK_FEED_DICT_SOURCE_DICTIONARIES.len()
+    );
+    assert_eq!(
+        dict_only_205.matches("COMMENT '{clickhouse_dict_fingerprint}'").count(),
+        BULK_FEED_DICT_SOURCE_DICTIONARIES.len()
+    );
+    assert!(!dict_only_205.contains("CREATE TABLE"), "dict extractor must not re-run table DDL");
+    assert!(!dict_only_205.contains("ALTER TABLE"), "dict extractor must not re-run MV/TTL DDL");
+    assert!(!dict_only_205.contains("GRANT"), "dict extractor must not re-run GRANT DDL");
+    assert_eq!(
+        DICT_SOURCE_DICTIONARIES.len(),
+        MIGRATION_202_DICTIONARIES.len() + BULK_FEED_DICT_SOURCE_DICTIONARIES.len()
+    );
 }

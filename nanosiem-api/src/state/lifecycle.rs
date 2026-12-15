@@ -873,9 +873,15 @@ impl AppState {
                             let cycle_budget = std::time::Duration::from_secs(
                                 crate::handlers::parsers_forge_auto_heal::ETCH_AUTO_HEAL_CYCLE_DEADLINE_SECS,
                             );
+                            let grace_budget = std::time::Duration::from_secs(
+                                crate::handlers::parsers_forge_auto_heal::ETCH_AUTO_HEAL_CYCLE_GRACE_SECS,
+                            );
                             let deadline = tokio::time::Instant::now() + cycle_budget;
+                            // P1-7: Give the outer timeout a grace window beyond `deadline`
+                            // so any promote+apply started within the reserved budget finishes
+                            // cleanly instead of being cancelled mid-flight.
                             match tokio::time::timeout(
-                                cycle_budget,
+                                cycle_budget + grace_budget,
                                 crate::handlers::parsers_forge_auto_heal::run_etch_auto_heal_cycle_with_deadline(
                                     &state, &tracker, deadline,
                                 ),
@@ -884,11 +890,13 @@ impl AppState {
                             {
                                 Ok(Ok(rep))
                                     if rep.drift_repaired > 0
+                                        || rep.drift_staged_for_review > 0
                                         || rep.quarantine_forged > 0
                                         || rep.attempted_failed > 0 =>
                                 {
                                     tracing::info!(
                                         drift_repaired = rep.drift_repaired,
+                                        drift_staged_for_review = rep.drift_staged_for_review,
                                         quarantine_forged = rep.quarantine_forged,
                                         attempted_failed = rep.attempted_failed,
                                         last_action = ?rep.last_action,

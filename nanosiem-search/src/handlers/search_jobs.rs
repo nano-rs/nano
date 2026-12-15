@@ -53,6 +53,7 @@ pub(super) fn require_search_admin(auth: &crate::AuthContext) -> Result<(), Sear
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Missing search:execute permission", body = ErrorResponse),
         (status = 404, description = "Job not found", body = ErrorResponse),
+        (status = 410, description = "Stored identity-enriched job results were invalidated by a subsequent GDPR erasure; re-run the query", body = ErrorResponse),
     )
 )]
 pub async fn get_search_job(
@@ -75,6 +76,17 @@ pub async fn get_search_job(
     // paged from `/results`.
     if is_durable_job_id(&job_id) {
         let job = super::background_jobs::load_readable_job(&state, &auth, &job_id).await?;
+        let uses_identity =
+            crate::nano_ocsf::backend::query_uses_identity_enrichment(&job.request.query);
+        if uses_identity && job.state == nanosiem_core::search::SearchJobStatus::Completed {
+            crate::check_identity_job_gdpr_invalidation(
+                &state,
+                caller_tenant.as_deref(),
+                job.started_at,
+                job.finished_at,
+            )
+            .await?;
+        }
         let inline_limit = params
             .limit
             .or(job.page_limit.map(|l| l.max(1) as u64))
@@ -88,14 +100,22 @@ pub async fn get_search_job(
                 .await
                 .map_err(SearchError::from)?
         };
-        // A6.1: re-redact stored job results on read so pre-erasure jobs cannot leak
-        // PII erased after the job completed.
+        // A6.1 + Fable R3-13: Keep defense-in-depth row-drop (and `fields` rebuild) for
+        // post-erasure identity jobs; pre-erasure identity jobs were already refused with 410 above.
         if let Some(ref mut resp) = inline {
-            nanosiem_core::search::external_executor::redact_search_response_for_tenant(
-                resp,
-                caller_tenant.as_deref(),
-            )
-            .await;
+            if uses_identity {
+                crate::drop_gdpr_matching_identity_response_for_tenant(
+                    resp,
+                    caller_tenant.as_deref(),
+                )
+                .await;
+            } else {
+                nanosiem_core::search::external_executor::redact_search_response_for_tenant(
+                    resp,
+                    caller_tenant.as_deref(),
+                )
+                .await;
+            }
         }
         return Ok(Json(job.status_response(inline)));
     }
@@ -131,14 +151,31 @@ pub async fn get_search_job(
         return Err(SearchError::NotFound(format!("Job not found: {}", job_id)));
     }
 
+    let uses_identity =
+        crate::nano_ocsf::backend::query_uses_identity_enrichment(&job.request.query);
     match state.search.get_job_status(&job_id).await {
         Some(mut status) => {
             if let Some(ref mut resp) = status.result {
-                nanosiem_core::search::external_executor::redact_search_response_for_tenant(
-                    resp,
-                    caller_tenant.as_deref(),
-                )
-                .await;
+                if uses_identity {
+                    crate::check_identity_job_gdpr_invalidation(
+                        &state,
+                        caller_tenant.as_deref(),
+                        Some(job.created_at),
+                        job.completed_at,
+                    )
+                    .await?;
+                    crate::drop_gdpr_matching_identity_response_for_tenant(
+                        resp,
+                        caller_tenant.as_deref(),
+                    )
+                    .await;
+                } else {
+                    nanosiem_core::search::external_executor::redact_search_response_for_tenant(
+                        resp,
+                        caller_tenant.as_deref(),
+                    )
+                    .await;
+                }
             }
             Ok(Json(status))
         }

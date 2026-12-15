@@ -15,8 +15,8 @@ use crate::query::compat::{
     json_get_path, json_value_to_canonical_string, CompatAdapter, ValueTransform,
 };
 use crate::storage::dremel::{
-    normalize_array_path, ColumnDtype, COL_ID, COL_JSON_META, PRIMITIVE_ELEM_LEAF,
-    UNMAPPED_TAIL_COLUMN,
+    is_reserved_stripe_column, normalize_array_path, ColumnDtype, COL_ID, COL_JSON_META,
+    PRIMITIVE_ELEM_LEAF, UNMAPPED_TAIL_COLUMN,
 };
 use crate::storage::filter::{
     hash_trigram, is_legacy_trigram_indexed_path, StripeFilters, TRIGRAM_INDEX_VERSION_V2,
@@ -1538,19 +1538,42 @@ impl CompiledFilter {
     /// Zero-I/O check whether this filter has at least one schema-safe `BinaryFuse8` pruning
     /// condition on `s_dir` (P1-21: returns `false` when targeted fields are JSON objects/arrays
     /// or non-string/spilled columns in `s_dir`).
+    ///
+    /// Conservatively assumes the parent segment may have spilled root columns when callers do
+    /// not pass segment-level schema state; prefer [`Self::can_prune_stripe_with_schema_for_segment`]
+    /// when a `SegmentReader` is available.
     #[inline]
     pub fn can_prune_stripe_with_schema(
         &self,
         s_dir: &StripeDirectory,
         trigram_index_version: u8,
     ) -> bool {
+        self.can_prune_stripe_with_schema_for_segment(s_dir, trigram_index_version, true)
+    }
+
+    /// Segment-aware counterpart to [`Self::can_prune_stripe_with_schema`] (Fable P1-1 / CRE P0-3):
+    /// threads `segment_may_have_spilled_root` (`SegmentReader::may_have_spilled_root_columns()`)
+    /// so `< 480`-column OCSF 1.x segments with `unmapped_tail` remain bloom-prunable while
+    /// `>= 480`-column multi-stripe segments conservatively refuse refutation on stripes carrying
+    /// `unmapped_tail` even if that stripe has `< 480` local columns.
+    #[inline]
+    pub fn can_prune_stripe_with_schema_for_segment(
+        &self,
+        s_dir: &StripeDirectory,
+        trigram_index_version: u8,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
         self.schema_pruning_for_version(trigram_index_version)
-            .can_refute_in_stripe(s_dir)
+            .can_refute_in_stripe(s_dir, segment_may_have_spilled_root)
     }
 
     /// Schema-guarded stripe pruning against `StripeDirectory` + `StripeFilters` (P1-21):
     /// refuses to prune field-targeted predicates unless `s_dir` proves the field is a plain
     /// scalar string leaf (never a nested JSON object whose keys are omitted from raw postings).
+    ///
+    /// Conservatively assumes `segment_may_have_spilled_root = true` when callers do not pass
+    /// segment-level schema state; prefer [`Self::may_match_stripe_with_schema_for_segment`]
+    /// when a `SegmentReader` is available.
     #[inline]
     pub fn may_match_stripe_with_schema(
         &self,
@@ -1558,20 +1581,47 @@ impl CompiledFilter {
         filters: &StripeFilters,
         trigram_index_version: u8,
     ) -> bool {
+        self.may_match_stripe_with_schema_for_segment(s_dir, filters, trigram_index_version, true)
+    }
+
+    /// Segment-aware counterpart to [`Self::may_match_stripe_with_schema`] (Fable P1-1 / CRE P0-3).
+    #[inline]
+    pub fn may_match_stripe_with_schema_for_segment(
+        &self,
+        s_dir: &StripeDirectory,
+        filters: &StripeFilters,
+        trigram_index_version: u8,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
         self.schema_pruning_for_version(trigram_index_version)
-            .may_match_in_stripe(s_dir, filters)
+            .may_match_in_stripe(s_dir, filters, segment_may_have_spilled_root)
     }
 
     /// Zero-I/O check whether segment-level raw-token `BinaryFuse16` pruning is schema-safe
-    /// across EVERY stripe of a segment (P1-21).
+    /// across EVERY stripe of a segment (P1-21 + Fable P1-1 / CRE P0-3).
     #[inline]
     pub fn can_prune_segment_raw_tokens(&self, stripes: &[StripeDirectory]) -> bool {
-        self.schema_pruning.can_prune_raw_tokens_in_segment(stripes)
+        self.can_prune_segment_raw_tokens_for_segment(
+            stripes,
+            stripes_may_have_spilled_root(stripes),
+        )
     }
 
-    /// Schema-guarded segment-level raw-token `BinaryFuse16` pruning check (P1-21).
+    /// Segment-aware O(1)-flag counterpart to [`Self::can_prune_segment_raw_tokens`] using
+    /// precomputed `SegmentReader::may_have_spilled_root_columns()`.
+    #[inline]
+    pub fn can_prune_segment_raw_tokens_for_segment(
+        &self,
+        stripes: &[StripeDirectory],
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
+        self.schema_pruning
+            .can_prune_raw_tokens_in_segment(stripes, segment_may_have_spilled_root)
+    }
+
+    /// Schema-guarded segment-level raw-token `BinaryFuse16` pruning check (P1-21 + Fable P1-1).
     /// Returns `false` iff guaranteed 0 matches across all stripes with 0% false negatives even
-    /// for nested JSON object key searches.
+    /// for nested JSON object key searches and multi-stripe spilled root fields.
     #[inline]
     pub fn may_match_segment_raw_tokens<FT, FV>(
         &self,
@@ -1583,8 +1633,34 @@ impl CompiledFilter {
         FT: Fn(&str) -> bool,
         FV: Fn(&str) -> bool,
     {
-        self.schema_pruning
-            .may_match_raw_tokens_in_segment(stripes, &has_token, &has_exact_value)
+        self.may_match_segment_raw_tokens_for_segment(
+            stripes,
+            stripes_may_have_spilled_root(stripes),
+            has_token,
+            has_exact_value,
+        )
+    }
+
+    /// Segment-aware O(1)-flag counterpart to [`Self::may_match_segment_raw_tokens`] using
+    /// precomputed `SegmentReader::may_have_spilled_root_columns()`.
+    #[inline]
+    pub fn may_match_segment_raw_tokens_for_segment<FT, FV>(
+        &self,
+        stripes: &[StripeDirectory],
+        segment_may_have_spilled_root: bool,
+        has_token: FT,
+        has_exact_value: FV,
+    ) -> bool
+    where
+        FT: Fn(&str) -> bool,
+        FV: Fn(&str) -> bool,
+    {
+        self.schema_pruning.may_match_raw_tokens_in_segment(
+            stripes,
+            segment_may_have_spilled_root,
+            &has_token,
+            &has_exact_value,
+        )
     }
 
     /// Zero-I/O per-stripe column zone-map & enum-bitmask pruning check against `StripeDirectory`
@@ -1624,16 +1700,35 @@ impl CompiledFilter {
     /// Zero-I/O per-stripe gate: returns `true` iff fetching `StripeFilters` for `s_dir` can
     /// prove 100% of rows match (and zone maps alone haven't already failed a sibling `AND`
     /// conjunct, such as a straddling time bound!).
+    ///
+    /// Conservatively assumes `segment_may_have_spilled_root = true`; prefer
+    /// [`Self::can_prove_true_stripe_with_filters_for_segment`] when a `SegmentReader` is available.
     #[inline]
     pub fn can_prove_true_stripe_with_filters(
         &self,
         s_dir: &StripeDirectory,
         trigram_index_version: u8,
     ) -> bool {
+        self.can_prove_true_stripe_with_filters_for_segment(s_dir, trigram_index_version, true)
+    }
+
+    /// Segment-aware counterpart to [`Self::can_prove_true_stripe_with_filters`].
+    #[inline]
+    pub fn can_prove_true_stripe_with_filters_for_segment(
+        &self,
+        s_dir: &StripeDirectory,
+        trigram_index_version: u8,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
         let plan = self.proven_true_plan_for_version(trigram_index_version);
         plan.needs_filters_for_proof()
             && !eval_proven_true_zone_only(plan, &self.root, s_dir)
-            && eval_proven_true_possible_with_filters(plan, &self.root, s_dir)
+            && eval_proven_true_possible_with_filters(
+                plan,
+                &self.root,
+                s_dir,
+                segment_may_have_spilled_root,
+            )
     }
 
     /// Sound tri-state proven-TRUE check against `StripeDirectory` zone maps + `StripeFilters`
@@ -1642,6 +1737,9 @@ impl CompiledFilter {
     /// **Strict 0.000% false-positive guarantee:** if this returns `true`, EVERY row in `s_dir`
     /// MUST satisfy `self` (including under `CiCompiledFilter` case-insensitive + CIDR semantics),
     /// enabling Gear-1 to skip filter-column decompression and emit O(1) counts/histograms!
+    ///
+    /// Conservatively assumes `segment_may_have_spilled_root = true`; prefer
+    /// [`Self::proven_true_stripe_with_version_for_segment`] when a `SegmentReader` is available.
     #[inline]
     pub fn proven_true_stripe_with_version(
         &self,
@@ -1649,11 +1747,29 @@ impl CompiledFilter {
         filters: &StripeFilters,
         trigram_index_version: u8,
     ) -> bool {
+        self.proven_true_stripe_with_version_for_segment(
+            s_dir,
+            filters,
+            trigram_index_version,
+            true,
+        )
+    }
+
+    /// Segment-aware counterpart to [`Self::proven_true_stripe_with_version`].
+    #[inline]
+    pub fn proven_true_stripe_with_version_for_segment(
+        &self,
+        s_dir: &StripeDirectory,
+        filters: &StripeFilters,
+        trigram_index_version: u8,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
         eval_proven_true_with_filters(
             self.proven_true_plan_for_version(trigram_index_version),
             &self.root,
             s_dir,
             filters,
+            segment_may_have_spilled_root,
         )
     }
 
@@ -2233,7 +2349,9 @@ pub fn eval_stripe_pruning_with_version(
 ///
 /// Only accepts raw-token / exact-value / trigram rejections on field-targeted predicates when
 /// `s_dir` proves the target field is a scalar string leaf (not a nested JSON object/array whose
-/// serialized key bytes are absent from raw-token postings).
+/// serialized key bytes are absent from raw-token postings). Conservatively assumes
+/// `segment_may_have_spilled_root = true` when segment context is unavailable; prefer
+/// [`eval_stripe_pruning_with_schema_for_segment`] when a `SegmentReader` is in scope.
 #[inline]
 pub fn eval_stripe_pruning_with_schema(
     s_dir: &StripeDirectory,
@@ -2241,7 +2359,24 @@ pub fn eval_stripe_pruning_with_schema(
     filters: &StripeFilters,
     trigram_index_version: u8,
 ) -> bool {
-    filter.may_match_stripe_with_schema(s_dir, filters, trigram_index_version)
+    eval_stripe_pruning_with_schema_for_segment(s_dir, filter, filters, trigram_index_version, true)
+}
+
+/// Segment-aware counterpart to [`eval_stripe_pruning_with_schema`] (Fable P1-1 / CRE P0-3).
+#[inline]
+pub fn eval_stripe_pruning_with_schema_for_segment(
+    s_dir: &StripeDirectory,
+    filter: &CompiledFilter,
+    filters: &StripeFilters,
+    trigram_index_version: u8,
+    segment_may_have_spilled_root: bool,
+) -> bool {
+    filter.may_match_stripe_with_schema_for_segment(
+        s_dir,
+        filters,
+        trigram_index_version,
+        segment_may_have_spilled_root,
+    )
 }
 
 /// Combined stripe-pruning entrypoint: runs 0-I/O column zone-map pruning first, then
@@ -2253,8 +2388,26 @@ pub fn eval_stripe_pruning_full(
     filters: &StripeFilters,
     trigram_index_version: u8,
 ) -> bool {
+    eval_stripe_pruning_full_for_segment(s_dir, filter, filters, trigram_index_version, true)
+}
+
+/// Segment-aware counterpart to [`eval_stripe_pruning_full`].
+#[inline]
+pub fn eval_stripe_pruning_full_for_segment(
+    s_dir: &StripeDirectory,
+    filter: &CompiledFilter,
+    filters: &StripeFilters,
+    trigram_index_version: u8,
+    segment_may_have_spilled_root: bool,
+) -> bool {
     stripe_column_zone_map_may_match(s_dir, filter)
-        && eval_stripe_pruning_with_schema(s_dir, filter, filters, trigram_index_version)
+        && eval_stripe_pruning_with_schema_for_segment(
+            s_dir,
+            filter,
+            filters,
+            trigram_index_version,
+            segment_may_have_spilled_root,
+        )
 }
 
 // ============================================================================
@@ -2277,19 +2430,55 @@ fn stripe_col_present_and_non_all_null(s_dir: &StripeDirectory, col: &str) -> bo
 }
 
 #[inline]
+fn is_promoted_non_unmapped_col_name(c: &str) -> bool {
+    !c.starts_with('_')
+        && c != UNMAPPED_TAIL_COLUMN
+        && c != "unmapped"
+        && !c.starts_with("unmapped.")
+}
+
+#[inline]
 fn stripe_near_promoted_cap(s_dir: &StripeDirectory) -> bool {
     let non_unmapped_scalars = s_dir
         .columns
         .keys()
-        .filter(|c| {
-            !c.starts_with('_')
-                && c.as_str() != UNMAPPED_TAIL_COLUMN
-                && c.as_str() != "unmapped"
-                && !c.starts_with("unmapped.")
-        })
+        .filter(|c| is_promoted_non_unmapped_col_name(c.as_str()))
         .count();
     let floor = MAX_PROMOTED_NON_UNMAPPED_COLS.saturating_sub(32);
     non_unmapped_scalars.saturating_add(s_dir.arrays.len()) >= floor
+}
+
+/// Segment-wide conservative check across `&[StripeDirectory]`: returns `true` when the union of
+/// distinct promoted non-`unmapped` scalar columns and array paths across ALL stripes reaches
+/// `MAX_PROMOTED_NON_UNMAPPED_COLS - 32` (`480`), mirroring
+/// `SegmentReader::may_have_spilled_root_columns`.
+fn stripes_may_have_spilled_root(stripes: &[StripeDirectory]) -> bool {
+    if stripes.is_empty() {
+        return false;
+    }
+    if stripes.len() == 1 {
+        return stripe_near_promoted_cap(&stripes[0]);
+    }
+    let floor = MAX_PROMOTED_NON_UNMAPPED_COLS.saturating_sub(32);
+    if stripes.iter().any(stripe_near_promoted_cap) {
+        return true;
+    }
+    let mut seen_scalars: HashSet<&str> = HashSet::new();
+    let mut seen_arrays: HashSet<&str> = HashSet::new();
+    for s_dir in stripes {
+        for c in s_dir.columns.keys() {
+            if is_promoted_non_unmapped_col_name(c.as_str()) {
+                seen_scalars.insert(c.as_str());
+            }
+        }
+        for a in s_dir.arrays.keys() {
+            seen_arrays.insert(a.as_str());
+        }
+        if seen_scalars.len().saturating_add(seen_arrays.len()) >= floor {
+            return true;
+        }
+    }
+    false
 }
 
 /// Collect the exhaustive superset of physical candidate paths for `field` across OCSF 1.x & 2.0
@@ -2387,10 +2576,15 @@ fn array_elem_field_safe_for_fuse_refute(
     }
 }
 
-/// Verify against `s_dir` that EVERY physical candidate of `field` is a plain non-polymorphic
-/// `ColumnDtype::String` scalar (or provably absent with no child columns, arrays, `unmapped_tail`,
-/// or `_json_meta`), guaranteeing 0% false-positive `BinaryFuse8` refutation inside `Not(...)`.
-fn compare_field_safe_for_fuse_refute(s_dir: &StripeDirectory, field: &str) -> bool {
+/// Verify against `s_dir` (and segment-wide `segment_may_have_spilled_root`) that EVERY physical
+/// candidate of `field` is a plain non-polymorphic `ColumnDtype::String` scalar (or provably
+/// absent with no child columns, arrays, spilled `unmapped_tail`, or `_json_meta`), guaranteeing
+/// 0% false-positive `BinaryFuse8`/`BinaryFuse16` refutation.
+fn compare_field_safe_for_fuse_refute(
+    s_dir: &StripeDirectory,
+    field: &str,
+    segment_may_have_spilled_root: bool,
+) -> bool {
     if let Some((arr_path, sub_path)) = split_array_bracket_path(field) {
         return array_elem_field_safe_for_fuse_refute(s_dir, arr_path, sub_path);
     }
@@ -2419,7 +2613,13 @@ fn compare_field_safe_for_fuse_refute(s_dir: &StripeDirectory, field: &str) -> b
         return false;
     }
     for p in &candidates {
-        if (p == "unmapped" || p.starts_with("unmapped.")) && has_unmapped_tail {
+        let root_key = p.split('.').next().unwrap_or(p.as_str());
+        if (p == "unmapped"
+            || p.starts_with("unmapped.")
+            || is_reserved_stripe_column(p)
+            || is_reserved_stripe_column(root_key))
+            && has_unmapped_tail
+        {
             return false;
         }
         let p_dot = format!("{p}.");
@@ -2453,7 +2653,14 @@ fn compare_field_safe_for_fuse_refute(s_dir: &StripeDirectory, field: &str) -> b
                 }
             }
             None => {
-                if !matched_array_leaf && (has_unmapped_tail || has_json_meta) {
+                let may_be_in_tail = has_unmapped_tail
+                    && (p == "unmapped"
+                        || p.starts_with("unmapped.")
+                        || segment_may_have_spilled_root
+                        || stripe_near_promoted_cap(s_dir)
+                        || is_reserved_stripe_column(p)
+                        || is_reserved_stripe_column(root_key));
+                if !matched_array_leaf && (may_be_in_tail || has_json_meta) {
                     return false;
                 }
             }
@@ -2474,13 +2681,21 @@ impl NotFusePlan {
         }
     }
 
-    fn can_refute_in_stripe(&self, s_dir: &StripeDirectory) -> bool {
+    fn can_refute_in_stripe(
+        &self,
+        s_dir: &StripeDirectory,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
         match self {
             Self::AlwaysScan => false,
             Self::Keyword(p) => !matches!(p, PruningPlan::AlwaysScan),
             Self::CompareField { field, plan } => {
                 !matches!(plan, PruningPlan::AlwaysScan)
-                    && compare_field_safe_for_fuse_refute(s_dir, field)
+                    && compare_field_safe_for_fuse_refute(
+                        s_dir,
+                        field,
+                        segment_may_have_spilled_root,
+                    )
             }
             Self::ArrayElemField {
                 array_path,
@@ -2490,12 +2705,24 @@ impl NotFusePlan {
                 !matches!(plan, PruningPlan::AlwaysScan)
                     && array_elem_field_safe_for_fuse_refute(s_dir, array_path, sub)
             }
-            Self::And(cs) => cs.iter().any(|c| c.can_refute_in_stripe(s_dir)),
-            Self::Or(cs) => !cs.is_empty() && cs.iter().all(|c| c.can_refute_in_stripe(s_dir)),
+            Self::And(cs) => cs
+                .iter()
+                .any(|c| c.can_refute_in_stripe(s_dir, segment_may_have_spilled_root)),
+            Self::Or(cs) => {
+                !cs.is_empty()
+                    && cs
+                        .iter()
+                        .all(|c| c.can_refute_in_stripe(s_dir, segment_may_have_spilled_root))
+            }
         }
     }
 
-    fn may_match_in_stripe(&self, s_dir: &StripeDirectory, filters: &StripeFilters) -> bool {
+    fn may_match_in_stripe(
+        &self,
+        s_dir: &StripeDirectory,
+        filters: &StripeFilters,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
         match self {
             Self::AlwaysScan => true,
             Self::Keyword(p) => p.may_match_full(
@@ -2504,7 +2731,8 @@ impl NotFusePlan {
                 &|tri| filters.trigram_filter.contains_hash(hash_trigram(*tri)),
             ),
             Self::CompareField { field, plan } => {
-                if !compare_field_safe_for_fuse_refute(s_dir, field) {
+                if !compare_field_safe_for_fuse_refute(s_dir, field, segment_may_have_spilled_root)
+                {
                     return true;
                 }
                 plan.may_match_full(
@@ -2527,12 +2755,23 @@ impl NotFusePlan {
                     &|tri| filters.trigram_filter.contains_hash(hash_trigram(*tri)),
                 )
             }
-            Self::And(cs) => cs.iter().all(|c| c.may_match_in_stripe(s_dir, filters)),
-            Self::Or(cs) => cs.is_empty() || cs.iter().any(|c| c.may_match_in_stripe(s_dir, filters)),
+            Self::And(cs) => cs
+                .iter()
+                .all(|c| c.may_match_in_stripe(s_dir, filters, segment_may_have_spilled_root)),
+            Self::Or(cs) => {
+                cs.is_empty()
+                    || cs.iter().any(|c| {
+                        c.may_match_in_stripe(s_dir, filters, segment_may_have_spilled_root)
+                    })
+            }
         }
     }
 
-    fn can_prune_raw_tokens_in_segment(&self, stripes: &[StripeDirectory]) -> bool {
+    fn can_prune_raw_tokens_in_segment(
+        &self,
+        stripes: &[StripeDirectory],
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
         if stripes.is_empty() {
             return false;
         }
@@ -2541,9 +2780,13 @@ impl NotFusePlan {
             Self::Keyword(p) => p.can_prune_with_raw_tokens_only(),
             Self::CompareField { field, plan } => {
                 plan.can_prune_with_raw_tokens_only()
-                    && stripes
-                        .iter()
-                        .all(|s_dir| compare_field_safe_for_fuse_refute(s_dir, field))
+                    && stripes.iter().all(|s_dir| {
+                        compare_field_safe_for_fuse_refute(
+                            s_dir,
+                            field,
+                            segment_may_have_spilled_root,
+                        )
+                    })
             }
             Self::ArrayElemField {
                 array_path,
@@ -2555,10 +2798,14 @@ impl NotFusePlan {
                         .iter()
                         .all(|s_dir| array_elem_field_safe_for_fuse_refute(s_dir, array_path, sub))
             }
-            Self::And(cs) => cs.iter().any(|c| c.can_prune_raw_tokens_in_segment(stripes)),
+            Self::And(cs) => cs
+                .iter()
+                .any(|c| c.can_prune_raw_tokens_in_segment(stripes, segment_may_have_spilled_root)),
             Self::Or(cs) => {
                 !cs.is_empty()
-                    && cs.iter().all(|c| c.can_prune_raw_tokens_in_segment(stripes))
+                    && cs.iter().all(|c| {
+                        c.can_prune_raw_tokens_in_segment(stripes, segment_may_have_spilled_root)
+                    })
             }
         }
     }
@@ -2566,6 +2813,7 @@ impl NotFusePlan {
     fn may_match_raw_tokens_in_segment<FT, FV>(
         &self,
         stripes: &[StripeDirectory],
+        segment_may_have_spilled_root: bool,
         has_token: &FT,
         has_exact_value: &FV,
     ) -> bool
@@ -2580,10 +2828,9 @@ impl NotFusePlan {
             Self::AlwaysScan => true,
             Self::Keyword(p) => p.may_match_full(has_token, has_exact_value, &|_| true),
             Self::CompareField { field, plan } => {
-                if !stripes
-                    .iter()
-                    .all(|s_dir| compare_field_safe_for_fuse_refute(s_dir, field))
-                {
+                if !stripes.iter().all(|s_dir| {
+                    compare_field_safe_for_fuse_refute(s_dir, field, segment_may_have_spilled_root)
+                }) {
                     return true;
                 }
                 plan.may_match_full(has_token, has_exact_value, &|_| true)
@@ -2601,13 +2848,23 @@ impl NotFusePlan {
                 }
                 plan.may_match_full(has_token, has_exact_value, &|_| true)
             }
-            Self::And(cs) => cs
-                .iter()
-                .all(|c| c.may_match_raw_tokens_in_segment(stripes, has_token, has_exact_value)),
+            Self::And(cs) => cs.iter().all(|c| {
+                c.may_match_raw_tokens_in_segment(
+                    stripes,
+                    segment_may_have_spilled_root,
+                    has_token,
+                    has_exact_value,
+                )
+            }),
             Self::Or(cs) => {
                 cs.is_empty()
                     || cs.iter().any(|c| {
-                        c.may_match_raw_tokens_in_segment(stripes, has_token, has_exact_value)
+                        c.may_match_raw_tokens_in_segment(
+                            stripes,
+                            segment_may_have_spilled_root,
+                            has_token,
+                            has_exact_value,
+                        )
                     })
             }
         }
@@ -3197,6 +3454,7 @@ fn eval_proven_true_possible_with_filters(
     plan: &ProvenTrueNode,
     node: &CompiledFilterNode,
     s_dir: &StripeDirectory,
+    segment_may_have_spilled_root: bool,
 ) -> bool {
     match (plan, node) {
         (ProvenTrueNode::AlwaysTrue, _) => true,
@@ -3214,21 +3472,29 @@ fn eval_proven_true_possible_with_filters(
             (*has_zone_refute
                 && s_dir.row_count > 0
                 && !node_zone_map_may_match_positive_only(s_dir, inner))
-                || fuse_plan.can_refute_in_stripe(s_dir)
+                || fuse_plan.can_refute_in_stripe(s_dir, segment_may_have_spilled_root)
         }
         (ProvenTrueNode::And(pcs), CompiledFilterNode::And(fcs)) => {
             pcs.len() == fcs.len()
-                && pcs
-                    .iter()
-                    .zip(fcs.iter())
-                    .all(|(p, f)| eval_proven_true_possible_with_filters(p, f, s_dir))
+                && pcs.iter().zip(fcs.iter()).all(|(p, f)| {
+                    eval_proven_true_possible_with_filters(
+                        p,
+                        f,
+                        s_dir,
+                        segment_may_have_spilled_root,
+                    )
+                })
         }
         (ProvenTrueNode::Or(pcs), CompiledFilterNode::Or(fcs)) => {
             pcs.len() == fcs.len()
-                && pcs
-                    .iter()
-                    .zip(fcs.iter())
-                    .any(|(p, f)| eval_proven_true_possible_with_filters(p, f, s_dir))
+                && pcs.iter().zip(fcs.iter()).any(|(p, f)| {
+                    eval_proven_true_possible_with_filters(
+                        p,
+                        f,
+                        s_dir,
+                        segment_may_have_spilled_root,
+                    )
+                })
         }
         _ => false,
     }
@@ -3239,6 +3505,7 @@ fn eval_proven_true_with_filters(
     node: &CompiledFilterNode,
     s_dir: &StripeDirectory,
     filters: &StripeFilters,
+    segment_may_have_spilled_root: bool,
 ) -> bool {
     match (plan, node) {
         (ProvenTrueNode::AlwaysTrue, _) => true,
@@ -3259,24 +3526,34 @@ fn eval_proven_true_with_filters(
             {
                 return true;
             }
-            if !fuse_plan.can_refute_in_stripe(s_dir) {
+            if !fuse_plan.can_refute_in_stripe(s_dir, segment_may_have_spilled_root) {
                 return false;
             }
-            !fuse_plan.may_match_in_stripe(s_dir, filters)
+            !fuse_plan.may_match_in_stripe(s_dir, filters, segment_may_have_spilled_root)
         }
         (ProvenTrueNode::And(pcs), CompiledFilterNode::And(fcs)) => {
             pcs.len() == fcs.len()
-                && pcs
-                    .iter()
-                    .zip(fcs.iter())
-                    .all(|(p, f)| eval_proven_true_with_filters(p, f, s_dir, filters))
+                && pcs.iter().zip(fcs.iter()).all(|(p, f)| {
+                    eval_proven_true_with_filters(
+                        p,
+                        f,
+                        s_dir,
+                        filters,
+                        segment_may_have_spilled_root,
+                    )
+                })
         }
         (ProvenTrueNode::Or(pcs), CompiledFilterNode::Or(fcs)) => {
             pcs.len() == fcs.len()
-                && pcs
-                    .iter()
-                    .zip(fcs.iter())
-                    .any(|(p, f)| eval_proven_true_with_filters(p, f, s_dir, filters))
+                && pcs.iter().zip(fcs.iter()).any(|(p, f)| {
+                    eval_proven_true_with_filters(
+                        p,
+                        f,
+                        s_dir,
+                        filters,
+                        segment_may_have_spilled_root,
+                    )
+                })
         }
         _ => false,
     }
@@ -6065,6 +6342,280 @@ mod tests {
             &scalar_absent,
             &sf,
             TRIGRAM_INDEX_VERSION_V2
+        ));
+    }
+
+    #[test]
+    fn rc4_compare_field_safe_for_fuse_refute_ocsf1x_with_unmapped_tail() {
+        use crate::storage::{ColumnCodec, ColumnDtype};
+
+        let str_meta = || {
+            make_col_meta(
+                ColumnCodec::ZstdStrings,
+                ColumnDtype::String,
+                None,
+                None,
+                None,
+                Some(0),
+            )
+        };
+
+        // OCSF 1.x stripe with `dst_endpoint.ip` + `unmapped_tail` (below promoted cap, no `_json_meta`,
+        // segment_may_have_spilled_root = false):
+        // absent OCSF 2.0 alias `network.dst.ip` CANNOT have spilled into `unmapped_tail`!
+        let s_ocsf1x = make_zone_stripe(vec![
+            ("dst_endpoint.ip", str_meta()),
+            (UNMAPPED_TAIL_COLUMN, str_meta()),
+        ]);
+        assert!(
+            !stripe_near_promoted_cap(&s_ocsf1x),
+            "test fixture must stay below promoted cap"
+        );
+        assert!(
+            compare_field_safe_for_fuse_refute(&s_ocsf1x, "dst_endpoint.ip", false),
+            "OCSF 1.x dst_endpoint.ip + unmapped_tail below promoted cap must remain bloom-prunable"
+        );
+
+        // Same tiny stripe (`< 100` cols) inside a >512-col multi-stripe segment MUST return false!
+        assert!(
+            !compare_field_safe_for_fuse_refute(&s_ocsf1x, "dst_endpoint.ip", true),
+            "segment_may_have_spilled_root + unmapped_tail must disable fuse refute even on small stripes"
+        );
+
+        // `unmapped.foo` MUST still return false when `unmapped_tail` is present.
+        assert!(
+            !compare_field_safe_for_fuse_refute(&s_ocsf1x, "unmapped.foo", false),
+            "unmapped.* must NOT be bloom-refuted when unmapped_tail is present"
+        );
+
+        // Reserved stripe column payload keys (spilled via dremel.rs:2036 regardless of col count)
+        // MUST return false whenever `unmapped_tail` is present!
+        for reserved in ["_Json_Meta", "_ID", "Unmapped_Tail", "_ID.nested", "Unmapped_Tail.sub"] {
+            assert!(
+                !compare_field_safe_for_fuse_refute(&s_ocsf1x, reserved, false),
+                "reserved stripe column key `{reserved}` must NOT be bloom-refuted when unmapped_tail is present"
+            );
+        }
+
+        // `_json_meta` present MUST still return false (0% FN for spilled objects).
+        let s_with_json_meta = make_zone_stripe(vec![
+            ("dst_endpoint.ip", str_meta()),
+            (UNMAPPED_TAIL_COLUMN, str_meta()),
+            (COL_JSON_META, str_meta()),
+        ]);
+        assert!(
+            !compare_field_safe_for_fuse_refute(&s_with_json_meta, "dst_endpoint.ip", false),
+            "has_json_meta must still force compare_field_safe_for_fuse_refute == false"
+        );
+
+        // Stripe at/near promoted cap with `unmapped_tail` MUST still return false because an
+        // absent non-`unmapped.*` alias could have spilled into `unmapped_tail`.
+        let mut cap_cols: Vec<(String, ColumnChunkMeta)> = Vec::new();
+        cap_cols.push(("dst_endpoint.ip".to_string(), str_meta()));
+        cap_cols.push((UNMAPPED_TAIL_COLUMN.to_string(), str_meta()));
+        for i in 0..MAX_PROMOTED_NON_UNMAPPED_COLS {
+            cap_cols.push((format!("synth.col_{i}"), str_meta()));
+        }
+        let mut s_near_cap = make_zone_stripe(vec![]);
+        for (name, meta) in cap_cols {
+            s_near_cap.columns.insert(name, meta);
+        }
+        assert!(stripe_near_promoted_cap(&s_near_cap));
+        assert!(
+            !compare_field_safe_for_fuse_refute(&s_near_cap, "dst_endpoint.ip", false),
+            "stripe_near_promoted_cap + unmapped_tail must conservatively disable fuse refute"
+        );
+    }
+
+    #[test]
+    fn rc4_multi_stripe_spilled_root_and_reserved_key_never_fuse_pruned() {
+        use crate::storage::reader::SegmentReader;
+        use crate::storage::writer::{SegmentWriter, WriterConfig};
+        use crate::storage::MemoryByteReader;
+        use crate::types::OcsfRecord;
+        use serde_json::json;
+
+        let base_ts: i64 = 1_750_000_000_000;
+
+        // 1. Multi-stripe segment with >512 distinct non-unmapped paths across stripes where:
+        //    - Stripe 0 has <100 local columns (`!stripe_near_promoted_cap`) AND carries a spilled
+        //      numeric leaf (`spilled_metrics.code = 777`) and bool leaf (`spilled_metrics.flagged = true`)
+        //      in `unmapped_tail["__spilled_root__"]`!
+        //    - Stripe 1 carries 530 distinct non-unmapped columns (`zcol_0000..zcol_0529`) so
+        //      segment-wide promoted paths hit `MAX_PROMOTED_NON_UNMAPPED_COLS` (512).
+        let mut recs = Vec::with_capacity(20);
+        for i in 0..20usize {
+            let ts = base_ts + (i as i64) * 1_000;
+            let mut map = serde_json::Map::new();
+            map.insert("class_uid".into(), json!(1007));
+            map.insert("device".into(), json!({ "hostname": format!("host-{i}") }));
+            map.insert("dst_endpoint".into(), json!({ "ip": "10.0.0.1" }));
+            if i < 10 {
+                if i == 3 {
+                    map.insert(
+                        "spilled_metrics".into(),
+                        json!({ "code": 777, "flagged": true }),
+                    );
+                }
+            } else {
+                for c in 0..530usize {
+                    map.insert(format!("zcol_{c:04}"), json!(format!("val_{i}_{c}")));
+                }
+            }
+            recs.push(OcsfRecord {
+                id: crate::types::mint_uuidv8(ts, 1007, 1, i as u64 + 1),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "sysmon".into(),
+                payload: Value::Object(map),
+                wire_bytes: 256,
+                matched_rule_ids: Vec::new(),
+            });
+        }
+        let (seg_bytes, _) = SegmentWriter::write_to_vec(
+            recs,
+            WriterConfig {
+                segment_id: "rc4_fable_p1_1_multi_stripe_spill".into(),
+                tenant_id: "default".into(),
+                stripe_rows: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seg = SegmentReader::open_header(Arc::new(MemoryByteReader::new(seg_bytes))).unwrap();
+        assert_eq!(seg.footer().stripes.len(), 2);
+        assert!(
+            seg.may_have_spilled_root_columns(),
+            "segment with >512 distinct paths across stripes must report may_have_spilled_root_columns == true"
+        );
+        assert!(stripes_may_have_spilled_root(&seg.footer().stripes));
+
+        let s0 = &seg.footer().stripes[0];
+        assert!(
+            s0.columns.len() < 100,
+            "Stripe 0 must stay well below 100 local columns (got {})",
+            s0.columns.len()
+        );
+        assert!(!stripe_near_promoted_cap(s0));
+        assert!(s0.columns.contains_key(UNMAPPED_TAIL_COLUMN));
+        assert!(!s0.columns.contains_key("spilled_metrics.code"));
+        assert!(!s0.columns.contains_key("spilled_metrics.flagged"));
+
+        let sf0 = seg.read_stripe_filters(0).unwrap();
+        let seg_rf = seg.read_segment_raw_token_filter().unwrap().unwrap();
+        // Confirm preconditions: numeric/bool values inside `__spilled_root__` are absent from raw token filters!
+        assert!(!sf0.may_contain_token("true"));
+        assert!(!sf0.may_contain_token("777"));
+
+        let ver = seg.trigram_index_version();
+        let seg_spill = seg.may_have_spilled_root_columns();
+        for (field, op, value) in [
+            ("spilled_metrics.flagged", CmpOp::Eq, "true"),
+            ("spilled_metrics.flagged", CmpOp::Regex, "^true$"),
+            ("spilled_metrics.code", CmpOp::Eq, "777"),
+            ("spilled_metrics.code", CmpOp::Regex, "^777$"),
+        ] {
+            assert!(
+                !compare_field_safe_for_fuse_refute(s0, field, seg_spill),
+                "Stripe 0 in spilled multi-stripe segment must return compare_field_safe_for_fuse_refute == false for `{field}`"
+            );
+            let pos_expr = FilterExpr::Compare {
+                field: field.into(),
+                op: op.clone(),
+                value: value.into(),
+            };
+            let pos = CompiledFilter::compile(&pos_expr).unwrap();
+            assert!(
+                eval_stripe_pruning_with_schema_for_segment(s0, &pos, &sf0, ver, seg_spill),
+                "positive compare `{field} {op:?} {value}` MUST NOT prune Stripe 0!"
+            );
+            assert!(
+                !pos.can_prune_segment_raw_tokens(&seg.footer().stripes),
+                "segment raw-token check must refuse spilled path `{field}`"
+            );
+            assert!(
+                !pos.can_prune_segment_raw_tokens_for_segment(&seg.footer().stripes, seg_spill),
+                "segment raw-token check (with spill flag) must refuse spilled path `{field}`"
+            );
+            assert!(
+                pos.may_match_segment_raw_tokens_for_segment(
+                    &seg.footer().stripes,
+                    seg_spill,
+                    |tok| seg_rf.may_contain_token(tok),
+                    |val| seg_rf.may_contain_value(val),
+                ),
+                "segment raw-token probe MUST NOT prune spilled path `{field}`"
+            );
+
+            let neg = CompiledFilter::compile(&FilterExpr::Not(Box::new(pos_expr))).unwrap();
+            assert!(
+                !neg.proven_true_stripe_with_version_for_segment(s0, &sf0, ver, seg_spill),
+                "NOT({field} {op:?} {value}) MUST NOT falsely prove Stripe 0 TRUE!"
+            );
+        }
+
+        // 2. Small single-stripe segment (<10 cols, `may_have_spilled_root_columns() == false`)
+        //    with reserved payload root keys (`_Json_Meta`, `_ID`) spilled via `dremel.rs:2036`.
+        let reserved_rec = OcsfRecord {
+            id: crate::types::mint_uuidv8(base_ts, 1007, 1, 999),
+            event_time_ms: base_ts,
+            ingest_time_ms: base_ts,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "sysmon".into(),
+            payload: json!({
+                "class_uid": 1007,
+                "dst_endpoint": { "ip": "10.0.0.2" },
+                "_Json_Meta": true,
+                "_ID": 987654
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        let (res_bytes, _) = SegmentWriter::write_to_vec(
+            vec![reserved_rec],
+            WriterConfig {
+                segment_id: "rc4_reserved_key_spill".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res_seg =
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(res_bytes))).unwrap();
+        assert!(!res_seg.may_have_spilled_root_columns());
+        let s_res = &res_seg.footer().stripes[0];
+        let sf_res = res_seg.read_stripe_filters(0).unwrap();
+        assert!(s_res.columns.contains_key(UNMAPPED_TAIL_COLUMN));
+        for (field, val) in [("_Json_Meta", "true"), ("_ID", "987654")] {
+            assert!(!compare_field_safe_for_fuse_refute(s_res, field, false));
+            let pos = CompiledFilter::compile(&FilterExpr::Compare {
+                field: field.into(),
+                op: CmpOp::Eq,
+                value: val.into(),
+            })
+            .unwrap();
+            assert!(
+                eval_stripe_pruning_with_schema_for_segment(
+                    s_res,
+                    &pos,
+                    &sf_res,
+                    res_seg.trigram_index_version(),
+                    false
+                ),
+                "reserved payload root key `{field}={val}` MUST NOT be pruned!"
+            );
+        }
+        // Control: normal OCSF 1.x `dst_endpoint.ip` on the same <480-col segment WITH `unmapped_tail`
+        // STILL remains bloom-prunable!
+        assert!(compare_field_safe_for_fuse_refute(
+            s_res,
+            "dst_endpoint.ip",
+            false
         ));
     }
 }

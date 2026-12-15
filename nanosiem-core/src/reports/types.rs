@@ -52,9 +52,24 @@ pub fn report_run_requires_search_sql(
     source_type == ReportSourceType::Dashboard && (requires_search_sql || !requirement_complete)
 }
 
+/// Whether a stored run/artifact must be protected by `enrichments:view` (P2-4 / R2-14).
+///
+/// Successful runs created after migration 431 stamp `Some(true|false)` from the exact
+/// authorized report/dashboard snapshot that produced the artifacts. Legacy rows have
+/// `None` and fail closed (`true`). Combining with `live_requires` also protects against
+/// newly added identity-enrichment panels/queries.
+pub fn report_run_requires_enrichments_view(
+    frozen_requires_enrichments_view: Option<bool>,
+    live_requires_enrichments_view: bool,
+) -> bool {
+    frozen_requires_enrichments_view.unwrap_or(true) || live_requires_enrichments_view
+}
+
 #[cfg(test)]
 mod search_sql_requirement_tests {
-    use super::{report_run_requires_search_sql, ReportSourceType};
+    use super::{
+        report_run_requires_enrichments_view, report_run_requires_search_sql, ReportSourceType,
+    };
 
     #[test]
     fn dashboard_artifact_requirement_is_frozen_and_incomplete_history_fails_closed() {
@@ -86,6 +101,19 @@ mod search_sql_requirement_tests {
                 requirement_complete,
             ));
         }
+    }
+
+    #[test]
+    fn enrichments_view_artifact_requirement_is_frozen_and_legacy_null_fails_closed() {
+        // Frozen true denies even after the live report/dashboard template is edited plain.
+        assert!(report_run_requires_enrichments_view(Some(true), false));
+        assert!(report_run_requires_enrichments_view(Some(true), true));
+        // Legacy NULL rows (pre-migration 431) always fail closed.
+        assert!(report_run_requires_enrichments_view(None, false));
+        assert!(report_run_requires_enrichments_view(None, true));
+        // Frozen false allows plain live templates, and still respects a live identity query.
+        assert!(!report_run_requires_enrichments_view(Some(false), false));
+        assert!(report_run_requires_enrichments_view(Some(false), true));
     }
 }
 
@@ -264,6 +292,12 @@ pub struct ReportRun {
     #[serde(skip)]
     #[schema(ignore)]
     pub search_sql_requirement_complete: bool,
+    /// P2-4 (R2-14): frozen `enrichments:view` requirement from the exact
+    /// template/dashboard snapshot that produced this run's artifacts.
+    /// `None` on pre-431 legacy rows (fail-closed at read/download time).
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub requires_enrichments_view: Option<bool>,
 }
 
 /// Database row for a run (no artifacts joined).
@@ -290,6 +324,8 @@ pub struct ReportRunRow {
     pub requires_search_sql: bool,
     #[sqlx(default)]
     pub search_sql_requirement_complete: bool,
+    #[sqlx(default)]
+    pub requires_enrichments_view: Option<bool>,
 }
 
 impl From<ReportRunRow> for ReportRun {
@@ -311,6 +347,7 @@ impl From<ReportRunRow> for ReportRun {
             source_types_complete: row.source_types_complete,
             requires_search_sql: row.requires_search_sql,
             search_sql_requirement_complete: row.search_sql_requirement_complete,
+            requires_enrichments_view: row.requires_enrichments_view,
         }
     }
 }
@@ -324,6 +361,8 @@ pub struct ReportRunAuthorizationScope {
     pub requires_search_sql: bool,
     #[sqlx(default)]
     pub search_sql_requirement_complete: bool,
+    #[sqlx(default)]
+    pub requires_enrichments_view: Option<bool>,
 }
 
 /// F-31: the download-authorization facts about the run that owns an artifact.
@@ -344,6 +383,9 @@ pub struct ArtifactScope {
     /// Whether the SQL requirement is complete/trustworthy. `false` is
     /// fail-closed for dashboard artifacts created before migration 274.
     pub search_sql_requirement_complete: bool,
+    /// P2-4 (R2-14): whether the frozen artifact was produced using identity
+    /// enrichment (`None` for pre-431 rows, which fails closed at read time).
+    pub requires_enrichments_view: Option<bool>,
 }
 
 /// Artifact metadata (excludes the `content` bytea).

@@ -62,7 +62,8 @@ impl LeaderHooks for JobsLeaderTasks {
         // NAN-3080: supervised like every registered loop (a panicking leader
         // scheduler exits the process); the abort on leadership loss aborts
         // them without exiting.
-        let started = self.state.start_leader_schedulers().await;
+        let mut started = self.state.start_leader_schedulers().await;
+        started.push(spawn_bulk_feed_scheduler(&self.state));
         self.handles = self.state.supervise_tasks("leader_scheduler", started);
         set_jobs_leader(true);
     }
@@ -71,6 +72,42 @@ impl LeaderHooks for JobsLeaderTasks {
         set_jobs_leader(false);
         abort_and_await_leader_tasks(&mut self.handles).await;
     }
+}
+
+/// Leader-only periodic scheduler for installed declarative BulkFeeds (P1-7).
+///
+/// Polls `bulk_feed_installs` every 60 seconds for enabled rows that are pending
+/// initial sync or due per their cron `schedule`, runs claimed syncs, and stamps
+/// `hard_expiry` on compiled artifacts. Stays alive in air-gap mode until shutdown
+/// so `LEADER_SCHEDULER_POLICY` does not interpret a normal return as a crash.
+fn spawn_bulk_feed_scheduler(state: &AppState) -> tokio::task::JoinHandle<()> {
+    let pool = state.pool.clone();
+    let shutdown = state.shutdown_token();
+    let airgap = state.config.airgap;
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tracing::info!(airgap, "Declarative BulkFeed scheduler started (60s poll)");
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    tracing::info!("Declarative BulkFeed scheduler stopping on shutdown");
+                    break;
+                }
+                _ = interval.tick() => {
+                    if airgap {
+                        continue;
+                    }
+                    let service = nanosiem_core::marketplace::MarketplaceInstallService::new(pool.clone());
+                    match service.run_due_bulk_feed_syncs(airgap).await {
+                        Ok(0) => {}
+                        Ok(synced) => tracing::info!(synced, "Declarative BulkFeed scheduled sync pass completed"),
+                        Err(err) => tracing::warn!(error = %err, "Declarative BulkFeed scheduler pass failed"),
+                    }
+                }
+            }
+        }
+    })
 }
 
 async fn abort_and_await_leader_tasks(handles: &mut Vec<tokio::task::JoinHandle<()>>) {
@@ -420,7 +457,8 @@ async fn async_main() -> Result<()> {
         tracing::warn!("Leader election disabled for explicitly declared single-node jobs service");
         // Same fatal-on-return policy as the elected path (NAN-4902 review);
         // registering the supervisors keeps them under shutdown's abort.
-        let started = state.start_leader_schedulers().await;
+        let mut started = state.start_leader_schedulers().await;
+        started.push(spawn_bulk_feed_scheduler(&state));
         for handle in state.supervise_tasks("leader_scheduler", started) {
             state.add_task_handle(handle).await;
         }

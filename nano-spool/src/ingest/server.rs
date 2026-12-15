@@ -25,6 +25,10 @@ use crate::detection::{
     OCSF_CLASS_DETECTION_FINDING,
 };
 use crate::ingest::enrich::{sha256_hex, EnrichmentGrant, IngestEnricher};
+use crate::ingest::fdr_lookups::{
+    parse_fdr_lookups_payload, FdrLookupsIngestHandler, FdrLookupsIngestResponse,
+    MAX_FDR_LOOKUPS_DECOMPRESSED_BYTES,
+};
 use crate::ingest::shared_state::{IdemClaim, QuotaCharge, QuotaLimits, SharedIngestState};
 use crate::ingest::fingerprint::{
     coalesce_multiline_text_events, split_json_batch_envelope, structural_fingerprint,
@@ -123,23 +127,21 @@ pub fn default_max_inflight_batches_for_cpus(effective_cpus: usize) -> usize {
     effective_cpus.saturating_mul(4).clamp(32, 96)
 }
 
-/// Resolve the default concurrent batch permit ceiling from the detected container cgroup CPU limit.
+/// Resolve the default concurrent batch permit ceiling from `nano_budget::RuntimeResourceBudget`.
 pub fn default_max_inflight_batches_for_host() -> usize {
-    default_max_inflight_batches_for_cpus(crate::sizing::effective_container_cpus())
+    nano_budget::RuntimeResourceBudget::detect().ingest_max_inflight_batches()
 }
 
-/// Cgroup-scaled default aggregate in-flight HTTP/Vector request byte budget when
-/// `NANO_INGEST_MAX_INFLIGHT_BYTES` is unset (`64 MiB` on `<= 5 GiB`, `128 MiB` on `<= 10 GiB`,
-/// [`DEFAULT_MAX_INFLIGHT_BYTES`] = `256 MiB` above).
+/// Resolve the default aggregate in-flight HTTP/Vector request byte budget from
+/// `nano_budget::RuntimeResourceBudget` (`64 MiB..2 GiB`).
 pub fn default_max_inflight_bytes_for_host() -> usize {
-    let mem_mib = crate::sizing::effective_container_memory_mib();
-    if mem_mib <= 5_120 {
-        64 * 1024 * 1024
-    } else if mem_mib <= 10_240 {
-        128 * 1024 * 1024
-    } else {
-        DEFAULT_MAX_INFLIGHT_BYTES
-    }
+    nano_budget::RuntimeResourceBudget::detect().ingest_max_inflight_bytes()
+}
+
+/// Resolve the default HTTP ingest idempotency deduplication key capacity from
+/// `nano_budget::RuntimeResourceBudget` (`65_536..2_097_152`).
+pub fn default_idempotency_max_keys_for_host() -> usize {
+    nano_budget::RuntimeResourceBudget::detect().ingest_idempotency_max_keys()
 }
 /// Default maximum records parsed in a single HTTP ingest request (C4 DoS bound; env:
 /// `NANO_INGEST_MAX_RECORDS_PER_REQUEST`).
@@ -1182,6 +1184,9 @@ pub struct IngestServerConfig {
     pub enrichment_grant: EnrichmentGrant,
     /// Optional immediate enrichment feed reload callback mounted at `POST /internal/enrichment/reload` (D30-7).
     pub enrichment_reload_handler: Option<EnrichmentReloadHandler>,
+    /// Optional CrowdStrike FDR lookup (`aidmaster` / `managedassets` / `userinfo`) ingestion
+    /// callback mounted at `POST /internal/entity-directory/fdr-lookups`.
+    pub fdr_lookups_handler: Option<FdrLookupsIngestHandler>,
     /// Optional directory for persisting & reloading auto-forged `*/parser.yaml` files across
     /// restarts (defaults to `NANO_OCSF_AUTO_PARSERS_DIR` or `<NANO_OCSF_DATA_DIR>/auto_parsers`).
     pub auto_parsers_dir: Option<PathBuf>,
@@ -1205,6 +1210,11 @@ pub struct IngestServerConfig {
     /// (env: `NANO_INTERNAL_CONTROL_TOKEN`). Fails closed (HTTP 401) when unset unless
     /// `allow_unauthenticated_internal` is explicitly `true` (P0-2).
     pub internal_control_token: Option<String>,
+    /// Optional dedicated narrow-scope secret accepted ONLY on
+    /// `POST /internal/entity-directory/fdr-lookups` (env: `NANO_FDR_LOOKUPS_TOKEN`; P1-12).
+    /// When set, Vector / connector pods only need this narrow token instead of the full
+    /// `NANO_INTERNAL_CONTROL_TOKEN`. Falls back to `internal_control_token` for compatibility.
+    pub fdr_lookups_token: Option<String>,
     /// Admin-scope secret for destructive control routes, presented in
     /// `X-Nano-Internal-Admin-Token` (env: `NANO_INTERNAL_ADMIN_TOKEN`). Wave 6B (R3-a3-10):
     /// `POST /internal/storage/gdpr/erase` takes only this token, not the control token every
@@ -1360,6 +1370,7 @@ impl std::fmt::Debug for IngestServerConfig {
                 "has_enrichment_reload_handler",
                 &self.enrichment_reload_handler.is_some(),
             )
+            .field("has_fdr_lookups_handler", &self.fdr_lookups_handler.is_some())
             .field("auto_parsers_dir", &self.auto_parsers_dir)
             .field("control_state_dir", &self.control_state_dir)
             .field("has_forge", &self.forge.is_some())
@@ -1373,6 +1384,7 @@ impl std::fmt::Debug for IngestServerConfig {
                 "has_internal_control_token",
                 &self.internal_control_token.is_some(),
             )
+            .field("has_fdr_lookups_token", &self.fdr_lookups_token.is_some())
             .field(
                 "allow_unauthenticated_internal",
                 &self.allow_unauthenticated_internal,
@@ -1455,8 +1467,19 @@ fn env_flag_enabled(var: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Environment variable naming the narrow-scope token accepted ONLY on
+/// `POST /internal/entity-directory/fdr-lookups` (P1-12).
+pub const FDR_LOOKUPS_TOKEN_ENV: &str = "NANO_FDR_LOOKUPS_TOKEN";
+
 fn default_internal_control_token_from_env() -> Option<String> {
     std::env::var("NANO_INTERNAL_CONTROL_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn default_fdr_lookups_token_from_env() -> Option<String> {
+    std::env::var(FDR_LOOKUPS_TOKEN_ENV)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -1583,6 +1606,7 @@ impl Default for IngestServerConfig {
             enricher: None,
             enrichment_grant: EnrichmentGrant::all_enabled(),
             enrichment_reload_handler: None,
+            fdr_lookups_handler: None,
             auto_parsers_dir: default_auto_parsers_dir_from_env(),
             control_state_dir: default_control_state_dir_from_env(),
             forge: None,
@@ -1590,6 +1614,7 @@ impl Default for IngestServerConfig {
             ingest_tokens: default_ingest_tokens_from_env(),
             allow_unauthenticated_ingest: env_flag_enabled("NANO_ALLOW_UNAUTHENTICATED_INGEST"),
             internal_control_token: default_internal_control_token_from_env(),
+            fdr_lookups_token: default_fdr_lookups_token_from_env(),
             internal_admin_token: std::env::var(INTERNAL_ADMIN_TOKEN_ENV)
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -1626,7 +1651,7 @@ impl Default for IngestServerConfig {
             )),
             idempotency_max_keys: env_usize_or(
                 "NANO_INGEST_IDEMPOTENCY_MAX_KEYS",
-                DEFAULT_IDEMPOTENCY_MAX_KEYS,
+                default_idempotency_max_keys_for_host(),
             ),
             shared_state: None,
             tenant_quota: None,
@@ -1664,6 +1689,7 @@ impl IngestServerConfig {
             ingest_tokens: Vec::new(),
             allow_unauthenticated_ingest: true,
             internal_control_token: None,
+            fdr_lookups_token: None,
             internal_admin_token: None,
             allow_unauthenticated_internal: true,
             control_state_dir: None,
@@ -3442,6 +3468,7 @@ pub(crate) struct ServerState {
     enricher: Option<Arc<IngestEnricher>>,
     enrichment_grant: EnrichmentGrant,
     enrichment_reload_handler: Option<EnrichmentReloadHandler>,
+    fdr_lookups_handler: Option<FdrLookupsIngestHandler>,
     forge: Arc<ForgeAutoSynthesizer>,
     pub(crate) auto_parsers_dir: Option<PathBuf>,
     /// FABLE wave 1 (scenario A): Postgres revisions + delete tombstones per forged parser,
@@ -3464,6 +3491,7 @@ pub(crate) struct ServerState {
     syslog_metrics: Arc<Vec<Arc<crate::ingest::syslog::SyslogMetrics>>>,
     allow_unauthenticated_ingest: bool,
     internal_control_token: Option<String>,
+    fdr_lookups_token: Option<String>,
     internal_admin_token: Option<String>,
     allow_unauthenticated_internal: bool,
     allow_static_key_tenant_header: bool,
@@ -3608,6 +3636,28 @@ impl ServerState {
             self.internal_control_token.as_deref(),
             self.allow_unauthenticated_internal,
         )
+    }
+
+    /// Narrow-scope auth for `POST /internal/entity-directory/fdr-lookups` (P1-12):
+    /// accepts dedicated `NANO_FDR_LOOKUPS_TOKEN` OR falls back to `NANO_INTERNAL_CONTROL_TOKEN`.
+    /// Fails closed when neither is configured unless `allow_unauthenticated_internal` is true.
+    /// Holding ONLY `NANO_FDR_LOOKUPS_TOKEN` never authorizes any other `/internal/*` route!
+    #[inline]
+    pub(crate) fn authorize_fdr_lookups(&self, headers: &HeaderMap) -> bool {
+        if self.fdr_lookups_token.is_none() && self.internal_control_token.is_none() {
+            return self.allow_unauthenticated_internal;
+        }
+        if let Some(expected) = self.fdr_lookups_token.as_deref() {
+            if verify_internal_control_token(headers, Some(expected), false) {
+                return true;
+            }
+        }
+        if let Some(expected) = self.internal_control_token.as_deref() {
+            if verify_internal_control_token(headers, Some(expected), false) {
+                return true;
+            }
+        }
+        false
     }
 
     /// True ONLY when the caller presented an explicit valid internal control token header
@@ -4923,6 +4973,18 @@ async fn require_internal_control_auth(
     next.run(req).await
 }
 
+async fn require_fdr_lookups_auth(
+    State(state): State<ServerState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !state.authorize_fdr_lookups(req.headers()) {
+        return internal_unauthorized_response().into_response();
+    }
+    next.run(req).await
+}
+
 async fn require_internal_control_or_admin_auth(
     State(state): State<ServerState>,
     req: axum::extract::Request,
@@ -5294,6 +5356,7 @@ fn build_router_with_config_inner(
         enricher: config.enricher,
         enrichment_grant: config.enrichment_grant,
         enrichment_reload_handler: config.enrichment_reload_handler,
+        fdr_lookups_handler: config.fdr_lookups_handler,
         forge,
         forge_control: config.forge_control.unwrap_or_else(|| {
             Arc::new(
@@ -5320,6 +5383,10 @@ fn build_router_with_config_inner(
         allow_unauthenticated_ingest: config.allow_unauthenticated_ingest,
         internal_control_token: config
             .internal_control_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()),
+        fdr_lookups_token: config
+            .fdr_lookups_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty()),
         internal_admin_token: config
@@ -5502,9 +5569,26 @@ fn build_router_with_config_inner(
         ))
         .layer(DefaultBodyLimit::max(max_internal_body));
 
+    // CrowdStrike FDR lookup snapshots (`aidmaster` / `managedassets` / `userinfo`) arrive as
+    // gzipped or raw JSON batches up to `16 MiB` decompressed; protected by fail-closed
+    // `require_fdr_lookups_auth` (dedicated narrow-scope `NANO_FDR_LOOKUPS_TOKEN` falling back
+    // to `NANO_INTERNAL_CONTROL_TOKEN`) while preserving the strict `2 MiB` cap on other
+    // `/internal/*` control routes.
+    let fdr_lookups_internal_router = Router::new()
+        .route(
+            "/internal/entity-directory/fdr-lookups",
+            post(handle_internal_entity_directory_fdr_lookups),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_fdr_lookups_auth,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_FDR_LOOKUPS_DECOMPRESSED_BYTES));
+
     ingest_router
         .merge(probe_router)
         .merge(internal_router)
+        .merge(fdr_lookups_internal_router)
         .merge(vector_native_internal_router)
         .with_state(state)
 }
@@ -6737,6 +6821,17 @@ async fn handle_metrics(
     state.dynamic_tokens.render_prometheus_usage(&mut out);
     render_wave6c_ingest_metrics(&mut out, &state, &stats);
     state.direct_ocsf_metrics.render_prometheus(&mut out);
+    let _ = writeln!(
+        out,
+        "# HELP nanostore_entity_dir_evictions_total Total entity-directory entries evicted due to entity-count or byte-budget caps.\n\
+         # TYPE nanostore_entity_dir_evictions_total counter\n\
+         nanostore_entity_dir_evictions_total {}\n\
+         # HELP nanostore_entity_dir_snapshot_oversize_skips_total Total entity-directory snapshots rejected or skipped for exceeding snapshot size caps.\n\
+         # TYPE nanostore_entity_dir_snapshot_oversize_skips_total counter\n\
+         nanostore_entity_dir_snapshot_oversize_skips_total {}",
+        crate::storage::entity_directory::entity_dir_evictions_total(),
+        crate::storage::entity_directory::entity_dir_snapshot_oversize_skips_total(),
+    );
     // Wave 6C (C4): request bodies refused before they were read because the body budget was full.
     let body_budget_free_kib = state.body_buffer_budget.available_permits();
     let _ = writeln!(
@@ -9502,6 +9597,166 @@ fn continent_code_for_name(continent: &str) -> Option<&'static str> {
         "oceania" | "oc" => Some("OC"),
         "antarctica" | "an" => Some("AN"),
         _ => None,
+    }
+}
+
+/// `POST /internal/entity-directory/fdr-lookups` — idempotently ingest CrowdStrike FDR lookup
+/// batches (`aidmaster`, `managedassets`, `userinfo`) into the Entity Directory.
+///
+/// Accepts optional `Content-Encoding: gzip` (or `zstd` / `identity`) with a hard `16 MiB`
+/// bounded decompression cap and either a bare JSON array (Vector `http` sink) or a structured
+/// `{ batch_id, tenant_id, table, observed_at_ms, records }` envelope.
+async fn handle_internal_entity_directory_fdr_lookups(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<JsonValue>) {
+    if !state.authorize_fdr_lookups(&headers) {
+        return internal_unauthorized_response();
+    }
+    let encoding = match parse_http_content_encoding_strict(&headers) {
+        Ok(enc) => enc,
+        Err(ContentEncodingError::InvalidHeader) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid Content-Encoding header" })),
+            );
+        }
+        Err(ContentEncodingError::Unsupported(enc)) => {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Json(serde_json::json!({
+                    "error": format!("unsupported Content-Encoding '{enc}'")
+                })),
+            );
+        }
+    };
+
+    let raw_bytes = match decompress_bounded_with_guard(
+        encoding,
+        &body,
+        MAX_FDR_LOOKUPS_DECOMPRESSED_BYTES,
+        None,
+    ) {
+        Ok(b) => b,
+        Err(DecompressError::LimitExceeded(limit)) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({
+                    "error": format!("decompressed FDR lookups payload exceeded {limit} byte cap")
+                })),
+            );
+        }
+        Err(DecompressError::InvalidGzip(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("invalid gzip FDR lookups payload: {msg}")
+                })),
+            );
+        }
+        Err(DecompressError::InvalidZstd(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("invalid zstd FDR lookups payload: {msg}")
+                })),
+            );
+        }
+        Err(DecompressError::InflightBudgetExceeded) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "error": "in-flight memory budget exceeded" })),
+            );
+        }
+    };
+
+    let header_tenant = headers
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let parsed = match parse_fdr_lookups_payload(&raw_bytes, header_tenant, now_ms) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("invalid FDR lookups payload: {err:#}")
+                })),
+            );
+        }
+    };
+
+    let tenant_id = parsed.tenant_id.clone();
+    let batch_hash = parsed.batch_hash_16.clone();
+    let records_received = parsed.records_received;
+    let records_parsed = parsed.records_parsed;
+    let sensor_bindings = parsed.sidecar.sensor_bindings.len();
+    let ip_intervals = parsed.sidecar.ip_intervals.len();
+    let sid_bindings = parsed.sidecar.sid_bindings.len();
+
+    if parsed.sidecar.is_empty() {
+        let resp = FdrLookupsIngestResponse {
+            status: "ok".to_string(),
+            tenant_id,
+            batch_hash,
+            records_received,
+            records_parsed,
+            sensor_bindings: 0,
+            ip_intervals: 0,
+            sid_bindings: 0,
+            applied: false,
+        };
+        return (
+            StatusCode::OK,
+            Json(serde_json::to_value(resp).unwrap_or_default()),
+        );
+    }
+
+    let Some(handler) = state.fdr_lookups_handler.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "FDR lookups entity-directory handler is not configured on this node"
+            })),
+        );
+    };
+
+    match handler(parsed).await {
+        Ok(applied) => {
+            let resp = FdrLookupsIngestResponse {
+                status: "ok".to_string(),
+                tenant_id,
+                batch_hash,
+                records_received,
+                records_parsed,
+                sensor_bindings,
+                ip_intervals,
+                sid_bindings,
+                applied,
+            };
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(resp).unwrap_or_default()),
+            )
+        }
+        Err(err) => {
+            tracing::warn!(
+                tenant_id = %tenant_id,
+                batch_hash = %batch_hash,
+                error = %err,
+                "POST /internal/entity-directory/fdr-lookups handler failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("failed to ingest FDR lookups batch: {err:#}")
+                })),
+            )
+        }
     }
 }
 
@@ -18716,5 +18971,82 @@ mod headroom_telemetry_tests {
             "NEW-P1-10: build_router_with_config_and_rejected must share counter, got:\n{text2}"
         );
         srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn p1_12_fdr_lookups_narrow_scope_token_auth_and_isolation() {
+        let reg = Arc::new(ParserRegistry::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cl = Arc::clone(&calls);
+        let handler: FdrLookupsIngestHandler = Arc::new(move |_batch| {
+            let c = Arc::clone(&calls_cl);
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            })
+        });
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("full-control-secret".to_string()),
+            fdr_lookups_token: Some("narrow-fdr-secret".to_string()),
+            allow_unauthenticated_internal: false,
+            fdr_lookups_handler: Some(handler),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(reg, None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+        let body = serde_json::json!([{
+            "table": "aidmaster",
+            "aid": "aid-token-test",
+            "ComputerName": "HOST-TOK",
+            "LocalAddressIP4": "10.0.0.5"
+        }]);
+
+        // 1. Missing token -> 401
+        let unauth = client
+            .post(format!("{base}/internal/entity-directory/fdr-lookups"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Narrow `NANO_FDR_LOOKUPS_TOKEN` -> 200 on `/internal/entity-directory/fdr-lookups`
+        let ok_narrow = client
+            .post(format!("{base}/internal/entity-directory/fdr-lookups"))
+            .header("X-Nano-Internal-Token", "narrow-fdr-secret")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_narrow.status(), StatusCode::OK);
+
+        // 3. Narrow token MUST BE REJECTED (401) on other `/internal/*` routes!
+        let denied_other = client
+            .post(format!("{base}/internal/drain"))
+            .header("X-Nano-Internal-Token", "narrow-fdr-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_other.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Fallback `NANO_INTERNAL_CONTROL_TOKEN` still works on `/internal/entity-directory/fdr-lookups`
+        let ok_ctrl = client
+            .post(format!("{base}/internal/entity-directory/fdr-lookups"))
+            .header("X-Nano-Internal-Token", "full-control-secret")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_ctrl.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        srv.abort();
     }
 }

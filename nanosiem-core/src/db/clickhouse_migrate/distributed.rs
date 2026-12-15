@@ -1268,6 +1268,11 @@ impl ClickHouseMigrator {
         // NAN-4948 (migration 184): the platform feed commit-marker subquery
         // (`source_id GLOBAL IN (SELECT argMax(storage_key, …) FROM platform_feed_commits …)`).
         ("ip_enrichment_dict_refresh", "platform_feed_commits"),
+        // Migration 205 (P1-6 / P1-9): BulkFeed `ip_geo` slot override commit subquery.
+        ("ip_enrichment_dict_refresh", "enrichment_slot_commits"),
+        // Migration 205 (P1-9): BulkFeed additive `ip_context` refresh MV + slot commits.
+        ("ip_context_dict_refresh", "ip_context_enrichments"),
+        ("ip_context_dict_refresh", "enrichment_slot_commits"),
         ("ioc_enrichment_dict_refresh", "custom_enrichment_results"),
         ("ioc_enrichment_dict_refresh", "platform_feed_commits"),
         ("custom_enrichment_dict_refresh", "custom_enrichment_results"),

@@ -201,13 +201,48 @@ const RECENT_LIMIT: usize = 8;
 const TOP_LIMIT: usize = 8;
 /// Prevalence threshold (in % of fleet) for "rare" process classification.
 const RARE_PROCESS_THRESHOLD_PCT: f32 = 10.0;
-/// FALLBACK denominator for "fleet %" prevalence math, used only when the live
-/// fleet size cannot be measured (schema exposes no host column, or the count
-/// query fails / returns 0). The real denominator is now measured per request by
-/// [`query_fleet_size`]; this placeholder (derived from an old demo dataset)
-/// exists solely to keep percentage math from dividing by zero on that fallback
-/// path.
-const ASSUMED_FLEET_SIZE: f32 = 1742.0;
+
+#[inline]
+fn resolve_fleet_size_denominator(observed_assets: Option<u64>) -> Option<f64> {
+    observed_assets.filter(|&n| n > 0).map(|n| n as f64)
+}
+
+/// Build the ClickHouse host-identity expression used to count distinct fleet
+/// assets for "% of fleet" prevalence denominators.
+///
+/// Under OCSF, prefers reporting `device.hostname` before `src_endpoint.hostname`,
+/// then `device.ip`, then `src_endpoint.ip` so Sysmon / Windows Security / EDR
+/// endpoints (which populate `device.*` rather than `src_endpoint.*`) are counted.
+fn fleet_host_expr(profile: &dyn SchemaProfile) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    if profile.id() == crate::schema::SchemaId::Ocsf {
+        candidates.push(crate::query::escape_identifier("device.hostname"));
+    }
+    if let Some(h) = profile.udm_column_sql("src_host") {
+        if !candidates.contains(&h) {
+            candidates.push(h);
+        }
+    }
+    if profile.id() == crate::schema::SchemaId::Ocsf {
+        let dev_ip = crate::query::escape_identifier("device.ip");
+        if !candidates.contains(&dev_ip) {
+            candidates.push(dev_ip);
+        }
+    }
+    if let Some(i) = profile.udm_column_sql("src_ip") {
+        if !candidates.contains(&i) {
+            candidates.push(i);
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut expr = "'unknown'".to_string();
+    for col in candidates.into_iter().rev() {
+        expr = format!("if({col} != '', {col}, {expr})");
+    }
+    Some(expr)
+}
 
 /// Prevalence-dict sentinel host_count. The dicts only load entities seen on
 /// `< 1000` hosts, so `dictGetOrDefault(..., 9999)` returns this when an entity
@@ -316,20 +351,32 @@ impl SearchService {
             unix_start,
         );
         // Real fleet denominator for the processes card's "% of fleet" math.
-        // Measured once here (fleet-wide, not per-asset) and threaded in, so the
-        // percentages aren't projected against a hardcoded demo constant.
-        let fleet_size =
-            query_fleet_size(clickhouse, profile, &logs_table, scope_predicate.as_deref()).await;
-        let processes_fut = query_processes(
-            clickhouse,
-            profile,
-            &logs_table,
-            &identity_clause,
-            &bind_values,
-            &start_str,
-            &end_str,
-            fleet_size,
-        );
+        // Measured concurrently alongside the other dossier cards (never blocking
+        // identity/timeline/network/auth/files/dns behind a fleet-wide timeout)
+        // and returned as `Option<f64>` so an unavailable count never silently
+        // collapses to `1.0` (which would fabricate 100% prevalence and 0 rare processes).
+        let processes_fut = async {
+            let observed_fleet_size = query_fleet_size(
+                clickhouse,
+                profile,
+                &logs_table,
+                scope_predicate.as_deref(),
+                &start_str,
+                &end_str,
+            )
+            .await;
+            query_processes(
+                clickhouse,
+                profile,
+                &logs_table,
+                &identity_clause,
+                &bind_values,
+                &start_str,
+                &end_str,
+                observed_fleet_size,
+            )
+            .await
+        };
         let network_fut = query_network(
             clickhouse,
             profile,
@@ -677,14 +724,13 @@ async fn query_timeline(
 
 /// Measure the real fleet denominator for "% of fleet" prevalence math.
 ///
-/// The prevalence dicts count distinct *hosts* per artifact using the key
-/// `if(src_host != '', src_host, if(src_ip != '', src_ip, 'unknown'))` over the
-/// last ~30 days (see the `*_prevalence_*_mv` definitions). The correct
-/// denominator is the count of DISTINCT such host identities over that same
-/// window — not a hardcoded demo constant. Uses `uniq` (HLL, like the MVs) and
-/// caps execution time so the dossier never blocks on it. Falls back to
-/// [`ASSUMED_FLEET_SIZE`] (and never returns 0) if the schema exposes no host
-/// column or the query fails, so downstream division never hits zero.
+/// Counts distinct host identities over the last 30 days (matching the
+/// prevalence MVs), falling back to the requested `[start, end]` range if the
+/// 30-day window has no matching events (e.g. historical hunts). Uses `uniq`
+/// (HLL) with a 15s execution cap and returns `None` when the schema exposes no
+/// host column, no assets are observed, or both queries fail — never silently
+/// returning `1.0` (which would falsely make every process appear at 100%
+/// prevalence and drop rare-process counts to 0).
 ///
 /// NAN-1801: `scope_predicate` is the caller's rendered source-scope exclusion
 /// (from [`source_scope_bound_predicate`]; the scoped client binds it). This is the one dossier scan with no
@@ -696,30 +742,76 @@ async fn query_fleet_size(
     profile: &dyn SchemaProfile,
     logs: &str,
     scope_predicate: Option<&str>,
-) -> f32 {
-    let src_host = profile.udm_column_sql("src_host");
-    let src_ip = profile.udm_column_sql("src_ip");
-    let host_expr = match (&src_host, &src_ip) {
-        (Some(h), Some(i)) => format!("if({h} != '', {h}, if({i} != '', {i}, 'unknown'))"),
-        (Some(h), None) => format!("if({h} != '', {h}, 'unknown')"),
-        (None, Some(i)) => format!("if({i} != '', {i}, 'unknown')"),
-        (None, None) => return ASSUMED_FLEET_SIZE,
+    start: &str,
+    end: &str,
+) -> Option<f64> {
+    let Some(host_expr) = fleet_host_expr(profile) else {
+        return resolve_fleet_size_denominator(None);
     };
     let scope_and = scope_predicate
         .map(|p| format!(" AND {p}"))
         .unwrap_or_default();
-    let sql = format!(
+    let sql_30d = format!(
         "SELECT uniq({host_expr}) AS fleet FROM {logs} \
          WHERE timestamp >= now() - INTERVAL 30 DAY{scope_and} \
          SETTINGS max_execution_time = 15"
     );
-    match ch.query(&sql).fetch_one::<u64>().await {
-        Ok(n) if n > 0 => n as f32,
-        Ok(_) => ASSUMED_FLEET_SIZE,
+    match ch.query(&sql_30d).fetch_one::<u64>().await {
+        Ok(n) if n > 0 => return resolve_fleet_size_denominator(Some(n)),
+        Ok(_) => {}
         Err(e) => {
-            tracing::warn!("Fleet-size query failed ({}); using fallback denominator", e);
-            ASSUMED_FLEET_SIZE
+            tracing::warn!(
+                error = %e,
+                "30-day fleet-size query failed; retrying over query time range"
+            );
         }
+    }
+    let sql_range = format!(
+        "SELECT uniq({host_expr}) AS fleet FROM {logs} \
+         WHERE timestamp BETWEEN '{start}' AND '{end}'{scope_and} \
+         SETTINGS max_execution_time = 15"
+    );
+    match ch.query(&sql_range).fetch_one::<u64>().await {
+        Ok(n) if n > 0 => resolve_fleet_size_denominator(Some(n)),
+        Ok(_) => resolve_fleet_size_denominator(None),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "Range fleet-size query failed; fleet size unavailable (omitting prevalence calculation)"
+            );
+            resolve_fleet_size_denominator(None)
+        }
+    }
+}
+
+/// Build the ClickHouse SQL expressions for process rarity count and top-process prevalence.
+///
+/// Returns `(rare_count_expr, top_prev_expr, has_valid_fleet_prevalence)`. When
+/// `observed_fleet_size` is `None` (or non-finite / `<= 0.0`), prevalence math is omitted instead
+/// of dividing by a synthetic `1.0` denominator that would falsely yield 100% prevalence and 0
+/// rare processes.
+fn build_process_prevalence_sql_fragments(
+    process_name: &str,
+    prev_hash: Option<&str>,
+    observed_fleet_size: Option<f64>,
+) -> (String, String, Option<f64>) {
+    let valid_fleet = observed_fleet_size.filter(|&f| f.is_finite() && f > 0.0);
+    match (prev_hash, valid_fleet) {
+        (Some(p), Some(fleet)) => (
+            format!(
+                "countIf({process_name} != '' AND {p} < {PREVALENCE_SENTINEL_HOST_COUNT} AND toFloat64({p}) / {fleet} * 100 < {rare_pct})",
+                rare_pct = RARE_PROCESS_THRESHOLD_PCT
+            ),
+            format!(
+                // Map BOTH sentinels (9999 common / 65535 empty) to the full fleet so
+                // "common" reads as 100%, and clamp real counts to the fleet size — the
+                // old `>= 10000` test let the 9999 sentinel slip through as a literal
+                // host_count (~574%). `least(x, fleet)` keeps the percentage in [0, 100].
+                "avg(least(toFloat64(if({p} >= {PREVALENCE_SENTINEL_HOST_COUNT}, {fleet}, {p})), toFloat64({fleet})) / {fleet} * 100)"
+            ),
+            Some(fleet),
+        ),
+        _ => ("toUInt64(0)".to_string(), "toFloat32(0)".to_string(), None),
     }
 }
 
@@ -731,7 +823,7 @@ async fn query_processes(
     binds: &[String],
     start: &str,
     end: &str,
-    fleet_size: f32,
+    observed_fleet_size: Option<f64>,
 ) -> Result<AssetProcessesSummary, SearchError> {
     // The processes card is built around `process_name`; if the schema does not
     // expose a process-name column there is nothing to summarize.
@@ -744,15 +836,20 @@ async fn query_processes(
     let process_hash = profile.udm_column_sql("process_hash");
     let command_line = profile.udm_column_sql("command_line");
 
-    // `rare` and per-process prevalence depend on the prevalence column; without
-    // it those become 0 / NULL rather than referencing a missing column.
-    let rare_expr = match &prev_hash {
-        Some(p) => format!(
-            "countIf({process_name} != '' AND {p} < {PREVALENCE_SENTINEL_HOST_COUNT} AND toFloat32({p}) / {fleet_size} * 100 < {rare_pct})",
-            rare_pct = RARE_PROCESS_THRESHOLD_PCT
-        ),
-        None => "toUInt64(0)".to_string(),
-    };
+    if prev_hash.is_some() && observed_fleet_size.is_none() {
+        tracing::warn!(
+            "Observed fleet size unavailable for asset dossier; skipping prevalence percentages and rare-process classification"
+        );
+    }
+
+    // `rare` and per-process prevalence depend on both the prevalence column and a real
+    // observed fleet denominator; without either they degrade gracefully instead of fabricating
+    // 100% prevalence from a synthetic 1.0 denominator.
+    let (rare_expr, top_prev_expr, valid_fleet) = build_process_prevalence_sql_fragments(
+        &process_name,
+        prev_hash.as_deref(),
+        observed_fleet_size,
+    );
     let from_office_expr = match &parent {
         Some(p) => format!(
             "countIf(lower({p}) IN ('winword.exe','excel.exe','powerpnt.exe','outlook.exe'))"
@@ -768,16 +865,6 @@ async fn query_processes(
         FROM {logs}
         WHERE timestamp BETWEEN '{start}' AND '{end}' AND ({ident}) AND {process_name} != ''"#
     );
-    let top_prev_expr = match &prev_hash {
-        Some(p) => format!(
-            // Map BOTH sentinels (9999 common / 65535 empty) to the full fleet so
-            // "common" reads as 100%, and clamp real counts to the fleet size — the
-            // old `>= 10000` test let the 9999 sentinel slip through as a literal
-            // host_count (~574%). `least(x, fleet)` keeps the percentage in [0, 100].
-            "avg(least(toFloat32(if({p} >= {PREVALENCE_SENTINEL_HOST_COUNT}, {fleet_size}, {p})), toFloat32({fleet_size})) / {fleet_size} * 100)"
-        ),
-        None => "toFloat32(0)".to_string(),
-    };
     let top_sql = format!(
         r#"SELECT
             {process_name} AS name,
@@ -797,40 +884,37 @@ async fn query_processes(
         Some(c) => format!("any({c})"),
         None => "''".to_string(),
     };
-    // The "rare" list is prevalence-driven; with no prevalence column there is no
-    // basis to rank rarity, so it stays empty.
-    let rare_sql = match &prev_hash {
-        Some(p) => format!(
+    // The "rare" list is prevalence-driven; with no prevalence column or no observed fleet size
+    // there is no basis to rank rarity, so skip the rare scan cleanly instead of fabricating 0%.
+    let rare_sql_opt = match (&prev_hash, valid_fleet) {
+        (Some(p), Some(fleet)) => Some(format!(
             r#"SELECT
             {process_name} AS name,
             {hash_select} AS hash,
-            avg(least(toFloat32({p}), toFloat32({fleet_size})) / {fleet_size} * 100) AS prev,
+            avg(least(toFloat64({p}), toFloat64({fleet})) / {fleet} * 100) AS prev,
             {cmd_select} AS cmd
         FROM {logs}
         WHERE timestamp BETWEEN '{start}' AND '{end}' AND ({ident})
             AND {process_name} != '' AND {p} < {PREVALENCE_SENTINEL_HOST_COUNT}
-            AND toFloat32({p}) / {fleet_size} * 100 < {RARE_PROCESS_THRESHOLD_PCT}
+            AND toFloat64({p}) / {fleet} * 100 < {RARE_PROCESS_THRESHOLD_PCT}
         GROUP BY {process_name}
         ORDER BY prev ASC
         LIMIT 5"#
-        ),
-        None => format!(
-            r#"SELECT
-            {process_name} AS name,
-            {hash_select} AS hash,
-            toFloat32(0) AS prev,
-            {cmd_select} AS cmd
-        FROM {logs}
-        WHERE timestamp BETWEEN '{start}' AND '{end}' AND ({ident}) AND 1 = 0
-        GROUP BY {process_name}
-        LIMIT 5"#
-        ),
+        )),
+        _ => None,
+    };
+
+    let rare_fut = async {
+        match rare_sql_opt.as_deref() {
+            Some(sql) => fetch_rows(apply_binds(ch.query(sql), binds), "processes_rare").await,
+            None => Ok(Vec::new()),
+        }
     };
 
     let (scalars, tops, rares) = tokio::join!(
         fetch_rows(apply_binds(ch.query(&scalar_sql), binds), "processes_scalar"),
         fetch_rows(apply_binds(ch.query(&top_sql), binds), "processes_top"),
-        fetch_rows(apply_binds(ch.query(&rare_sql), binds), "processes_rare"),
+        rare_fut,
     );
     let (scalars, tops, rares) = (scalars?, tops?, rares?);
 
@@ -1523,5 +1607,70 @@ mod nan6140_tests {
     fn recent_lists_return_full_rfc3339_timestamps() {
         // Date + time + fraction + UTC designator, not a bare HH:MM:SS.
         assert_eq!(RECENT_TS_FORMAT, "%Y-%m-%dT%H:%i:%S.%fZ");
+    }
+
+    #[test]
+    fn fleet_size_denominator_returns_none_when_unavailable_and_handles_gracefully() {
+        // P3-14: Never silently return 1.0 when fleet size cannot be observed.
+        assert_eq!(super::resolve_fleet_size_denominator(None), None);
+        assert_eq!(super::resolve_fleet_size_denominator(Some(0)), None);
+        assert_eq!(super::resolve_fleet_size_denominator(Some(42)), Some(42.0));
+        assert_eq!(
+            super::resolve_fleet_size_denominator(Some(1_000_000)),
+            Some(1_000_000.0)
+        );
+
+        // When observed fleet size is None, prevalence SQL degrades cleanly without `/ 1`
+        // (no fabricated 100% prevalence or bogus rarity division).
+        let (rare_none, top_none, valid_none) = super::build_process_prevalence_sql_fragments(
+            "\"process.name\"",
+            Some("prevalence_process_hash"),
+            None,
+        );
+        assert_eq!(rare_none, "toUInt64(0)");
+        assert_eq!(top_none, "toFloat32(0)");
+        assert_eq!(valid_none, None);
+
+        // Non-finite or zero fleet sizes are also treated as unavailable.
+        assert_eq!(
+            super::build_process_prevalence_sql_fragments(
+                "\"process.name\"",
+                Some("prevalence_process_hash"),
+                Some(0.0),
+            )
+            .2,
+            None
+        );
+        assert_eq!(
+            super::build_process_prevalence_sql_fragments(
+                "\"process.name\"",
+                Some("prevalence_process_hash"),
+                Some(f64::NAN),
+            )
+            .2,
+            None
+        );
+
+        // When observed fleet size is Some(42.0), real fleet-% expressions are emitted.
+        let (rare_some, top_some, valid_some) = super::build_process_prevalence_sql_fragments(
+            "\"process.name\"",
+            Some("prevalence_process_hash"),
+            Some(42.0),
+        );
+        assert_eq!(valid_some, Some(42.0));
+        assert!(rare_some.contains("/ 42 * 100"), "{rare_some}");
+        assert!(top_some.contains("/ 42 * 100"), "{top_some}");
+
+        let ocsf_expr = super::fleet_host_expr(&OcsfProfile::new()).expect("ocsf host expr");
+        assert!(ocsf_expr.contains("\"device.hostname\""), "{ocsf_expr}");
+        assert!(
+            ocsf_expr.contains("src_host_unified") || ocsf_expr.contains("\"src_endpoint.hostname\""),
+            "{ocsf_expr}"
+        );
+        assert!(ocsf_expr.contains("\"device.ip\""), "{ocsf_expr}");
+        assert!(ocsf_expr.contains("\"src_endpoint.ip\""), "{ocsf_expr}");
+
+        let udm_expr = super::fleet_host_expr(&UdmProfile::new()).expect("udm host expr");
+        assert_eq!(udm_expr, "if(src_host != '', src_host, if(src_ip != '', src_ip, 'unknown'))");
     }
 }

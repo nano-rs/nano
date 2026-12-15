@@ -30,6 +30,8 @@ postgres_mib=""
 postgres_shared_mib=""
 operator_env=""
 pg_pool_plan_only=""
+nanostore_role=""
+nanostore_monitoring=0
 
 # NAN-5345: planned-volume tiers. Large-deployment settings apply only when
 # the operator declares a planned daily volume that needs them; an install
@@ -134,7 +136,8 @@ fail() {
 # alongside them, so its floor of 10 keeps at least 5 free under that load.
 # nano-api serves short request queries (floor 8), nano-search reads settings
 # and saved searches (floor 6). Above the floors the surplus goes 2:2:1 to
-# jobs:api:search, each capped at the historical 20.
+# jobs:api:search, capped at PG_POOL_MAX (20) on <= 4 GiB PostgreSQL budgets
+# and scaled cleanly up to PG_POOL_LARGE_MAX (64) on larger hosts (> 4 GiB PG).
 PG_BACKEND_MIB=12
 PG_SERVER_PROCESSES=9
 PG_OPERATOR_SLOTS=3
@@ -144,6 +147,20 @@ PG_JOBS_POOL_MIN=10
 PG_API_POOL_MIN=8
 PG_SEARCH_POOL_MIN=6
 PG_POOL_MAX=20
+PG_POOL_LARGE_MAX=64
+
+# Effective per-service PG pool ceiling for a PostgreSQL budget (MiB).
+# Preserves the 20-wide ceiling on <= 4 GiB PostgreSQL budgets and scales
+# linearly up to PG_POOL_LARGE_MAX (64) on larger hosts (> 4 GiB PG).
+pg_pool_max_for_budget() {
+    local pg_mib="$1" max_pool=$PG_POOL_MAX
+    if (( pg_mib > 4096 )); then
+        max_pool=$(( pg_mib * PG_POOL_MAX / 4096 ))
+        (( max_pool < PG_POOL_MAX )) && max_pool=$PG_POOL_MAX
+        (( max_pool > PG_POOL_LARGE_MAX )) && max_pool=$PG_POOL_LARGE_MAX
+    fi
+    printf '%s\n' "$max_pool"
+}
 
 # shared_buffers for a PostgreSQL budget (MiB).
 pg_shared_buffers_mib() {
@@ -180,20 +197,21 @@ pg_budget_floor_mib() {
 # pg_plan_capacity (backends the budget holds) and pg_plan_underfunded (1 when
 # the budget is below pg_budget_floor_mib and the pools were shrunk to fit).
 pg_pool_plan() {
-    local pg_mib="$1" app_hosts="$2" per_host surplus
+    local pg_mib="$1" app_hosts="$2" per_host surplus pool_max
     pg_plan_capacity=$(pg_backend_capacity "$pg_mib" "${3:-}")
     per_host=$(( (pg_plan_capacity - PG_SERVER_PROCESSES - PG_OPERATOR_SLOTS) / app_hosts - PG_APP_DEDICATED_SESSIONS ))
     pg_plan_connector=$PG_CONNECTOR_POOL
     per_host=$(( per_host - pg_plan_connector ))
     pg_plan_underfunded=0
     if (( per_host >= PG_JOBS_POOL_MIN + PG_API_POOL_MIN + PG_SEARCH_POOL_MIN )); then
+        pool_max=$(pg_pool_max_for_budget "$pg_mib")
         surplus=$(( per_host - PG_JOBS_POOL_MIN - PG_API_POOL_MIN - PG_SEARCH_POOL_MIN ))
         pg_plan_jobs=$(( PG_JOBS_POOL_MIN + surplus * 2 / 5 ))
         pg_plan_api=$(( PG_API_POOL_MIN + surplus * 2 / 5 ))
-        (( pg_plan_jobs > PG_POOL_MAX )) && pg_plan_jobs=$PG_POOL_MAX
-        (( pg_plan_api > PG_POOL_MAX )) && pg_plan_api=$PG_POOL_MAX
+        (( pg_plan_jobs > pool_max )) && pg_plan_jobs=$pool_max
+        (( pg_plan_api > pool_max )) && pg_plan_api=$pool_max
         pg_plan_search=$(( per_host - pg_plan_jobs - pg_plan_api ))
-        (( pg_plan_search > PG_POOL_MAX )) && pg_plan_search=$PG_POOL_MAX
+        (( pg_plan_search > pool_max )) && pg_plan_search=$pool_max
     else
         # Below the floor (an existing small install, an operator's smaller
         # POSTGRES_MEM_LIMIT): shrink the pools in the floor ratio so the
@@ -263,6 +281,11 @@ Usage: resource-sizing.sh [options]
   --pg-pool-plan MIB           Print only the PostgreSQL settings and pools a
                                PostgreSQL budget of MIB holds, then exit
                                (Compose defaults, Helm values, e2e)
+  --nanostore-role ROLE        Size a nano/spool bare-metal/VM node (single,
+                               ingest, compactor, search, agentlane, api, jobs,
+                               app, or postgres) with uncapped RAM scaling and
+                               nano-budget env parity, then exit
+  --monitoring                 Reserve monitoring sidecar RAM with --nanostore-role
 EOF
 }
 
@@ -304,6 +327,8 @@ while [[ $# -gt 0 ]]; do
         --postgres-mib) [[ $# -ge 2 ]] || fail "--postgres-mib needs a value"; postgres_mib="$2"; shift 2 ;;
         --postgres-shared-mib) [[ $# -ge 2 ]] || fail "--postgres-shared-mib needs a value"; postgres_shared_mib="$2"; shift 2 ;;
         --pg-pool-plan) [[ $# -ge 2 ]] || fail "--pg-pool-plan needs a value"; pg_pool_plan_only="$2"; shift 2 ;;
+        --nanostore-role) [[ $# -ge 2 ]] || fail "--nanostore-role needs a value"; nanostore_role="$2"; shift 2 ;;
+        --monitoring) nanostore_monitoring=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) fail "unknown option $1" ;;
     esac
@@ -343,27 +368,6 @@ if [[ -n "$pg_pool_plan_only" ]]; then
     printf 'NANO_PG_UNDERFUNDED=%s\n' "$pg_plan_underfunded"
     exit 0
 fi
-
-# This file is the one source of truth for both the rendered graph inventory
-# and Vector's exact per-buffer floor. Helm carries a mechanically synced copy.
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-buffer_manifest="$script_dir/../../config/vector/disk-buffer-budget.env"
-[[ -r "$buffer_manifest" ]] \
-    || fail "Vector disk-buffer contract is missing: $buffer_manifest (release bundle is incomplete)"
-while IFS= read -r line || [[ -n "$line" ]]; do
-    case "$line" in
-        VECTOR_DISK_BUFFER_MIN_BYTES=*|VECTOR_DISK_BUFFER_STATIC_COUNT=*|VECTOR_DISK_BUFFER_PIPELINE_SHARDED_COUNT=*|VECTOR_DISK_BUFFER_ENRICHMENT_SHARDED_COUNT=*)
-            key=${line%%=*}; value=${line#*=}
-            [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "invalid $key in $buffer_manifest"
-            printf -v "$key" '%s' "$value"
-            ;;
-        ''|'#'*) ;;
-        *) fail "unsupported line in Vector disk-buffer contract: $line" ;;
-    esac
-done < "$buffer_manifest"
-for key in VECTOR_DISK_BUFFER_MIN_BYTES VECTOR_DISK_BUFFER_STATIC_COUNT VECTOR_DISK_BUFFER_PIPELINE_SHARDED_COUNT VECTOR_DISK_BUFFER_ENRICHMENT_SHARDED_COUNT; do
-    [[ "${!key:-}" =~ ^[1-9][0-9]*$ ]] || fail "$buffer_manifest does not define $key"
-done
 
 detect_cpu() {
     local detected=""
@@ -407,6 +411,330 @@ detect_memory_mib() {
     # Historical safe fallback: enough to preserve the 2 GiB ClickHouse floor.
     printf '4096\n'
 }
+
+# Bare-metal / VM parity sizing for nano/spool single-VM and multi-VM roles.
+# No 32 GiB hard ceiling: allocates host RAM proportionally across 8 GiB..512+ GiB
+# hosts, emitting per-service NANO_*_ROLE_MEMORY_SHARE_PCT for co-located VMs and
+# "auto" for dedicated multi-VM nodes so nano-budget scales identically on VMs and
+# Kubernetes.
+#
+# NanoStore PostgreSQL connection planner (P1-15 / R2-19): accounts for BOTH the
+# standard app pools (jobs, api, search, connector) + dedicated sessions (7) AND,
+# in multi-VM mode (where NANO_CATALOG_URL / NANO_INGEST_SHARED_STATE_URL are set),
+# the NanoStore catalog pools (7) and shared-state pools (2). Single-VM compose
+# sets no NANO_CATALOG_URL and passes catalog_pools=0 so 8 GiB hosts do not waste
+# 8 PG slots on unused catalog pools. Guarantees every emitted pool has a floor >= 2
+# (matching Helm validation) and fits inside POSTGRES_MAX_CONNECTIONS - PG_OPERATOR_SLOTS:
+#   hosts * (jobs + api + search + connector + dedicated + catalog_pools * catalog
+#            + shared_state_pools * (shared_state + 1)) <= POSTGRES_MAX_CONNECTIONS - PG_OPERATOR_SLOTS
+nanostore_pg_pool_plan() {
+    local pg_mib="$1" hosts="$2" shared_override="${3:-}"
+    local catalog_pools="${4:-0}" shared_state_pools="${5:-0}" target_cpus="${6:-4}"
+    local plan_connections client_budget per_host_total extra_dedicated pool_slots
+    local ns_extra_pools desired_cat pool_max surplus extra_per_cat max_add leftover topup
+    local app_slots app_rem floor_need
+
+    pg_plan_capacity=$(pg_backend_capacity "$pg_mib" "$shared_override")
+    plan_connections=$(( pg_plan_capacity - PG_SERVER_PROCESSES ))
+    (( plan_connections < 10 )) && plan_connections=10
+    (( plan_connections > 2000 )) && plan_connections=2000
+    pg_plan_max_connections=$plan_connections
+
+    client_budget=$(( plan_connections - PG_OPERATOR_SLOTS ))
+    (( client_budget < 1 )) && client_budget=1
+    per_host_total=$(( client_budget / hosts ))
+    extra_dedicated=$shared_state_pools
+    pool_slots=$(( per_host_total - PG_APP_DEDICATED_SESSIONS - extra_dedicated ))
+
+    ns_extra_pools=$(( catalog_pools + shared_state_pools ))
+    desired_cat=$target_cpus
+    (( desired_cat < 4 )) && desired_cat=4
+    (( desired_cat > 32 )) && desired_cat=32
+
+    pg_plan_underfunded=0
+    pg_plan_catalog=0
+    pg_plan_shared_state=0
+
+    floor_need=$(( PG_JOBS_POOL_MIN + PG_API_POOL_MIN + PG_SEARCH_POOL_MIN + PG_CONNECTOR_POOL + ns_extra_pools * 4 ))
+    if (( pool_slots >= floor_need )); then
+        pool_max=$(pg_pool_max_for_budget "$pg_mib")
+        pg_plan_connector=$PG_CONNECTOR_POOL
+        surplus=$(( pool_slots - floor_need ))
+        if (( ns_extra_pools > 0 )); then
+            extra_per_cat=$(( (surplus / 2) / ns_extra_pools ))
+            max_add=$(( desired_cat - 4 ))
+            (( extra_per_cat > max_add )) && extra_per_cat=$max_add
+            (( extra_per_cat < 0 )) && extra_per_cat=0
+            pg_plan_catalog=$(( 4 + extra_per_cat ))
+            surplus=$(( surplus - extra_per_cat * ns_extra_pools ))
+            (( shared_state_pools > 0 )) && pg_plan_shared_state=$pg_plan_catalog
+        fi
+        pg_plan_jobs=$(( PG_JOBS_POOL_MIN + surplus * 2 / 5 ))
+        pg_plan_api=$(( PG_API_POOL_MIN + surplus * 2 / 5 ))
+        (( pg_plan_jobs > pool_max )) && pg_plan_jobs=$pool_max
+        (( pg_plan_api > pool_max )) && pg_plan_api=$pool_max
+        pg_plan_search=$(( pool_slots - ns_extra_pools * pg_plan_catalog - pg_plan_connector - pg_plan_jobs - pg_plan_api ))
+        (( pg_plan_search > pool_max )) && pg_plan_search=$pool_max
+        # If app pools all saturated pool_max, grant remaining headroom to catalog/shared-state up to desired_cat.
+        if (( ns_extra_pools > 0 && pg_plan_catalog < desired_cat )); then
+            leftover=$(( pool_slots - pg_plan_connector - pg_plan_jobs - pg_plan_api - pg_plan_search - ns_extra_pools * pg_plan_catalog ))
+            if (( leftover >= ns_extra_pools )); then
+                topup=$(( leftover / ns_extra_pools ))
+                (( pg_plan_catalog + topup > desired_cat )) && topup=$(( desired_cat - pg_plan_catalog ))
+                pg_plan_catalog=$(( pg_plan_catalog + topup ))
+                (( shared_state_pools > 0 )) && pg_plan_shared_state=$pg_plan_catalog
+            fi
+        fi
+    else
+        pg_plan_underfunded=1
+        local min_pool=2
+        local min_app_slots=$(( 4 * min_pool ))
+        (( pool_slots < min_app_slots + ns_extra_pools * min_pool )) && pool_slots=$(( min_app_slots + ns_extra_pools * min_pool ))
+        if (( ns_extra_pools > 0 )); then
+            pg_plan_catalog=$(( pool_slots * 35 / 100 / ns_extra_pools ))
+            (( pg_plan_catalog < min_pool )) && pg_plan_catalog=$min_pool
+            (( pg_plan_catalog > 4 )) && pg_plan_catalog=4
+            local max_cat_fit=$(( (pool_slots - min_app_slots) / ns_extra_pools ))
+            (( max_cat_fit < min_pool )) && max_cat_fit=$min_pool
+            (( pg_plan_catalog > max_cat_fit )) && pg_plan_catalog=$max_cat_fit
+            (( shared_state_pools > 0 )) && pg_plan_shared_state=$pg_plan_catalog
+        fi
+        app_slots=$(( pool_slots - ns_extra_pools * pg_plan_catalog ))
+        if (( app_slots >= 9 )); then
+            pg_plan_connector=3
+        else
+            pg_plan_connector=$min_pool
+        fi
+        app_rem=$(( app_slots - pg_plan_connector ))
+        (( app_rem < 3 * min_pool )) && app_rem=$(( 3 * min_pool ))
+        pg_plan_jobs=$(( app_rem * PG_JOBS_POOL_MIN / (PG_JOBS_POOL_MIN + PG_API_POOL_MIN + PG_SEARCH_POOL_MIN) ))
+        pg_plan_api=$(( app_rem * PG_API_POOL_MIN / (PG_JOBS_POOL_MIN + PG_API_POOL_MIN + PG_SEARCH_POOL_MIN) ))
+        (( pg_plan_jobs < min_pool )) && pg_plan_jobs=$min_pool
+        (( pg_plan_api < min_pool )) && pg_plan_api=$min_pool
+        pg_plan_search=$(( app_rem - pg_plan_jobs - pg_plan_api ))
+        while (( pg_plan_search < min_pool )); do
+            if (( pg_plan_jobs > min_pool )); then
+                pg_plan_jobs=$(( pg_plan_jobs - 1 ))
+            elif (( pg_plan_api > min_pool )); then
+                pg_plan_api=$(( pg_plan_api - 1 ))
+            else
+                pg_plan_search=$min_pool
+                break
+            fi
+            pg_plan_search=$(( app_rem - pg_plan_jobs - pg_plan_api ))
+        done
+    fi
+
+    pg_plan_min=2
+    (( pg_plan_search <= 8 )) && pg_plan_min=1
+    return 0
+}
+
+emit_nanostore_pg_plan() {
+    local pg_mib="$1" hosts="$2" shared_override="${3:-}"
+    local catalog_pools="${4:-0}" shared_state_pools="${5:-0}" target_cpus="${6:-$cpu_cores}"
+    local plan_shared plan_connections plan_work plan_effective
+    nanostore_pg_pool_plan "$pg_mib" "$hosts" "$shared_override" "$catalog_pools" "$shared_state_pools" "$target_cpus"
+    plan_shared="${shared_override:-$(pg_shared_buffers_mib "$pg_mib")}"
+    plan_connections=$pg_plan_max_connections
+    plan_effective=$(( pg_mib * 3 / 4 ))
+    (( plan_effective < 256 )) && plan_effective=256
+    (( plan_effective > 98304 )) && plan_effective=98304
+    plan_work=$(( (pg_mib - plan_shared) / (plan_connections * 4) ))
+    (( plan_work < 1 )) && plan_work=1
+    (( plan_work > 64 )) && plan_work=64
+    printf 'POSTGRES_MEM_LIMIT=%sM\n' "$pg_mib"
+    printf 'POSTGRES_MAX_CONNECTIONS=%s\n' "$plan_connections"
+    printf 'POSTGRES_SHARED_BUFFERS=%sMB\n' "$plan_shared"
+    printf 'POSTGRES_EFFECTIVE_CACHE_SIZE=%sMB\n' "$plan_effective"
+    printf 'POSTGRES_WORK_MEM=%sMB\n' "$plan_work"
+    printf 'PG_MAX_CONNECTIONS=%s\n' "$pg_plan_api"
+    printf 'PG_MIN_CONNECTIONS=%s\n' "$pg_plan_min"
+    printf 'NANO_API_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_api"
+    printf 'NANO_JOBS_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_jobs"
+    printf 'NANO_SEARCH_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_search"
+    printf 'NANO_CONNECTOR_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_connector"
+    if (( catalog_pools > 0 )); then
+        printf 'NANO_CATALOG_MAX_CONNECTIONS=%s\n' "$pg_plan_catalog"
+    fi
+    if (( shared_state_pools > 0 )); then
+        printf 'NANO_SHARED_STATE_MAX_CONNECTIONS=%s\n' "$pg_plan_shared_state"
+    fi
+}
+
+nanostore_share_pct() {
+    local part_mib="$1" total_mib="$2" pct
+    pct=$(( part_mib * 100 / total_mib ))
+    (( pct < 10 )) && pct=10
+    (( pct > 85 )) && pct=85
+    printf '%s\n' "$pct"
+}
+
+if [[ -n "$nanostore_role" ]]; then
+    [[ -n "$cpu_cores" ]] || cpu_cores="${NANO_SIZING_CPU_CORES:-}"
+    [[ -n "$memory_mib" ]] || memory_mib="${NANO_SIZING_MEMORY_MIB:-}"
+    [[ -n "$cpu_cores" ]] || cpu_cores=$(detect_cpu)
+    [[ -n "$memory_mib" ]] || memory_mib=$(detect_memory_mib)
+    [[ "$cpu_cores" =~ ^[1-9][0-9]*$ ]] || fail "CPU cores must be a positive integer"
+    [[ "$memory_mib" =~ ^[1-9][0-9]*$ ]] || fail "memory MiB must be a positive integer"
+    (( memory_mib >= 3840 )) || fail "nano requires a host with at least 4 GiB RAM"
+
+    case "$nanostore_role" in
+        single)
+            # Reserve 15% for OS + kernel page cache, clamped to [512 MiB, 32 GiB],
+            # so 64-512+ GiB bare-metal servers allocate proportionally instead of
+            # capping at 32 GiB per service and idling >150 GiB RAM.
+            ns_os_reserve_mib=$(( memory_mib * 15 / 100 ))
+            (( ns_os_reserve_mib < 512 )) && ns_os_reserve_mib=512
+            (( ns_os_reserve_mib > 32768 )) && ns_os_reserve_mib=32768
+            ns_budget_mib=$(( memory_mib - ns_os_reserve_mib ))
+            ns_fixed_mib=2048 # Valkey/Redis (512M) + web (256M) + nginx (256M) + connector (1024M)
+            (( nanostore_monitoring )) && ns_fixed_mib=$(( ns_fixed_mib + 512 ))
+            ns_usable_mib=$(( ns_budget_mib - ns_fixed_mib ))
+
+            if (( ns_usable_mib < 3072 )); then
+                ns_pg_mib=512; ns_api_mib=1024; ns_jobs_mib=1024
+                ns_spool_mib=1024; ns_search_mib=1024
+            else
+                ns_pg_mib=$(( ns_usable_mib * 10 / 100 ))
+                if (( ns_usable_mib >= 4864 && ns_pg_mib < 768 )); then
+                    ns_pg_mib=768
+                elif (( ns_pg_mib < 512 )); then
+                    ns_pg_mib=512
+                fi
+                (( ns_pg_mib > 32768 )) && ns_pg_mib=32768
+
+                ns_api_mib=$(( ns_usable_mib * 10 / 100 ))
+                (( ns_api_mib < 1024 )) && ns_api_mib=1024
+                (( ns_api_mib > 32768 )) && ns_api_mib=32768
+
+                ns_jobs_mib=$(( ns_usable_mib * 15 / 100 ))
+                (( ns_jobs_mib < 1024 )) && ns_jobs_mib=1024
+                (( ns_jobs_mib > 65536 )) && ns_jobs_mib=65536
+
+                ns_rem_mib=$(( ns_usable_mib - ns_pg_mib - ns_api_mib - ns_jobs_mib ))
+                ns_spool_mib=$(( ns_rem_mib / 2 ))
+                (( ns_spool_mib < 1024 )) && ns_spool_mib=1024
+
+                ns_search_mib=$(( ns_rem_mib - ns_spool_mib ))
+                (( ns_search_mib < 1024 )) && ns_search_mib=1024
+            fi
+
+            # Single-VM compose sets no NANO_CATALOG_URL (0 catalog / 0 shared-state pools);
+            # do not waste 8 PG slots on unused catalog pools (R2-19).
+            emit_nanostore_pg_plan "$ns_pg_mib" "$app_hosts" "" 0 0 "$cpu_cores"
+            printf 'NANO_API_MEM_LIMIT=%sM\n' "$ns_api_mib"
+            printf 'NANO_JOBS_MEM_LIMIT=%sM\n' "$ns_jobs_mib"
+            printf 'NANO_OCSF_MEM_LIMIT=%sM\n' "$ns_spool_mib"
+            printf 'NANO_SEARCH_MEM_LIMIT=%sM\n' "$ns_search_mib"
+            printf 'NANO_MEMORY_BUDGET_BYTES=auto\n'
+            printf 'NANO_CPU_BUDGET=auto\n'
+            printf 'NANO_OCSF_ROLE_MEMORY_SHARE_PCT=%s\n' "$(nanostore_share_pct "$ns_spool_mib" "$memory_mib")"
+            printf 'NANO_SEARCH_ROLE_MEMORY_SHARE_PCT=%s\n' "$(nanostore_share_pct "$ns_search_mib" "$memory_mib")"
+            printf 'NANO_API_ROLE_MEMORY_SHARE_PCT=%s\n' "$(nanostore_share_pct "$ns_api_mib" "$memory_mib")"
+            printf 'NANO_JOBS_ROLE_MEMORY_SHARE_PCT=%s\n' "$(nanostore_share_pct "$ns_jobs_mib" "$memory_mib")"
+            printf 'NANO_DETECTED_CPU_CORES=%s\n' "$cpu_cores"
+            printf 'NANO_DETECTED_MEMORY_MIB=%s\n' "$memory_mib"
+            ;;
+        ingest|compactor|search|agentlane|api|jobs|postgres)
+            # Dedicated multi-VM node: leave 10% OS reserve (clamped 512 MiB..16 GiB)
+            # and emit "auto" for nano-budget runtime vars so dedicated VMs scale
+            # identically to dedicated Kubernetes pods.
+            ns_os_reserve_mib=$(( memory_mib / 10 ))
+            (( ns_os_reserve_mib < 512 )) && ns_os_reserve_mib=512
+            (( ns_os_reserve_mib > 16384 )) && ns_os_reserve_mib=16384
+            ns_role_mib=$(( memory_mib - ns_os_reserve_mib ))
+            (( ns_role_mib < 1024 )) && ns_role_mib=1024
+
+            case "$nanostore_role" in
+                ingest)    printf 'INGEST_MEM_LIMIT=%sM\n' "$ns_role_mib" ;;
+                compactor) printf 'COMPACTOR_MEM_LIMIT=%sM\n' "$ns_role_mib" ;;
+                search)    printf 'NANO_SEARCH_MEM_LIMIT=%sM\n' "$ns_role_mib" ;;
+                agentlane) printf 'NANO_AGENTLANE_MEM_LIMIT=%sM\n' "$ns_role_mib" ;;
+                api)       printf 'NANO_API_MEM_LIMIT=%sM\n' "$ns_role_mib" ;;
+                jobs)      printf 'NANO_JOBS_MEM_LIMIT=%sM\n' "$ns_role_mib" ;;
+                postgres)  emit_nanostore_pg_plan "$ns_role_mib" "$app_hosts" "$postgres_shared_mib" 7 2 "$cpu_cores" ;;
+            esac
+            if [[ "$nanostore_role" != postgres && -n "$postgres_mib" ]]; then
+                nanostore_pg_pool_plan "$postgres_mib" "$app_hosts" "$postgres_shared_mib" 7 2 "$cpu_cores"
+                printf 'PG_MAX_CONNECTIONS=%s\n' "$pg_plan_api"
+                printf 'PG_MIN_CONNECTIONS=%s\n' "$pg_plan_min"
+                printf 'NANO_API_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_api"
+                printf 'NANO_JOBS_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_jobs"
+                printf 'NANO_SEARCH_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_search"
+                printf 'NANO_CONNECTOR_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_connector"
+                printf 'NANO_CATALOG_MAX_CONNECTIONS=%s\n' "$pg_plan_catalog"
+                printf 'NANO_SHARED_STATE_MAX_CONNECTIONS=%s\n' "$pg_plan_shared_state"
+            fi
+            printf 'NANO_MEMORY_BUDGET_BYTES=auto\n'
+            printf 'NANO_CPU_BUDGET=auto\n'
+            printf 'NANO_ROLE_MEMORY_SHARE_PCT=auto\n'
+            printf 'NANO_DETECTED_CPU_CORES=%s\n' "$cpu_cores"
+            printf 'NANO_DETECTED_MEMORY_MIB=%s\n' "$memory_mib"
+            ;;
+        app)
+            # Co-located multi-VM control-plane node (api + jobs + web + nginx + redis + connector).
+            ns_os_reserve_mib=$(( memory_mib / 10 ))
+            (( ns_os_reserve_mib < 512 )) && ns_os_reserve_mib=512
+            (( ns_os_reserve_mib > 16384 )) && ns_os_reserve_mib=16384
+            ns_fixed_mib=2048
+            (( nanostore_monitoring )) && ns_fixed_mib=$(( ns_fixed_mib + 512 ))
+            ns_usable_mib=$(( memory_mib - ns_os_reserve_mib - ns_fixed_mib ))
+            if (( ns_usable_mib < 2048 )); then
+                ns_api_mib=1024; ns_jobs_mib=1024
+            else
+                ns_api_mib=$(( ns_usable_mib * 40 / 100 ))
+                (( ns_api_mib < 1024 )) && ns_api_mib=1024
+                ns_jobs_mib=$(( ns_usable_mib - ns_api_mib ))
+                (( ns_jobs_mib < 1024 )) && ns_jobs_mib=1024
+            fi
+            printf 'NANO_API_MEM_LIMIT=%sM\n' "$ns_api_mib"
+            printf 'NANO_JOBS_MEM_LIMIT=%sM\n' "$ns_jobs_mib"
+            if [[ -n "$postgres_mib" ]]; then
+                nanostore_pg_pool_plan "$postgres_mib" "$app_hosts" "$postgres_shared_mib" 7 2 "$cpu_cores"
+                printf 'PG_MAX_CONNECTIONS=%s\n' "$pg_plan_api"
+                printf 'PG_MIN_CONNECTIONS=%s\n' "$pg_plan_min"
+                printf 'NANO_API_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_api"
+                printf 'NANO_JOBS_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_jobs"
+                printf 'NANO_SEARCH_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_search"
+                printf 'NANO_CONNECTOR_PG_MAX_CONNECTIONS=%s\n' "$pg_plan_connector"
+                printf 'NANO_CATALOG_MAX_CONNECTIONS=%s\n' "$pg_plan_catalog"
+                printf 'NANO_SHARED_STATE_MAX_CONNECTIONS=%s\n' "$pg_plan_shared_state"
+            fi
+            printf 'NANO_MEMORY_BUDGET_BYTES=auto\n'
+            printf 'NANO_CPU_BUDGET=auto\n'
+            printf 'NANO_API_ROLE_MEMORY_SHARE_PCT=%s\n' "$(nanostore_share_pct "$ns_api_mib" "$memory_mib")"
+            printf 'NANO_JOBS_ROLE_MEMORY_SHARE_PCT=%s\n' "$(nanostore_share_pct "$ns_jobs_mib" "$memory_mib")"
+            printf 'NANO_DETECTED_CPU_CORES=%s\n' "$cpu_cores"
+            printf 'NANO_DETECTED_MEMORY_MIB=%s\n' "$memory_mib"
+            ;;
+        *)
+            fail "--nanostore-role must be one of: single, ingest, compactor, search, agentlane, api, jobs, app, postgres (got $nanostore_role)"
+            ;;
+    esac
+    exit 0
+fi
+
+# This file is the one source of truth for both the rendered graph inventory
+# and Vector's exact per-buffer floor. Helm carries a mechanically synced copy.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+buffer_manifest="$script_dir/../../config/vector/disk-buffer-budget.env"
+[[ -r "$buffer_manifest" ]] \
+    || fail "Vector disk-buffer contract is missing: $buffer_manifest (release bundle is incomplete)"
+while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+        VECTOR_DISK_BUFFER_MIN_BYTES=*|VECTOR_DISK_BUFFER_STATIC_COUNT=*|VECTOR_DISK_BUFFER_PIPELINE_SHARDED_COUNT=*|VECTOR_DISK_BUFFER_ENRICHMENT_SHARDED_COUNT=*)
+            key=${line%%=*}; value=${line#*=}
+            [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail "invalid $key in $buffer_manifest"
+            printf -v "$key" '%s' "$value"
+            ;;
+        ''|'#'*) ;;
+        *) fail "unsupported line in Vector disk-buffer contract: $line" ;;
+    esac
+done < "$buffer_manifest"
+for key in VECTOR_DISK_BUFFER_MIN_BYTES VECTOR_DISK_BUFFER_STATIC_COUNT VECTOR_DISK_BUFFER_PIPELINE_SHARDED_COUNT VECTOR_DISK_BUFFER_ENRICHMENT_SHARDED_COUNT; do
+    [[ "${!key:-}" =~ ^[1-9][0-9]*$ ]] || fail "$buffer_manifest does not define $key"
+done
 
 # Capacity (and free space) of the filesystem a fresh Docker named volume lands
 # on, measured from inside the daemon with the digest-pinned image of compose

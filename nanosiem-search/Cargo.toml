@@ -16,6 +16,7 @@ name = "nanosiem-search"
 path = "src/main.rs"
 
 [dependencies]
+nano-budget = { path = "../nano-budget" }
 nanosiem-core = { path = "../nanosiem-core" }
 nanosiem-api-lib = { path = "../nanosiem-api-lib" }
 nano-spool = { path = "../nano-spool" }

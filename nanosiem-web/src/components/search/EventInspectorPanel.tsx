@@ -22,6 +22,8 @@ import {
 import { resolveRawView } from './event-raw-text';
 import { keywordsForField, type HighlightTerms } from './keyword-highlight';
 import { Term } from '@/components/ui/term';
+import { IdentityConfidenceGuard } from './IdentityConfidenceGuard';
+import { extractRowIdentityGuards } from './identity-confidence';
 
 // ============================================================================
 // Types
@@ -456,6 +458,17 @@ export function EventInspectorPanel({
             );
           })}
         </div>
+        {(() => {
+          const guards = extractRowIdentityGuards(displayFields);
+          if (guards.length === 0) return null;
+          return (
+            <div className="mt-2 space-y-1.5">
+              {guards.map(({ scope, guard }) => (
+                <IdentityConfidenceGuard key={scope} guard={guard} compact />
+              ))}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Tabs */}

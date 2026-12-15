@@ -338,6 +338,7 @@ impl ReportRepository {
                     finished_at = NULL, error = NULL,
                     requires_search_sql = FALSE,
                     search_sql_requirement_complete = FALSE,
+                    requires_enrichments_view = NULL,
                     tenant_id = COALESCE(report_runs.tenant_id, EXCLUDED.tenant_id)
             "#,
         )
@@ -405,6 +406,9 @@ impl ReportRepository {
         // snapshot that produced the frozen artifacts.
         requires_search_sql: bool,
         search_sql_requirement_complete: bool,
+        // P2-4 (R2-14): frozen `enrichments:view` requirement from the exact
+        // authorized template/dashboard snapshot that produced the artifacts.
+        requires_enrichments_view: Option<bool>,
     ) -> Result<bool, ReportRepositoryError> {
         let mut tx = self.pool.begin().await?;
 
@@ -452,6 +456,7 @@ impl ReportRepository {
                 source_types_complete = $7,
                 requires_search_sql = $8,
                 search_sql_requirement_complete = $9,
+                requires_enrichments_view = $10,
                 error = NULL
             WHERE id = $1
             "#,
@@ -465,6 +470,7 @@ impl ReportRepository {
         .bind(source_types_complete)
         .bind(requires_search_sql)
         .bind(search_sql_requirement_complete)
+        .bind(requires_enrichments_view)
         .execute(&mut *tx)
         .await?;
 
@@ -586,7 +592,8 @@ impl ReportRepository {
                        SELECT 1 FROM report_run_artifacts a WHERE a.run_id = r.id
                    ) AS has_artifacts,
                    r.requires_search_sql,
-                   r.search_sql_requirement_complete
+                   r.search_sql_requirement_complete,
+                   r.requires_enrichments_view
             FROM report_runs r
             WHERE r.id = $1
             "#,
@@ -623,7 +630,8 @@ impl ReportRepository {
         let row = sqlx::query_as::<_, ArtifactScopeRow>(
             r#"
             SELECT r.definition_id, r.source_types, r.source_types_complete,
-                   r.requires_search_sql, r.search_sql_requirement_complete
+                   r.requires_search_sql, r.search_sql_requirement_complete,
+                   r.requires_enrichments_view
             FROM report_run_artifacts a
             JOIN report_runs r ON r.id = a.run_id
             WHERE a.id = $1
@@ -639,6 +647,7 @@ impl ReportRepository {
             source_types_complete: row.source_types_complete,
             requires_search_sql: row.requires_search_sql,
             search_sql_requirement_complete: row.search_sql_requirement_complete,
+            requires_enrichments_view: row.requires_enrichments_view,
         })
     }
 
@@ -678,6 +687,8 @@ struct ArtifactScopeRow {
     requires_search_sql: bool,
     #[sqlx(default)]
     search_sql_requirement_complete: bool,
+    #[sqlx(default)]
+    requires_enrichments_view: Option<bool>,
 }
 
 #[derive(Debug, sqlx::FromRow)]

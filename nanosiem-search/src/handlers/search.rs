@@ -253,9 +253,16 @@ impl ParsedSearchQuery {
         if crate::cache::reads_state_outside_the_events_parsed(self.parsed.as_ref()) {
             return false;
         }
-        self.parsed
-            .as_ref()
-            .is_some_and(nano_query_ast_cacheable)
+        let Some(ast) = self.parsed.as_ref() else {
+            return false;
+        };
+        // Fable R3-18: Enforce the full recursive identity-enrichment AST walker so nested
+        // identity queries (`| transaction`, `| sequence`, `| funnel`, `| streamstats`, `| risk`,
+        // `BooleanFunction`/`EvalPredicate`, etc.) can never enter the shared sync response cache.
+        if crate::nano_ocsf::backend::query_ast_uses_identity_enrichment(ast) {
+            return false;
+        }
+        nano_query_ast_cacheable(ast)
     }
 
     pub(crate) fn deferred_tree_marker(
@@ -651,6 +658,7 @@ fn nano_query_ast_cacheable(parsed: &nanosiem_core::query::Query) -> bool {
                         | Command::Lookup { .. }
                         | Command::InputLookup { .. }
                         | Command::ResolveIdentity { .. }
+                        | Command::Asset { .. }
                         | Command::Prevalence { .. }
                         | Command::Risk { .. }
                 ) {
@@ -885,17 +893,19 @@ pub async fn search(
             }
         }
 
+        let allow_identity_enrichment = auth.claims.has_permission(permissions::ENRICHMENTS_VIEW);
         let probes_hidden_source = parsed_query.names_denied_source(scope.deny_set());
         if accept_async
             && !probes_hidden_source
             && crate::cache::reads_result_cache(bypass, explicit_use_cache)
         {
             let now = chrono::Utc::now();
-            if let Some(job) = nano.background_jobs().settled_reuse(
+            if let Some(job) = nano.background_jobs().settled_reuse_with_enrichment(
                 &request,
                 user_id,
                 caller_tenant.as_deref(),
                 &scope,
+                allow_identity_enrichment,
                 now,
             ) {
                 record_search_query("nano_ocsf_settled_reuse", 0.0, true);
@@ -916,7 +926,8 @@ pub async fn search(
             }
         }
 
-        let query_cacheable = parsed_query.nano_query_cacheable();
+        let query_cacheable = parsed_query.nano_query_cacheable()
+            && !crate::nano_ocsf::backend::query_uses_identity_enrichment(&request.query);
         // Priority 0 detection/scorer queries always execute fresh and never read/write
         // the analyst Valkey result cache (avoiding stale detections & lane-limit drift).
         let cacheable = !is_priority0 && !progressive_views && !probes_hidden_source && query_cacheable;
@@ -1010,9 +1021,22 @@ pub async fn search(
             None
         };
 
+        // Classify zero-I/O Tier-A metadata and bounded Gear-1 fast-wave queries once (<5us bailout
+        // on non-qualifying shapes, 0 I/O) into dedicated separate-counter Gate 1 admission lanes
+        // (`TierA` / `Fast`, NEVER `Detection` bypass) and isolated Gate 2 `QueryLane`s.
+        let (admission_lane, effective_query_lane) = nano
+            .resolve_interactive_admission_and_query_lane(
+                &request,
+                parsed_query.as_ast(),
+                &scope,
+                caller_tenant.as_deref(),
+                resolved_lanes.query_lane,
+                priority,
+            );
+
         let run_nano_search = || {
             let state = state.clone();
-            let nano = std::sync::Arc::clone(nano);
+            let nano = nano.with_identity_enrichment(allow_identity_enrichment);
             let req = request.clone();
             let scope = scope.clone();
             let cancel_token = std::sync::Arc::clone(&cancel_token);
@@ -1039,7 +1063,7 @@ pub async fn search(
                             .unwrap_or_else(|| format!("nano-{}", uuid::Uuid::now_v7()));
                         Some(
                             controller
-                                .acquire(&adm_id, admission_user, priority)
+                                .acquire_in_lane(&adm_id, admission_user, priority, admission_lane)
                                 .await
                                 .map_err(|e| SearchError::AdmissionDenied(e.to_string()))?,
                         )
@@ -1052,12 +1076,12 @@ pub async fn search(
                     );
                     let mut resp = nanosiem_core::search::request_actor::with_request_actor(
                         admission_user,
-                        nano.execute_search_with_cancel_tenant_lanes_progress_and_timeout(
+                        nano.execute_search_with_preclassified_lane(
                             &req,
                             &scope,
                             Some(cancel_token),
                             caller_tenant.as_deref(),
-                            resolved_lanes.query_lane,
+                            effective_query_lane,
                             resolved_lanes.search_lane,
                             Some(progress_tracker),
                             sync_timeout,
@@ -1730,6 +1754,7 @@ pub async fn search_sql(
         }
         request.time_range.validate().map_err(SearchError::from)?;
         let scope = effective_scope(&auth);
+        let allow_enrichment_views = auth.claims.has_permission(permissions::ENRICHMENTS_VIEW);
         if scope.signals_denied()
             && matches!(
                 crate::nano_ocsf::agentlane::sql_references_detection_finding(&request.sql),
@@ -1738,6 +1763,17 @@ pub async fn search_sql(
         {
             return Err(SearchError::Forbidden(
                 "Permission 'detections:view' is required to query ocsf_detection_finding"
+                    .to_string(),
+            ));
+        }
+        if !allow_enrichment_views
+            && matches!(
+                crate::nano_ocsf::agentlane::sql_references_entity_directory(&request.sql),
+                Ok(true)
+            )
+        {
+            return Err(SearchError::Forbidden(
+                "Permission 'enrichments:view' is required to query entity_directory_leases or entity_directory_sensors"
                     .to_string(),
             ));
         }
@@ -1783,7 +1819,14 @@ pub async fn search_sql(
         let start = Instant::now();
         let exec_res = state
             .agentlane
-            .execute_sql_with_quota(&tenant_nano, &principal, &sql_req, &scope, Some(&sql_quota))
+            .execute_sql_with_quota_and_enrichment_access(
+                &tenant_nano,
+                &principal,
+                &sql_req,
+                &scope,
+                Some(&sql_quota),
+                allow_enrichment_views,
+            )
             .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("sql_nano_ocsf", duration_ms, exec_res.is_ok());
@@ -3323,6 +3366,7 @@ mod effective_scope_split_tests {
             r#"* | inputlookup url="https://example.test/iocs.csv" format=csv"#,
             r#"ioc_match(src_ip)"#,
             r#"* | resolve_identity field=src_ip"#,
+            r#"src_endpoint.ip="10.0.0.1" | asset"#,
             r#"* | eval t = now()"#,
             r#"earliest=-1h class_uid=1007"#,
             r#"* | sample 50"#,
@@ -4150,6 +4194,87 @@ mod effective_scope_split_tests {
         apply_nano_response_truncated_flag(&mut hit_ui, &req_agent, &empty_headers);
         assert!(!miss_ui.truncated);
         assert_eq!(hit_ui.truncated, miss_ui.truncated);
+    }
+
+    #[test]
+    fn r3_18_sync_search_cacheability_rejects_nested_identity_enrichment() {
+        // Plain event query stays cacheable.
+        let plain = "class_uid=4001 | stats count() by src_endpoint.ip";
+        assert!(nanosiem_core::query::parse_query(plain).is_ok());
+        assert!(super::nano_query_cacheable(plain));
+        assert!(super::ParsedSearchQuery::parse(plain).nano_query_cacheable());
+        assert!(!crate::nano_ocsf::backend::query_uses_identity_enrichment(plain));
+
+        // Direct AND nested identity-enrichment queries MUST be rejected by BOTH
+        // `ParsedSearchQuery::nano_query_cacheable`, `nano_query_cacheable`, and
+        // `reads_state_outside_the_events_parsed`.
+        let identity_queries = [
+            "class_uid=4001 | resolve_identity src_endpoint.ip",
+            "class_uid=4001 | asset src_endpoint.ip",
+            "class_uid=4001 | where src_endpoint.ip IN [search class_uid=4001 | resolve_identity src_endpoint.ip | fields src_endpoint.ip]",
+            "class_uid=4001 | streamstats count(eval(resolve_identity(src_endpoint.ip))) as c",
+            r#"class_uid=4001 | transaction src_endpoint.ip startswith=(resolve_identity(src_endpoint.ip)="host-a")"#,
+            r#"class_uid=4001 | sequence by src_endpoint.ip [class_uid=4001 | where resolve_identity(src_endpoint.ip)="host-a"]"#,
+            "class_uid=4001 | risk score=resolve_identity(src_endpoint.ip)",
+        ];
+        for q in identity_queries {
+            assert!(
+                crate::nano_ocsf::backend::query_uses_identity_enrichment(q),
+                "recursive identity walker must detect identity enrichment in: {q}"
+            );
+            let parsed = super::ParsedSearchQuery::parse(q);
+            assert!(
+                !parsed.nano_query_cacheable(),
+                "R3-18: ParsedSearchQuery::nano_query_cacheable must reject identity query: {q}"
+            );
+            assert!(
+                !super::nano_query_cacheable(q),
+                "R3-18: nano_query_cacheable must reject identity query: {q}"
+            );
+            assert!(
+                crate::cache::reads_state_outside_the_events_parsed(parsed.as_ast()),
+                "R3-18: reads_state_outside_the_events_parsed must reject identity query: {q}"
+            );
+        }
+
+        // Also assert directly against a syntactically valid parsed AST containing a nested
+        // `resolve_identity(...)` inside `Command::Transaction` (a node NOT traversed by the
+        // older `nano_query_ast_cacheable` walker!) so we prove the AST walker itself rejects it.
+        let nested_tx_ast = nanosiem_core::query::Query::Piped {
+            source: Box::new(nanosiem_core::query::parse_query("*").unwrap()),
+            command: nanosiem_core::query::Command::Transaction {
+                fields: vec!["src_endpoint.ip".to_string()],
+                maxspan: None,
+                maxevents: None,
+                startswith: Some(nanosiem_core::query::SearchExpr::EvalPredicate(
+                    nanosiem_core::query::EvalExpression::FunctionCall {
+                        name: "resolve_identity".to_string(),
+                        args: vec![nanosiem_core::query::EvalExpression::Field(
+                            "src_endpoint.ip".to_string(),
+                        )],
+                    },
+                )),
+                endswith: None,
+            },
+        };
+        assert!(
+            crate::nano_ocsf::backend::query_ast_uses_identity_enrichment(&nested_tx_ast),
+            "recursive AST walker must detect resolve_identity inside Command::Transaction"
+        );
+        assert!(
+            crate::cache::reads_state_outside_the_events_parsed(Some(&nested_tx_ast)),
+            "R3-18: reads_state_outside_the_events_parsed must reject nested Transaction identity AST"
+        );
+        let parsed_nested = super::ParsedSearchQuery {
+            raw: "synthetic".to_string(),
+            parsed: Some(nested_tx_ast),
+            has_outer_time_modifiers: false,
+            parse_count: 1,
+        };
+        assert!(
+            !parsed_nested.nano_query_cacheable(),
+            "R3-18: ParsedSearchQuery::nano_query_cacheable must reject nested Transaction identity AST"
+        );
     }
 }
 

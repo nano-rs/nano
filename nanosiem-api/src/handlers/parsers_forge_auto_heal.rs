@@ -47,15 +47,20 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::ApiError;
+use crate::handlers::etch_impact::{
+    self, AutoHealCandidateInput, AutoHealGateDecision, EtchImpactItem,
+};
 use crate::handlers::parsers_forge::{
-    canonical_forged_parser_name, forge_repair_inner_with_store_guarded,
+    canonical_forged_parser_name, collect_bounded_fingerprints,
+    forge_promote_inner_with_stores_and_backparse_guarded, forge_repair_inner_with_store_guarded,
     forge_synth_inner_with_stores_and_backparse_guarded, is_valid_tenant_scope,
     proxy_get_to_ingest, resolve_auto_parsers_dirs, resolve_builtin_parsers_dirs,
     resolve_deployment_tenant_id, resolve_existing_parser_yaml_in_dirs, resolve_forge_selection,
     resolve_internal_control_token, sanitize_safe_path_segment, try_derive_tenant_id,
-    ExpectedForgeRowState,
-    ForgeRegistryStore, ParsersForgeRepairRequest, ParsersForgeSynthRequest, PgForgeRegistryStore,
-    ServiceLogSourceStore, PARSER_FORGE_PROMOTED, PARSER_FORGE_REPAIRED, PROXY_FAST_TIMEOUT_SECS,
+    ExpectedForgeRowState, ForgePromoteGuardOptions, ForgeRegistryStore,
+    ParsersForgePromoteRequest, ParsersForgeRepairRequest, ParsersForgeSynthRequest,
+    PgForgeRegistryStore, ServiceLogSourceStore, PARSER_FORGE_PROMOTED, PARSER_FORGE_REPAIRED,
+    PROXY_FAST_TIMEOUT_SECS,
 };
 use crate::handlers::settings::etch_auto_heal::{
     env_auto_heal_override, load_etch_auto_heal_state, load_pg_utc_date,
@@ -161,16 +166,18 @@ pub struct EtchAutoHealCycleReport {
     pub skipped_no_ingest: bool,
     pub skipped_budget_exhausted: bool,
     pub drift_repaired: usize,
+    pub drift_staged_for_review: usize,
     pub quarantine_forged: usize,
     pub attempted_failed: usize,
     pub last_action: Option<String>,
 }
 
-/// Bounded per-key promotion cooldown (flap breaker), active attempt leases, and exponential
-/// failure backoff state.
+/// Bounded per-key promotion cooldown (flap breaker), staged-review cooldown, active attempt
+/// leases, and exponential failure backoff state.
 #[derive(Debug, Default)]
 pub struct EtchAutoHealTracker {
     promoted_at_secs: HashMap<String, i64>,
+    staged_for_review_at_secs: HashMap<String, i64>,
     failed_entries: HashMap<String, FailureBackoffEntry>,
     /// Active per-target leases (`target_key -> lease_expires_at_secs`, `P2-06`).
     active_leases: HashMap<String, i64>,
@@ -218,6 +225,11 @@ impl EtchAutoHealTracker {
                 return true;
             }
         }
+        if let Some(&ts) = self.staged_for_review_at_secs.get(key) {
+            if now_secs.saturating_sub(ts) < promote_cd {
+                return true;
+            }
+        }
         if let Some(entry) = self.failed_entries.get(key) {
             if entry.is_active(now_secs) {
                 return true;
@@ -240,7 +252,17 @@ impl EtchAutoHealTracker {
     pub fn record_promoted(&mut self, key: String, now_secs: i64) {
         self.evict_if_full();
         self.failed_entries.remove(&key);
+        self.staged_for_review_at_secs.remove(&key);
         self.promoted_at_secs.insert(key, now_secs);
+    }
+
+    /// Record that a drift-repair candidate was cleanly staged into `pending_review`
+    /// without promoting. Enforces a 1-hour cooldown so subsequent 60s ticks do not
+    /// spam duplicate proposals, while clearing failure backoff (staging is not a repair failure).
+    pub fn record_staged_for_review(&mut self, key: String, now_secs: i64) {
+        self.evict_if_full();
+        self.failed_entries.remove(&key);
+        self.staged_for_review_at_secs.insert(key, now_secs);
     }
 
     pub fn record_failed(&mut self, key: String, now_secs: i64) -> FailureBackoffEntry {
@@ -273,6 +295,16 @@ impl EtchAutoHealTracker {
                 .map(|(k, _)| k.clone())
             {
                 self.promoted_at_secs.remove(&oldest);
+            }
+        }
+        if self.staged_for_review_at_secs.len() >= MAX_TRACKED_KEYS {
+            if let Some(oldest) = self
+                .staged_for_review_at_secs
+                .iter()
+                .min_by_key(|(_, &v)| v)
+                .map(|(k, _)| k.clone())
+            {
+                self.staged_for_review_at_secs.remove(&oldest);
             }
         }
         if self.failed_entries.len() >= MAX_TRACKED_KEYS {
@@ -326,6 +358,348 @@ pub(crate) fn compute_attempt_timeout_budget(
         return None;
     }
     Some(remaining.min(Duration::from_secs(MAX_AUTO_HEAL_ATTEMPT_SECS)))
+}
+
+/// Grace period (seconds) added to the outer `lifecycle.rs` `tokio::time::timeout`
+/// beyond [`ETCH_AUTO_HEAL_CYCLE_DEADLINE_SECS`] so an already-started promote+apply
+/// finishes cleanly instead of getting cancelled mid-flight (`P1-7`).
+pub const ETCH_AUTO_HEAL_CYCLE_GRACE_SECS: u64 = 30;
+
+/// Age threshold (seconds) after which an `auto_migrating` or `promoting` proposal
+/// is considered stale/interrupted and reaped on startup / cycle start (`P1-7`).
+pub const STALE_IN_FLIGHT_PROPOSAL_AGE_SECS: i64 = 600;
+
+/// Compute remaining wall-clock budget for Phase 1 drift-repair synthesis while
+/// reserving [`etch_impact::MIN_PROMOTE_AND_APPLY_BUDGET_SECS`] for the post-repair
+/// impact gate, promotion, and downstream migration apply (`P1-7`).
+pub(crate) fn compute_repair_phase_timeout_budget(
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+) -> Option<Duration> {
+    let reserve = Duration::from_secs(etch_impact::MIN_PROMOTE_AND_APPLY_BUDGET_SECS);
+    let min_repair = Duration::from_secs(MIN_AUTO_HEAL_ATTEMPT_BUDGET_SECS);
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining < reserve + min_repair {
+        return None;
+    }
+    Some((remaining - reserve).min(Duration::from_secs(MAX_AUTO_HEAL_ATTEMPT_SECS)))
+}
+
+/// Determine whether a live `forged_parsers` row already carries the candidate
+/// YAML of a stale `auto_migrating` / `promoting` proposal whose
+/// `promoted_revision` was still `None` (indicating interruption inside promote
+/// before `promoted_revision` could be persisted, `R2-P2`).
+pub(crate) fn live_parser_matches_unrecorded_candidate_promotion(
+    proposal_prior_revision: Option<i32>,
+    proposal_candidate_yaml: &str,
+    live_revision: i32,
+    live_yaml: &str,
+) -> bool {
+    if live_revision < 1 || proposal_prior_revision == Some(live_revision) {
+        return false;
+    }
+    etch_impact::repo::candidate_yaml_sha256_hex(live_yaml)
+        == etch_impact::repo::candidate_yaml_sha256_hex(proposal_candidate_yaml)
+}
+
+/// Startup / cycle-start reaper for stale `auto_migrating`, `promoting`, or
+/// `rolling_back` proposals older than [`STALE_IN_FLIGHT_PROPOSAL_AGE_SECS`]
+/// (`P1-7`, `R2-P1-4`, `R2-P2`).
+///
+/// - If `status == "rolling_back"`, transitions stale rows to retryable
+///   `rollback_failed` so operators can cleanly retry `POST /rollback`.
+/// - If `promoted_revision` is `None`, compares the live forged parser's YAML
+///   SHA-256 against `proposal.candidate_yaml` SHA-256: if it ALREADY matches
+///   (timeout happened inside promote!), records the live revision as
+///   `promoted_revision` and falls through to the promoted-rollback path;
+///   otherwise transitions cleanly back to `pending_review`.
+/// - If `promoted_revision` is `Some` (and ingest nodes are reachable), atomically
+///   claims the proposal for rollback, re-reads items AFTER the claim, and
+///   reverts both the parser and applied/applying items (marking `rollback_failed`
+///   on any error so no proposal ever stays stranded in `rolling_back`).
+pub(crate) async fn reap_stale_in_flight_proposals(
+    state: &AppState,
+    has_ingest_nodes: bool,
+) -> usize {
+    let stale = match etch_impact::repo::list_stale_in_flight_proposals(
+        &state.pool,
+        STALE_IN_FLIGHT_PROPOSAL_AGE_SECS,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed listing stale in-flight etch proposals for recovery"
+            );
+            return 0;
+        }
+    };
+
+    let store = PgForgeRegistryStore::new(&state.pool);
+    let mut reaped = 0usize;
+    for mut proposal in stale {
+        // R2-P1-4: Give crashed/interrupted `rolling_back` proposals a clean exit
+        // into retryable `rollback_failed`.
+        if proposal.status == "rolling_back" {
+            let msg = "Recovered stale interrupted rollback; retry POST /rollback to complete recovery.";
+            match etch_impact::repo::cas_reap_stale_rolling_back_proposal(
+                &state.pool,
+                &proposal.tenant_id,
+                proposal.id,
+                STALE_IN_FLIGHT_PROPOSAL_AGE_SECS,
+                msg,
+            )
+            .await
+            {
+                Ok(_) => {
+                    reaped += 1;
+                    tracing::warn!(
+                        tenant_id = %proposal.tenant_id,
+                        proposal_id = %proposal.id,
+                        parser_name = %proposal.parser_name,
+                        "reaped stale rolling_back etch proposal to retryable rollback_failed"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        proposal_id = %proposal.id,
+                        error = %err,
+                        "could not transition stale rolling_back proposal to rollback_failed"
+                    );
+                }
+            }
+            continue;
+        }
+
+        // R2-P2: Before treating a stale `auto_migrating` / `promoting` row with
+        // `promoted_revision == None` as unpromoted, compare the live forged
+        // parser's YAML SHA-256 against `proposal.candidate_yaml` SHA-256 in case
+        // a timeout/crash occurred inside promote before `promoted_revision` was stored.
+        if proposal.promoted_revision.is_none() {
+            match store
+                .get_parser(&proposal.tenant_id, &proposal.parser_name)
+                .await
+            {
+                Ok(Some(live_rec))
+                    if live_parser_matches_unrecorded_candidate_promotion(
+                        proposal.prior_revision,
+                        &proposal.candidate_yaml,
+                        live_rec.current_revision,
+                        &live_rec.yaml_body,
+                    ) =>
+                {
+                    match etch_impact::repo::cas_record_discovered_promotion_on_stale_proposal(
+                        &state.pool,
+                        &proposal.tenant_id,
+                        proposal.id,
+                        live_rec.current_revision,
+                        STALE_IN_FLIGHT_PROPOSAL_AGE_SECS,
+                    )
+                    .await
+                    {
+                        Ok(updated) => {
+                            tracing::warn!(
+                                tenant_id = %proposal.tenant_id,
+                                proposal_id = %proposal.id,
+                                parser_name = %proposal.parser_name,
+                                discovered_revision = live_rec.current_revision,
+                                "discovered already-live candidate YAML on stale proposal with NULL promoted_revision; treating as promoted/rollbackable"
+                            );
+                            proposal = updated;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                proposal_id = %proposal.id,
+                                error = %err,
+                                "failed recording discovered promoted_revision on stale proposal"
+                            );
+                            continue;
+                        }
+                    }
+                }
+                Ok(_) => {
+                    let msg = "Recovered stale in-flight proposal after interruption (no parser revision was promoted); staged for human review.";
+                    match etch_impact::repo::cas_reap_stale_unpromoted_proposal(
+                        &state.pool,
+                        &proposal.tenant_id,
+                        proposal.id,
+                        STALE_IN_FLIGHT_PROPOSAL_AGE_SECS,
+                        msg,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            reaped += 1;
+                            tracing::info!(
+                                tenant_id = %proposal.tenant_id,
+                                proposal_id = %proposal.id,
+                                parser_name = %proposal.parser_name,
+                                "reaped stale unpromoted etch proposal back to pending_review"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                proposal_id = %proposal.id,
+                                error = %err,
+                                "could not transition stale unpromoted proposal to pending_review"
+                            );
+                        }
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        proposal_id = %proposal.id,
+                        parser_name = %proposal.parser_name,
+                        error = %err,
+                        "failed checking live forged parser YAML during stale proposal reaping; deferring recovery"
+                    );
+                    continue;
+                }
+            }
+        }
+
+        if !has_ingest_nodes {
+            continue;
+        }
+
+        let auth = system_auto_heal_auth(&proposal.tenant_id);
+        if !is_valid_tenant_scope(&proposal.tenant_id)
+            || try_derive_tenant_id(&auth).ok().as_deref() != Some(proposal.tenant_id.as_str())
+        {
+            tracing::warn!(
+                tenant_id = %proposal.tenant_id,
+                proposal_id = %proposal.id,
+                "skipping automatic rollback of stale proposal with unrepresentable tenant scope"
+            );
+            continue;
+        }
+
+        // Claim rollback FIRST (enforcing stale age guard), THEN re-read items from DB!
+        let Ok((prior_status, claimed)) = etch_impact::repo::cas_claim_proposal_for_rollback(
+            &state.pool,
+            &proposal.tenant_id,
+            proposal.id,
+            STALE_IN_FLIGHT_PROPOSAL_AGE_SECS,
+        )
+        .await
+        else {
+            continue;
+        };
+
+        let (fresh_proposal, fresh_items) = match etch_impact::repo::get_proposal_with_items(
+            &state.pool,
+            &proposal.tenant_id,
+            claimed.id,
+        )
+        .await
+        {
+            Ok(Some((p, its))) => (p, its),
+            Ok(None) | Err(_) => {
+                let summary =
+                    "Stale proposal rollback failed reloading items after claim; retry POST /rollback.";
+                let _ = etch_impact::repo::cas_update_proposal_status(
+                    &state.pool,
+                    &proposal.tenant_id,
+                    claimed.id,
+                    &["rolling_back"],
+                    "rollback_failed",
+                    None,
+                    false,
+                    None,
+                    Some(summary),
+                    None,
+                    false,
+                    false,
+                    false,
+                )
+                .await;
+                continue;
+            }
+        };
+
+        match etch_impact::migrator::rollback_claimed_proposal_and_items(
+            state,
+            &auth,
+            None,
+            &fresh_proposal,
+            &fresh_items,
+            Some("automatic recovery of stale interrupted proposal"),
+            etch_impact::migrator::RollbackMode::ExplicitRollback {
+                prior_status: prior_status.clone(),
+            },
+        )
+        .await
+        {
+            Ok(outcome) => {
+                reaped += 1;
+                tracing::warn!(
+                    tenant_id = %proposal.tenant_id,
+                    proposal_id = %proposal.id,
+                    parser_name = %proposal.parser_name,
+                    final_status = %outcome.proposal.status,
+                    parser_rolled_back = outcome.parser_rolled_back,
+                    rolled_back_items = outcome.rolled_back_items,
+                    failed_items = outcome.failed_items,
+                    "reaped stale promoted etch proposal via automatic rollback"
+                );
+            }
+            Err(ApiError::Conflict(msg)) => {
+                // Newer revision already live: mark `rollback_failed` so the reaper does
+                // not loop forever while preserving manual visibility/retryability.
+                let summary = format!(
+                    "Stale in-flight proposal could not be auto-rolled-back ({msg}); manual verification required."
+                );
+                let _ = etch_impact::repo::cas_update_proposal_status(
+                    &state.pool,
+                    &proposal.tenant_id,
+                    proposal.id,
+                    &[prior_status.as_str(), "rolling_back"],
+                    "rollback_failed",
+                    None,
+                    false,
+                    None,
+                    Some(&summary),
+                    None,
+                    false,
+                    false,
+                    false,
+                )
+                .await;
+                reaped += 1;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    proposal_id = %proposal.id,
+                    error = %err,
+                    "automatic rollback of stale promoted etch proposal errored; marking rollback_failed"
+                );
+                let summary =
+                    "Automatic rollback of stale proposal encountered an error; retry POST /rollback to complete recovery.";
+                let _ = etch_impact::repo::cas_update_proposal_status(
+                    &state.pool,
+                    &proposal.tenant_id,
+                    proposal.id,
+                    &["rolling_back"],
+                    "rollback_failed",
+                    None,
+                    false,
+                    None,
+                    Some(summary),
+                    None,
+                    false,
+                    false,
+                    false,
+                )
+                .await;
+                reaped += 1;
+            }
+        }
+    }
+
+    reaped
 }
 
 /// Acquire a bounded per-target Postgres lease in `etch_auto_heal_leases` (migration 426, `P2-06`).
@@ -1039,6 +1413,242 @@ fn is_builtin_parser_name(
         || resolve_existing_parser_yaml_in_dirs(&ocsf_name, tenant_id, &[], builtin_dirs).is_some()
 }
 
+/// Outcome of executing an [`AutoHealGateDecision`] for a 5-Gate-verified drift-repair
+/// candidate (conditional promotion, verified `pivt` migration apply + fail-closed rollback,
+/// or clean `pending_review` staging without touching `forged_parsers` or ingest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GatedDriftRepairDispatchOutcome {
+    PromotedAuto {
+        proposal_id: Uuid,
+        revision: i64,
+        beneficial_count: usize,
+        added_fields: usize,
+    },
+    PromotedPivtAuto {
+        proposal_id: Uuid,
+        revision: i64,
+        migrated_count: usize,
+        moved_fields: usize,
+    },
+    StagedForReview {
+        proposal_id: Uuid,
+        breaking_count: usize,
+        failed_migrations: usize,
+        reason: String,
+    },
+    PromoteConflict(String),
+    PromoteRejected {
+        status: StatusCode,
+        reason: String,
+    },
+    PivtApplyFailedRolledBack {
+        proposal_id: Uuid,
+        failed_apply_count: usize,
+        parser_rolled_back: bool,
+        reason: String,
+    },
+}
+
+fn extract_promote_rejection_reason(status: StatusCode, payload: &Value) -> String {
+    payload
+        .get("error")
+        .or_else(|| payload.get("rejection_reason"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            payload
+                .get("regression_errors")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| format!("HTTP {}", status.as_u16()))
+}
+
+/// Dispatch a two-tier [`AutoHealGateDecision`] strictly fail-closed:
+/// - `StagedForReview` NEVER invokes `promote_fn`, `apply_migrations_fn`, or `finalize_*`.
+/// - `ProceedAutoPromote` promotes first and finalizes `promoted_auto` only on success.
+/// - `ReadyPivtAutoPromote` promotes first, applies all validated migrations, and if ANY
+///   item reports `apply_status == "failed"` (or apply errors), immediately rolls back both
+///   applied items and the parser revision so the platform is never left half-migrated.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_gated_drift_repair_decision<
+    FPromote,
+    FutPromote,
+    FApply,
+    FutApply,
+    FRollback,
+    FutRollback,
+    FFinAuto,
+    FutFinAuto,
+    FFinPivt,
+    FutFinPivt,
+    FAbort,
+    FutAbort,
+>(
+    decision: AutoHealGateDecision,
+    mut promote_fn: FPromote,
+    mut apply_migrations_fn: FApply,
+    mut rollback_fn: FRollback,
+    mut finalize_auto_fn: FFinAuto,
+    mut finalize_pivt_fn: FFinPivt,
+    mut abort_fn: FAbort,
+) -> Result<GatedDriftRepairDispatchOutcome, ApiError>
+where
+    FPromote: FnMut() -> FutPromote,
+    FutPromote: std::future::Future<Output = Result<(StatusCode, axum::Json<Value>), ApiError>>,
+    FApply: FnMut(Uuid, Option<i32>) -> FutApply,
+    FutApply: std::future::Future<Output = Result<Vec<EtchImpactItem>, ApiError>>,
+    FRollback: FnMut(Uuid, Option<i32>, String) -> FutRollback,
+    FutRollback: std::future::Future<Output = bool>,
+    FFinAuto: FnMut(Uuid, Option<i32>) -> FutFinAuto,
+    FutFinAuto: std::future::Future<Output = ()>,
+    FFinPivt: FnMut(Uuid, Option<i32>) -> FutFinPivt,
+    FutFinPivt: std::future::Future<Output = ()>,
+    FAbort: FnMut(Uuid, String) -> FutAbort,
+    FutAbort: std::future::Future<Output = ()>,
+{
+    match decision {
+        AutoHealGateDecision::StagedForReview {
+            proposal_id,
+            breaking_count,
+            failed_migrations,
+            reason,
+        } => Ok(GatedDriftRepairDispatchOutcome::StagedForReview {
+            proposal_id,
+            breaking_count,
+            failed_migrations,
+            reason,
+        }),
+        AutoHealGateDecision::ProceedAutoPromote {
+            proposal_id,
+            field_diff,
+            beneficial_count,
+        } => match promote_fn().await {
+            Ok((StatusCode::OK, axum::Json(payload)))
+                if payload.get("promoted").and_then(Value::as_bool) == Some(true)
+                    || payload.get("promoted_v2").and_then(Value::as_bool) == Some(true)
+                    || payload.get("persisted").and_then(Value::as_bool) == Some(true) =>
+            {
+                let rev_opt = payload.get("revision").and_then(Value::as_i64);
+                let rev_i64 = rev_opt.unwrap_or(1);
+                let rev_i32 = rev_opt.and_then(|r| i32::try_from(r).ok());
+                finalize_auto_fn(proposal_id, rev_i32).await;
+                Ok(GatedDriftRepairDispatchOutcome::PromotedAuto {
+                    proposal_id,
+                    revision: rev_i64,
+                    beneficial_count,
+                    added_fields: field_diff.added_fields.len(),
+                })
+            }
+            Ok((status, axum::Json(payload))) => {
+                let reason = extract_promote_rejection_reason(status, &payload);
+                abort_fn(proposal_id, reason.clone()).await;
+                Ok(GatedDriftRepairDispatchOutcome::PromoteRejected { status, reason })
+            }
+            Err(ApiError::Conflict(conflict_msg)) => {
+                abort_fn(proposal_id, conflict_msg.clone()).await;
+                Ok(GatedDriftRepairDispatchOutcome::PromoteConflict(
+                    conflict_msg,
+                ))
+            }
+            Err(err) => {
+                abort_fn(proposal_id, err.to_string()).await;
+                Err(err)
+            }
+        },
+        AutoHealGateDecision::ReadyPivtAutoPromote {
+            proposal_id,
+            field_diff,
+            validated_items,
+        } => match promote_fn().await {
+            Ok((StatusCode::OK, axum::Json(payload)))
+                if payload.get("promoted").and_then(Value::as_bool) == Some(true)
+                    || payload.get("promoted_v2").and_then(Value::as_bool) == Some(true)
+                    || payload.get("persisted").and_then(Value::as_bool) == Some(true) =>
+            {
+                let rev_opt = payload.get("revision").and_then(Value::as_i64);
+                let rev_i64 = rev_opt.unwrap_or(1);
+                let rev_i32 = rev_opt.and_then(|r| i32::try_from(r).ok());
+
+                match apply_migrations_fn(proposal_id, rev_i32).await {
+                    Ok(applied_items) => {
+                        let failed_items: Vec<&EtchImpactItem> = applied_items
+                            .iter()
+                            .filter(|i| {
+                                i.apply_status == "failed" || i.apply_status == "modified_since"
+                            })
+                            .collect();
+                        if !failed_items.is_empty() {
+                            let details = failed_items
+                                .iter()
+                                .map(|i| {
+                                    format!(
+                                        "{}:{}: {}",
+                                        i.object_type,
+                                        i.object_name,
+                                        i.apply_error.as_deref().unwrap_or("apply failed")
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            let reason = format!(
+                                "{} validated downstream migration(s) failed to apply ({details}); rolled back fail-closed",
+                                failed_items.len()
+                            );
+                            let parser_rolled_back =
+                                rollback_fn(proposal_id, rev_i32, reason.clone()).await;
+                            Ok(GatedDriftRepairDispatchOutcome::PivtApplyFailedRolledBack {
+                                proposal_id,
+                                failed_apply_count: failed_items.len(),
+                                parser_rolled_back,
+                                reason,
+                            })
+                        } else {
+                            finalize_pivt_fn(proposal_id, rev_i32).await;
+                            Ok(GatedDriftRepairDispatchOutcome::PromotedPivtAuto {
+                                proposal_id,
+                                revision: rev_i64,
+                                migrated_count: validated_items.len(),
+                                moved_fields: field_diff.moved_fields.len(),
+                            })
+                        }
+                    }
+                    Err(err) => {
+                        let reason = format!(
+                            "applying validated downstream migrations failed ({err}); rolled back fail-closed"
+                        );
+                        let parser_rolled_back =
+                            rollback_fn(proposal_id, rev_i32, reason.clone()).await;
+                        Ok(GatedDriftRepairDispatchOutcome::PivtApplyFailedRolledBack {
+                            proposal_id,
+                            failed_apply_count: validated_items.len().max(1),
+                            parser_rolled_back,
+                            reason,
+                        })
+                    }
+                }
+            }
+            Ok((status, axum::Json(payload))) => {
+                let reason = extract_promote_rejection_reason(status, &payload);
+                abort_fn(proposal_id, reason.clone()).await;
+                Ok(GatedDriftRepairDispatchOutcome::PromoteRejected { status, reason })
+            }
+            Err(ApiError::Conflict(conflict_msg)) => {
+                abort_fn(proposal_id, conflict_msg.clone()).await;
+                Ok(GatedDriftRepairDispatchOutcome::PromoteConflict(
+                    conflict_msg,
+                ))
+            }
+            Err(err) => {
+                abort_fn(proposal_id, err.to_string()).await;
+                Err(err)
+            }
+        },
+    }
+}
+
 /// Inspect live drift & quarantine snapshots across all configured `nano/spool` ingest nodes
 /// and automatically repair drifted parsers or forge missing ones within policy limits.
 pub async fn run_etch_auto_heal_cycle(
@@ -1063,6 +1673,9 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
     let mut report = EtchAutoHealCycleReport::default();
     let base_urls =
         crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(&state.pool).await;
+    // P1-7: Always reap stale in-flight (`auto_migrating` / `promoting`) proposals
+    // from crashed or interrupted runs at cycle start.
+    let _ = reap_stale_in_flight_proposals(state, !base_urls.is_empty()).await;
     if base_urls.is_empty() {
         report.skipped_no_ingest = true;
         return Ok(report);
@@ -1129,9 +1742,9 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
             break;
         }
         let Some(attempt_timeout) =
-            compute_attempt_timeout_budget(tokio::time::Instant::now(), deadline)
+            compute_repair_phase_timeout_budget(tokio::time::Instant::now(), deadline)
         else {
-            tracing::info!("nano/etch auto-heal cycle deadline nearly reached; deferring remaining drift targets");
+            tracing::info!("nano/etch auto-heal cycle deadline nearly reached (preserving promote+apply reserve); deferring remaining drift targets");
             break;
         };
         let trigger = evaluate_drift_snapshot(&snap, &policy);
@@ -1299,12 +1912,15 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
             }
         }
 
+        // Two-tier fail-closed drift repair:
+        // Step 1: Synthesize & 5-Gate-verify candidate YAML WITHOUT persisting or fanning out
+        // (`promote: false`), so breaking candidates NEVER touch `forged_parsers` or `nano-spool`.
         let req = ParsersForgeRepairRequest {
             existing_yaml: None,
             parser_name: Some(snap.parser_name.clone()),
-            drifted_samples: samples,
+            drifted_samples: samples.clone(),
             fingerprint: None,
-            promote: true,
+            promote: false,
             provider: provider_override.clone(),
             max_rounds: Some(3),
             allow_global_builtin_override: false,
@@ -1327,7 +1943,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                 &auto_dirs,
                 &builtin_dirs,
                 Some(&store),
-                Some(expected_state),
+                Some(expected_state.clone()),
             ),
         )
         .await;
@@ -1335,51 +1951,733 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
         let attempt_now_secs = Utc::now().timestamp();
         match repair_outcome {
             Ok(Ok((StatusCode::OK, axum::Json(payload))))
-                if payload.get("promoted_v2").and_then(Value::as_bool) == Some(true)
-                    || payload.get("persisted").and_then(Value::as_bool) == Some(true) =>
+                if payload.get("promotion_allowed").and_then(Value::as_bool) == Some(true)
+                    && payload
+                        .get("repaired_yaml")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty()) =>
             {
-                report.drift_repaired += 1;
-                let rev = payload
-                    .get("revision")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(1);
-                let action_msg = format!(
-                    "Auto-repaired parser {} (rev {}, trigger: {:?})",
-                    snap.parser_name, rev, trigger
+                let raw_candidate_yaml = payload
+                    .get("repaired_yaml")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let candidate_yaml =
+                    ocsf_forge::vrl_compiler::sanitize_parser_yaml_goldens(&raw_candidate_yaml, None)
+                        .map(|(sanitized, _)| sanitized)
+                        .unwrap_or(raw_candidate_yaml);
+
+                let repaired_parser_name = payload
+                    .get("parser_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&canonical_name);
+                let canonical_repaired_name = canonical_forged_parser_name(repaired_parser_name)
+                    .unwrap_or_else(|| canonical_name.clone());
+                let repaired_source_type = payload
+                    .get("source_type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        ocsf_forge::cegis::parse_parser_yaml(&candidate_yaml)
+                            .ok()
+                            .and_then(|p| p.source_type)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| {
+                        canonical_repaired_name
+                            .strip_suffix("_ocsf")
+                            .unwrap_or(&canonical_repaired_name)
+                            .to_string()
+                    });
+
+                let prior_yaml = pre_repair_row
+                    .as_ref()
+                    .map(|r| r.yaml_body.clone())
+                    .or_else(|| {
+                        resolve_existing_parser_yaml_in_dirs(
+                            &snap.parser_name,
+                            &tenant_id,
+                            &auto_dirs,
+                            &builtin_dirs,
+                        )
+                    })
+                    .or_else(|| {
+                        resolve_existing_parser_yaml_in_dirs(
+                            &canonical_repaired_name,
+                            &tenant_id,
+                            &auto_dirs,
+                            &builtin_dirs,
+                        )
+                    });
+                let prior_revision = pre_repair_row.as_ref().map(|r| r.current_revision);
+                let is_builtin_override = pre_repair_row
+                    .as_ref()
+                    .is_some_and(|r| r.is_builtin_override)
+                    || resolve_existing_parser_yaml_in_dirs(
+                        &canonical_repaired_name,
+                        &tenant_id,
+                        &[],
+                        &builtin_dirs,
+                    )
+                    .is_some()
+                    || pre_repair_row.is_none();
+                let primary_fp = payload
+                    .get("fingerprint")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        samples
+                            .first()
+                            .map(|s| nano_spool::ingest::structural_fingerprint(s))
+                    });
+                let candidate_fingerprints = collect_bounded_fingerprints(
+                    pre_repair_row
+                        .as_ref()
+                        .map_or(&[], |r| r.fingerprints.as_slice()),
+                    &[],
+                    primary_fp.as_deref(),
+                    &samples,
+                    Some(&candidate_yaml),
                 );
-                report.last_action = Some(action_msg.clone());
-                if let Ok(mut t) = tracker.lock() {
-                    t.release_lease(&cooldown_key);
-                    t.record_promoted(cooldown_key.clone(), attempt_now_secs);
-                }
-                finish_pg_heal_lease(
-                    &state.pool,
-                    &tenant_id,
-                    &cooldown_key,
-                    &lease_claim_token,
-                    "succeeded",
+                let source_hint = pre_repair_row
+                    .as_ref()
+                    .and_then(|r| r.source_hint.clone())
+                    .or_else(|| Some(canonical_repaired_name.clone()));
+                let change_reason = format!("auto-heal drift repair ({trigger:?})");
+
+                // Step 2: Evaluate downstream impact across all 5 surfaces & enforce impact_policy.
+                let gate_res = etch_impact::evaluate_and_gate_auto_heal_candidate(
+                    state,
+                    AutoHealCandidateInput {
+                        tenant_id: tenant_id.clone(),
+                        parser_name: canonical_repaired_name.clone(),
+                        source_type: repaired_source_type.clone(),
+                        trigger_kind: "auto_heal_drift".to_string(),
+                        prior_revision,
+                        prior_yaml,
+                        candidate_yaml: candidate_yaml.clone(),
+                        candidate_fingerprints: candidate_fingerprints.clone(),
+                        source_hint: source_hint.clone(),
+                        is_builtin_override,
+                        change_reason: change_reason.clone(),
+                        extra_samples: samples.clone(),
+                        deadline: Some(deadline),
+                    },
                 )
                 .await;
-                clear_pg_backoff(&state.pool, &tenant_id, &cooldown_key).await;
-                state.emit_audit(
-                    AuditEvent::builder(AuditSource::ParserRepo, PARSER_FORGE_REPAIRED)
-                        .resource("parser", None, Some(snap.parser_name.clone()))
-                        .details(json!({
-                            "auto_heal": true,
-                            "tenant_id": tenant_id,
-                            "parser_name": snap.parser_name,
-                            "revision": rev,
-                            "trigger": trigger,
-                            "use_ai_provider": stored.use_ai_provider,
-                        }))
-                        .build(),
-                );
-                tracing::info!(
-                    tenant_id = %tenant_id,
-                    parser_name = %snap.parser_name,
-                    revision = rev,
-                    "nano/etch auto-heal repaired and promoted drifted parser"
-                );
+
+                let decision = match gate_res {
+                    Ok(d) => d,
+                    Err(err) => {
+                        report.attempted_failed += 1;
+                        let entry = tracker
+                            .lock()
+                            .map(|mut t| {
+                                t.release_lease(&cooldown_key);
+                                t.record_failed_with_prior(
+                                    cooldown_key.clone(),
+                                    prior_pg_failures,
+                                    attempt_now_secs,
+                                )
+                            })
+                            .unwrap_or_else(|_| {
+                                FailureBackoffEntry::next_from_failure(
+                                    prior_pg_failures,
+                                    attempt_now_secs,
+                                )
+                            });
+                        let err_str = format!("impact gate evaluation failed: {err}");
+                        finish_pg_heal_lease(
+                            &state.pool,
+                            &tenant_id,
+                            &cooldown_key,
+                            &lease_claim_token,
+                            "failed",
+                        )
+                        .await;
+                        persist_pg_backoff_failure(
+                            &state.pool,
+                            &tenant_id,
+                            &cooldown_key,
+                            entry,
+                            Some(&sample_hash),
+                            &err_str,
+                        )
+                        .await;
+                        if report.last_action.is_none() {
+                            report.last_action = Some(format!(
+                                "Auto-heal impact gate failed for {} ({err_str})",
+                                snap.parser_name
+                            ));
+                        }
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            parser_name = %snap.parser_name,
+                            error = %err,
+                            "nano/etch impact gate failed closed; prior parser kept live"
+                        );
+                        continue;
+                    }
+                };
+
+                // Step 3: Execute gate decision (promote ONLY on ProceedAutoPromote / ReadyPivtAutoPromote).
+                let dispatch_res = execute_gated_drift_repair_decision(
+                    decision,
+                    || {
+                        let promote_req = ParsersForgePromoteRequest {
+                            yaml: candidate_yaml.clone(),
+                            source_hint: source_hint.clone(),
+                            fingerprint: primary_fp.clone(),
+                            change_reason: Some(change_reason.clone()),
+                            samples: samples.clone(),
+                            min_entity_coverage: None,
+                            log_source_id: None,
+                            allow_raw_vrl: false,
+                            backparse_recent: false,
+                            backparse_all_historical: false,
+                        };
+                        let guard = ForgePromoteGuardOptions {
+                            expected_state: Some(expected_state.clone()),
+                            is_builtin_override,
+                            is_repair: true,
+                            extra_fingerprints: candidate_fingerprints.clone(),
+                            parser_name_override: Some(canonical_repaired_name.clone()),
+                        };
+                        forge_promote_inner_with_stores_and_backparse_guarded(
+                            &auth,
+                            promote_req,
+                            &base_urls,
+                            token.as_deref(),
+                            Some(&store),
+                            Some(&log_source_store),
+                            Some(&state.backparse_jobs),
+                            guard,
+                        )
+                    },
+                    |proposal_id, promoted_rev| {
+                        let tenant_id = tenant_id.clone();
+                        async move {
+                            let _ = etch_impact::repo::cas_update_proposal_status(
+                                &state.pool,
+                                &tenant_id,
+                                proposal_id,
+                                &["auto_migrating"],
+                                "auto_migrating",
+                                promoted_rev,
+                                false,
+                                None,
+                                None,
+                                None,
+                                false,
+                                false,
+                                false,
+                            )
+                            .await?;
+                            let (proposal, items) = etch_impact::repo::get_proposal_with_items(
+                                &state.pool,
+                                &tenant_id,
+                                proposal_id,
+                            )
+                            .await?
+                            .ok_or_else(|| {
+                                ApiError::NotFound(format!("proposal {proposal_id} not found"))
+                            })?;
+                            etch_impact::migrator::apply_validated_migrations(
+                                state, &proposal, &items, None, None,
+                            )
+                            .await
+                        }
+                    },
+                    |proposal_id, _promoted_rev, fail_reason| {
+                        let tenant_id = tenant_id.clone();
+                        let auth_for_rb = auth.clone();
+                        async move {
+                            let loaded = etch_impact::repo::get_proposal_with_items(
+                                &state.pool,
+                                &tenant_id,
+                                proposal_id,
+                            )
+                            .await;
+                            let (parser_rolled_back, all_items_reverted) = match loaded {
+                                Ok(Some((proposal, items))) => {
+                                    match etch_impact::migrator::rollback_claimed_proposal_and_items(
+                                        state,
+                                        &auth_for_rb,
+                                        None,
+                                        &proposal,
+                                        &items,
+                                        Some(&fail_reason),
+                                        etch_impact::migrator::RollbackMode::FailClosedAbort {
+                                            claimed_status: "auto_migrating".to_string(),
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        Ok(rb) => (rb.parser_rolled_back, rb.failed_items == 0),
+                                        Err(err) => {
+                                            tracing::error!(
+                                                tenant_id = %tenant_id,
+                                                proposal_id = %proposal_id,
+                                                error = %err,
+                                                "failed rolling back proposal after pivt auto-apply failure"
+                                            );
+                                            (false, false)
+                                        }
+                                    }
+                                }
+                                Ok(None) => (false, false),
+                                Err(err) => {
+                                    tracing::error!(
+                                        tenant_id = %tenant_id,
+                                        proposal_id = %proposal_id,
+                                        error = %err,
+                                        "failed reloading proposal for fail-closed pivt rollback"
+                                    );
+                                    (false, false)
+                                }
+                            };
+                            let summary = if parser_rolled_back && all_items_reverted {
+                                format!(
+                                    "Auto-migration apply failed closed ({fail_reason}); applied items and parser were rolled back to prior state. Held for human review."
+                                )
+                            } else {
+                                format!(
+                                    "Auto-migration apply failed closed ({fail_reason}); fail-closed rollback did not finish cleanly (parser_rolled_back={parser_rolled_back}, all_items_reverted={all_items_reverted}) — retry POST /rollback."
+                                )
+                            };
+                            etch_impact::downgrade_failed_pivt_apply_proposal(
+                                state,
+                                &tenant_id,
+                                proposal_id,
+                                &summary,
+                                parser_rolled_back,
+                                all_items_reverted,
+                            )
+                            .await;
+                            parser_rolled_back
+                        }
+                    },
+                    |proposal_id, promoted_rev| {
+                        let tenant_id = tenant_id.clone();
+                        async move {
+                            if let Err(err) = etch_impact::finalize_auto_promoted_proposal(
+                                state,
+                                &tenant_id,
+                                proposal_id,
+                                promoted_rev,
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    tenant_id = %tenant_id,
+                                    proposal_id = %proposal_id,
+                                    error = %err,
+                                    "failed finalizing auto-promoted etch proposal metadata (parser is live)"
+                                );
+                            }
+                        }
+                    },
+                    |proposal_id, promoted_rev| {
+                        let tenant_id = tenant_id.clone();
+                        async move {
+                            if let Err(err) = etch_impact::finalize_pivt_auto_promoted_proposal(
+                                state,
+                                &tenant_id,
+                                proposal_id,
+                                promoted_rev,
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    tenant_id = %tenant_id,
+                                    proposal_id = %proposal_id,
+                                    error = %err,
+                                    "failed finalizing pivt auto-promoted etch proposal metadata (parser & migrations are live)"
+                                );
+                            }
+                        }
+                    },
+                    |proposal_id, abort_reason| {
+                        let tenant_id = tenant_id.clone();
+                        async move {
+                            etch_impact::abort_auto_promote_proposal(
+                                state,
+                                &tenant_id,
+                                proposal_id,
+                                &abort_reason,
+                            )
+                            .await;
+                        }
+                    },
+                )
+                .await;
+
+                match dispatch_res {
+                    Ok(GatedDriftRepairDispatchOutcome::PromotedAuto {
+                        proposal_id,
+                        revision: rev,
+                        beneficial_count,
+                        added_fields,
+                    }) => {
+                        report.drift_repaired += 1;
+                        let action_msg = format!(
+                            "Auto-repaired parser {} (rev {}, trigger: {:?})",
+                            snap.parser_name, rev, trigger
+                        );
+                        report.last_action = Some(action_msg);
+                        if let Ok(mut t) = tracker.lock() {
+                            t.release_lease(&cooldown_key);
+                            t.record_promoted(cooldown_key.clone(), attempt_now_secs);
+                        }
+                        finish_pg_heal_lease(
+                            &state.pool,
+                            &tenant_id,
+                            &cooldown_key,
+                            &lease_claim_token,
+                            "succeeded",
+                        )
+                        .await;
+                        clear_pg_backoff(&state.pool, &tenant_id, &cooldown_key).await;
+                        state.emit_audit(
+                            AuditEvent::builder(AuditSource::ParserRepo, PARSER_FORGE_REPAIRED)
+                                .resource("parser", None, Some(snap.parser_name.clone()))
+                                .details(json!({
+                                    "auto_heal": true,
+                                    "tenant_id": tenant_id,
+                                    "parser_name": snap.parser_name,
+                                    "revision": rev,
+                                    "trigger": trigger,
+                                    "use_ai_provider": stored.use_ai_provider,
+                                    "proposal_id": proposal_id,
+                                    "beneficial_count": beneficial_count,
+                                    "added_fields": added_fields,
+                                }))
+                                .build(),
+                        );
+                        tracing::info!(
+                            tenant_id = %tenant_id,
+                            parser_name = %snap.parser_name,
+                            revision = rev,
+                            proposal_id = %proposal_id,
+                            beneficial_count,
+                            added_fields,
+                            "nano/etch auto-heal repaired and promoted drifted parser"
+                        );
+                    }
+                    Ok(GatedDriftRepairDispatchOutcome::PromotedPivtAuto {
+                        proposal_id,
+                        revision: rev,
+                        migrated_count,
+                        moved_fields,
+                    }) => {
+                        report.drift_repaired += 1;
+                        let action_msg = format!(
+                            "Auto-repaired parser {} with pivt ({} migrated, rev {}, trigger: {:?})",
+                            snap.parser_name, migrated_count, rev, trigger
+                        );
+                        report.last_action = Some(action_msg);
+                        if let Ok(mut t) = tracker.lock() {
+                            t.release_lease(&cooldown_key);
+                            t.record_promoted(cooldown_key.clone(), attempt_now_secs);
+                        }
+                        finish_pg_heal_lease(
+                            &state.pool,
+                            &tenant_id,
+                            &cooldown_key,
+                            &lease_claim_token,
+                            "succeeded",
+                        )
+                        .await;
+                        clear_pg_backoff(&state.pool, &tenant_id, &cooldown_key).await;
+                        state.emit_audit(
+                            AuditEvent::builder(AuditSource::ParserRepo, PARSER_FORGE_REPAIRED)
+                                .resource("parser", None, Some(snap.parser_name.clone()))
+                                .details(json!({
+                                    "auto_heal": true,
+                                    "tenant_id": tenant_id,
+                                    "parser_name": snap.parser_name,
+                                    "revision": rev,
+                                    "trigger": trigger,
+                                    "use_ai_provider": stored.use_ai_provider,
+                                    "proposal_id": proposal_id,
+                                    "pivt_auto_migrated": migrated_count,
+                                    "moved_fields": moved_fields,
+                                }))
+                                .build(),
+                        );
+                        tracing::info!(
+                            tenant_id = %tenant_id,
+                            parser_name = %snap.parser_name,
+                            revision = rev,
+                            proposal_id = %proposal_id,
+                            pivt_auto_migrated = migrated_count,
+                            "nano/etch auto-heal promoted drifted parser and applied verified pivt migrations"
+                        );
+                    }
+                    Ok(GatedDriftRepairDispatchOutcome::StagedForReview {
+                        proposal_id,
+                        breaking_count,
+                        failed_migrations,
+                        reason,
+                    }) => {
+                        report.drift_staged_for_review += 1;
+                        report.last_action = Some(format!(
+                            "Auto-heal staged proposal {} for {} ({} breaking item(s); review required)",
+                            proposal_id, snap.parser_name, breaking_count
+                        ));
+                        if let Ok(mut t) = tracker.lock() {
+                            t.release_lease(&cooldown_key);
+                            t.record_staged_for_review(cooldown_key.clone(), attempt_now_secs);
+                        }
+                        finish_pg_heal_lease(
+                            &state.pool,
+                            &tenant_id,
+                            &cooldown_key,
+                            &lease_claim_token,
+                            "succeeded",
+                        )
+                        .await;
+                        clear_pg_backoff(&state.pool, &tenant_id, &cooldown_key).await;
+                        state.emit_audit(
+                            AuditEvent::builder(
+                                AuditSource::ParserRepo,
+                                "etch_proposal_staged_for_review",
+                            )
+                            .resource(
+                                "etch_proposal",
+                                Some(proposal_id),
+                                Some(snap.parser_name.clone()),
+                            )
+                            .details(json!({
+                                "auto_heal": true,
+                                "tenant_id": tenant_id,
+                                "parser_name": snap.parser_name,
+                                "proposal_id": proposal_id,
+                                "breaking_count": breaking_count,
+                                "failed_migrations": failed_migrations,
+                                "reason": reason,
+                                "trigger": trigger,
+                            }))
+                            .build(),
+                        );
+                        tracing::info!(
+                            tenant_id = %tenant_id,
+                            parser_name = %snap.parser_name,
+                            proposal_id = %proposal_id,
+                            breaking_count,
+                            failed_migrations,
+                            "nano/etch auto-heal held breaking drift repair in pending_review (prior parser kept live)"
+                        );
+                    }
+                    Ok(GatedDriftRepairDispatchOutcome::PromoteConflict(conflict_msg)) => {
+                        if let Ok(mut t) = tracker.lock() {
+                            t.release_lease(&cooldown_key);
+                        }
+                        finish_pg_heal_lease(
+                            &state.pool,
+                            &tenant_id,
+                            &cooldown_key,
+                            &lease_claim_token,
+                            "aborted_stale",
+                        )
+                        .await;
+                        if report.last_action.is_none() {
+                            report.last_action = Some(format!(
+                                "Auto-heal repair aborted (stale) for {}: {}",
+                                snap.parser_name, conflict_msg
+                            ));
+                        }
+                        tracing::info!(
+                            tenant_id = %tenant_id,
+                            parser_name = %snap.parser_name,
+                            reason = %conflict_msg,
+                            "nano/etch auto-heal aborted stale gated promotion due to concurrent operator change"
+                        );
+                    }
+                    Ok(GatedDriftRepairDispatchOutcome::PromoteRejected { status, reason }) => {
+                        report.attempted_failed += 1;
+                        let entry = tracker
+                            .lock()
+                            .map(|mut t| {
+                                t.release_lease(&cooldown_key);
+                                t.record_failed_with_prior(
+                                    cooldown_key.clone(),
+                                    prior_pg_failures,
+                                    attempt_now_secs,
+                                )
+                            })
+                            .unwrap_or_else(|_| {
+                                FailureBackoffEntry::next_from_failure(
+                                    prior_pg_failures,
+                                    attempt_now_secs,
+                                )
+                            });
+                        finish_pg_heal_lease(
+                            &state.pool,
+                            &tenant_id,
+                            &cooldown_key,
+                            &lease_claim_token,
+                            "rejected",
+                        )
+                        .await;
+                        persist_pg_backoff_failure(
+                            &state.pool,
+                            &tenant_id,
+                            &cooldown_key,
+                            entry,
+                            Some(&sample_hash),
+                            &reason,
+                        )
+                        .await;
+                        let backoff_secs =
+                            entry.next_retry_after_secs.saturating_sub(attempt_now_secs);
+                        if report.last_action.is_none() {
+                            report.last_action = Some(format!(
+                                "Auto-heal promotion deferred for {} ({reason}; failure #{}, backoff {}s)",
+                                snap.parser_name, entry.consecutive_failures, backoff_secs
+                            ));
+                        }
+                        tracing::info!(
+                            tenant_id = %tenant_id,
+                            parser_name = %snap.parser_name,
+                            status = %status,
+                            reason = %reason,
+                            "nano/etch auto-heal gated promotion rejected (prior parser kept live)"
+                        );
+                    }
+                    Ok(GatedDriftRepairDispatchOutcome::PivtApplyFailedRolledBack {
+                        proposal_id,
+                        failed_apply_count,
+                        parser_rolled_back,
+                        reason,
+                    }) => {
+                        report.attempted_failed += 1;
+                        let entry = tracker
+                            .lock()
+                            .map(|mut t| {
+                                t.release_lease(&cooldown_key);
+                                t.record_failed_with_prior(
+                                    cooldown_key.clone(),
+                                    prior_pg_failures,
+                                    attempt_now_secs,
+                                )
+                            })
+                            .unwrap_or_else(|_| {
+                                FailureBackoffEntry::next_from_failure(
+                                    prior_pg_failures,
+                                    attempt_now_secs,
+                                )
+                            });
+                        finish_pg_heal_lease(
+                            &state.pool,
+                            &tenant_id,
+                            &cooldown_key,
+                            &lease_claim_token,
+                            "failed",
+                        )
+                        .await;
+                        persist_pg_backoff_failure(
+                            &state.pool,
+                            &tenant_id,
+                            &cooldown_key,
+                            entry,
+                            Some(&sample_hash),
+                            &reason,
+                        )
+                        .await;
+                        report.last_action = Some(format!(
+                            "Auto-heal pivt apply rolled back for {} ({failed_apply_count} failed, parser_rolled_back={parser_rolled_back})",
+                            snap.parser_name
+                        ));
+                        state.emit_audit(
+                            AuditEvent::builder(
+                                AuditSource::ParserRepo,
+                                "etch_pivt_auto_migrate_failed_rolled_back",
+                            )
+                            .resource(
+                                "etch_proposal",
+                                Some(proposal_id),
+                                Some(snap.parser_name.clone()),
+                            )
+                            .details(json!({
+                                "auto_heal": true,
+                                "tenant_id": tenant_id,
+                                "parser_name": snap.parser_name,
+                                "proposal_id": proposal_id,
+                                "failed_apply_count": failed_apply_count,
+                                "parser_rolled_back": parser_rolled_back,
+                                "reason": reason,
+                            }))
+                            .build(),
+                        );
+                        tracing::error!(
+                            tenant_id = %tenant_id,
+                            parser_name = %snap.parser_name,
+                            proposal_id = %proposal_id,
+                            failed_apply_count,
+                            parser_rolled_back,
+                            reason = %reason,
+                            "nano/etch pivt auto-migration failed during apply and rolled back fail-closed"
+                        );
+                    }
+                    Err(err) => {
+                        report.attempted_failed += 1;
+                        let entry = tracker
+                            .lock()
+                            .map(|mut t| {
+                                t.release_lease(&cooldown_key);
+                                t.record_failed_with_prior(
+                                    cooldown_key.clone(),
+                                    prior_pg_failures,
+                                    attempt_now_secs,
+                                )
+                            })
+                            .unwrap_or_else(|_| {
+                                FailureBackoffEntry::next_from_failure(
+                                    prior_pg_failures,
+                                    attempt_now_secs,
+                                )
+                            });
+                        let err_str = err.to_string();
+                        finish_pg_heal_lease(
+                            &state.pool,
+                            &tenant_id,
+                            &cooldown_key,
+                            &lease_claim_token,
+                            "failed",
+                        )
+                        .await;
+                        persist_pg_backoff_failure(
+                            &state.pool,
+                            &tenant_id,
+                            &cooldown_key,
+                            entry,
+                            Some(&sample_hash),
+                            &err_str,
+                        )
+                        .await;
+                        let backoff_secs =
+                            entry.next_retry_after_secs.saturating_sub(attempt_now_secs);
+                        if report.last_action.is_none() {
+                            report.last_action = Some(format!(
+                                "Auto-heal promotion failed for {} (failure #{}, backoff {}s)",
+                                snap.parser_name, entry.consecutive_failures, backoff_secs
+                            ));
+                        }
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            parser_name = %snap.parser_name,
+                            error = %err,
+                            "nano/etch auto-heal gated promotion failed; backing off"
+                        );
+                    }
+                }
             }
             Ok(Ok((status, axum::Json(payload)))) => {
                 report.attempted_failed += 1;
@@ -2884,5 +4182,618 @@ mod tests {
             "P0-08: unsafe tenant scope must fail closed without falling back to deployment tenant"
         );
         assert!(!is_valid_tenant_scope("../escape"));
+    }
+
+    fn build_test_parser_yaml(name: &str, source_type: &str, vrl: &str, samples: &[&str]) -> String {
+        let mut yaml = format!("name: {name}\nsource_type: {source_type}\nparser_vrl: |\n");
+        for line in vrl.lines() {
+            yaml.push_str("  ");
+            yaml.push_str(line);
+            yaml.push('\n');
+        }
+        yaml.push_str("samples:\n");
+        for sample in samples {
+            let escaped = serde_json::to_string(sample).unwrap();
+            yaml.push_str(&format!("  - raw: {escaped}\n"));
+        }
+        yaml
+    }
+
+    fn sample_impact_item(proposal_id: Uuid, name: &str, apply_status: &str, err: Option<&str>) -> EtchImpactItem {
+        EtchImpactItem {
+            id: Uuid::new_v4(),
+            proposal_id,
+            object_type: "detection_rule".to_string(),
+            object_id: Uuid::new_v4(),
+            sub_object_id: String::new(),
+            object_name: name.to_string(),
+            owner_id: None,
+            impact_severity: "breaking".to_string(),
+            affected_fields: vec!["unmapped.src".to_string()],
+            original_query: r#"metadata.log_source="okta_system" unmapped.src="10.0.0.1""#.to_string(),
+            proposed_query: Some(
+                r#"metadata.log_source="okta_system" src_endpoint.ip="10.0.0.1""#.to_string(),
+            ),
+            rewrite_source: Some("deterministic_ast".to_string()),
+            rewrite_rationale: Some("Renamed moved field unmapped.src -> src_endpoint.ip".to_string()),
+            validation_status: "passed".to_string(),
+            validation_report: None,
+            apply_status: apply_status.to_string(),
+            applied_at: None,
+            apply_error: err.map(str::to_owned),
+            tenant_id: "default".to_string(),
+            original_meta_json: None,
+            proposed_meta_json: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn two_tier_gate_purely_additive_drift_repair_proceeds_to_auto_promote() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use crate::handlers::etch_impact::diff::compute_parser_field_diff_sync;
+        use crate::handlers::etch_impact::scanner::{classify_query_impact, DiffClassificationSets};
+        use crate::handlers::etch_impact::{decide_auto_heal_policy_route, AutoHealPolicyRoute};
+
+        let samples = [
+            r#"{"src":"10.0.0.1","email":"alice@corp.io"}"#,
+            r#"{"src":"10.0.0.2","email":"bob@corp.io"}"#,
+        ];
+        let prior_vrl = r#"
+parsed = parse_json!(.message)
+. = {
+  "class_uid": 3002,
+  "metadata": { "log_source": "okta_system" },
+  "src_endpoint": { "ip": parsed.src }
+}
+"#;
+        // Candidate keeps every prior field intact and purely adds `actor.user.email_addr`.
+        let candidate_vrl = r#"
+parsed = parse_json!(.message)
+. = {
+  "class_uid": 3002,
+  "metadata": { "log_source": "okta_system" },
+  "src_endpoint": { "ip": parsed.src },
+  "actor": { "user": { "email_addr": parsed.email } }
+}
+"#;
+        let prior_yaml = build_test_parser_yaml("okta_system_ocsf", "okta_system", prior_vrl, &samples);
+        let cand_yaml =
+            build_test_parser_yaml("okta_system_ocsf", "okta_system", candidate_vrl, &samples);
+
+        let (field_diff, _) =
+            compute_parser_field_diff_sync(Some(&prior_yaml), &cand_yaml, &[]).expect("field diff");
+        assert!(field_diff.removed_fields.is_empty());
+        assert!(field_diff.type_changes.is_empty());
+        assert!(field_diff.class_uid_changes.is_empty());
+        assert!(field_diff
+            .added_fields
+            .contains(&"actor.user.email_addr".to_string()));
+
+        let sets = DiffClassificationSets::from_diff(&field_diff);
+        let impact = classify_query_impact(
+            r#"metadata.log_source="okta_system" actor.user.email_addr="alice@corp.io""#,
+            &[],
+            &[],
+            "okta_system",
+            &sets,
+        )
+        .expect("beneficial rule impact");
+        assert_eq!(impact.severity, "beneficial");
+
+        // Zero breaking items -> AutoPromote even under strict default `review_required` policy.
+        let route = decide_auto_heal_policy_route("review_required", false, &[], &[]);
+        assert_eq!(route, AutoHealPolicyRoute::AutoPromote);
+
+        let proposal_id = Uuid::new_v4();
+        let promote_calls = Arc::new(AtomicUsize::new(0));
+        let finalize_auto_calls = Arc::new(AtomicUsize::new(0));
+        let abort_calls = Arc::new(AtomicUsize::new(0));
+
+        let promote_c = Arc::clone(&promote_calls);
+        let finalize_c = Arc::clone(&finalize_auto_calls);
+        let abort_c = Arc::clone(&abort_calls);
+
+        let outcome = execute_gated_drift_repair_decision(
+            AutoHealGateDecision::ProceedAutoPromote {
+                proposal_id,
+                field_diff,
+                beneficial_count: 1,
+            },
+            move || {
+                let promote_c = Arc::clone(&promote_c);
+                async move {
+                    promote_c.fetch_add(1, Ordering::SeqCst);
+                    Ok((
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "promoted": true,
+                            "persisted": true,
+                            "revision": 2,
+                        })),
+                    ))
+                }
+            },
+            |_pid, _rev| async { Ok(Vec::new()) },
+            |_pid, _rev, _reason| async { true },
+            move |pid, rev| {
+                let finalize_c = Arc::clone(&finalize_c);
+                async move {
+                    assert_eq!(pid, proposal_id);
+                    assert_eq!(rev, Some(2));
+                    finalize_c.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+            |_pid, _rev| async {},
+            move |_pid, _reason| {
+                let abort_c = Arc::clone(&abort_c);
+                async move {
+                    abort_c.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        )
+        .await
+        .expect("dispatch succeeds");
+
+        assert_eq!(
+            outcome,
+            GatedDriftRepairDispatchOutcome::PromotedAuto {
+                proposal_id,
+                revision: 2,
+                beneficial_count: 1,
+                added_fields: 1,
+            }
+        );
+        assert_eq!(promote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(finalize_auto_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(abort_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn two_tier_gate_breaking_drift_repair_stages_for_review_without_calling_promote() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use crate::handlers::etch_impact::diff::compute_parser_field_diff_sync;
+        use crate::handlers::etch_impact::scanner::{classify_query_impact, DiffClassificationSets};
+        use crate::handlers::etch_impact::{decide_auto_heal_policy_route, AutoHealPolicyRoute};
+
+        let samples = [
+            r#"{"src":"10.0.0.1"}"#,
+            r#"{"src":"10.0.0.2"}"#,
+        ];
+        let prior_vrl = r#"
+parsed = parse_json!(.message)
+. = {
+  "class_uid": 3002,
+  "metadata": { "log_source": "okta_system" },
+  "unmapped": { "src": parsed.src }
+}
+"#;
+        // Candidate moves `unmapped.src` -> `src_endpoint.ip` (breaks queries reading `unmapped.src`).
+        let candidate_vrl = r#"
+parsed = parse_json!(.message)
+. = {
+  "class_uid": 3002,
+  "metadata": { "log_source": "okta_system" },
+  "src_endpoint": { "ip": parsed.src }
+}
+"#;
+        let prior_yaml = build_test_parser_yaml("okta_system_ocsf", "okta_system", prior_vrl, &samples);
+        let cand_yaml =
+            build_test_parser_yaml("okta_system_ocsf", "okta_system", candidate_vrl, &samples);
+
+        let (field_diff, _) =
+            compute_parser_field_diff_sync(Some(&prior_yaml), &cand_yaml, &[]).expect("field diff");
+        assert!(field_diff.removed_fields.contains(&"unmapped.src".to_string()));
+        assert!(field_diff
+            .moved_fields
+            .iter()
+            .any(|m| m.old_path == "unmapped.src" && m.new_path == "src_endpoint.ip"));
+
+        let sets = DiffClassificationSets::from_diff(&field_diff);
+        let impact = classify_query_impact(
+            r#"metadata.log_source="okta_system" unmapped.src="10.0.0.1""#,
+            &[],
+            &[],
+            "okta_system",
+            &sets,
+        )
+        .expect("breaking detection rule");
+        assert_eq!(impact.severity, "breaking");
+
+        let route =
+            decide_auto_heal_policy_route("review_required", false, &[], &["detection_rule"]);
+        assert_eq!(
+            route,
+            AutoHealPolicyRoute::StageForReview {
+                excluded_surface_count: 0,
+            }
+        );
+
+        let proposal_id = Uuid::new_v4();
+        let promote_calls = Arc::new(AtomicUsize::new(0));
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let finalize_calls = Arc::new(AtomicUsize::new(0));
+
+        let promote_c = Arc::clone(&promote_calls);
+        let apply_c = Arc::clone(&apply_calls);
+        let finalize_c = Arc::clone(&finalize_calls);
+
+        let outcome = execute_gated_drift_repair_decision(
+            AutoHealGateDecision::StagedForReview {
+                proposal_id,
+                breaking_count: 1,
+                failed_migrations: 0,
+                reason: "Breaking impact held for operator review".to_string(),
+            },
+            move || {
+                let promote_c = Arc::clone(&promote_c);
+                async move {
+                    promote_c.fetch_add(1, Ordering::SeqCst);
+                    panic!("FAIL-CLOSED VIOLATION: promote must NEVER be called for StagedForReview");
+                }
+            },
+            move |_pid, _rev| {
+                let apply_c = Arc::clone(&apply_c);
+                async move {
+                    apply_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                }
+            },
+            |_pid, _rev, _reason| async { false },
+            move |_pid, _rev| {
+                let finalize_c = Arc::clone(&finalize_c);
+                async move {
+                    finalize_c.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+            |_pid, _rev| async {},
+            |_pid, _reason| async {},
+        )
+        .await
+        .expect("staged dispatch succeeds");
+
+        assert_eq!(
+            outcome,
+            GatedDriftRepairDispatchOutcome::StagedForReview {
+                proposal_id,
+                breaking_count: 1,
+                failed_migrations: 0,
+                reason: "Breaking impact held for operator review".to_string(),
+            }
+        );
+        assert_eq!(
+            promote_calls.load(Ordering::SeqCst),
+            0,
+            "breaking drift repair must never touch forged_parsers or ingest nodes"
+        );
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(finalize_calls.load(Ordering::SeqCst), 0);
+
+        // Verify staged cooldown prevents 60s tick spam without incrementing failure counters.
+        let mut tracker = EtchAutoHealTracker::new();
+        let t0 = 1_795_000_000i64;
+        tracker.record_staged_for_review("drift:default:okta_system_ocsf".to_string(), t0);
+        assert!(tracker.is_in_cooldown("drift:default:okta_system_ocsf", t0 + 60));
+        assert!(!tracker.is_in_cooldown("drift:default:okta_system_ocsf", t0 + 3600));
+        assert_eq!(tracker.consecutive_failures("drift:default:okta_system_ocsf"), 0);
+    }
+
+    #[tokio::test]
+    async fn two_tier_gate_pivt_auto_migrate_rolls_back_fail_closed_on_partial_apply_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let proposal_id = Uuid::new_v4();
+        let validated = vec![
+            sample_impact_item(proposal_id, "Rule A", "pending", None),
+            sample_impact_item(proposal_id, "Rule B", "pending", None),
+        ];
+
+        let promote_calls = Arc::new(AtomicUsize::new(0));
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let rollback_calls = Arc::new(AtomicUsize::new(0));
+        let finalize_pivt_calls = Arc::new(AtomicUsize::new(0));
+
+        let promote_c = Arc::clone(&promote_calls);
+        let apply_c = Arc::clone(&apply_calls);
+        let rollback_c = Arc::clone(&rollback_calls);
+        let finalize_c = Arc::clone(&finalize_pivt_calls);
+
+        let outcome = execute_gated_drift_repair_decision(
+            AutoHealGateDecision::ReadyPivtAutoPromote {
+                proposal_id,
+                field_diff: etch_impact::EtchFieldDiff::default(),
+                validated_items: validated,
+            },
+            move || {
+                let promote_c = Arc::clone(&promote_c);
+                async move {
+                    promote_c.fetch_add(1, Ordering::SeqCst);
+                    Ok((
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "promoted": true,
+                            "persisted": true,
+                            "revision": 3,
+                        })),
+                    ))
+                }
+            },
+            move |pid, _rev| {
+                let apply_c = Arc::clone(&apply_c);
+                async move {
+                    apply_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![
+                        sample_impact_item(pid, "Rule A", "applied", None),
+                        sample_impact_item(pid, "Rule B", "failed", Some("concurrent edit conflict")),
+                    ])
+                }
+            },
+            move |pid, rev, _reason| {
+                let rollback_c = Arc::clone(&rollback_c);
+                async move {
+                    assert_eq!(pid, proposal_id);
+                    assert_eq!(rev, Some(3));
+                    rollback_c.fetch_add(1, Ordering::SeqCst);
+                    true
+                }
+            },
+            |_pid, _rev| async {},
+            move |_pid, _rev| {
+                let finalize_c = Arc::clone(&finalize_c);
+                async move {
+                    finalize_c.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+            |_pid, _reason| async {},
+        )
+        .await
+        .expect("dispatch succeeds with fail-closed rollback");
+
+        assert!(matches!(
+            outcome,
+            GatedDriftRepairDispatchOutcome::PivtApplyFailedRolledBack {
+                proposal_id: pid,
+                failed_apply_count: 1,
+                parser_rolled_back: true,
+                ..
+            } if pid == proposal_id
+        ));
+        assert_eq!(promote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rollback_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            finalize_pivt_calls.load(Ordering::SeqCst),
+            0,
+            "partial apply failure must never finalize as promoted_pivt_auto"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_tier_gate_pivt_auto_migrate_succeeds_when_all_items_apply_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let proposal_id = Uuid::new_v4();
+        let validated = vec![
+            sample_impact_item(proposal_id, "Rule A", "pending", None),
+            sample_impact_item(proposal_id, "Rule B", "pending", None),
+        ];
+
+        let promote_calls = Arc::new(AtomicUsize::new(0));
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let rollback_calls = Arc::new(AtomicUsize::new(0));
+        let finalize_pivt_calls = Arc::new(AtomicUsize::new(0));
+
+        let promote_c = Arc::clone(&promote_calls);
+        let apply_c = Arc::clone(&apply_calls);
+        let rollback_c = Arc::clone(&rollback_calls);
+        let finalize_c = Arc::clone(&finalize_pivt_calls);
+
+        let outcome = execute_gated_drift_repair_decision(
+            AutoHealGateDecision::ReadyPivtAutoPromote {
+                proposal_id,
+                field_diff: etch_impact::EtchFieldDiff::default(),
+                validated_items: validated,
+            },
+            move || {
+                let promote_c = Arc::clone(&promote_c);
+                async move {
+                    promote_c.fetch_add(1, Ordering::SeqCst);
+                    Ok((
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "promoted": true,
+                            "persisted": true,
+                            "revision": 4,
+                        })),
+                    ))
+                }
+            },
+            move |pid, _rev| {
+                let apply_c = Arc::clone(&apply_c);
+                async move {
+                    apply_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![
+                        sample_impact_item(pid, "Rule A", "applied", None),
+                        sample_impact_item(pid, "Rule B", "applied", None),
+                    ])
+                }
+            },
+            move |_pid, _rev, _reason| {
+                let rollback_c = Arc::clone(&rollback_c);
+                async move {
+                    rollback_c.fetch_add(1, Ordering::SeqCst);
+                    true
+                }
+            },
+            |_pid, _rev| async {},
+            move |pid, rev| {
+                let finalize_c = Arc::clone(&finalize_c);
+                async move {
+                    assert_eq!(pid, proposal_id);
+                    assert_eq!(rev, Some(4));
+                    finalize_c.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+            |_pid, _reason| async {},
+        )
+        .await
+        .expect("pivt auto-migrate dispatch succeeds");
+
+        assert_eq!(
+            outcome,
+            GatedDriftRepairDispatchOutcome::PromotedPivtAuto {
+                proposal_id,
+                revision: 4,
+                migrated_count: 2,
+                moved_fields: 0,
+            }
+        );
+        assert_eq!(promote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rollback_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(finalize_pivt_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn p1_7_repair_phase_timeout_budget_reserves_promote_and_apply_headroom() {
+        let now = tokio::time::Instant::now();
+        // With 240s cycle budget, repair gets capped at MAX_AUTO_HEAL_ATTEMPT_SECS (180s),
+        // leaving 60s >= 45s reserve for promote+apply.
+        let full = compute_repair_phase_timeout_budget(
+            now,
+            now + Duration::from_secs(ETCH_AUTO_HEAL_CYCLE_DEADLINE_SECS),
+        )
+        .expect("full budget should allow repair");
+        assert_eq!(full, Duration::from_secs(MAX_AUTO_HEAL_ATTEMPT_SECS));
+
+        // With 100s remaining, repair gets 100 - 45 = 55s, preserving 45s reserve.
+        let partial = compute_repair_phase_timeout_budget(now, now + Duration::from_secs(100))
+            .expect("100s remaining should allow 55s repair");
+        assert_eq!(
+            partial,
+            Duration::from_secs(100 - etch_impact::MIN_PROMOTE_AND_APPLY_BUDGET_SECS)
+        );
+
+        // With 50s remaining (< 45s reserve + 15s min repair), repair is deferred (`None`).
+        assert!(
+            compute_repair_phase_timeout_budget(now, now + Duration::from_secs(50)).is_none(),
+            "must defer repair when insufficient budget remains beyond promote+apply reserve"
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_5_modified_since_item_during_pivt_auto_apply_triggers_fail_closed_rollback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let proposal_id = Uuid::new_v4();
+        let validated = vec![
+            sample_impact_item(proposal_id, "Rule A", "pending", None),
+            sample_impact_item(proposal_id, "Rule B", "pending", None),
+        ];
+
+        let rollback_calls = Arc::new(AtomicUsize::new(0));
+        let finalize_pivt_calls = Arc::new(AtomicUsize::new(0));
+        let rollback_c = Arc::clone(&rollback_calls);
+        let finalize_c = Arc::clone(&finalize_pivt_calls);
+
+        let outcome = execute_gated_drift_repair_decision(
+            AutoHealGateDecision::ReadyPivtAutoPromote {
+                proposal_id,
+                field_diff: etch_impact::EtchFieldDiff::default(),
+                validated_items: validated,
+            },
+            || async {
+                Ok((
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "promoted": true,
+                        "persisted": true,
+                        "revision": 7,
+                    })),
+                ))
+            },
+            move |pid, _rev| async move {
+                Ok(vec![
+                    sample_impact_item(pid, "Rule A", "applied", None),
+                    sample_impact_item(
+                        pid,
+                        "Rule B",
+                        "modified_since",
+                        Some("detection rule query was modified concurrently"),
+                    ),
+                ])
+            },
+            move |_pid, _rev, _reason| {
+                let rollback_c = Arc::clone(&rollback_c);
+                async move {
+                    rollback_c.fetch_add(1, Ordering::SeqCst);
+                    true
+                }
+            },
+            |_pid, _rev| async {},
+            move |_pid, _rev| {
+                let finalize_c = Arc::clone(&finalize_c);
+                async move {
+                    finalize_c.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+            |_pid, _reason| async {},
+        )
+        .await
+        .expect("modified_since must trigger fail-closed rollback");
+
+        assert!(matches!(
+            outcome,
+            GatedDriftRepairDispatchOutcome::PivtApplyFailedRolledBack {
+                failed_apply_count: 1,
+                parser_rolled_back: true,
+                ..
+            }
+        ));
+        assert_eq!(rollback_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(finalize_pivt_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn r2_p2_reaper_detects_unrecorded_candidate_promotion_via_yaml_sha256() {
+        let candidate = "name: sysmon_ocsf\nsource_type: sysmon\nparser_vrl: |\n  .class_uid = 1007\n";
+        let live_same_trimmed = format!("  {candidate}\n");
+        let live_different =
+            "name: sysmon_ocsf\nsource_type: sysmon\nparser_vrl: |\n  .class_uid = 4003\n";
+
+        // Timeout happened inside promote: live parser matches candidate YAML at rev 3 (prior was 2).
+        assert!(live_parser_matches_unrecorded_candidate_promotion(
+            Some(2),
+            candidate,
+            3,
+            &live_same_trimmed,
+        ));
+        // First-time promotion (prior_revision None) matching candidate YAML at rev 1.
+        assert!(live_parser_matches_unrecorded_candidate_promotion(
+            None,
+            candidate,
+            1,
+            candidate,
+        ));
+        // Still at prior_revision -> NOT newly promoted.
+        assert!(!live_parser_matches_unrecorded_candidate_promotion(
+            Some(2),
+            candidate,
+            2,
+            candidate,
+        ));
+        // Live YAML differs -> NOT this candidate.
+        assert!(!live_parser_matches_unrecorded_candidate_promotion(
+            Some(2),
+            candidate,
+            3,
+            live_different,
+        ));
     }
 }

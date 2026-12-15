@@ -264,25 +264,10 @@ pub fn read_cgroup_memory_from_paths(
     Some((current, max))
 }
 
-/// Parse `VmRSS:` (in kB) from Linux `/proc/self/status` contents into bytes.
+/// Parse `VmRSS:` (in kB) from Linux `/proc/self/status` contents into bytes
+/// (delegated to `nano_budget`).
 pub fn parse_proc_status_vm_rss_bytes(contents: &str) -> Option<u64> {
-    for line in contents.lines() {
-        let Some(rest) = line.strip_prefix("VmRSS:") else {
-            continue;
-        };
-        let mut parts = rest.split_whitespace();
-        let val = parts.next()?.parse::<u64>().ok()?;
-        let unit = parts.next().unwrap_or("kB");
-        let mult: u64 = match unit.to_ascii_lowercase().as_str() {
-            "b" | "bytes" => 1,
-            "kb" | "kib" => 1024,
-            "mb" | "mib" => 1024 * 1024,
-            "gb" | "gib" => 1024 * 1024 * 1024,
-            _ => 1024,
-        };
-        return Some(val.saturating_mul(mult));
-    }
-    None
+    nano_budget::parse_proc_status_vm_rss_bytes(contents)
 }
 
 /// Pure safe Linux `/proc/self/status` `VmRSS` reader (fallback when cgroup v2 is absent).
@@ -291,38 +276,10 @@ pub fn read_proc_status_vm_rss_from_path(status_path: &Path) -> Option<u64> {
     parse_proc_status_vm_rss_bytes(&contents)
 }
 
-fn parse_proc_kv_bytes(rest: &str) -> Option<u64> {
-    let mut parts = rest.split_whitespace();
-    let val = parts.next()?.parse::<u64>().ok()?;
-    let unit = parts.next().unwrap_or("kB");
-    let mult: u64 = match unit.to_ascii_lowercase().as_str() {
-        "b" | "bytes" => 1,
-        "kb" | "kib" => 1024,
-        "mb" | "mib" => 1024 * 1024,
-        "gb" | "gib" => 1024 * 1024 * 1024,
-        _ => 1024,
-    };
-    Some(val.saturating_mul(mult))
-}
-
 /// Parse `MemTotal:` and `MemAvailable:` from Linux `/proc/meminfo` contents into
-/// `(mem_total_bytes, mem_available_bytes)` (pure safe Rust, zero `unsafe`).
+/// `(mem_total_bytes, mem_available_bytes)` (delegated to `nano_budget`).
 pub fn parse_proc_meminfo_bytes(contents: &str) -> Option<(u64, u64)> {
-    let mut total: Option<u64> = None;
-    let mut available: Option<u64> = None;
-    for line in contents.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total = parse_proc_kv_bytes(rest);
-        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            available = parse_proc_kv_bytes(rest);
-        }
-        if total.is_some() && available.is_some() {
-            break;
-        }
-    }
-    let total_bytes = total.filter(|&t| t > 0)?;
-    let avail_bytes = available?.min(total_bytes);
-    Some((total_bytes, avail_bytes))
+    nano_budget::parse_proc_meminfo_bytes(contents)
 }
 
 /// Pure safe Linux `/proc/meminfo` reader (fallback when cgroup v2 `memory.max == "max"` and
@@ -330,6 +287,63 @@ pub fn parse_proc_meminfo_bytes(contents: &str) -> Option<(u64, u64)> {
 pub fn read_proc_meminfo_from_path(meminfo_path: &Path) -> Option<(u64, u64)> {
     let contents = std::fs::read_to_string(meminfo_path).ok()?;
     parse_proc_meminfo_bytes(&contents)
+}
+
+/// Resolve `(cgroup_current, cgroup_max, effective_ram_pct)` for the production sampler path.
+///
+/// When `budget.memory_source` is [`nano_budget::BudgetSource::HostRam`] or
+/// [`nano_budget::BudgetSource::Fallback`] (no finite cgroup cap and no explicit memory override),
+/// prefer `/proc/meminfo` `MemAvailable` (which excludes reclaimable Linux page cache) instead of
+/// dividing an uncapped cgroup's `memory.current` (which includes page cache) by a role-share
+/// fraction of host RAM (P2-4).
+fn resolve_production_memory_pressure(
+    budget: &nano_budget::RuntimeResourceBudget,
+    cgroup_current: Option<u64>,
+    proc_rss: Option<u64>,
+    fallback_memory_budget_bytes: Option<u64>,
+    proc_meminfo: Option<(u64, u64)>,
+) -> (Option<u64>, Option<u64>, Option<f64>) {
+    let uncapped_host = matches!(
+        budget.memory_source,
+        nano_budget::BudgetSource::HostRam | nano_budget::BudgetSource::Fallback
+    );
+    if uncapped_host && fallback_memory_budget_bytes.is_none() {
+        if let Some((total, avail)) = proc_meminfo {
+            if total > 0 {
+                let used = total.saturating_sub(avail);
+                let pct = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                return (cgroup_current, None, Some(pct));
+            }
+        }
+        // Non-Linux (e.g. macOS) where `/proc/meminfo` is absent: compare process RSS only
+        // (never uncapped cgroup `memory.current` containing host page cache).
+        let limit = Some(budget.effective_memory_bytes);
+        let pct = match (proc_rss, limit) {
+            (Some(used), Some(lim)) if lim > 0 => {
+                Some(((used as f64 / lim as f64) * 100.0).clamp(0.0, 100.0))
+            }
+            _ => None,
+        };
+        return (cgroup_current, limit, pct);
+    }
+
+    let max = fallback_memory_budget_bytes
+        .map(|explicit| explicit.min(budget.effective_memory_bytes))
+        .or(Some(budget.effective_memory_bytes));
+    let pct = match (cgroup_current.or(proc_rss), max) {
+        (Some(used), Some(limit)) if limit > 0 => {
+            Some(((used as f64 / limit as f64) * 100.0).clamp(0.0, 100.0))
+        }
+        _ => proc_meminfo.and_then(|(total, avail)| {
+            if total > 0 {
+                let used = total.saturating_sub(avail);
+                Some(((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
+            } else {
+                None
+            }
+        }),
+    };
+    (cgroup_current, max, pct)
 }
 
 /// Dual-condition disk `PressureState::Hot` thresholds (NAN-6099):
@@ -429,14 +443,24 @@ struct SamplerPaths {
     fallback_memory_budget_bytes: Option<u64>,
     disk_hot_thresholds: WlmDiskHotThresholds,
     fs_stats_override: Option<FsDiskStats>,
+    /// `true` only when unit tests inject synthetic `/tmp` cgroup/proc paths.
+    use_test_probe_paths: bool,
 }
 
 impl SamplerPaths {
     fn for_scratch_dir(scratch_dir: PathBuf) -> Self {
-        let fallback_memory_budget_bytes = std::env::var("NANO_OCSF_MEMORY_BUDGET_BYTES")
+        let fallback_memory_budget_bytes = std::env::var(nano_budget::ENV_MEMORY_BUDGET_BYTES)
             .ok()
+            .filter(|s| !nano_budget::is_auto_or_empty(s))
             .and_then(|s| parse_size_bytes(s.trim()))
-            .filter(|&b| b > 0);
+            .filter(|&b| b > 0)
+            .or_else(|| {
+                std::env::var("NANO_OCSF_MEMORY_BUDGET_BYTES")
+                    .ok()
+                    .filter(|s| !nano_budget::is_auto_or_empty(s))
+                    .and_then(|s| parse_size_bytes(s.trim()))
+                    .filter(|&b| b > 0)
+            });
         Self {
             cgroup_current: PathBuf::from("/sys/fs/cgroup/memory.current"),
             cgroup_max: PathBuf::from("/sys/fs/cgroup/memory.max"),
@@ -446,6 +470,7 @@ impl SamplerPaths {
             fallback_memory_budget_bytes,
             disk_hot_thresholds: WlmDiskHotThresholds::from_env(),
             fs_stats_override: None,
+            use_test_probe_paths: false,
         }
     }
 }
@@ -471,30 +496,47 @@ impl WorkloadMonitorInner {
             .map(|g| g.clone())
             .unwrap_or_else(|e| e.into_inner().clone());
 
-        let (cgroup_current, cgroup_max) =
-            match read_cgroup_memory_from_paths(&paths.cgroup_current, &paths.cgroup_max) {
-                Some((cur, max)) => (Some(cur), max),
-                None => (None, None),
-            };
         let proc_rss = read_proc_status_vm_rss_from_path(&paths.proc_status);
-
-        let effective_ram_pct = match (cgroup_current, cgroup_max) {
-            (Some(cur), Some(max)) if max > 0 => {
-                Some(((cur as f64 / max as f64) * 100.0).clamp(0.0, 100.0))
-            }
-            _ => match (cgroup_current.or(proc_rss), paths.fallback_memory_budget_bytes) {
-                (Some(used), Some(budget)) if budget > 0 => {
-                    Some(((used as f64 / budget as f64) * 100.0).clamp(0.0, 100.0))
+        let (cgroup_current, cgroup_max, effective_ram_pct) = if paths.use_test_probe_paths {
+            let (cur, max) =
+                match read_cgroup_memory_from_paths(&paths.cgroup_current, &paths.cgroup_max) {
+                    Some((cur, max)) => (Some(cur), max),
+                    None => (None, None),
+                };
+            let pct = match (cur, max) {
+                (Some(c), Some(m)) if m > 0 => {
+                    Some(((c as f64 / m as f64) * 100.0).clamp(0.0, 100.0))
                 }
-                _ => read_proc_meminfo_from_path(&paths.proc_meminfo).and_then(|(total, avail)| {
-                    if total > 0 {
-                        let used = total.saturating_sub(avail);
-                        Some(((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
-                    } else {
-                        None
+                _ => match (cur.or(proc_rss), paths.fallback_memory_budget_bytes) {
+                    (Some(used), Some(budget)) if budget > 0 => {
+                        Some(((used as f64 / budget as f64) * 100.0).clamp(0.0, 100.0))
                     }
-                }),
-            },
+                    _ => read_proc_meminfo_from_path(&paths.proc_meminfo).and_then(
+                        |(total, avail)| {
+                            if total > 0 {
+                                let used = total.saturating_sub(avail);
+                                Some(((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
+                            } else {
+                                None
+                            }
+                        },
+                    ),
+                },
+            };
+            (cur, max, pct)
+        } else {
+            // Production path: hierarchical cgroup v2/v1 + host RAM via `nano-budget`
+            // (fixes cgroup v1 K8s nodes, Docker `--cgroupns=host`, bare-metal Linux, and macOS).
+            let budget = nano_budget::RuntimeResourceBudget::detect();
+            let cur = nano_budget::read_current_memory_usage_bytes();
+            let meminfo = read_proc_meminfo_from_path(&paths.proc_meminfo);
+            resolve_production_memory_pressure(
+                budget,
+                cur,
+                proc_rss,
+                paths.fallback_memory_budget_bytes,
+                meminfo,
+            )
         };
 
         let (scratch_total_bytes, scratch_available_bytes, scratch_free_pct) =
@@ -768,6 +810,7 @@ impl WorkloadMonitor {
             paths.cgroup_max = cgroup_max;
             paths.proc_status = proc_status;
             paths.fallback_memory_budget_bytes = fallback_memory_budget_bytes;
+            paths.use_test_probe_paths = true;
         }
     }
 
@@ -776,6 +819,7 @@ impl WorkloadMonitor {
     pub(crate) fn set_proc_meminfo_path_for_test(&self, proc_meminfo: PathBuf) {
         if let Ok(mut paths) = self.inner.paths.write() {
             paths.proc_meminfo = proc_meminfo;
+            paths.use_test_probe_paths = true;
         }
     }
 }
@@ -829,29 +873,49 @@ impl Default for PreflightCostConfig {
 
 impl PreflightCostConfig {
     pub fn from_env() -> Self {
-        Self::from_env_with(|k| std::env::var(k).ok())
+        Self::from_env_with_budget(
+            nano_budget::RuntimeResourceBudget::detect(),
+            |k| std::env::var(k).ok(),
+        )
     }
 
     pub fn from_env_with<F>(get_env: F) -> Self
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::from_env_with_budget(nano_budget::RuntimeResourceBudget::detect(), get_env)
+    }
+
+    pub fn from_env_with_budget<F>(
+        budget: &nano_budget::RuntimeResourceBudget,
+        get_env: F,
+    ) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let normal_rows = get_env("NANO_OCSF_PREFLIGHT_MAX_INTERACTIVE_ROWS")
+            .filter(|s| !nano_budget::is_auto_or_empty(s))
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_PREFLIGHT_MAX_INTERACTIVE_ROWS_NORMAL);
+            .unwrap_or_else(|| budget.preflight_max_interactive_rows());
         let pressured_rows = get_env("NANO_OCSF_PREFLIGHT_MAX_INTERACTIVE_ROWS_WARM")
+            .filter(|s| !nano_budget::is_auto_or_empty(s))
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or_else(|| (normal_rows / 5).max(1));
         let max_cold_bytes = get_env("NANO_OCSF_PREFLIGHT_MAX_COLD_BYTES")
+            .filter(|s| !nano_budget::is_auto_or_empty(s))
             .and_then(|s| parse_size_bytes(s.trim()))
             .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_PREFLIGHT_MAX_COLD_BYTES);
+            .unwrap_or_else(|| {
+                DEFAULT_PREFLIGHT_MAX_COLD_BYTES
+                    .saturating_mul(budget.scale_tier_multiplier() as u64)
+            });
         let max_cold_files = get_env("NANO_OCSF_PREFLIGHT_MAX_COLD_FILES")
+            .filter(|s| !nano_budget::is_auto_or_empty(s))
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_PREFLIGHT_MAX_COLD_FILES);
+            .unwrap_or_else(|| budget.preflight_max_cold_files());
         Self {
             max_interactive_rows_normal: normal_rows,
             max_interactive_rows_pressured: pressured_rows,
@@ -1472,15 +1536,82 @@ pub struct ScratchQuotaManager {
     fs_stats_override: RwLock<Option<FsDiskStats>>,
 }
 
+/// Pure helper sizing the auto DuckDB scratch cap from a [`nano_budget::DiskBudget`], accounting
+/// for co-located NVMe cache on the same filesystem (`same_device`) and enforcing the safe
+/// `2 GiB` scratch floor (clamped to `70%` of `total_bytes`) so a transiently full disk at boot
+/// never freezes a 1-byte scratch quota (P2-7 + R2-20).
+fn resolve_auto_scratch_cap_from_budget(
+    budget: nano_budget::DiskBudget,
+    same_device: bool,
+    existing_cache_bytes: u64,
+    existing_scratch_bytes: u64,
+) -> u64 {
+    let raw_cap = if same_device {
+        let partitioned = nano_budget::partition_shared_volume_caps_with_existing(
+            budget,
+            &[
+                (nano_budget::DiskConsumer::NvmeCache, existing_cache_bytes),
+                (nano_budget::DiskConsumer::DuckDbScratch, existing_scratch_bytes),
+            ],
+        );
+        partitioned
+            .into_iter()
+            .find_map(|(consumer, cap)| {
+                (consumer == nano_budget::DiskConsumer::DuckDbScratch).then_some(cap)
+            })
+            .unwrap_or(0)
+    } else {
+        budget.duckdb_scratch_cap_bytes_with_existing(existing_scratch_bytes)
+    };
+    nano_budget::apply_duckdb_scratch_floor(raw_cap, budget.total_bytes)
+}
+
+/// Compute the auto-sized global DuckDB scratch byte quota for `scratch_dir` relative to
+/// `cache_dir` using [`nano_budget::resolve_shared_disk_caps`] (P2-7 + R2-20).
+///
+/// - When `cache_dir` and `scratch_dir` share one filesystem (`st_dev`), both split a single
+///   `<= 85%` shared volume budget (crediting back their own existing on-disk usage) instead of
+///   claiming `75% + 70% = 145%`.
+/// - When on separate mounts, `scratch_dir` retains its dedicated `70%` cap (up to `512 GiB`).
+/// - Always preserves the safe minimum DuckDB scratch floor (`min(2 GiB, 70% of total_bytes)`).
+pub fn resolve_auto_scratch_cap_bytes(scratch_dir: &Path, cache_dir: &Path) -> u64 {
+    let _ = std::fs::create_dir_all(scratch_dir);
+    let _ = std::fs::create_dir_all(cache_dir);
+    let resolved = nano_budget::resolve_shared_disk_caps(&[
+        (nano_budget::DiskConsumer::NvmeCache, cache_dir),
+        (nano_budget::DiskConsumer::DuckDbScratch, scratch_dir),
+    ]);
+    let scratch_cap = resolved
+        .into_iter()
+        .find_map(|(consumer, cap)| {
+            (consumer == nano_budget::DiskConsumer::DuckDbScratch).then_some(cap)
+        })
+        .flatten();
+    match (scratch_cap, nano_budget::disk_budget(scratch_dir)) {
+        (Some(cap), Some(fs)) => nano_budget::apply_duckdb_scratch_floor(cap, fs.total_bytes),
+        (Some(cap), None) => cap.max(nano_budget::MIN_DUCKDB_SCRATCH_BYTES),
+        (None, Some(fs)) => {
+            fs.duckdb_scratch_cap_bytes_with_existing(nano_budget::dir_usage_bytes(scratch_dir))
+        }
+        (None, None) => DEFAULT_MAX_TOTAL_SCRATCH_BYTES,
+    }
+}
+
 impl ScratchQuotaManager {
     pub fn from_env(root: PathBuf) -> Self {
         let max_total_bytes = std::env::var("NANO_OCSF_MAX_TOTAL_SCRATCH_BYTES")
             .ok()
+            .filter(|s| !nano_budget::is_auto_or_empty(s))
             .and_then(|s| parse_size_bytes(s.trim()))
             .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MAX_TOTAL_SCRATCH_BYTES);
+            .unwrap_or_else(|| {
+                let scratch_base = root.parent().unwrap_or(&root);
+                let cache_dir = super::backend::resolve_cache_dir(scratch_base);
+                resolve_auto_scratch_cap_bytes(&root, &cache_dir)
+            });
         let wait_ms = std::env::var("NANO_OCSF_SCRATCH_ACQUIRE_WAIT_MS")
             .ok()
+            .filter(|s| !nano_budget::is_auto_or_empty(s))
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_SCRATCH_ACQUIRE_WAIT_MS);
         let mgr = Self::new(root, max_total_bytes, DEFAULT_MIN_SCRATCH_FREE_DISK_PCT);
@@ -2229,7 +2360,9 @@ mod tests {
             ),
             PressureState::Normal
         );
-        if snap_norm.interactive_duckdb_active < 4 {
+        if snap_norm.interactive_duckdb_active.saturating_mul(6)
+            < snap_norm.interactive_duckdb_max.saturating_mul(4)
+        {
             assert_eq!(snap_norm.pressure, PressureState::Normal);
         }
 
@@ -2339,7 +2472,9 @@ mod tests {
         .unwrap();
         let snap_norm = monitor.sample_now();
         assert!(snap_norm.cgroup_ram_pct.is_some_and(|p| (p - 37.5).abs() < 0.1));
-        if snap_norm.interactive_duckdb_active < 4 {
+        if snap_norm.interactive_duckdb_active.saturating_mul(6)
+            < snap_norm.interactive_duckdb_max.saturating_mul(4)
+        {
             assert_eq!(snap_norm.pressure, PressureState::Normal);
         }
 
@@ -3152,5 +3287,143 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_4_uncapped_host_uses_proc_meminfo_available_not_page_cache_against_role_share() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // 64 GiB bare-metal / uncapped host with 35% role share (22.4 GiB effective budget),
+        // cgroup memory.current = 50 GiB (mostly reclaimable page cache), but /proc/meminfo
+        // reports 52 GiB MemAvailable (only 12 GiB real active usage = 18.75% of 64 GiB).
+        let host_budget = nano_budget::RuntimeResourceBudget {
+            effective_memory_bytes: (64 * GIB as u128 * 35 / 100) as u64,
+            effective_cpus: 16,
+            memory_source: nano_budget::BudgetSource::HostRam,
+            cpus_from_cgroup: false,
+            role_memory_share_pct: 35,
+        };
+        let (cur, max, pct) = resolve_production_memory_pressure(
+            &host_budget,
+            Some(50 * GIB),
+            Some(4 * GIB),
+            None,
+            Some((64 * GIB, 52 * GIB)),
+        );
+        assert_eq!(cur, Some(50 * GIB));
+        assert_eq!(max, None);
+        let pct_val = pct.expect("meminfo pressure percentage");
+        assert!(
+            (pct_val - 18.75).abs() < 0.01,
+            "expected ~18.75% from MemAvailable, got {pct_val}"
+        );
+        assert_eq!(
+            classify_pressure(pct, Some(50.0), 0, 6),
+            PressureState::Normal
+        );
+
+        // Fallback source also reads /proc/meminfo MemAvailable.
+        let fallback_budget = nano_budget::RuntimeResourceBudget {
+            effective_memory_bytes: 4 * GIB,
+            effective_cpus: 4,
+            memory_source: nano_budget::BudgetSource::Fallback,
+            cpus_from_cgroup: false,
+            role_memory_share_pct: 100,
+        };
+        let (_, fb_max, fb_pct) = resolve_production_memory_pressure(
+            &fallback_budget,
+            Some(10 * GIB),
+            Some(1 * GIB),
+            None,
+            Some((32 * GIB, 24 * GIB)),
+        );
+        assert_eq!(fb_max, None);
+        assert!((fb_pct.unwrap() - 25.0).abs() < 0.01);
+
+        // Real host pressure via MemAvailable still classifies as Hot.
+        let (_, _, hot_pct) = resolve_production_memory_pressure(
+            &host_budget,
+            Some(60 * GIB),
+            Some(10 * GIB),
+            None,
+            Some((64 * GIB, 6 * GIB)),
+        );
+        assert_eq!(
+            classify_pressure(hot_pct, Some(50.0), 0, 6),
+            PressureState::Hot
+        );
+
+        // Finite cgroup v2 container still uses cgroup_current / cgroup_limit directly.
+        let cgroup_budget = nano_budget::RuntimeResourceBudget::for_testing(16 * GIB, 8);
+        let (_, cg_max, cg_pct) = resolve_production_memory_pressure(
+            &cgroup_budget,
+            Some(14 * GIB),
+            Some(12 * GIB),
+            None,
+            Some((64 * GIB, 52 * GIB)),
+        );
+        assert_eq!(cg_max, Some(16 * GIB));
+        assert!((cg_pct.unwrap() - 87.5).abs() < 0.01);
+        assert_eq!(
+            classify_pressure(cg_pct, Some(50.0), 0, 6),
+            PressureState::Hot
+        );
+    }
+
+    #[test]
+    fn p2_7_and_r2_20_shared_disk_wiring_partitions_cache_and_scratch_and_keeps_scratch_floor() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // 1. Same PVC (100 GiB total, 100 GiB free): cache (75) + scratch (70) must split a single
+        //    85% shared ceiling instead of claiming 75% + 70% = 145%!
+        let budget = nano_budget::DiskBudget {
+            total_bytes: 100 * GIB,
+            available_bytes: 100 * GIB,
+        };
+        let shared_scratch = resolve_auto_scratch_cap_from_budget(budget, true, 0, 0);
+        let dedicated_scratch = resolve_auto_scratch_cap_from_budget(budget, false, 0, 0);
+        assert_eq!(dedicated_scratch, 70 * GIB);
+        assert!(
+            shared_scratch < 45 * GIB && shared_scratch >= 40 * GIB,
+            "co-located scratch should get ~41 GiB (70/145 of 85 GiB), got {shared_scratch}"
+        );
+
+        // 2. Nearly full disk at boot (100 GiB total, 1 byte free) must preserve the 2 GiB floor
+        //    instead of freezing a 1-byte scratch quota!
+        let full_disk = nano_budget::DiskBudget {
+            total_bytes: 100 * GIB,
+            available_bytes: 1,
+        };
+        assert_eq!(
+            resolve_auto_scratch_cap_from_budget(full_disk, true, 0, 0),
+            nano_budget::MIN_DUCKDB_SCRATCH_BYTES
+        );
+        assert_eq!(
+            resolve_auto_scratch_cap_from_budget(full_disk, false, 0, 0),
+            nano_budget::MIN_DUCKDB_SCRATCH_BYTES
+        );
+
+        // 3. Real-filesystem `resolve_auto_scratch_cap_bytes` with sibling cache + scratch on the
+        //    same volume must stay strictly below the dedicated 70% cap (when volume > ~4 GiB)
+        //    and never drop below the safe floor.
+        let base = std::env::temp_dir().join(format!(
+            "wlm_shared_pvc_{}",
+            uuid::Uuid::now_v7()
+        ));
+        let cache = base.join("nvme_cache");
+        let scratch = base.join("duckdb_spill");
+        let cap = resolve_auto_scratch_cap_bytes(&scratch, &cache);
+        let fs = nano_budget::disk_budget(&scratch).expect("temp_dir statvfs");
+        let expected_floor = nano_budget::apply_duckdb_scratch_floor(0, fs.total_bytes);
+        assert!(
+            cap >= expected_floor,
+            "resolved scratch cap {cap} fell below safe floor {expected_floor}"
+        );
+        if fs.total_bytes >= 10 * GIB && fs.available_bytes >= 6 * GIB {
+            assert!(
+                cap <= ((fs.total_bytes as u128 * nano_budget::SHARED_VOLUME_MAX_PCT as u128) / 100)
+                    as u64,
+                "shared scratch cap {cap} exceeded 85% shared ceiling"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

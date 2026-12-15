@@ -36,7 +36,8 @@ const MAX_MANIFEST_SIZE: u64 = 1_048_576;
 /// - 0: rows synced before the version was recorded (column default).
 /// - 1: NAN-3514 introduced the version (every existing repo re-parses once).
 /// - 2: NAN-5284 `runtime: connector` agent entries map to `lookup`.
-pub const SYNC_SCHEMA_VERSION: i32 = 2;
+/// - 3: declarative `runtime: bulk_feed` + adjacent `bulk_feed.yaml` dynamic sync.
+pub const SYNC_SCHEMA_VERSION: i32 = 3;
 
 /// Whether `repo` is already synced at `commit` by the running sync code.
 ///
@@ -482,23 +483,60 @@ pub(super) async fn run_sync(
     let mut entries = Vec::with_capacity(manifests.len());
 
     for (manifest_path, manifest) in &manifests {
-        seen_slugs.push(manifest.slug.clone());
+        let backend = execution_backend_for(manifest);
 
-        // Read adjacent code file
-        let code_path = manifest_path.with_extension("ts");
-        let code_alt_path = manifest_path.parent().map(|p| p.join("code.ts"));
-
-        let code = if code_path.exists() {
-            tokio::fs::read_to_string(&code_path).await.ok()
-        } else if let Some(ref alt) = code_alt_path {
-            if alt.exists() {
-                tokio::fs::read_to_string(alt).await.ok()
-            } else {
-                None
+        // Dynamic Git sync for declarative `runtime: bulk_feed` manifests (NO hardcoded slug allowlist):
+        // validate adjacent `bulk_feed.yaml` (symlink-safe, <= 1 MiB, strict BulkFeedSpec::from_yaml).
+        let (code, allowed_domains, config_value) = if backend == "bulk_feed" {
+            match load_adjacent_bulk_feed_spec(&repo_dir, manifest_path, manifest) {
+                Ok((yaml, spec)) => {
+                    let mut domains = manifest.allowed_domains.clone();
+                    for host in spec.allowed_domains() {
+                        if !domains.iter().any(|d| d.eq_ignore_ascii_case(&host)) {
+                            domains.push(host);
+                        }
+                    }
+                    let mut cfg = match effective_config(manifest) {
+                        serde_json::Value::Object(m) => m,
+                        _ => serde_json::Map::new(),
+                    };
+                    cfg.insert("bulk_feed_yaml".to_string(), serde_json::Value::String(yaml));
+                    if let Ok(spec_json) = serde_json::to_value(&spec) {
+                        cfg.insert("bulk_feed_spec".to_string(), spec_json);
+                    }
+                    (None, domains, serde_json::Value::Object(cfg))
+                }
+                Err(reason) => {
+                    warn!(
+                        repo_id = %repo.id,
+                        slug = %manifest.slug,
+                        path = %manifest_path.display(),
+                        reason = %reason,
+                        "Skipping invalid declarative bulk_feed manifest"
+                    );
+                    continue;
+                }
             }
         } else {
-            None
+            // Read adjacent code file
+            let code_path = manifest_path.with_extension("ts");
+            let code_alt_path = manifest_path.parent().map(|p| p.join("code.ts"));
+
+            let code = if code_path.exists() {
+                tokio::fs::read_to_string(&code_path).await.ok()
+            } else if let Some(ref alt) = code_alt_path {
+                if alt.exists() {
+                    tokio::fs::read_to_string(alt).await.ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (code, manifest.allowed_domains.clone(), effective_config(manifest))
         };
+
+        seen_slugs.push(manifest.slug.clone());
 
         // Determine relative path from enrichments dir
         let rel_path = manifest_path
@@ -530,7 +568,7 @@ pub(super) async fn run_sync(
             repository_id: Some(repo.id),
             repository_file_path: Some(rel_path),
             manifest_version: manifest.version,
-            execution_backend: execution_backend_for(manifest).to_string(),
+            execution_backend: backend.to_string(),
             custom_enrichment_id: existing.as_ref().and_then(|e| e.custom_enrichment_id),
             native_source_id: None,
             identity_provider_id: None,
@@ -547,8 +585,8 @@ pub(super) async fn run_sync(
             credentials_nonce: existing.as_ref().and_then(|e| e.credentials_nonce.clone()),
             has_credentials: false, // computed field, set by hydrate()
             code,
-            allowed_domains: manifest.allowed_domains.clone(),
-            config: sqlx::types::Json(effective_config(manifest)),
+            allowed_domains,
+            config: sqlx::types::Json(config_value),
             enabled: existing.as_ref().map(|e| e.enabled).unwrap_or(false),
             last_sync_at: existing.as_ref().and_then(|e| e.last_sync_at),
             last_sync_status: existing.as_ref().and_then(|e| e.last_sync_status.clone()),
@@ -557,6 +595,7 @@ pub(super) async fn run_sync(
             is_syncing: false, // derived per-query in repository; not stored
             requires_network: false, // derived in repository hydrate; not stored
             platform_feed_id: None, // derived in repository hydrate; not stored
+            bulk_feed_install: None, // hydrated from bulk_feed_installs at API layer
             changelog: manifest.changelog.clone(),
             created_at: existing
                 .as_ref()
@@ -822,11 +861,71 @@ fn is_collector_manifest(manifest: &MarketplaceManifest) -> bool {
 fn execution_backend_for(manifest: &MarketplaceManifest) -> &'static str {
     if is_collector_manifest(manifest) {
         "collector"
+    } else if is_bulk_feed_manifest(manifest) {
+        "bulk_feed"
     } else if is_official_lookup_manifest(manifest) {
         "lookup"
     } else {
         "deno"
     }
+}
+
+/// Declarative `BulkFeed` manifest detection (`runtime: bulk_feed`).
+/// Dynamically supports any valid first-party manifest without a hardcoded slug allowlist.
+pub(crate) fn is_bulk_feed_manifest(manifest: &MarketplaceManifest) -> bool {
+    manifest.runtime.as_deref().map(str::trim) == Some("bulk_feed")
+}
+
+/// Read and strictly validate an adjacent `bulk_feed.yaml` (symlink-safe, `<= 1 MiB`,
+/// contained inside `repo_dir`, validated via `BulkFeedSpec::from_yaml`).
+pub(crate) fn load_adjacent_bulk_feed_spec(
+    repo_dir: &PathBuf,
+    manifest_path: &PathBuf,
+    manifest: &MarketplaceManifest,
+) -> Result<(String, crate::enrichment::bulk_feed::BulkFeedSpec), String> {
+    let filename = manifest
+        .bulk_feed
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("bulk_feed.yaml");
+    if filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || filename.contains('\0')
+        || filename.starts_with('.')
+    {
+        return Err(format!("invalid bulk_feed filename '{filename}'"));
+    }
+    let parent = manifest_path
+        .parent()
+        .ok_or_else(|| "manifest has no parent directory".to_string())?;
+    let spec_path = parent.join(filename);
+
+    let sym_meta = std::fs::symlink_metadata(&spec_path)
+        .map_err(|e| format!("missing adjacent {filename}: {e}"))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err(format!("adjacent {filename} must be a regular non-symlink file"));
+    }
+    if sym_meta.len() > crate::enrichment::bulk_feed::MAX_BULK_FEED_YAML_BYTES as u64 {
+        return Err(format!(
+            "adjacent {filename} exceeds 1 MiB cap ({} bytes)",
+            sym_meta.len()
+        ));
+    }
+    verify_path_containment(repo_dir, &spec_path).map_err(|e| e.to_string())?;
+
+    let yaml = std::fs::read_to_string(&spec_path)
+        .map_err(|e| format!("read {filename}: {e}"))?;
+    let spec = crate::enrichment::bulk_feed::BulkFeedSpec::from_yaml(&yaml)
+        .map_err(|e| format!("invalid BulkFeedSpec in {filename}: {e}"))?;
+    if spec.slug != manifest.slug {
+        return Err(format!(
+            "BulkFeedSpec slug '{}' in {filename} does not match manifest slug '{}'",
+            spec.slug, manifest.slug
+        ));
+    }
+    Ok((yaml, spec))
 }
 
 /// NAN-5284: an agent manifest that asks for its connector runtime and names
@@ -1009,3 +1108,83 @@ mod db_tests;
 #[cfg(test)]
 #[path = "sync_service_owner_db_tests.rs"]
 mod owner_db_tests;
+
+#[cfg(test)]
+mod bulk_feed_sync_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_bulk_feed_runtime_syncs_arbitrary_slug_without_allowlist_and_rejects_symlinks() {
+        assert_eq!(SYNC_SCHEMA_VERSION, 3);
+        let dir = std::env::temp_dir().join(format!(
+            "nano_bf_sync_{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let entry_dir = dir.join("enrichments/data/custom_vendor_feed");
+        std::fs::create_dir_all(&entry_dir).unwrap();
+
+        let manifest_path = entry_dir.join("manifest.yaml");
+        let manifest_yaml = r#"
+name: Custom Vendor Bulk Feed
+slug: custom_vendor_feed
+category: data
+description: Arbitrary first-party bulk feed not in any hardcoded allowlist
+runtime: bulk_feed
+bulk_feed: bulk_feed.yaml
+"#;
+        let manifest: MarketplaceManifest = serde_yaml::from_str(manifest_yaml).unwrap();
+        assert_eq!(execution_backend_for(&manifest), "bulk_feed");
+
+        let spec_yaml = r#"
+version: 1
+slug: custom_vendor_feed
+kind: ioc
+slot: ioc
+schedule: "0 */4 * * *"
+allow:
+  - host: feeds.vendor.example
+    path_prefixes: ["/v1/"]
+auth:
+  type: none
+source:
+  url: "https://feeds.vendor.example/v1/iocs.txt"
+  format: lines
+key:
+  static_ioc_type: ip
+"#;
+        std::fs::write(entry_dir.join("bulk_feed.yaml"), spec_yaml).unwrap();
+        let (loaded_yaml, spec) =
+            load_adjacent_bulk_feed_spec(&dir, &manifest_path, &manifest).expect("valid bulk_feed.yaml");
+        assert_eq!(spec.slug, "custom_vendor_feed");
+        assert!(loaded_yaml.contains("feeds.vendor.example"));
+
+        // Path traversal filename in manifest is rejected.
+        let mut bad_manifest = manifest.clone();
+        bad_manifest.bulk_feed = Some("../escape.yaml".to_string());
+        assert!(load_adjacent_bulk_feed_spec(&dir, &manifest_path, &bad_manifest).is_err());
+
+        // P2-14: Mismatched spec.slug != manifest.slug is rejected.
+        let mismatched_yaml = spec_yaml.replace("slug: custom_vendor_feed", "slug: other_sibling_slug");
+        std::fs::write(entry_dir.join("mismatched.yaml"), mismatched_yaml).unwrap();
+        let mut mismatch_manifest = manifest.clone();
+        mismatch_manifest.bulk_feed = Some("mismatched.yaml".to_string());
+        assert!(
+            load_adjacent_bulk_feed_spec(&dir, &manifest_path, &mismatch_manifest).is_err(),
+            "P2-14: bulk_feed.yaml slug mismatch must fail sync"
+        );
+
+        // Symlinked bulk_feed.yaml is rejected.
+        #[cfg(unix)]
+        {
+            let target = dir.join("outside.yaml");
+            std::fs::write(&target, spec_yaml).unwrap();
+            let link_path = entry_dir.join("linked.yaml");
+            std::os::unix::fs::symlink(&target, &link_path).unwrap();
+            let mut sym_manifest = manifest.clone();
+            sym_manifest.bulk_feed = Some("linked.yaml".to_string());
+            assert!(load_adjacent_bulk_feed_spec(&dir, &manifest_path, &sym_manifest).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

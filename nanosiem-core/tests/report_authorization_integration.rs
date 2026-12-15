@@ -333,6 +333,7 @@ async fn raw_sql_dashboard_requires_current_capability_and_stamps_artifact_scope
             true,
             authorization.requires_search_sql(),
             true,
+            Some(authorization.requires_enrichments_view()),
         )
         .await
         .expect("store SQL run");

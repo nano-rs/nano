@@ -492,6 +492,80 @@ impl SavedSearchRepository {
         }
     }
 
+    /// Update a saved search's query as a system/admin migration without
+    /// requiring a `user_id` ownership match (supports legacy rows where
+    /// `user_id IS NULL`), enforcing an optional optimistic lock on
+    /// `updated_at`.
+    pub async fn update_query_as_system(
+        &self,
+        id: Uuid,
+        query: &str,
+        expected_updated_at: Option<DateTime<Utc>>,
+    ) -> Result<Option<SavedSearch>, sqlx::Error> {
+        sqlx::query_as::<_, SavedSearch>(
+            r#"
+            UPDATE saved_searches
+               SET query = $2,
+                   updated_at = NOW()
+             WHERE id = $1
+               AND ($3::timestamptz IS NULL OR updated_at = $3)
+            RETURNING *
+            "#,
+        )
+        .bind(id)
+        .bind(query)
+        .bind(expected_updated_at)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Atomically update a saved search's query as a system/admin migration
+    /// ONLY when the currently stored query still matches `expected_current_query`
+    /// (trimmed) and, when supplied, `updated_at` matches `expected_updated_at`.
+    /// Prevents concurrent analyst edits from being silently overwritten during
+    /// forward migration apply or rollback.
+    pub async fn update_query_as_system_cas(
+        &self,
+        id: Uuid,
+        new_query: &str,
+        expected_current_query: &str,
+        expected_updated_at: Option<DateTime<Utc>>,
+    ) -> Result<Option<SavedSearch>, sqlx::Error> {
+        sqlx::query_as::<_, SavedSearch>(
+            r#"
+            UPDATE saved_searches
+               SET query = $2,
+                   updated_at = NOW()
+             WHERE id = $1
+               AND btrim(query) = btrim($3)
+               AND ($4::timestamptz IS NULL OR updated_at = $4)
+            RETURNING *
+            "#,
+        )
+        .bind(id)
+        .bind(new_query)
+        .bind(expected_current_query)
+        .bind(expected_updated_at)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Check whether `user_id` has read access to saved search `id` (owner,
+    /// `public`, or member of a `group` share). Returns `Ok(false)` when the
+    /// saved search does not exist or is private to another user.
+    pub async fn user_can_view_by_id(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+    ) -> Result<bool, SavedSearchRepositoryError> {
+        let search = match self.find_by_id(id).await {
+            Ok(s) => s,
+            Err(SavedSearchRepositoryError::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        self.check_user_access(&search, user_id).await
+    }
+
     /// Delete a saved search (owner only)
     pub async fn delete(&self, id: Uuid, user_id: Uuid) -> Result<(), SavedSearchRepositoryError> {
         // Ownership is part of the delete (atomic); a miss is explained after.

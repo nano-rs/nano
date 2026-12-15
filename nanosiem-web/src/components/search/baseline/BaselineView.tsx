@@ -74,7 +74,19 @@ const DIM_META: Record<
     icon: Terminal,
     desc: (s) => `programs ${s} ran for the first time`,
   },
+  process_name: {
+    key: 'processName',
+    singular: 'process',
+    icon: Terminal,
+    desc: (s) => `programs ${s} ran for the first time`,
+  },
   'destination IPs': {
+    key: 'destIp',
+    singular: 'destination IP',
+    icon: Globe,
+    desc: (s) => `addresses ${s} reached out to for the first time`,
+  },
+  dest_ip: {
     key: 'destIp',
     singular: 'destination IP',
     icon: Globe,
@@ -86,7 +98,19 @@ const DIM_META: Record<
     icon: Network,
     desc: (s) => `addresses that connected to ${s} for the first time`,
   },
+  src_ip: {
+    key: 'srcIp',
+    singular: 'source IP',
+    icon: Network,
+    desc: (s) => `addresses that connected to ${s} for the first time`,
+  },
   users: {
+    key: 'user',
+    singular: 'user',
+    icon: User,
+    desc: (s) => `accounts active on ${s} for the first time`,
+  },
+  user: {
     key: 'user',
     singular: 'user',
     icon: User,
@@ -98,13 +122,39 @@ const DIM_META: Record<
     icon: Server,
     desc: (s) => `hosts ${s} appeared on for the first time`,
   },
+  host: {
+    key: 'srcHost',
+    singular: 'host',
+    icon: Server,
+    desc: (s) => `hosts ${s} appeared on for the first time`,
+  },
   ports: {
     key: 'destPort',
     singular: 'port',
     icon: Plug,
     desc: (s) => `destination ports ${s} used for the first time`,
   },
+  dest_port: {
+    key: 'destPort',
+    singular: 'port',
+    icon: Plug,
+    desc: (s) => `destination ports ${s} used for the first time`,
+  },
+  domain: {
+    key: 'domain',
+    singular: 'domain',
+    icon: Globe,
+    desc: (s) => `domains ${s} queried or reached for the first time`,
+  },
 };
+
+function normalizeCoverage(raw: string, baselineUnknown: boolean): 'sufficient' | 'thin' | 'no_history' {
+  const v = raw.trim().toLowerCase();
+  if (v === 'sufficient' || v === 'full') return 'sufficient';
+  if (v === 'thin' || v === 'partial') return 'thin';
+  if (v === 'no_history' || v === 'blind' || baselineUnknown) return 'no_history';
+  return 'no_history';
+}
 
 const COVERAGE: Record<
   string,
@@ -197,7 +247,7 @@ export function BaselineView({
     const first = results[0]?.fields ?? {};
     const entity = str(first.entity);
     const entityType = str(first.entity_type);
-    const coverage = str(first.coverage) || 'no_history';
+    const coverage = normalizeCoverage(str(first.coverage), first.baseline_unknown === true);
     // Empty case: a single summary row with no dimension, carrying `note`.
     const note = results.length === 1 && !str(first.dimension) ? str(first.note) : '';
 

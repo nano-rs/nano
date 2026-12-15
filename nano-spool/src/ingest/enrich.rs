@@ -40,7 +40,7 @@ use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::net::IpAddr;
@@ -439,12 +439,654 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     crate::types::is_public_ip(ip)
 }
 
-/// Pluggable IPinfo Lite backend supporting real memory-mapped `.mmdb` databases AND
-/// zero-copy sorted CIDR tables.
+/// Canonical filename for a declarative BulkFeed `ip_geo` slot override snapshot (`NANOIPC1`).
+pub const BULK_IP_GEO_SNAP_FILENAME: &str = "ip_geo.snap";
+
+/// Magic bytes for `NANOIPC1` binary deduplicated IPv4+IPv6 CIDR snapshots.
+pub const NANOIPC1_MAGIC: [u8; 8] = *b"NANOIPC1";
+const NANOIPC1_VERSION: u8 = 1;
+const NANOIPC1_HEADER_LEN: usize = 32;
+const NANOIPC1_FLAG_ZSTD: u16 = 0x0001;
+pub const NANOIPC1_SLOT_IP_GEO: u8 = 1;
+pub const NANOIPC1_SLOT_IP_CONTEXT: u8 = 2;
+
+#[inline]
+fn is_safe_bulk_ip_context_filename(fname: &str) -> bool {
+    fname.starts_with("ip_context_")
+        && fname.ends_with(".snap")
+        && !fname.contains('/')
+        && !fname.contains('\\')
+        && !fname.contains("..")
+        && !fname.contains('\0')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BulkInternedValue {
+    Str(u32),
+    Int(i64),
+    Bool(bool),
+    StrList(Vec<u32>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BulkInternedRecord {
+    fields: Vec<(u32, BulkInternedValue)>,
+}
+
+/// Zero-allocation view into one deduplicated attribute record inside [`BulkIpCidrSnap`].
+#[derive(Debug, Clone, Copy)]
+pub struct BulkIpRecordView<'a> {
+    snap: &'a BulkIpCidrSnap,
+    rec_idx: usize,
+}
+
+impl<'a> BulkIpRecordView<'a> {
+    pub fn get_str(&self, key: &str) -> Option<&'a str> {
+        let rec = &self.snap.records[self.rec_idx];
+        for (k_id, v) in &rec.fields {
+            if self.snap.str_by_id(*k_id) == key {
+                if let BulkInternedValue::Str(s_id) = v {
+                    return Some(self.snap.str_by_id(*s_id));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn get_i64(&self, key: &str) -> Option<i64> {
+        let rec = &self.snap.records[self.rec_idx];
+        for (k_id, v) in &rec.fields {
+            if self.snap.str_by_id(*k_id) == key {
+                if let BulkInternedValue::Int(n) = v {
+                    return Some(*n);
+                }
+            }
+        }
+        None
+    }
+
+    /// Materialize this record into a JSON object map suitable for OCSF `unmapped.<namespace>`.
+    pub fn to_json_map(&self) -> Map<String, JsonValue> {
+        let rec = &self.snap.records[self.rec_idx];
+        let mut map = Map::with_capacity(rec.fields.len());
+        for (k_id, v) in &rec.fields {
+            let k = self.snap.str_by_id(*k_id).to_string();
+            let jv = match v {
+                BulkInternedValue::Str(s_id) => {
+                    JsonValue::String(self.snap.str_by_id(*s_id).to_string())
+                }
+                BulkInternedValue::Int(n) => JsonValue::Number((*n).into()),
+                BulkInternedValue::Bool(b) => JsonValue::Bool(*b),
+                BulkInternedValue::StrList(ids) => JsonValue::Array(
+                    ids.iter()
+                        .map(|id| JsonValue::String(self.snap.str_by_id(*id).to_string()))
+                        .collect(),
+                ),
+            };
+            map.insert(k, jv);
+        }
+        map
+    }
+
+    /// Convert geo/ASN attributes in this record into an [`IpinfoRecord`] (for `ip_geo` slot).
+    pub fn to_ipinfo_record(&self) -> Option<IpinfoRecord> {
+        let country = self
+            .get_str("country_code")
+            .or_else(|| self.get_str("country"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_default();
+        let continent = self
+            .get_str("continent")
+            .or_else(|| self.get_str("continent_code"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
+        let asn = self
+            .get_i64("asn")
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| {
+                self.get_str("asn").map(|raw| {
+                    let s = raw.trim();
+                    let digits = s
+                        .strip_prefix("AS")
+                        .or_else(|| s.strip_prefix("as"))
+                        .unwrap_or(s);
+                    digits.trim().parse::<u32>().unwrap_or(0)
+                })
+            })
+            .unwrap_or(0);
+        let as_name = self
+            .get_str("as_name")
+            .or_else(|| self.get_str("organization"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
+        let as_domain = self
+            .get_str("as_domain")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
+        if country.is_empty()
+            && continent.is_empty()
+            && asn == 0
+            && as_name.is_empty()
+            && as_domain.is_empty()
+        {
+            return None;
+        }
+        Some(IpinfoRecord {
+            country,
+            continent,
+            asn,
+            as_name,
+            as_domain,
+        })
+    }
+}
+
+/// Standalone `NANOIPC1` binary deduplicated IPv4+IPv6 CIDR snapshot decoder & zero-alloc matcher
+/// (wire-compatible byte-for-byte with `nanosiem_core::enrichment::bulk_feed::BulkIpCidrSnap`).
+#[derive(Debug, Clone)]
+pub struct BulkIpCidrSnap {
+    pub slug: String,
+    pub namespace: String,
+    pub slot_kind: u8,
+    pub replaces_slot: u8,
+    pub endpoints: Vec<String>,
+    pub created_at_ms: i64,
+    pub hard_expiry_ms: i64,
+    string_bytes: String,
+    string_offsets: Vec<u32>,
+    records: Vec<BulkInternedRecord>,
+    v4_host_entries: Vec<(u32, u32)>,
+    v4_buckets: Vec<(u8, Vec<(u32, u32)>)>,
+    v6_host_entries: Vec<(u128, u32)>,
+    v6_buckets: Vec<(u8, Vec<(u128, u32)>)>,
+}
+
+struct SnapSliceCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SnapSliceCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn ensure_capacity(
+        &self,
+        count: usize,
+        min_entry_bytes: usize,
+        label: &str,
+    ) -> anyhow::Result<()> {
+        let min_required = count
+            .checked_mul(min_entry_bytes)
+            .ok_or_else(|| anyhow::anyhow!("NANOIPC1 {label} count overflow ({count})"))?;
+        if min_required > self.remaining() {
+            anyhow::bail!(
+                "NANOIPC1 {label} count {count} exceeds remaining payload ({} bytes)",
+                self.remaining()
+            );
+        }
+        Ok(())
+    }
+
+    fn read_bytes(&mut self, len: usize) -> anyhow::Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("NANOIPC1 offset overflow"))?;
+        if end > self.buf.len() {
+            anyhow::bail!("unexpected EOF decoding NANOIPC1 snapshot");
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn read_u8(&mut self) -> anyhow::Result<u8> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> anyhow::Result<u16> {
+        Ok(u16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap()))
+    }
+
+    fn read_u32(&mut self) -> anyhow::Result<u32> {
+        Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
+    }
+
+    fn read_i64(&mut self) -> anyhow::Result<i64> {
+        Ok(i64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
+    }
+
+    fn read_u128(&mut self) -> anyhow::Result<u128> {
+        Ok(u128::from_le_bytes(self.read_bytes(16)?.try_into().unwrap()))
+    }
+
+    fn read_str_u16(&mut self) -> anyhow::Result<String> {
+        let len = self.read_u16()? as usize;
+        let bytes = self.read_bytes(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .context("invalid UTF-8 metadata string in NANOIPC1")
+    }
+}
+
+#[inline]
+fn decode_snap_u48_ms(b: &[u8]) -> i64 {
+    let mut full = [0u8; 8];
+    full[..6].copy_from_slice(&b[..6]);
+    u64::from_le_bytes(full) as i64
+}
+
+/// Compute `xxh3_64` over the 32-byte `NANOIPC1` header (with checksum bytes `12..20`
+/// zeroed) followed by the wire body, authenticating header metadata and payload together.
+fn compute_nanoipc1_checksum(header: &[u8; NANOIPC1_HEADER_LEN], body_wire: &[u8]) -> u64 {
+    let mut hdr = *header;
+    hdr[12..20].fill(0);
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(&hdr);
+    hasher.update(body_wire);
+    hasher.digest()
+}
+
+impl BulkIpCidrSnap {
+    #[inline]
+    fn str_by_id(&self, id: u32) -> &str {
+        let idx = id as usize;
+        let start = self.string_offsets[idx] as usize;
+        let end = self.string_offsets[idx + 1] as usize;
+        &self.string_bytes[start..end]
+    }
+
+    #[inline]
+    pub fn is_expired_at_ms(&self, now_ms: i64) -> bool {
+        self.hard_expiry_ms > 0 && now_ms >= self.hard_expiry_ms
+    }
+
+    /// Total number of stored IPv4 + IPv6 host and CIDR entries.
+    pub fn cidr_count(&self) -> usize {
+        self.v4_host_entries.len()
+            + self.v4_buckets.iter().map(|(_, v)| v.len()).sum::<usize>()
+            + self.v6_host_entries.len()
+            + self.v6_buckets.iter().map(|(_, v)| v.len()).sum::<usize>()
+    }
+
+    /// Zero-allocation longest-prefix IPv4/IPv6 lookup (canonicalizes IPv4-mapped IPv6).
+    #[inline]
+    pub fn lookup(&self, ip: IpAddr) -> Option<BulkIpRecordView<'_>> {
+        match canonicalize_ip(ip) {
+            IpAddr::V4(v4) => {
+                let bits = u32::from(v4);
+                if let Ok(idx) = self.v4_host_entries.binary_search_by_key(&bits, |&(k, _)| k) {
+                    let rec_idx = self.v4_host_entries[idx].1 as usize;
+                    return Some(BulkIpRecordView { snap: self, rec_idx });
+                }
+                for (prefix, entries) in &self.v4_buckets {
+                    let masked = mask_v4(bits, *prefix);
+                    if let Ok(idx) = entries.binary_search_by_key(&masked, |&(k, _)| k) {
+                        let rec_idx = entries[idx].1 as usize;
+                        return Some(BulkIpRecordView { snap: self, rec_idx });
+                    }
+                }
+                None
+            }
+            IpAddr::V6(v6) => {
+                let bits = u128::from(v6);
+                if let Ok(idx) = self.v6_host_entries.binary_search_by_key(&bits, |&(k, _)| k) {
+                    let rec_idx = self.v6_host_entries[idx].1 as usize;
+                    return Some(BulkIpRecordView { snap: self, rec_idx });
+                }
+                for (prefix, entries) in &self.v6_buckets {
+                    let masked = mask_v6(bits, *prefix);
+                    if let Ok(idx) = entries.binary_search_by_key(&masked, |&(k, _)| k) {
+                        let rec_idx = entries[idx].1 as usize;
+                        return Some(BulkIpRecordView { snap: self, rec_idx });
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Fast deterministic validation of the 32-byte `NANOIPC1` header (magic, version,
+    /// slot kind, flags) and full-image `xxh3_64` checksum without decompressing the body.
+    pub fn validate_header_and_checksum(bytes: &[u8]) -> anyhow::Result<()> {
+        if bytes.len() < NANOIPC1_HEADER_LEN {
+            anyhow::bail!("truncated NANOIPC1 header");
+        }
+        let header: [u8; NANOIPC1_HEADER_LEN] = bytes[0..NANOIPC1_HEADER_LEN].try_into().unwrap();
+        if header[0..8] != NANOIPC1_MAGIC {
+            anyhow::bail!("invalid NANOIPC1 magic");
+        }
+        let version = header[8];
+        if version != NANOIPC1_VERSION {
+            anyhow::bail!("unsupported NANOIPC1 version {version}");
+        }
+        let slot_kind = header[9];
+        if slot_kind != NANOIPC1_SLOT_IP_GEO && slot_kind != NANOIPC1_SLOT_IP_CONTEXT {
+            anyhow::bail!("invalid NANOIPC1 slot_kind {slot_kind}");
+        }
+        let flags = u16::from_le_bytes([header[10], header[11]]);
+        if (flags & !NANOIPC1_FLAG_ZSTD) != 0 {
+            anyhow::bail!("unsupported NANOIPC1 flags 0x{flags:04x}");
+        }
+        let expected_hash = u64::from_le_bytes(header[12..20].try_into().unwrap());
+        let body_wire = &bytes[NANOIPC1_HEADER_LEN..];
+        let actual_hash = compute_nanoipc1_checksum(&header, body_wire);
+        if actual_hash != expected_hash {
+            anyhow::bail!("NANOIPC1 xxh3_64 checksum mismatch");
+        }
+        Ok(())
+    }
+
+    /// Decode a Zstd-framed `NANOIPC1` binary snapshot with full-image `xxh3_64` verification,
+    /// allocation DoS guards, ascending key + masked CIDR validation, and bounded decompression.
+    pub fn decode_zstd(bytes: &[u8], max_bytes: usize) -> anyhow::Result<Self> {
+        Self::validate_header_and_checksum(bytes)?;
+        let header: [u8; NANOIPC1_HEADER_LEN] = bytes[0..NANOIPC1_HEADER_LEN].try_into().unwrap();
+        let slot_kind = header[9];
+        let flags = u16::from_le_bytes([header[10], header[11]]);
+        let created_at_ms = decode_snap_u48_ms(&header[20..26]);
+        let hard_expiry_ms = decode_snap_u48_ms(&header[26..32]);
+
+        let body_wire = &bytes[NANOIPC1_HEADER_LEN..];
+
+        let raw = if (flags & NANOIPC1_FLAG_ZSTD) != 0 {
+            let mut decoder = zstd::stream::read::Decoder::new(body_wire)
+                .context("open zstd decoder for NANOIPC1")?;
+            let mut out = Vec::new();
+            decoder
+                .by_ref()
+                .take((max_bytes as u64).saturating_add(1))
+                .read_to_end(&mut out)
+                .context("zstd decode NANOIPC1")?;
+            if out.len() > max_bytes {
+                anyhow::bail!("NANOIPC1 decompressed body exceeds cap ({max_bytes} bytes)");
+            }
+            out
+        } else {
+            if body_wire.len() > max_bytes {
+                anyhow::bail!("NANOIPC1 uncompressed body exceeds cap ({max_bytes} bytes)");
+            }
+            body_wire.to_vec()
+        };
+
+        let mut cur = SnapSliceCursor::new(&raw);
+        let slug = cur.read_str_u16()?;
+        let namespace = cur.read_str_u16()?;
+        let replaces_slot = cur.read_u8()?;
+        if !matches!(
+            replaces_slot,
+            0 | NANOIPC1_SLOT_IP_GEO | NANOIPC1_SLOT_IP_CONTEXT
+        ) {
+            anyhow::bail!("invalid NANOIPC1 replaces_slot tag {replaces_slot}");
+        }
+        let ep_count = cur.read_u8()? as usize;
+        cur.ensure_capacity(ep_count, 2, "endpoints")?;
+        let mut endpoints = Vec::with_capacity(ep_count);
+        for _ in 0..ep_count {
+            endpoints.push(cur.read_str_u16()?);
+        }
+
+        let sb_len = cur.read_u32()? as usize;
+        let sb_slice = cur.read_bytes(sb_len)?;
+        let string_bytes = std::str::from_utf8(sb_slice)
+            .context("invalid UTF-8 string pool in NANOIPC1")?
+            .to_string();
+        let str_count = cur.read_u32()? as usize;
+        let offset_count = str_count
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("NANOIPC1 string count overflow"))?;
+        cur.ensure_capacity(offset_count, 4, "string_offsets")?;
+        let mut string_offsets = Vec::with_capacity(offset_count);
+        let mut prev_off = 0u32;
+        for i in 0..=str_count {
+            let off = cur.read_u32()?;
+            if (i == 0 && off != 0)
+                || off < prev_off
+                || (off as usize) > string_bytes.len()
+                || !string_bytes.is_char_boundary(off as usize)
+            {
+                anyhow::bail!("invalid NANOIPC1 string pool offset");
+            }
+            prev_off = off;
+            string_offsets.push(off);
+        }
+
+        let rec_count = cur.read_u32()? as usize;
+        cur.ensure_capacity(rec_count, 2, "records")?;
+        let mut records = Vec::with_capacity(rec_count);
+        for _ in 0..rec_count {
+            let f_count = cur.read_u16()? as usize;
+            cur.ensure_capacity(f_count, 5, "record fields")?;
+            let mut fields = Vec::with_capacity(f_count);
+            for _ in 0..f_count {
+                let k_id = cur.read_u32()?;
+                if (k_id as usize) >= str_count {
+                    anyhow::bail!("NANOIPC1 record key string id out of bounds");
+                }
+                let tag = cur.read_u8()?;
+                let val = match tag {
+                    0 => {
+                        let s_id = cur.read_u32()?;
+                        if (s_id as usize) >= str_count {
+                            anyhow::bail!("NANOIPC1 record str id out of bounds");
+                        }
+                        BulkInternedValue::Str(s_id)
+                    }
+                    1 => BulkInternedValue::Int(cur.read_i64()?),
+                    2 => BulkInternedValue::Bool(cur.read_u8()? != 0),
+                    3 => {
+                        let l = cur.read_u16()? as usize;
+                        cur.ensure_capacity(l, 4, "record string list")?;
+                        let mut ids = Vec::with_capacity(l);
+                        for _ in 0..l {
+                            let s_id = cur.read_u32()?;
+                            if (s_id as usize) >= str_count {
+                                anyhow::bail!("NANOIPC1 record str list id out of bounds");
+                            }
+                            ids.push(s_id);
+                        }
+                        BulkInternedValue::StrList(ids)
+                    }
+                    other => anyhow::bail!("unknown NANOIPC1 value tag {other}"),
+                };
+                fields.push((k_id, val));
+            }
+            records.push(BulkInternedRecord { fields });
+        }
+
+        let v4_bucket_count = cur.read_u8()? as usize;
+        if v4_bucket_count > 33 {
+            anyhow::bail!("invalid NANOIPC1 IPv4 bucket count {v4_bucket_count}");
+        }
+        cur.ensure_capacity(v4_bucket_count, 5, "IPv4 buckets")?;
+        let mut seen_v4_prefixes = [false; 33];
+        let mut v4_host_entries = Vec::new();
+        let mut v4_buckets = Vec::with_capacity(v4_bucket_count);
+        for _ in 0..v4_bucket_count {
+            let prefix = cur.read_u8()?;
+            if prefix > 32 {
+                anyhow::bail!("invalid NANOIPC1 IPv4 prefix {prefix}");
+            }
+            if seen_v4_prefixes[prefix as usize] {
+                anyhow::bail!("duplicate NANOIPC1 IPv4 prefix bucket /{prefix}");
+            }
+            seen_v4_prefixes[prefix as usize] = true;
+            let count = cur.read_u32()? as usize;
+            cur.ensure_capacity(count, 8, "IPv4 entries")?;
+            let mut entries = Vec::with_capacity(count);
+            let mut prev_net: Option<u32> = None;
+            for _ in 0..count {
+                let net = cur.read_u32()?;
+                let rec_id = cur.read_u32()?;
+                if mask_v4(net, prefix) != net {
+                    anyhow::bail!("unmasked NANOIPC1 IPv4 network 0x{net:08x} in /{prefix}");
+                }
+                if prev_net.is_some_and(|prev| net <= prev) {
+                    anyhow::bail!("NANOIPC1 IPv4 /{prefix} entries are not strictly ascending");
+                }
+                prev_net = Some(net);
+                if (rec_id as usize) >= records.len() {
+                    anyhow::bail!("NANOIPC1 IPv4 entry rec_id out of bounds");
+                }
+                entries.push((net, rec_id));
+            }
+            if prefix == 32 {
+                v4_host_entries = entries;
+            } else {
+                v4_buckets.push((prefix, entries));
+            }
+        }
+        v4_buckets.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+        let v6_bucket_count = cur.read_u8()? as usize;
+        if v6_bucket_count > 129 {
+            anyhow::bail!("invalid NANOIPC1 IPv6 bucket count {v6_bucket_count}");
+        }
+        cur.ensure_capacity(v6_bucket_count, 5, "IPv6 buckets")?;
+        let mut seen_v6_prefixes = [false; 129];
+        let mut v6_host_entries = Vec::new();
+        let mut v6_buckets = Vec::with_capacity(v6_bucket_count);
+        for _ in 0..v6_bucket_count {
+            let prefix = cur.read_u8()?;
+            if prefix > 128 {
+                anyhow::bail!("invalid NANOIPC1 IPv6 prefix {prefix}");
+            }
+            if seen_v6_prefixes[prefix as usize] {
+                anyhow::bail!("duplicate NANOIPC1 IPv6 prefix bucket /{prefix}");
+            }
+            seen_v6_prefixes[prefix as usize] = true;
+            let count = cur.read_u32()? as usize;
+            cur.ensure_capacity(count, 20, "IPv6 entries")?;
+            let mut entries = Vec::with_capacity(count);
+            let mut prev_net: Option<u128> = None;
+            for _ in 0..count {
+                let net = cur.read_u128()?;
+                let rec_id = cur.read_u32()?;
+                if mask_v6(net, prefix) != net {
+                    anyhow::bail!("unmasked NANOIPC1 IPv6 network in /{prefix}");
+                }
+                if prev_net.is_some_and(|prev| net <= prev) {
+                    anyhow::bail!("NANOIPC1 IPv6 /{prefix} entries are not strictly ascending");
+                }
+                prev_net = Some(net);
+                if (rec_id as usize) >= records.len() {
+                    anyhow::bail!("NANOIPC1 IPv6 entry rec_id out of bounds");
+                }
+                entries.push((net, rec_id));
+            }
+            if prefix == 128 {
+                v6_host_entries = entries;
+            } else {
+                v6_buckets.push((prefix, entries));
+            }
+        }
+        v6_buckets.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+        if cur.remaining() != 0 {
+            anyhow::bail!(
+                "unexpected trailing bytes ({}) in NANOIPC1 payload",
+                cur.remaining()
+            );
+        }
+
+        Ok(Self {
+            slug,
+            namespace,
+            slot_kind,
+            replaces_slot,
+            endpoints,
+            created_at_ms,
+            hard_expiry_ms,
+            string_bytes,
+            string_offsets,
+            records,
+            v4_host_entries,
+            v4_buckets,
+            v6_host_entries,
+            v6_buckets,
+        })
+    }
+
+    /// Read and decode a `NANOIPC1` `.snap` file from disk with dynamic `nano-budget` cap
+    /// and authentic SHA-256 provenance.
+    pub fn open_file_with_provenance<P: AsRef<Path>>(
+        path: P,
+    ) -> anyhow::Result<(Self, EnrichmentProvenanceEntry)> {
+        let max_bytes =
+            nano_budget::RuntimeResourceBudget::detect().mmdb_or_radix_max_file_bytes();
+        let path_ref = path.as_ref();
+        let (bytes, mtime_iso) = read_file_bytes_and_mtime_iso(path_ref, max_bytes as u64)
+            .with_context(|| format!("load NANOIPC1 snap {}", path_ref.display()))?;
+        let sha256 = sha256_hex(&bytes);
+        let snap = Self::decode_zstd(&bytes, max_bytes)
+            .with_context(|| format!("decode NANOIPC1 snap {}", path_ref.display()))?;
+        let rev = format!("snap-{mtime_iso}-{}", &sha256[..12]);
+        let prov = EnrichmentProvenanceEntry {
+            feed_id: snap.slug.clone(),
+            snapshot_sha256: sha256,
+            revision: rev,
+            enriched_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        Ok((snap, prov))
+    }
+}
+
+/// One loaded additive `ip_context` BulkFeed slot (e.g. Spur Anonymous Residential / DCH / IP Context).
+#[derive(Debug, Clone)]
+pub struct IpContextSlot {
+    pub slug: String,
+    pub namespace: String,
+    pub endpoints: Vec<String>,
+    pub snap: Arc<BulkIpCidrSnap>,
+}
+
+impl IpContextSlot {
+    pub fn from_snap(snap: BulkIpCidrSnap) -> Self {
+        let slug = snap.slug.clone();
+        let namespace = if snap.namespace.trim().is_empty() {
+            slug.clone()
+        } else {
+            snap.namespace.clone()
+        };
+        let endpoints = if snap.endpoints.is_empty() {
+            DEFAULT_ENRICH_ENDPOINTS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            snap.endpoints.clone()
+        };
+        Self {
+            slug,
+            namespace,
+            endpoints,
+            snap: Arc::new(snap),
+        }
+    }
+}
+
+/// Pluggable IPinfo / `ip_geo` slot backend supporting real memory-mapped `.mmdb` databases,
+/// zero-copy sorted CIDR tables, AND declarative `NANOIPC1` `.snap` snapshots (`ip_geo.snap`).
 pub enum IpinfoSource {
     Mmdb(maxminddb::Reader<maxminddb::Mmap>),
     MmdbOwned(maxminddb::Reader<Vec<u8>>),
     CidrTable(CidrTable),
+    CidrSnap(Arc<BulkIpCidrSnap>),
 }
 
 impl std::fmt::Debug for IpinfoSource {
@@ -453,6 +1095,12 @@ impl std::fmt::Debug for IpinfoSource {
             Self::Mmdb(_) => f.write_str("IpinfoSource::Mmdb(<mmap>)"),
             Self::MmdbOwned(_) => f.write_str("IpinfoSource::MmdbOwned(<vec>)"),
             Self::CidrTable(t) => write!(f, "IpinfoSource::CidrTable({} cidrs)", t.len()),
+            Self::CidrSnap(s) => write!(
+                f,
+                "IpinfoSource::CidrSnap(slug={}, {} cidrs)",
+                s.slug,
+                s.cidr_count()
+            ),
         }
     }
 }
@@ -476,15 +1124,42 @@ impl IpinfoSource {
         Ok(Self::MmdbOwned(reader))
     }
 
+    /// Open a declarative `NANOIPC1` `.snap` file (`ip_geo.snap`) as an `ip_geo` backend.
+    ///
+    /// R2-11: Refuses already-expired snapshots (`hard_expiry` in the past) so boot and
+    /// single-node hot-reload fall back cleanly to `ipinfo.mmdb` instead of serving empty geo.
+    pub fn open_cidr_snap_with_provenance<P: AsRef<Path>>(
+        path: P,
+    ) -> anyhow::Result<(Self, EnrichmentProvenanceEntry)> {
+        Self::open_cidr_snap_with_provenance_at(path, Utc::now().timestamp_millis())
+    }
+
+    /// Open a declarative `NANOIPC1` `.snap` file (`ip_geo.snap`) checked against `now_ms`.
+    pub fn open_cidr_snap_with_provenance_at<P: AsRef<Path>>(
+        path: P,
+        now_ms: i64,
+    ) -> anyhow::Result<(Self, EnrichmentProvenanceEntry)> {
+        let (snap, prov) = BulkIpCidrSnap::open_file_with_provenance(path)?;
+        if snap.is_expired_at_ms(now_ms) {
+            anyhow::bail!(
+                "declarative ip_geo.snap '{}' has passed hard_expiry ({})",
+                snap.slug,
+                snap.hard_expiry_ms
+            );
+        }
+        Ok((Self::CidrSnap(Arc::new(snap)), prov))
+    }
+
     /// Open a real IPinfo Lite / GeoLite2 `.mmdb` file into memory AND attach authentic
     /// file provenance (UTC file `mtime` + FIPS 180-4 SHA-256 of the exact bytes loaded).
     /// Fails loudly if the file is missing, unreadable, exceeds safety size cap, or is corrupt.
     pub fn open_mmdb_readfile_with_provenance<P: AsRef<Path>>(
         path: P,
     ) -> anyhow::Result<(Self, EnrichmentProvenanceEntry)> {
-        const MAX_MMDB_FILE_BYTES: u64 = 512 * 1024 * 1024;
+        let max_mmdb_file_bytes =
+            nano_budget::RuntimeResourceBudget::detect().mmdb_or_radix_max_file_bytes() as u64;
         let path_ref = path.as_ref();
-        let (bytes, mtime_iso) = read_file_bytes_and_mtime_iso(path_ref, MAX_MMDB_FILE_BYTES)
+        let (bytes, mtime_iso) = read_file_bytes_and_mtime_iso(path_ref, max_mmdb_file_bytes)
             .with_context(|| format!("load IPinfo/GeoLite2 MMDB {}", path_ref.display()))?;
         let sha256 = sha256_hex(&bytes);
         let reader = maxminddb::Reader::from_source(bytes)
@@ -513,6 +1188,12 @@ impl IpinfoSource {
                 .and_then(|res| res.decode::<MmdbIpinfoRaw>().ok().flatten())
                 .and_then(MmdbIpinfoRaw::into_record),
             Self::CidrTable(table) => table.lookup(ip).cloned(),
+            Self::CidrSnap(snap) => {
+                if snap.is_expired_at_ms(Utc::now().timestamp_millis()) {
+                    return None;
+                }
+                snap.lookup(ip).and_then(|v| v.to_ipinfo_record())
+            }
         }
     }
 }
@@ -571,6 +1252,12 @@ impl IocMatcher {
     }
 
     /// Build an immutable [`IocMatcher`] with a `BinaryFuse8` negative pre-filter.
+    ///
+    /// ThreatFox and similar feeds emit `ip:port` entries (`"1.117.228.117:8787"` or
+    /// `"[2606:4700:4700::1111]:8443"`). Alongside the verbatim key, we ALSO index the
+    /// extracted bare IP (preserving the original indicator metadata) so endpoint IP
+    /// lookups (`src_endpoint.ip`, `dst_endpoint.ip`) hit at ingest time without
+    /// false-matching URLs or domains.
     pub fn from_entries(items: Vec<IocEntry>) -> Self {
         let mut entries: HashMap<String, Vec<IocEntry>> = HashMap::with_capacity(items.len());
         for mut item in items {
@@ -578,10 +1265,25 @@ impl IocMatcher {
             if item.indicator.is_empty() {
                 continue;
             }
-            entries
-                .entry(item.indicator.clone())
-                .or_default()
-                .push(item);
+            let bare_ip = extract_bare_ip_from_ip_port(&item.indicator);
+            if let Some(ip_key) = bare_ip {
+                if ip_key != item.indicator {
+                    let bucket = entries.entry(ip_key).or_default();
+                    if !bucket
+                        .iter()
+                        .any(|e| e.provider == item.provider && e.indicator == item.indicator)
+                    {
+                        bucket.push(item.clone());
+                    }
+                }
+            }
+            let verbatim_bucket = entries.entry(item.indicator.clone()).or_default();
+            if !verbatim_bucket
+                .iter()
+                .any(|e| e.provider == item.provider && e.indicator == item.indicator)
+            {
+                verbatim_bucket.push(item);
+            }
         }
         let mut hashes: Vec<u64> = entries
             .keys()
@@ -830,10 +1532,47 @@ enum RawIocJsonDoc {
     Envelope(RawIocJsonEnvelope),
 }
 
+/// Extract `(canonical_bare_ip, port)` from an `ip:port` IOC indicator (IPv4 `a.b.c.d:port`
+/// or bracketed IPv6 `[addr]:port`). Rejects URLs, domains, bare IPs, and invalid ports.
+fn extract_bare_ip_and_port(indicator: &str) -> Option<(String, u16)> {
+    let trimmed = indicator.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        let v6 = inner.parse::<std::net::Ipv6Addr>().ok()?;
+        Some((canonicalize_ip(IpAddr::V6(v6)).to_string(), port))
+    } else {
+        let v4 = host.parse::<std::net::Ipv4Addr>().ok()?;
+        Some((v4.to_string(), port))
+    }
+}
+
+/// Extract a canonical bare IP from an `ip:port` IOC indicator (IPv4 `a.b.c.d:port`
+/// or bracketed IPv6 `[addr]:port`). Rejects URLs, domains, bare IPs, and invalid ports.
+fn extract_bare_ip_from_ip_port(indicator: &str) -> Option<String> {
+    extract_bare_ip_and_port(indicator).map(|(ip, _)| ip)
+}
+
 fn infer_ioc_type(indicator: &str) -> &'static str {
     let trimmed = indicator.trim();
     if trimmed.parse::<IpAddr>().is_ok() {
         "ip"
+    } else if extract_bare_ip_from_ip_port(trimmed).is_some() {
+        "ip:port"
     } else if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         "sha256"
     } else if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -850,9 +1589,10 @@ fn infer_ioc_type(indicator: &str) -> &'static str {
 pub fn load_ioc_json_file<P: AsRef<Path>>(
     path: P,
 ) -> anyhow::Result<(IocMatcher, Vec<EnrichmentProvenanceEntry>)> {
-    const MAX_IOC_JSON_FILE_BYTES: u64 = 128 * 1024 * 1024;
+    let max_ioc_json_file_bytes =
+        nano_budget::RuntimeResourceBudget::detect().ioc_json_max_file_bytes() as u64;
     let path_ref = path.as_ref();
-    let (bytes, mtime_iso) = read_file_bytes_and_mtime_iso(path_ref, MAX_IOC_JSON_FILE_BYTES)
+    let (bytes, mtime_iso) = read_file_bytes_and_mtime_iso(path_ref, max_ioc_json_file_bytes)
         .with_context(|| format!("load IOC JSON feed {}", path_ref.display()))?;
     let sha256 = sha256_hex(&bytes);
     let doc: RawIocJsonDoc = serde_json::from_slice(&bytes)
@@ -1014,6 +1754,9 @@ pub struct EnrichmentSnapshot {
     pub generation: u64,
     pub ipinfo: Option<Arc<IpinfoSource>>,
     pub ipinfo_provenance: Option<EnrichmentProvenanceEntry>,
+    /// Additive declarative BulkFeed IP context slots (`ip_context_<slug>.snap`, e.g. Spur).
+    pub ip_context_slots: Vec<Arc<IpContextSlot>>,
+    pub ip_context_provenance: Vec<EnrichmentProvenanceEntry>,
     pub ioc_matcher: Option<Arc<IocMatcher>>,
     pub ioc_provenance: Vec<EnrichmentProvenanceEntry>,
     /// Stateless fleet prevalence snapshot (built out-of-band by [`PrevalenceBuilder`]).
@@ -1033,6 +1776,8 @@ impl Default for EnrichmentSnapshot {
             generation: 0,
             ipinfo: None,
             ipinfo_provenance: None,
+            ip_context_slots: Vec::new(),
+            ip_context_provenance: Vec::new(),
             ioc_matcher: None,
             ioc_provenance: Vec::new(),
             prevalence: None,
@@ -1145,6 +1890,8 @@ impl IngestEnricher {
                 revision: "2026-11-26-lite-builtin".to_string(),
                 enriched_at_ms: now_ms,
             }),
+            ip_context_slots: Vec::new(),
+            ip_context_provenance: Vec::new(),
             ioc_matcher: Some(Arc::new(IocMatcher::builtin_demo())),
             ioc_provenance: vec![
                 EnrichmentProvenanceEntry {
@@ -1215,23 +1962,59 @@ impl IngestEnricher {
             Self::new_empty()
         };
         if let Some(mmdb_path) = ipinfo_mmdb {
-            match std::fs::metadata(mmdb_path) {
-                Ok(_) => {
-                    let (source, prov) =
-                        IpinfoSource::open_mmdb_readfile_with_provenance(mmdb_path)?;
-                    enricher.hot_swap_ipinfo(source, prov);
+            let sibling_geo_snap = mmdb_path
+                .parent()
+                .map(|p| p.join(BULK_IP_GEO_SNAP_FILENAME));
+            let mut loaded_geo_snap = false;
+            if let Some(ref snap_path) = sibling_geo_snap {
+                if snap_path.is_file() {
+                    match IpinfoSource::open_cidr_snap_with_provenance(snap_path) {
+                        Ok((source, prov)) => {
+                            enricher.hot_swap_ipinfo(source, prov);
+                            loaded_geo_snap = true;
+                        }
+                        Err(err) => {
+                            // P2-15: NEVER crash boot on an oversize or corrupt `ip_geo.snap`;
+                            // warn and fall back cleanly to `ipinfo.mmdb`.
+                            tracing::warn!(
+                                path = %snap_path.display(),
+                                error = %format!("{err:#}"),
+                                "declarative ip_geo.snap failed to load at boot; falling back to ipinfo.mmdb"
+                            );
+                        }
+                    }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    tracing::info!(
-                        path = %mmdb_path.display(),
-                        "IPinfo MMDB feed not yet present on boot; waiting for hot-reload watcher"
-                    );
+            }
+            if !loaded_geo_snap {
+                match std::fs::metadata(mmdb_path) {
+                    Ok(_) => {
+                        let (source, prov) =
+                            IpinfoSource::open_mmdb_readfile_with_provenance(mmdb_path)?;
+                        enricher.hot_swap_ipinfo(source, prov);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        tracing::info!(
+                            path = %mmdb_path.display(),
+                            "IPinfo MMDB feed not yet present on boot; waiting for hot-reload watcher"
+                        );
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("stat IPinfo/GeoLite2 MMDB {}", mmdb_path.display())
+                        });
+                    }
                 }
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!("stat IPinfo/GeoLite2 MMDB {}", mmdb_path.display())
-                    });
-                }
+            }
+        }
+        // Load any pre-existing additive `ip_context_*.snap` files from the feeds directory
+        // (skipping individual corrupt/oversize snaps cleanly with WARN).
+        let feeds_dir_opt = ipinfo_mmdb
+            .and_then(Path::parent)
+            .or_else(|| ioc_json.and_then(Path::parent));
+        if let Some(feeds_dir) = feeds_dir_opt {
+            let (slots, provs, _failed) = load_ip_context_slots_from_dir(feeds_dir);
+            if !slots.is_empty() {
+                enricher.hot_swap_ip_context_slots(slots, provs);
             }
         }
         if let Some(ioc_path) = ioc_json {
@@ -1265,6 +2048,8 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: next.ipinfo.clone(),
                 ipinfo_provenance: next.ipinfo_provenance.clone(),
+                ip_context_slots: next.ip_context_slots.clone(),
+                ip_context_provenance: next.ip_context_provenance.clone(),
                 ioc_matcher: next.ioc_matcher.clone(),
                 ioc_provenance: next.ioc_provenance.clone(),
                 prevalence: next.prevalence.clone(),
@@ -1276,7 +2061,7 @@ impl IngestEnricher {
         assigned_gen
     }
 
-    /// Atomically hot-swap ONLY the IPinfo Lite backend + provenance (`< 10 µs`, RCU — zero lost updates).
+    /// Atomically hot-swap ONLY the IPinfo Lite / `ip_geo` backend + provenance (`< 10 µs`, RCU — zero lost updates).
     pub fn hot_swap_ipinfo(
         &self,
         ipinfo: IpinfoSource,
@@ -1291,6 +2076,8 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: Some(Arc::clone(&ipinfo_arc)),
                 ipinfo_provenance: Some(provenance.clone()),
+                ip_context_slots: cur.ip_context_slots.clone(),
+                ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: cur.ioc_matcher.clone(),
                 ioc_provenance: cur.ioc_provenance.clone(),
                 prevalence: cur.prevalence.clone(),
@@ -1300,6 +2087,43 @@ impl IngestEnricher {
             })
         });
         assigned_gen
+    }
+
+    /// Atomically hot-swap ONLY the additive `ip_context` BulkFeed slots + provenance (`< 10 µs`, RCU).
+    pub fn hot_swap_ip_context_slots(
+        &self,
+        slots: Vec<Arc<IpContextSlot>>,
+        provenance: Vec<EnrichmentProvenanceEntry>,
+    ) -> u64 {
+        let mut assigned_gen = 0u64;
+        self.snapshot.rcu(|cur| {
+            let gen = cur.generation.saturating_add(1);
+            assigned_gen = gen;
+            Arc::new(EnrichmentSnapshot {
+                generation: gen,
+                ipinfo: cur.ipinfo.clone(),
+                ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ip_context_slots: slots.clone(),
+                ip_context_provenance: provenance.clone(),
+                ioc_matcher: cur.ioc_matcher.clone(),
+                ioc_provenance: cur.ioc_provenance.clone(),
+                prevalence: cur.prevalence.clone(),
+                entity_directory: cur.entity_directory.clone(),
+                entity_directory_provenance: cur.entity_directory_provenance.clone(),
+                endpoint_paths: cur.endpoint_paths.clone(),
+            })
+        });
+        assigned_gen
+    }
+
+    /// Atomically clear all additive `ip_context` BulkFeed slots (`< 10 µs`, RCU).
+    pub fn clear_ip_context_slots(&self) -> u64 {
+        self.hot_swap_ip_context_slots(Vec::new(), Vec::new())
+    }
+
+    /// Number of loaded additive `ip_context` BulkFeed slots.
+    pub fn ip_context_slot_count(&self) -> usize {
+        self.snapshot.load().ip_context_slots.len()
     }
 
     /// Atomically hot-swap ONLY the IOC matcher + provenance (`< 10 µs`, RCU — zero lost updates,
@@ -1318,6 +2142,8 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: cur.ipinfo.clone(),
                 ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ip_context_slots: cur.ip_context_slots.clone(),
+                ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: Some(Arc::clone(&matcher_arc)),
                 ioc_provenance: provenance.clone(),
                 prevalence: cur.prevalence.clone(),
@@ -1350,6 +2176,8 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: cur.ipinfo.clone(),
                 ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ip_context_slots: cur.ip_context_slots.clone(),
+                ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: cur.ioc_matcher.clone(),
                 ioc_provenance: cur.ioc_provenance.clone(),
                 prevalence: Some(Arc::clone(&snap)),
@@ -1373,6 +2201,8 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: cur.ipinfo.clone(),
                 ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ip_context_slots: cur.ip_context_slots.clone(),
+                ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: cur.ioc_matcher.clone(),
                 ioc_provenance: cur.ioc_provenance.clone(),
                 prevalence: cur.prevalence.clone(),
@@ -1394,6 +2224,8 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: cur.ipinfo.clone(),
                 ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ip_context_slots: cur.ip_context_slots.clone(),
+                ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: cur.ioc_matcher.clone(),
                 ioc_provenance: cur.ioc_provenance.clone(),
                 prevalence: cur.prevalence.clone(),
@@ -1410,6 +2242,23 @@ impl IngestEnricher {
         self.snapshot.load().entity_directory.clone()
     }
 
+    /// Returns `true` when the active `ip_geo` slot is served by a declarative `NANOIPC1` `.snap`.
+    pub fn ip_geo_is_snap(&self) -> bool {
+        matches!(
+            self.snapshot.load().ipinfo.as_deref(),
+            Some(IpinfoSource::CidrSnap(_))
+        )
+    }
+
+    /// Returns `true` when the active `ip_geo` slot is a declarative `NANOIPC1` `.snap`
+    /// whose `hard_expiry` has passed as of `now_ms` (R2-11).
+    pub fn ip_geo_snap_is_expired_at_ms(&self, now_ms: i64) -> bool {
+        match self.snapshot.load().ipinfo.as_deref() {
+            Some(IpinfoSource::CidrSnap(snap)) => snap.is_expired_at_ms(now_ms),
+            _ => false,
+        }
+    }
+
     /// Atomically clear the active IPinfo Lite backend + provenance (`< 10 µs`, lock-free RCU).
     /// Called when `ipinfo.mmdb` is removed or passes hard expiry so stale geo/ASN data is never stamped.
     pub fn clear_ipinfo(&self) -> u64 {
@@ -1421,6 +2270,8 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: None,
                 ipinfo_provenance: None,
+                ip_context_slots: cur.ip_context_slots.clone(),
+                ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: cur.ioc_matcher.clone(),
                 ioc_provenance: cur.ioc_provenance.clone(),
                 prevalence: cur.prevalence.clone(),
@@ -1443,6 +2294,8 @@ impl IngestEnricher {
                 generation: gen,
                 ipinfo: cur.ipinfo.clone(),
                 ipinfo_provenance: cur.ipinfo_provenance.clone(),
+                ip_context_slots: cur.ip_context_slots.clone(),
+                ip_context_provenance: cur.ip_context_provenance.clone(),
                 ioc_matcher: None,
                 ioc_provenance: Vec::new(),
                 prevalence: cur.prevalence.clone(),
@@ -1564,6 +2417,7 @@ impl IngestEnricher {
             if let Some(p) = &snap.ipinfo_provenance {
                 out.push(p.clone());
             }
+            out.extend(snap.ip_context_provenance.iter().cloned());
         }
         if grant.ioc_feeds {
             out.extend(snap.ioc_provenance.iter().cloned());
@@ -1656,17 +2510,26 @@ impl IngestEnricher {
 
         let snap = self.snapshot.load();
         let do_ipinfo = grant.ipinfo_lite && snap.ipinfo.is_some();
+        let do_ip_context = grant.ipinfo_lite && !snap.ip_context_slots.is_empty();
         let do_ioc = grant.ioc_feeds && snap.ioc_matcher.is_some();
         let do_prevalence = grant.prevalence && snap.prevalence.is_some();
         let do_entity_dir = grant.entity_directory && snap.entity_directory.is_some();
-        if !do_ipinfo && !do_ioc && !do_prevalence && !do_entity_dir {
+        if !do_ipinfo && !do_ip_context && !do_ioc && !do_prevalence && !do_entity_dir {
             return bstats;
         }
 
-        // Phase 1: Batch-deduplicated public IP lookup for IPinfo Lite!
-        if let (true, Some(ipinfo)) = (do_ipinfo, snap.ipinfo.as_ref()) {
+        // Phase 1: Batch-deduplicated public IP lookup for `ip_geo` (IPinfo Lite or `ip_geo.snap`
+        // override) AND additive `ip_context` BulkFeed slots (e.g. Spur -> `<ep>.unmapped.spur`)!
+        if do_ipinfo || do_ip_context {
+            let now_ms = Utc::now().timestamp_millis();
             let mut ip_cache: HashMap<IpAddr, Option<IpinfoRecord>> =
                 HashMap::with_capacity(records.len().min(256));
+            let mut ctx_cache: HashMap<IpAddr, Vec<(String, Vec<String>, Map<String, JsonValue>)>> =
+                if do_ip_context {
+                    HashMap::with_capacity(records.len().min(256))
+                } else {
+                    HashMap::new()
+                };
 
             // Pass 1a: collect unique canonical public IPs across configured OCSF endpoint paths.
             for rec in records.iter() {
@@ -1688,15 +2551,46 @@ impl IngestEnricher {
                         bstats.private_ips_skipped += 1;
                         continue;
                     }
-                    ip_cache.entry(canon).or_insert_with(|| {
+                    let mut newly_seen = false;
+                    if let (true, Some(ipinfo)) = (do_ipinfo, snap.ipinfo.as_ref()) {
+                        ip_cache.entry(canon).or_insert_with(|| {
+                            newly_seen = true;
+                            ipinfo.lookup(canon)
+                        });
+                    }
+                    if do_ip_context {
+                        ctx_cache.entry(canon).or_insert_with(|| {
+                            newly_seen = true;
+                            let mut hits = Vec::new();
+                            for slot in &snap.ip_context_slots {
+                                if slot.snap.is_expired_at_ms(now_ms) {
+                                    continue;
+                                }
+                                if let Some(view) = slot.snap.lookup(canon) {
+                                    let map = view.to_json_map();
+                                    if !map.is_empty() {
+                                        hits.push((
+                                            slot.namespace.clone(),
+                                            slot.endpoints.clone(),
+                                            map,
+                                        ));
+                                    }
+                                }
+                            }
+                            hits
+                        });
+                    }
+                    if newly_seen {
                         bstats.unique_public_ips_looked_up += 1;
-                        ipinfo.lookup(canon)
-                    });
+                    }
                 }
             }
 
-            // Pass 1b: stamp geo/ASN onto endpoints respecting producer precedence.
-            if !ip_cache.is_empty() {
+            // Pass 1b: stamp geo/ASN and additive IP context onto endpoints.
+            // Registered BulkFeed `unmapped.<namespace>` keys are platform-owned (P2-20):
+            // strip any sender-supplied value under registered namespaces first so untrusted
+            // events can neither spoof nor suppress platform IP context.
+            if !ip_cache.is_empty() || !ctx_cache.is_empty() || do_ip_context {
                 for rec in records.iter_mut() {
                     let Some(obj) = rec.payload.as_object_mut() else {
                         continue;
@@ -1706,6 +2600,13 @@ impl IngestEnricher {
                         else {
                             continue;
                         };
+                        if do_ip_context {
+                            clear_sender_owned_ip_context_namespaces(
+                                ep_obj,
+                                ep_path,
+                                &snap.ip_context_slots,
+                            );
+                        }
                         let Some(canon) = ep_obj
                             .get("ip")
                             .and_then(JsonValue::as_str)
@@ -1714,11 +2615,20 @@ impl IngestEnricher {
                         else {
                             continue;
                         };
-                        let Some(Some(info)) = ip_cache.get(&canon) else {
-                            continue;
-                        };
-                        if stamp_ipinfo_with_precedence(ep_obj, info) {
-                            bstats.geo_stamps_applied += 1;
+                        if let Some(Some(info)) = ip_cache.get(&canon) {
+                            if stamp_ipinfo_with_precedence(ep_obj, info) {
+                                bstats.geo_stamps_applied += 1;
+                            }
+                        }
+                        if let Some(ctx_hits) = ctx_cache.get(&canon) {
+                            for (namespace, endpoints, attrs) in ctx_hits {
+                                if !endpoints.is_empty()
+                                    && !endpoints.iter().any(|e| e == ep_path)
+                                {
+                                    continue;
+                                }
+                                stamp_ip_context_platform_owned(ep_obj, namespace, attrs);
+                            }
                         }
                     }
                 }
@@ -1965,11 +2875,16 @@ fn stamp_entity_directory_record(
             if let EntityIpLookupResult::Hit(lease) =
                 ed.lookup_ip_at(tenant_id, &ip_str, event_time_ms, max_lease_age_ms, None)
             {
-                if let Some(host) = lease.hostname {
-                    if !host.trim().is_empty() {
-                        ep_obj.insert("hostname".to_string(), JsonValue::String(host));
-                        bstats.entity_ip_host_stamps += 1;
-                        stamped_fields.push(dotted_field);
+                // Cross-worker contract (W2) + R2-30: stamp at ingest ONLY when confidence is
+                // `high` (or `medium` within 5 minutes of the winning interval), never `low`
+                // carry-forward, `ambiguous`, or reassignment-suspected attributions.
+                if should_stamp_ingest_ip_lease(&lease, event_time_ms) {
+                    if let Some(host) = lease.hostname {
+                        if !host.trim().is_empty() {
+                            ep_obj.insert("hostname".to_string(), JsonValue::String(host));
+                            bstats.entity_ip_host_stamps += 1;
+                            stamped_fields.push(dotted_field);
+                        }
                     }
                 }
             }
@@ -1999,6 +2914,174 @@ fn stamp_entity_directory_record(
             }
         }
     }
+}
+
+/// Maximum distance (5 minutes) from `event_time_ms` to the winning IP lease interval
+/// permitted for stamping a `medium`-confidence attribution at ingest time (R2-30).
+const INGEST_IP_STAMP_MEDIUM_MAX_GAP_MS: i64 = 5 * 60 * 1_000;
+
+/// R2-30: Restrict ingest-time IP→host stamping to `high` confidence, or `medium`
+/// confidence ONLY when the winning interval is within 5 minutes of `event_time_ms`.
+/// NEVER stamp `low` carry-forward, `ambiguous`, or reassignment-suspected leases.
+fn should_stamp_ingest_ip_lease(
+    lease: &crate::storage::entity_directory::ResolvedIpLease,
+    event_time_ms: i64,
+) -> bool {
+    if lease.reassignment_suspected {
+        return false;
+    }
+    match lease.identity_confidence.as_str() {
+        "high" => true,
+        "medium" => {
+            if lease.valid_to_ms == i64::MAX {
+                return false;
+            }
+            let gap_ms = if event_time_ms < lease.valid_from_ms {
+                lease.valid_from_ms.saturating_sub(event_time_ms)
+            } else if event_time_ms > lease.valid_to_ms {
+                event_time_ms.saturating_sub(lease.valid_to_ms)
+            } else {
+                0
+            };
+            gap_ms <= INGEST_IP_STAMP_MEDIUM_MAX_GAP_MS
+        }
+        _ => false,
+    }
+}
+
+/// Strip any sender-supplied values under registered platform-owned BulkFeed namespaces
+/// (`<endpoint>.unmapped.<namespace>`) so untrusted events cannot spoof or suppress
+/// platform IP context (P2-20).
+fn clear_sender_owned_ip_context_namespaces(
+    ep_obj: &mut Map<String, JsonValue>,
+    ep_path: &str,
+    slots: &[Arc<IpContextSlot>],
+) {
+    let Some(unmapped_val) = ep_obj.get_mut("unmapped") else {
+        return;
+    };
+    let Some(unmapped_obj) = unmapped_val.as_object_mut() else {
+        return;
+    };
+    for slot in slots {
+        if slot.namespace.is_empty() {
+            continue;
+        }
+        if !slot.endpoints.is_empty() && !slot.endpoints.iter().any(|e| e == ep_path) {
+            continue;
+        }
+        unmapped_obj.remove(&slot.namespace);
+    }
+}
+
+/// Stamp additive BulkFeed `ip_context` fields onto an OCSF endpoint under
+/// `<endpoint>.unmapped.<namespace>` (e.g. `src_endpoint.unmapped.spur`) as platform-owned:
+/// replaces non-object `unmapped` / `unmapped.<namespace>`, merges array values across
+/// multiple platform feeds sharing a namespace, and overwrites scalar keys cleanly.
+fn stamp_ip_context_platform_owned(
+    ep_obj: &mut Map<String, JsonValue>,
+    namespace: &str,
+    attrs: &Map<String, JsonValue>,
+) -> bool {
+    if namespace.is_empty() || attrs.is_empty() {
+        return false;
+    }
+    let unmapped = ep_obj
+        .entry("unmapped".to_string())
+        .or_insert_with(|| JsonValue::Object(Map::new()));
+    if !unmapped.is_object() {
+        *unmapped = JsonValue::Object(Map::new());
+    }
+    let Some(unmapped_obj) = unmapped.as_object_mut() else {
+        return false;
+    };
+    let ns_val = unmapped_obj
+        .entry(namespace.to_string())
+        .or_insert_with(|| JsonValue::Object(Map::new()));
+    if !ns_val.is_object() {
+        *ns_val = JsonValue::Object(Map::new());
+    }
+    let Some(ns_obj) = ns_val.as_object_mut() else {
+        return false;
+    };
+    let mut stamped = false;
+    for (k, v) in attrs {
+        match (ns_obj.get_mut(k), v) {
+            // Merge distinct array elements when multiple platform feeds share one namespace.
+            (Some(JsonValue::Array(existing)), JsonValue::Array(incoming)) => {
+                for item in incoming {
+                    if !existing.contains(item) {
+                        existing.push(item.clone());
+                        stamped = true;
+                    }
+                }
+            }
+            _ => {
+                ns_obj.insert(k.clone(), v.clone());
+                stamped = true;
+            }
+        }
+    }
+    stamped
+}
+
+/// Load all valid `ip_context_*.snap` files in `dir` sorted by filename, skipping individual
+/// corrupt or oversize files with `WARN` (never failing boot or blocking sibling feeds).
+/// Returns `(loaded_slots, provenances, failed_files_with_errors)`.
+fn load_ip_context_slots_from_dir(
+    dir: &Path,
+) -> (
+    Vec<Arc<IpContextSlot>>,
+    Vec<EnrichmentProvenanceEntry>,
+    Vec<(String, FeedFileStamp, String)>,
+) {
+    let mut names = Vec::new();
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        Err(e) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %e,
+                "failed reading feeds dir for ip_context slots"
+            );
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+    };
+    for entry in rd.flatten() {
+        if let Ok(fname) = entry.file_name().into_string() {
+            if is_safe_bulk_ip_context_filename(&fname) {
+                names.push(fname);
+            }
+        }
+    }
+    names.sort();
+    let mut slots = Vec::with_capacity(names.len());
+    let mut provs = Vec::with_capacity(names.len());
+    let mut failed = Vec::new();
+    for fname in names {
+        let full = dir.join(&fname);
+        let stamp = stat_feed_file(&full);
+        match BulkIpCidrSnap::open_file_with_provenance(&full) {
+            Ok((snap, prov)) => {
+                slots.push(Arc::new(IpContextSlot::from_snap(snap)));
+                provs.push(prov);
+            }
+            Err(err) => {
+                let msg = format!(
+                    "declarative ip_context snap failed for {}: {err:#}",
+                    full.display()
+                );
+                tracing::warn!("{msg}");
+                if let Some(st) = stamp {
+                    failed.push((fname, st, msg));
+                }
+            }
+        }
+    }
+    (slots, provs, failed)
 }
 
 /// Stamp IPinfo Lite fields onto an OCSF endpoint object (`location.{country,continent}` and
@@ -2108,7 +3191,16 @@ fn collect_record_ioc_hits(
     };
     let mut hits: Vec<IocEntry> = Vec::new();
 
-    let mut check_val = |candidate: &str| {
+    let push_dedup = |hits: &mut Vec<IocEntry>, e: &IocEntry| {
+        if !hits
+            .iter()
+            .any(|h| h.provider == e.provider && h.indicator == e.indicator)
+        {
+            hits.push(e.clone());
+        }
+    };
+
+    let check_val = |hits: &mut Vec<IocEntry>, fuse_rejects: &mut usize, candidate: &str| {
         if candidate.is_empty() {
             return;
         }
@@ -2122,11 +3214,70 @@ fn collect_record_ioc_hits(
                 if e.is_expired_at(now) {
                     continue;
                 }
-                if !hits
-                    .iter()
-                    .any(|h| h.provider == e.provider && h.indicator == e.indicator)
-                {
-                    hits.push(e.clone());
+                push_dedup(hits, e);
+            }
+        }
+    };
+
+    // Port-aware endpoint IP lookup:
+    // - Bare-IP IOC entries always match regardless of port.
+    // - `ip:port` IOC entries require exact port match when the event reports a non-zero port.
+    // - When the event has no port (missing or `port == 0`), fall back to bare-IP matching while
+    //   capping `ip:port` fallback stamps to at most one highest-confidence entry per provider
+    //   (skipping providers that already matched via a bare-IP entry) so an N-port IP never
+    //   stamps N redundant enrichments.
+    let check_endpoint_ip = |hits: &mut Vec<IocEntry>,
+                             fuse_rejects: &mut usize,
+                             canon_ip: &str,
+                             ep_port: Option<u16>| {
+        if canon_ip.is_empty() {
+            return;
+        }
+        let (found, rejected) = matcher.lookup_with_stats_at(canon_ip, now);
+        if rejected {
+            *fuse_rejects += 1;
+            return;
+        }
+        let Some(entries) = found else {
+            return;
+        };
+        let mut bare_providers: BTreeSet<&str> = BTreeSet::new();
+        let mut portless_best_by_provider: std::collections::BTreeMap<&str, &IocEntry> =
+            std::collections::BTreeMap::new();
+        for e in entries {
+            if e.is_expired_at(now) {
+                continue;
+            }
+            if let Some((_, ioc_port)) = extract_bare_ip_and_port(&e.indicator) {
+                match ep_port {
+                    Some(port) => {
+                        if ioc_port == port {
+                            push_dedup(hits, e);
+                        }
+                    }
+                    None => {
+                        portless_best_by_provider
+                            .entry(e.provider.as_str())
+                            .and_modify(|cur| {
+                                if e.confidence > cur.confidence
+                                    || (e.confidence == cur.confidence
+                                        && e.indicator < cur.indicator)
+                                {
+                                    *cur = e;
+                                }
+                            })
+                            .or_insert(e);
+                    }
+                }
+            } else {
+                bare_providers.insert(e.provider.as_str());
+                push_dedup(hits, e);
+            }
+        }
+        if ep_port.is_none() {
+            for (prov, best_entry) in portless_best_by_provider {
+                if !bare_providers.contains(prov) {
+                    push_dedup(hits, best_entry);
                 }
             }
         }
@@ -2136,13 +3287,22 @@ fn collect_record_ioc_hits(
     //    and `::ffff:10.0.0.1` / `2001:db8::1` / `64:ff9b::...` are skipped!).
     for ep in endpoint_paths {
         if let Some(ep_obj) = obj.get(ep).and_then(JsonValue::as_object) {
+            let ep_port = ep_obj
+                .get("port")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                })
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0);
             if let Some(ip) = ep_obj.get("ip").and_then(JsonValue::as_str) {
                 if let Some((_, canon_ip)) = canonical_public_ip(ip) {
-                    check_val(&canon_ip);
+                    check_endpoint_ip(&mut hits, fuse_rejects, &canon_ip, ep_port);
                 }
             }
             if let Some(host) = ep_obj.get("hostname").and_then(JsonValue::as_str) {
-                check_val(host);
+                check_val(&mut hits, fuse_rejects, host);
             }
         }
     }
@@ -2153,7 +3313,7 @@ fn collect_record_ioc_hits(
         .and_then(|q| q.get("hostname"))
         .and_then(JsonValue::as_str)
     {
-        check_val(qhost.trim_end_matches('.'));
+        check_val(&mut hits, fuse_rejects, qhost.trim_end_matches('.'));
     }
 
     // 3. HTTP request URL hostname
@@ -2163,7 +3323,7 @@ fn collect_record_ioc_hits(
         .and_then(|u| u.get("hostname"))
         .and_then(JsonValue::as_str)
     {
-        check_val(uhost);
+        check_val(&mut hits, fuse_rejects, uhost);
     }
 
     // 4. Process file hashes, actor process file hashes (Sysmon EventID 23), & top-level file hashes
@@ -2180,7 +3340,7 @@ fn collect_record_ioc_hits(
         if let Some(hashes) = file_val.get("hashes").and_then(JsonValue::as_array) {
             for h in hashes {
                 if let Some(val) = h.get("value").and_then(JsonValue::as_str) {
-                    check_val(val);
+                    check_val(&mut hits, fuse_rejects, val);
                 }
             }
         }
@@ -2202,6 +3362,13 @@ fn append_lean_ioc_enrichments(payload: &mut JsonValue, hits: Vec<IocEntry>) {
         return;
     };
     for hit in hits {
+        let already_present = list.iter().any(|existing| {
+            existing.get("provider").and_then(JsonValue::as_str) == Some(hit.provider.as_str())
+                && existing.get("value").and_then(JsonValue::as_str) == Some(hit.indicator.as_str())
+        });
+        if already_present {
+            continue;
+        }
         let mut data = Map::new();
         data.insert("ioc_type".to_string(), JsonValue::String(hit.ioc_type));
         data.insert(
@@ -2265,10 +3432,14 @@ fn stat_feed_file(path: &Path) -> Option<FeedFileStamp> {
 /// Canonical object-store key for the atomic enrichment feed pointer document (D30-7).
 pub const ENRICHMENT_FEEDS_POINTER_KEY: &str = "enrichment_feeds/pointer.json";
 
-/// Maximum safety size cap when downloading an MMDB blob from object storage (512 MiB).
-const MAX_OBJECT_STORE_MMDB_BYTES: usize = 512 * 1024 * 1024;
-/// Maximum safety size cap when downloading an IOC JSON blob from object storage (128 MiB).
-const MAX_OBJECT_STORE_IOC_BYTES: usize = 128 * 1024 * 1024;
+/// Dynamic safety size cap when downloading an MMDB or `NANOIPC1` `.snap` blob from object storage.
+fn max_object_store_mmdb_bytes() -> usize {
+    nano_budget::RuntimeResourceBudget::detect().mmdb_or_radix_max_file_bytes()
+}
+/// Dynamic safety size cap when downloading an IOC JSON blob from object storage.
+fn max_object_store_ioc_bytes() -> usize {
+    nano_budget::RuntimeResourceBudget::detect().ioc_json_max_file_bytes()
+}
 
 /// Content-addressed blob reference inside `enrichment_feeds/pointer.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2298,6 +3469,12 @@ pub struct ObjectStoreFeedPointer {
     pub notice_txt: Option<ObjectStoreBlobRef>,
     #[serde(default)]
     pub bundle_manifest_json: Option<ObjectStoreBlobRef>,
+    #[serde(default)]
+    pub ip_geo_snap: Option<ObjectStoreBlobRef>,
+    #[serde(default)]
+    pub ip_context_snaps: BTreeMap<String, ObjectStoreBlobRef>,
+    #[serde(default)]
+    pub bulk_ioc_files: BTreeMap<String, ObjectStoreBlobRef>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2305,6 +3482,7 @@ struct ObjectStoreSyncOutcome {
     pointer_found: bool,
     generation: u64,
     ipinfo_absent_in_pointer: bool,
+    ip_geo_snap_absent_in_pointer: bool,
     ioc_absent_in_pointer: bool,
 }
 
@@ -2370,6 +3548,10 @@ pub struct ObjectStoreFeedSync {
     cache_dir: PathBuf,
     last_generation: Option<u64>,
     last_ipinfo_sha256: Option<String>,
+    last_ip_geo_snap_sha256: Option<String>,
+    failed_ip_geo_snap_sha256: Option<String>,
+    last_ip_context_shas: BTreeMap<String, String>,
+    failed_ip_context_shas: BTreeMap<String, String>,
     last_ioc_sha256: Option<String>,
 }
 
@@ -2383,6 +3565,10 @@ impl ObjectStoreFeedSync {
             cache_dir,
             last_generation: None,
             last_ipinfo_sha256: None,
+            last_ip_geo_snap_sha256: None,
+            failed_ip_geo_snap_sha256: None,
+            last_ip_context_shas: BTreeMap::new(),
+            failed_ip_context_shas: BTreeMap::new(),
             last_ioc_sha256: None,
         }
     }
@@ -2399,46 +3585,73 @@ impl ObjectStoreFeedSync {
         Ok(outcome.generation)
     }
 
+    fn download_verified_classified(
+        &self,
+        blob: &ObjectStoreBlobRef,
+        max_bytes: usize,
+    ) -> std::result::Result<Vec<u8>, BlobDownloadError> {
+        // M-4: Pre-flight `HEAD` size check BEFORE allocating/downloading payload bytes.
+        let meta = self
+            .store
+            .head(&blob.key)
+            .with_context(|| format!("head enrichment blob {}", blob.key))
+            .map_err(BlobDownloadError::TransientIo)?;
+        if meta.size > max_bytes as u64 {
+            return Err(BlobDownloadError::PermanentValidation(anyhow::anyhow!(
+                "enrichment blob {} head size {} exceeds cap {}",
+                blob.key,
+                meta.size,
+                max_bytes
+            )));
+        }
+        let bytes = self
+            .store
+            .get_all(&blob.key)
+            .with_context(|| format!("fetch enrichment blob {}", blob.key))
+            .map_err(BlobDownloadError::TransientIo)?;
+        if bytes.len() > max_bytes {
+            return Err(BlobDownloadError::PermanentValidation(anyhow::anyhow!(
+                "enrichment blob {} size {} exceeds cap {}",
+                blob.key,
+                bytes.len(),
+                max_bytes
+            )));
+        }
+        let actual = sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(blob.sha256.trim()) {
+            return Err(BlobDownloadError::PermanentValidation(anyhow::anyhow!(
+                "enrichment blob {} sha256 mismatch: expected {}, got {}",
+                blob.key,
+                blob.sha256,
+                actual
+            )));
+        }
+        Ok(bytes)
+    }
+
     fn download_verified(
         &self,
         blob: &ObjectStoreBlobRef,
         max_bytes: usize,
     ) -> anyhow::Result<Vec<u8>> {
-        // M-4: Pre-flight `HEAD` size check BEFORE allocating/downloading payload bytes.
-        let meta = self
-            .store
-            .head(&blob.key)
-            .with_context(|| format!("head enrichment blob {}", blob.key))?;
-        if meta.size > max_bytes as u64 {
-            anyhow::bail!(
-                "enrichment blob {} head size {} exceeds cap {}",
-                blob.key,
-                meta.size,
-                max_bytes
-            );
-        }
-        let bytes = self
-            .store
-            .get_all(&blob.key)
-            .with_context(|| format!("fetch enrichment blob {}", blob.key))?;
-        if bytes.len() > max_bytes {
-            anyhow::bail!(
-                "enrichment blob {} size {} exceeds cap {}",
-                blob.key,
-                bytes.len(),
-                max_bytes
-            );
-        }
-        let actual = sha256_hex(&bytes);
-        if !actual.eq_ignore_ascii_case(blob.sha256.trim()) {
-            anyhow::bail!(
-                "enrichment blob {} sha256 mismatch: expected {}, got {}",
-                blob.key,
-                blob.sha256,
-                actual
-            );
-        }
-        Ok(bytes)
+        self.download_verified_classified(blob, max_bytes)
+            .map_err(BlobDownloadError::into_anyhow)
+    }
+
+    fn download_and_write_verified_snap(
+        &self,
+        blob: &ObjectStoreBlobRef,
+        max_bytes: usize,
+        local_filename: &str,
+    ) -> std::result::Result<(), BlobDownloadError> {
+        let bytes = self.download_verified_classified(blob, max_bytes)?;
+        BulkIpCidrSnap::validate_header_and_checksum(&bytes)
+            .with_context(|| format!("validate NANOIPC1 snap {}", blob.key))
+            .map_err(BlobDownloadError::PermanentValidation)?;
+        write_feed_file_atomic(&self.cache_dir, local_filename, &bytes)
+            .with_context(|| format!("write synced {local_filename}"))
+            .map_err(BlobDownloadError::TransientIo)?;
+        Ok(())
     }
 
     fn sync_once(&mut self) -> anyhow::Result<ObjectStoreSyncOutcome> {
@@ -2487,20 +3700,49 @@ impl ObjectStoreFeedSync {
             .ipinfo_mmdb
             .as_ref()
             .filter(|b| !is_rfc3339_expired(b.hard_expiry.as_deref(), now));
+        let active_ip_geo_snap = pointer
+            .ip_geo_snap
+            .as_ref()
+            .filter(|b| !is_rfc3339_expired(b.hard_expiry.as_deref(), now));
         let active_ioc = pointer.merged_ioc_json.as_ref();
 
         let mmdb_path = self.cache_dir.join("ipinfo.mmdb");
+        let ip_geo_snap_path = self.cache_dir.join(BULK_IP_GEO_SNAP_FILENAME);
         let ioc_path = self.cache_dir.join("ioc.json");
 
         // Fast no-op when generation matches AND local file presence matches expiry/pointer state.
+        let ip_geo_snap_synced_or_failed = match active_ip_geo_snap {
+            Some(b) => {
+                (ip_geo_snap_path.is_file()
+                    && self.last_ip_geo_snap_sha256.as_deref() == Some(b.sha256.as_str()))
+                    || self.failed_ip_geo_snap_sha256.as_deref() == Some(b.sha256.as_str())
+            }
+            None => !ip_geo_snap_path.is_file(),
+        };
+        let all_ip_context_synced_or_failed = pointer.ip_context_snaps.iter().all(|(fname, blob)| {
+            if !is_safe_bulk_ip_context_filename(fname)
+                || is_rfc3339_expired(blob.hard_expiry.as_deref(), now)
+            {
+                return true;
+            }
+            let local_ok = self.cache_dir.join(fname).is_file()
+                && self.last_ip_context_shas.get(fname).map(String::as_str)
+                    == Some(blob.sha256.as_str());
+            let pinned_failed = self.failed_ip_context_shas.get(fname).map(String::as_str)
+                == Some(blob.sha256.as_str());
+            local_ok || pinned_failed
+        });
         if self.last_generation == Some(pointer.generation)
             && mmdb_path.is_file() == active_ipinfo.is_some()
+            && ip_geo_snap_synced_or_failed
+            && all_ip_context_synced_or_failed
             && ioc_path.is_file() == active_ioc.is_some()
         {
             return Ok(ObjectStoreSyncOutcome {
                 pointer_found: true,
                 generation: pointer.generation,
                 ipinfo_absent_in_pointer: active_ipinfo.is_none(),
+                ip_geo_snap_absent_in_pointer: active_ip_geo_snap.is_none(),
                 ioc_absent_in_pointer: active_ioc.is_none(),
             });
         }
@@ -2512,12 +3754,16 @@ impl ObjectStoreFeedSync {
             )
         })?;
 
+        let max_mmdb = max_object_store_mmdb_bytes();
+        let max_ioc = max_object_store_ioc_bytes();
+        let mut had_transient_snap_error = false;
+
         match active_ipinfo {
             Some(blob) => {
                 if !(mmdb_path.is_file()
                     && self.last_ipinfo_sha256.as_deref() == Some(blob.sha256.as_str()))
                 {
-                    let bytes = self.download_verified(blob, MAX_OBJECT_STORE_MMDB_BYTES)?;
+                    let bytes = self.download_verified(blob, max_mmdb)?;
                     write_feed_file_atomic(&self.cache_dir, "ipinfo.mmdb", &bytes)
                         .context("write synced ipinfo.mmdb")?;
                     self.last_ipinfo_sha256 = Some(blob.sha256.clone());
@@ -2529,12 +3775,126 @@ impl ObjectStoreFeedSync {
             }
         }
 
+        // P2-15 + R2-24: NEVER short-circuit before `ip_context` / `ioc.json` sync if an
+        // `ip_geo.snap` blob fails. Pin the sha256 as permanently failed ONLY on deterministic
+        // validation errors (oversize, sha256 mismatch, corrupt NANOIPC1 header/checksum);
+        // NEVER pin on transient object-store/network/filesystem I/O errors so the next poll retries!
+        match active_ip_geo_snap {
+            Some(blob) => {
+                let already_ok = ip_geo_snap_path.is_file()
+                    && self.last_ip_geo_snap_sha256.as_deref() == Some(blob.sha256.as_str());
+                let already_failed =
+                    self.failed_ip_geo_snap_sha256.as_deref() == Some(blob.sha256.as_str());
+                if !already_ok && !already_failed {
+                    match self.download_and_write_verified_snap(
+                        blob,
+                        max_mmdb,
+                        BULK_IP_GEO_SNAP_FILENAME,
+                    ) {
+                        Ok(()) => {
+                            self.last_ip_geo_snap_sha256 = Some(blob.sha256.clone());
+                            self.failed_ip_geo_snap_sha256 = None;
+                        }
+                        Err(BlobDownloadError::PermanentValidation(err)) => {
+                            tracing::warn!(
+                                key = %blob.key,
+                                sha256 = %blob.sha256,
+                                error = %format!("{err:#}"),
+                                "pinning invalid ip_geo.snap blob as permanently failed; continuing sync and falling back to ipinfo.mmdb"
+                            );
+                            self.failed_ip_geo_snap_sha256 = Some(blob.sha256.clone());
+                        }
+                        Err(BlobDownloadError::TransientIo(err)) => {
+                            tracing::warn!(
+                                key = %blob.key,
+                                error = %format!("{err:#}"),
+                                "transient object-store/IO error downloading ip_geo.snap; will retry on next poll"
+                            );
+                            had_transient_snap_error = true;
+                        }
+                    }
+                }
+            }
+            None => {
+                let _ = remove_feed_file_if_exists(&ip_geo_snap_path);
+                self.last_ip_geo_snap_sha256 = None;
+                self.failed_ip_geo_snap_sha256 = None;
+            }
+        }
+
+        // Sync additive `ip_context_<slug>.snap` files and remove stale/expired ones.
+        // Per-file failures warn and skip without blocking sibling context snaps or `ioc.json`.
+        let mut active_ctx_names = BTreeSet::new();
+        for (fname, blob) in &pointer.ip_context_snaps {
+            if !is_safe_bulk_ip_context_filename(fname)
+                || is_rfc3339_expired(blob.hard_expiry.as_deref(), now)
+            {
+                continue;
+            }
+            active_ctx_names.insert(fname.clone());
+            let local_path = self.cache_dir.join(fname);
+            let already_ok = local_path.is_file()
+                && self
+                    .last_ip_context_shas
+                    .get(fname)
+                    .map(String::as_str)
+                    == Some(blob.sha256.as_str());
+            let already_failed = self
+                .failed_ip_context_shas
+                .get(fname)
+                .map(String::as_str)
+                == Some(blob.sha256.as_str());
+            if already_ok || already_failed {
+                continue;
+            }
+            match self.download_and_write_verified_snap(blob, max_mmdb, fname) {
+                Ok(()) => {
+                    self.last_ip_context_shas
+                        .insert(fname.clone(), blob.sha256.clone());
+                    self.failed_ip_context_shas.remove(fname);
+                }
+                Err(BlobDownloadError::PermanentValidation(err)) => {
+                    tracing::warn!(
+                        file = %fname,
+                        key = %blob.key,
+                        sha256 = %blob.sha256,
+                        error = %format!("{err:#}"),
+                        "pinning invalid ip_context snap blob as permanently failed; continuing sync"
+                    );
+                    self.failed_ip_context_shas
+                        .insert(fname.clone(), blob.sha256.clone());
+                }
+                Err(BlobDownloadError::TransientIo(err)) => {
+                    tracing::warn!(
+                        file = %fname,
+                        key = %blob.key,
+                        error = %format!("{err:#}"),
+                        "transient object-store/IO error downloading ip_context snap; will retry on next poll"
+                    );
+                    had_transient_snap_error = true;
+                }
+            }
+        }
+        let stale_ctx: Vec<String> = self
+            .last_ip_context_shas
+            .keys()
+            .filter(|k| !active_ctx_names.contains(*k))
+            .cloned()
+            .collect();
+        for stale in stale_ctx {
+            self.last_ip_context_shas.remove(&stale);
+            self.failed_ip_context_shas.remove(&stale);
+            let _ = remove_feed_file_if_exists(&self.cache_dir.join(&stale));
+        }
+        self.failed_ip_context_shas
+            .retain(|k, _| active_ctx_names.contains(k));
+
         match active_ioc {
             Some(blob) => {
                 if !(ioc_path.is_file()
                     && self.last_ioc_sha256.as_deref() == Some(blob.sha256.as_str()))
                 {
-                    let bytes = self.download_verified(blob, MAX_OBJECT_STORE_IOC_BYTES)?;
+                    let bytes = self.download_verified(blob, max_ioc)?;
                     write_feed_file_atomic(&self.cache_dir, "ioc.json", &bytes)
                         .context("write synced ioc.json")?;
                     self.last_ioc_sha256 = Some(blob.sha256.clone());
@@ -2546,13 +3906,33 @@ impl ObjectStoreFeedSync {
             }
         }
 
-        self.last_generation = Some(pointer.generation);
+        if !had_transient_snap_error {
+            self.last_generation = Some(pointer.generation);
+        }
         Ok(ObjectStoreSyncOutcome {
             pointer_found: true,
             generation: pointer.generation,
             ipinfo_absent_in_pointer: active_ipinfo.is_none(),
+            ip_geo_snap_absent_in_pointer: active_ip_geo_snap.is_none(),
             ioc_absent_in_pointer: active_ioc.is_none(),
         })
+    }
+}
+
+/// Classification of blob download/verification errors for R2-24 permanent failure pinning.
+#[derive(Debug)]
+enum BlobDownloadError {
+    /// Deterministic validation error (oversize, SHA-256 mismatch, corrupt NANOIPC1 header/checksum).
+    PermanentValidation(anyhow::Error),
+    /// Transient object-store, network, or local filesystem I/O error — retry on next poll.
+    TransientIo(anyhow::Error),
+}
+
+impl BlobDownloadError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::PermanentValidation(err) | Self::TransientIo(err) => err,
+        }
     }
 }
 
@@ -2574,9 +3954,15 @@ pub struct FeedReloadOutcome {
 /// renamed into place, and clears active feeds immediately when files are removed or expire.
 pub struct EnrichmentFeedReloader {
     enricher: Arc<IngestEnricher>,
+    feeds_dir: Option<PathBuf>,
     ipinfo_mmdb: Option<PathBuf>,
     ipinfo_stamp: Option<FeedFileStamp>,
     ipinfo_failed_stamp: Option<FeedFileStamp>,
+    ip_geo_snap: Option<PathBuf>,
+    ip_geo_snap_stamp: Option<FeedFileStamp>,
+    ip_geo_snap_failed_stamp: Option<FeedFileStamp>,
+    ip_context_stamps: BTreeMap<String, FeedFileStamp>,
+    ip_context_failed_stamps: BTreeMap<String, FeedFileStamp>,
     ioc_json: Option<PathBuf>,
     ioc_stamp: Option<FeedFileStamp>,
     ioc_failed_stamp: Option<FeedFileStamp>,
@@ -2591,13 +3977,49 @@ impl EnrichmentFeedReloader {
         ipinfo_mmdb: Option<PathBuf>,
         ioc_json: Option<PathBuf>,
     ) -> Self {
-        let ipinfo_stamp = ipinfo_mmdb.as_deref().and_then(stat_feed_file);
+        let feeds_dir = ipinfo_mmdb
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| ioc_json.as_deref().and_then(Path::parent))
+            .map(Path::to_path_buf);
+        let ip_geo_snap = feeds_dir
+            .as_deref()
+            .map(|d| d.join(BULK_IP_GEO_SNAP_FILENAME));
+        let ip_geo_on_disk = ip_geo_snap.as_deref().and_then(stat_feed_file);
+        // P2-15: only mark `ip_geo.snap` as loaded if the enricher actually loaded a snap
+        // at boot; if a bad snap existed at boot and fell back to `ipinfo.mmdb`, record it as
+        // failed so we neither skip `ipinfo.mmdb` nor spin retrying the same bad snap.
+        let (ip_geo_snap_stamp, ip_geo_snap_failed_stamp) = if enricher.ip_geo_is_snap() {
+            (ip_geo_on_disk, None)
+        } else {
+            (None, ip_geo_on_disk)
+        };
+        let ipinfo_on_disk = ipinfo_mmdb.as_deref().and_then(stat_feed_file);
+        let ipinfo_stamp = if enricher.ipinfo_loaded() && !enricher.ip_geo_is_snap() {
+            ipinfo_on_disk
+        } else {
+            None
+        };
+        let ip_context_stamps = if enricher.ip_context_slot_count() > 0 {
+            feeds_dir
+                .as_deref()
+                .map(scan_ip_context_stamps)
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
         let ioc_stamp = ioc_json.as_deref().and_then(stat_feed_file);
         Self {
             enricher,
+            feeds_dir,
             ipinfo_mmdb,
             ipinfo_stamp,
             ipinfo_failed_stamp: None,
+            ip_geo_snap,
+            ip_geo_snap_stamp,
+            ip_geo_snap_failed_stamp,
+            ip_context_stamps,
+            ip_context_failed_stamps: BTreeMap::new(),
             ioc_json,
             ioc_stamp,
             ioc_failed_stamp: None,
@@ -2615,6 +4037,20 @@ impl EnrichmentFeedReloader {
         cache_dir: PathBuf,
     ) -> Self {
         let mut reloader = Self::new(enricher, ipinfo_mmdb, ioc_json);
+        if reloader.feeds_dir.is_none() {
+            reloader.feeds_dir = Some(cache_dir.clone());
+            reloader.ip_geo_snap = Some(cache_dir.join(BULK_IP_GEO_SNAP_FILENAME));
+            let on_disk = reloader.ip_geo_snap.as_deref().and_then(stat_feed_file);
+            if reloader.enricher.ip_geo_is_snap() {
+                reloader.ip_geo_snap_stamp = on_disk;
+            } else {
+                reloader.ip_geo_snap_stamp = None;
+                reloader.ip_geo_snap_failed_stamp = on_disk;
+            }
+            if reloader.enricher.ip_context_slot_count() > 0 {
+                reloader.ip_context_stamps = scan_ip_context_stamps(&cache_dir);
+            }
+        }
         reloader.object_store_sync = Some(ObjectStoreFeedSync::new(store, cache_dir));
         reloader
     }
@@ -2636,6 +4072,11 @@ impl EnrichmentFeedReloader {
     /// `(mtime, inode, len)` changed, and clear active feeds when files are removed/expired.
     /// On read/parse failure, logs an error and preserves the previously active live snapshot.
     pub fn poll_once(&mut self) -> FeedReloadOutcome {
+        self.poll_once_at(Utc::now().timestamp_millis())
+    }
+
+    /// Deterministic clock variant of [`Self::poll_once`] for hard-expiry evaluation & tests (R2-11).
+    pub fn poll_once_at(&mut self, now_ms: i64) -> FeedReloadOutcome {
         let mut out = FeedReloadOutcome::default();
         let mut sync_outcome = ObjectStoreSyncOutcome::default();
 
@@ -2654,49 +4095,213 @@ impl EnrichmentFeedReloader {
             }
         }
 
-        if let Some(ref path) = self.ipinfo_mmdb {
-            let cur_stamp = stat_feed_file(path);
-            if cur_stamp.is_none() {
-                let should_clear = self.ipinfo_stamp.is_some()
-                    || (sync_outcome.pointer_found
-                        && sync_outcome.ipinfo_absent_in_pointer
-                        && self.enricher.ipinfo_loaded());
-                if should_clear {
-                    let t_swap = Instant::now();
-                    let gen = self.enricher.clear_ipinfo();
-                    let swap_us = t_swap.elapsed().as_micros() as u64;
+        // 1. `ip_geo` slot: declarative `ip_geo.snap` takes precedence over `ipinfo.mmdb` ONLY
+        // when it loads cleanly and is NOT past `hard_expiry`. If `ip_geo.snap` is corrupt,
+        // oversize, or expired (at open or while loaded), treat it as removed so single-node
+        // file mode falls back cleanly to `ipinfo.mmdb` (P2-15, R2-11).
+        let mut ip_geo_snap_active = false;
+        let mut ip_geo_snap_just_removed = false;
+        if let Some(ref snap_path) = self.ip_geo_snap {
+            let cur_snap_stamp = stat_feed_file(snap_path);
+            if cur_snap_stamp.is_some() {
+                if cur_snap_stamp != self.ip_geo_snap_stamp
+                    && cur_snap_stamp != self.ip_geo_snap_failed_stamp
+                {
+                    match IpinfoSource::open_cidr_snap_with_provenance_at(snap_path, now_ms) {
+                        Ok((source, prov)) => {
+                            let rev = prov.revision.clone();
+                            let t_swap = Instant::now();
+                            let gen = self.enricher.hot_swap_ipinfo(source, prov);
+                            let swap_us = t_swap.elapsed().as_micros() as u64;
+                            self.ip_geo_snap_stamp = cur_snap_stamp;
+                            self.ip_geo_snap_failed_stamp = None;
+                            ip_geo_snap_active = true;
+                            out.ipinfo_reloaded = true;
+                            out.ipinfo_swap_us = Some(swap_us);
+                            tracing::info!(
+                                "hot-reloaded declarative ip_geo.snap {} (rev={rev}, gen={gen}, swap={swap_us}µs)",
+                                snap_path.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.ip_geo_snap_failed_stamp = cur_snap_stamp;
+                            let msg = format!(
+                                "declarative ip_geo.snap hot-reload failed for {}: {err:#}",
+                                snap_path.display()
+                            );
+                            tracing::warn!("{msg}");
+                            out.errors.push(msg);
+                            // Keep previous working snap active ONLY if still valid & not expired;
+                            // otherwise retire it and fall back cleanly to `ipinfo.mmdb` (R2-11).
+                            if self.ip_geo_snap_stamp.is_some()
+                                && self.enricher.ip_geo_is_snap()
+                                && !self.enricher.ip_geo_snap_is_expired_at_ms(now_ms)
+                            {
+                                ip_geo_snap_active = true;
+                            } else if self.ip_geo_snap_stamp.is_some()
+                                || self.enricher.ip_geo_is_snap()
+                            {
+                                self.ip_geo_snap_stamp = None;
+                                ip_geo_snap_active = false;
+                                ip_geo_snap_just_removed = true;
+                                self.ipinfo_stamp = None;
+                                self.ipinfo_failed_stamp = None;
+                            }
+                        }
+                    }
+                } else if self.ip_geo_snap_stamp.is_some() && self.enricher.ip_geo_is_snap() {
+                    if self.enricher.ip_geo_snap_is_expired_at_ms(now_ms) {
+                        // R2-11: Loaded `ip_geo.snap` has crossed `hard_expiry` — retire it
+                        // as removed and force fallback reload of `ipinfo.mmdb` (or clear geo).
+                        tracing::warn!(
+                            path = %snap_path.display(),
+                            "loaded declarative ip_geo.snap passed hard_expiry; retiring override and falling back to ipinfo.mmdb"
+                        );
+                        self.ip_geo_snap_failed_stamp = cur_snap_stamp;
+                        self.ip_geo_snap_stamp = None;
+                        ip_geo_snap_active = false;
+                        ip_geo_snap_just_removed = true;
+                        self.ipinfo_stamp = None;
+                        self.ipinfo_failed_stamp = None;
+                    } else {
+                        ip_geo_snap_active = true;
+                    }
+                }
+            } else if self.ip_geo_snap_stamp.is_some() || self.ip_geo_snap_failed_stamp.is_some() {
+                let was_active = self.ip_geo_snap_stamp.is_some();
+                self.ip_geo_snap_stamp = None;
+                self.ip_geo_snap_failed_stamp = None;
+                if was_active {
+                    ip_geo_snap_just_removed = true;
+                    // Force `ipinfo.mmdb` below to re-load if present on disk!
                     self.ipinfo_stamp = None;
                     self.ipinfo_failed_stamp = None;
-                    out.ipinfo_reloaded = true;
-                    out.ipinfo_cleared = true;
-                    out.ipinfo_swap_us = Some(swap_us);
-                    tracing::info!(
-                        "cleared IPinfo MMDB from IngestEnricher (removed/expired: {}, gen={gen}, swap={swap_us}µs)",
-                        path.display()
-                    );
                 }
-            } else if cur_stamp != self.ipinfo_stamp && cur_stamp != self.ipinfo_failed_stamp {
-                match IpinfoSource::open_mmdb_readfile_with_provenance(path) {
-                    Ok((source, prov)) => {
-                        let rev = prov.revision.clone();
+            }
+        }
+
+        if !ip_geo_snap_active {
+            if let Some(ref path) = self.ipinfo_mmdb {
+                let cur_stamp = stat_feed_file(path);
+                if cur_stamp.is_none() {
+                    let should_clear = self.ipinfo_stamp.is_some()
+                        || ip_geo_snap_just_removed
+                        || (sync_outcome.pointer_found
+                            && sync_outcome.ipinfo_absent_in_pointer
+                            && sync_outcome.ip_geo_snap_absent_in_pointer
+                            && self.enricher.ipinfo_loaded());
+                    if should_clear {
                         let t_swap = Instant::now();
-                        let gen = self.enricher.hot_swap_ipinfo(source, prov);
+                        let gen = self.enricher.clear_ipinfo();
                         let swap_us = t_swap.elapsed().as_micros() as u64;
-                        self.ipinfo_stamp = cur_stamp;
+                        self.ipinfo_stamp = None;
                         self.ipinfo_failed_stamp = None;
                         out.ipinfo_reloaded = true;
+                        out.ipinfo_cleared = true;
                         out.ipinfo_swap_us = Some(swap_us);
                         tracing::info!(
-                            "hot-reloaded IPinfo/GeoLite2 MMDB {} (rev={rev}, gen={gen}, swap={swap_us}µs)",
+                            "cleared IPinfo MMDB from IngestEnricher (removed/expired: {}, gen={gen}, swap={swap_us}µs)",
                             path.display()
                         );
                     }
-                    Err(err) => {
-                        self.ipinfo_failed_stamp = cur_stamp;
-                        let msg = format!("IPinfo MMDB hot-reload failed for {}: {err:#}", path.display());
-                        tracing::warn!("{msg}");
+                } else if cur_stamp != self.ipinfo_stamp && cur_stamp != self.ipinfo_failed_stamp {
+                    match IpinfoSource::open_mmdb_readfile_with_provenance(path) {
+                        Ok((source, prov)) => {
+                            let rev = prov.revision.clone();
+                            let t_swap = Instant::now();
+                            let gen = self.enricher.hot_swap_ipinfo(source, prov);
+                            let swap_us = t_swap.elapsed().as_micros() as u64;
+                            self.ipinfo_stamp = cur_stamp;
+                            self.ipinfo_failed_stamp = None;
+                            out.ipinfo_reloaded = true;
+                            out.ipinfo_swap_us = Some(swap_us);
+                            tracing::info!(
+                                "hot-reloaded IPinfo/GeoLite2 MMDB {} (rev={rev}, gen={gen}, swap={swap_us}µs)",
+                                path.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.ipinfo_failed_stamp = cur_stamp;
+                            let msg = format!(
+                                "IPinfo MMDB hot-reload failed for {}: {err:#}",
+                                path.display()
+                            );
+                            tracing::warn!("{msg}");
+                            out.errors.push(msg);
+                            if ip_geo_snap_just_removed && self.enricher.ip_geo_is_snap() {
+                                let t_swap = Instant::now();
+                                let _ = self.enricher.clear_ipinfo();
+                                out.ipinfo_reloaded = true;
+                                out.ipinfo_cleared = true;
+                                out.ipinfo_swap_us = Some(t_swap.elapsed().as_micros() as u64);
+                            }
+                        }
+                    }
+                }
+            } else if ip_geo_snap_just_removed && self.enricher.ipinfo_loaded() {
+                let t_swap = Instant::now();
+                let gen = self.enricher.clear_ipinfo();
+                let swap_us = t_swap.elapsed().as_micros() as u64;
+                out.ipinfo_reloaded = true;
+                out.ipinfo_cleared = true;
+                out.ipinfo_swap_us = Some(swap_us);
+                tracing::info!(
+                    "cleared declarative ip_geo.snap from IngestEnricher (gen={gen}, swap={swap_us}µs)"
+                );
+            }
+        }
+
+        // 2. Additive `ip_context_<slug>.snap` BulkFeed slots (e.g. Spur) with per-file failed
+        // stamps so a corrupt/oversize snap never retry-loops or blocks valid sibling snaps (P2-15).
+        if let Some(ref feeds_dir) = self.feeds_dir {
+            let cur_ctx_stamps = scan_ip_context_stamps(feeds_dir);
+            // Drop failed stamps for removed or modified files.
+            self.ip_context_failed_stamps
+                .retain(|fname, failed_st| cur_ctx_stamps.get(fname) == Some(failed_st));
+            // Effective candidate map excludes files currently pinned in `ip_context_failed_stamps`.
+            let needs_reload = cur_ctx_stamps.iter().any(|(fname, st)| {
+                self.ip_context_stamps.get(fname) != Some(st)
+                    && self.ip_context_failed_stamps.get(fname) != Some(st)
+            }) || self
+                .ip_context_stamps
+                .keys()
+                .any(|fname| !cur_ctx_stamps.contains_key(fname));
+            if needs_reload {
+                if cur_ctx_stamps.is_empty() {
+                    let t_swap = Instant::now();
+                    let gen = self.enricher.clear_ip_context_slots();
+                    let swap_us = t_swap.elapsed().as_micros() as u64;
+                    self.ip_context_stamps.clear();
+                    self.ip_context_failed_stamps.clear();
+                    out.ipinfo_reloaded = true;
+                    out.ipinfo_swap_us = Some(swap_us);
+                    tracing::info!(
+                        "cleared declarative ip_context slots from IngestEnricher (gen={gen}, swap={swap_us}µs)"
+                    );
+                } else {
+                    let (slots, provs, failed) = load_ip_context_slots_from_dir(feeds_dir);
+                    let mut next_loaded = BTreeMap::new();
+                    for (fname, st) in &cur_ctx_stamps {
+                        if !failed.iter().any(|(f, _, _)| f == fname) {
+                            next_loaded.insert(fname.clone(), st.clone());
+                            self.ip_context_failed_stamps.remove(fname);
+                        }
+                    }
+                    for (fname, st, msg) in failed {
+                        self.ip_context_failed_stamps.insert(fname, st);
                         out.errors.push(msg);
                     }
+                    let n_slots = slots.len();
+                    let t_swap = Instant::now();
+                    let gen = self.enricher.hot_swap_ip_context_slots(slots, provs);
+                    let swap_us = t_swap.elapsed().as_micros() as u64;
+                    self.ip_context_stamps = next_loaded;
+                    out.ipinfo_reloaded = true;
+                    out.ipinfo_swap_us = Some(swap_us);
+                    tracing::info!(
+                        "hot-reloaded {n_slots} declarative ip_context slot(s) from {} (gen={gen}, swap={swap_us}µs)",
+                        feeds_dir.display()
+                    );
                 }
             }
         }
@@ -2754,6 +4359,25 @@ impl EnrichmentFeedReloader {
 
         out
     }
+}
+
+fn scan_ip_context_stamps(dir: &Path) -> BTreeMap<String, FeedFileStamp> {
+    let mut out = BTreeMap::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let Ok(fname) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_safe_bulk_ip_context_filename(&fname) {
+            continue;
+        }
+        if let Some(stamp) = stat_feed_file(&entry.path()) {
+            out.insert(fname, stamp);
+        }
+    }
+    out
 }
 
 /// Handle to a background mtime/inode + optional object-store enrichment feed watcher thread.
@@ -2958,19 +4582,14 @@ pub const DEFAULT_PREVALENCE_MAX_ENTITIES: usize = 500_000;
 pub const PREVALENCE_MAX_ENTITIES_ENV: &str = "NANO_PREVALENCE_MAX_ENTITIES";
 
 /// Resolve the default [`PrevalenceBuilder`] entity cap: honors `NANO_PREVALENCE_MAX_ENTITIES`
-/// when set, otherwise auto-scales to `150_000` on `<= 5 GiB` containers and
-/// [`DEFAULT_PREVALENCE_MAX_ENTITIES`] (`500_000`) on larger hosts.
+/// when set, otherwise auto-scales smoothly via `nano_budget::RuntimeResourceBudget::detect()`.
 pub fn configured_prevalence_max_entities() -> usize {
     if let Ok(raw) = std::env::var(PREVALENCE_MAX_ENTITIES_ENV) {
         if let Ok(n) = raw.trim().parse::<usize>() {
             return n.clamp(1_000, 5_000_000);
         }
     }
-    if crate::sizing::effective_container_memory_mib() <= 5_120 {
-        150_000
-    } else {
-        DEFAULT_PREVALENCE_MAX_ENTITIES
-    }
+    nano_budget::RuntimeResourceBudget::detect().prevalence_max_entities()
 }
 
 /// Compact 64-register 6-bit HyperLogLog sketch (`64 * 6 = 384 bits = 48 bytes` exact!).
@@ -4060,6 +5679,11 @@ pub const PREVALENCE_BUILDER_STATE_EXT261_MAGIC: [u8; 8] = *b"PBEXT261";
 /// Current lossless builder-state format version.
 pub const PREVALENCE_BUILDER_STATE_VERSION: u32 = 2;
 /// Hard cap on the decompressed size of a builder-state blob (anti-zip-bomb / anti-OOM).
+/// Dynamic cap on persisted `OCSFPBS2` prevalence builder state size (scaled via `nano-budget`).
+pub fn configured_max_prevalence_builder_state_bytes() -> usize {
+    nano_budget::RuntimeResourceBudget::detect().prevalence_builder_state_max_bytes()
+}
+
 pub const MAX_PREVALENCE_BUILDER_STATE_BYTES: usize = 512 * 1024 * 1024;
 /// Suffix appended to the snapshot object key / file name for the v2 builder state.
 pub const PREVALENCE_BUILDER_STATE_SUFFIX: &str = ".state";
@@ -4185,9 +5809,10 @@ impl DecodedPrevalenceState {
         if version != PREVALENCE_BUILDER_STATE_VERSION {
             anyhow::bail!("unsupported prevalence builder state version {version}");
         }
+        let max_state_bytes = configured_max_prevalence_builder_state_bytes();
         let body_len = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
-        if body_len > MAX_PREVALENCE_BUILDER_STATE_BYTES as u64 {
-            anyhow::bail!("prevalence builder state body {body_len} exceeds cap");
+        if body_len > max_state_bytes as u64 {
+            anyhow::bail!("prevalence builder state body {body_len} exceeds cap {max_state_bytes}");
         }
         let expected = u64::from_le_bytes(bytes[20..28].try_into().unwrap());
         let compressed = &bytes[28..];
@@ -4217,7 +5842,7 @@ impl DecodedPrevalenceState {
         let bincode_opts = bincode::options()
             .with_fixint_encoding()
             .allow_trailing_bytes()
-            .with_limit(MAX_PREVALENCE_BUILDER_STATE_BYTES as u64);
+            .with_limit(max_state_bytes as u64);
         let mut cursor = std::io::Cursor::new(body.as_slice());
         let mut state: PrevalenceBuilderStateV2 = bincode_opts
             .deserialize_from(&mut cursor)
@@ -4233,7 +5858,7 @@ impl DecodedPrevalenceState {
                 );
             }
             let ext_len = u32::from_le_bytes(after_magic[0..4].try_into().unwrap()) as usize;
-            if ext_len > MAX_PREVALENCE_BUILDER_STATE_BYTES {
+            if ext_len > max_state_bytes {
                 anyhow::bail!(
                     "corrupt prevalence builder state: PBEXT261 extension length {ext_len} exceeds cap"
                 );
@@ -4248,7 +5873,7 @@ impl DecodedPrevalenceState {
             let ext_entities: Vec<PersistedPrevalenceEntity> = bincode::options()
                 .with_fixint_encoding()
                 .reject_trailing_bytes()
-                .with_limit(MAX_PREVALENCE_BUILDER_STATE_BYTES as u64)
+                .with_limit(max_state_bytes as u64)
                 .deserialize(&ext_body[..ext_len])
                 .context("bincode-deserialize PBEXT261 prevalence builder state extension")?;
             state.entities.extend(ext_entities);
@@ -4395,10 +6020,11 @@ fn encode_prevalence_builder_state(state: &PrevalenceBuilderStateV2) -> anyhow::
     let body_len = {
         let mut enc = zstd::stream::write::Encoder::new(&mut out, 3)
             .context("init zstd encoder for prevalence builder state")?;
+        let max_state_bytes = configured_max_prevalence_builder_state_bytes();
         let mut cw = BoundedCountingWriter {
             inner: &mut enc,
             written: 0,
-            limit: MAX_PREVALENCE_BUILDER_STATE_BYTES,
+            limit: max_state_bytes,
         };
         bincode_opts
             .serialize_into(&mut cw, &legacy_state)
@@ -4412,9 +6038,9 @@ fn encode_prevalence_builder_state(state: &PrevalenceBuilderStateV2) -> anyhow::
                     "PBEXT261 prevalence builder state extension {ext_len_u64} exceeds u32::MAX"
                 )
             })?;
-            if (ext_len as usize) > MAX_PREVALENCE_BUILDER_STATE_BYTES {
+            if (ext_len as usize) > max_state_bytes {
                 anyhow::bail!(
-                    "PBEXT261 prevalence builder state extension {ext_len} exceeds cap {MAX_PREVALENCE_BUILDER_STATE_BYTES}"
+                    "PBEXT261 prevalence builder state extension {ext_len} exceeds cap {max_state_bytes}"
                 );
             }
             cw.write_all(&PREVALENCE_BUILDER_STATE_EXT261_MAGIC)
@@ -6514,7 +8140,7 @@ mod determinism_tests {
             ) -> crate::storage::Result<crate::storage::object_store::ObjectMeta> {
                 Ok(crate::storage::object_store::ObjectMeta {
                     key: key.to_string(),
-                    size: (MAX_OBJECT_STORE_MMDB_BYTES as u64) + 1024,
+                    size: (max_object_store_mmdb_bytes() as u64) + 1024,
                     etag: "etag".to_string(),
                     last_modified_ms: None,
                 })
@@ -6563,7 +8189,7 @@ mod determinism_tests {
             hard_expiry: None,
         };
         let err = sync
-            .download_verified(&blob, MAX_OBJECT_STORE_MMDB_BYTES)
+            .download_verified(&blob, max_object_store_mmdb_bytes())
             .expect_err("oversized blob must fail preflight HEAD check");
         assert!(err.to_string().contains("head size"));
         assert!(
@@ -6691,6 +8317,256 @@ mod determinism_tests {
         .unwrap();
         let (doc_bad_matcher, _) = load_ioc_json_file(&doc_bad_path).unwrap();
         assert_eq!(doc_bad_matcher.len(), 0);
+    }
+
+    #[test]
+    fn ioc_matcher_indexes_threatfox_ip_port_bare_ipv4_and_ipv6_for_ingest_enrichment() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed_path = dir.path().join("threatfox.json");
+        let payload = serde_json::json!({
+            "revision": "rev-threatfox-ip-port",
+            "provider": "threatfox",
+            "entries": [
+                {
+                    "indicator": "1.117.228.117:8787",
+                    "ioc_type": "ip:port",
+                    "provider": "threatfox",
+                    "threat_type": "botnet_cc",
+                    "confidence": 100,
+                    "malware": "CobaltStrike"
+                },
+                {
+                    "indicator": "[2606:4700:4700::1111]:8443",
+                    "ioc_type": "ip:port",
+                    "provider": "threatfox",
+                    "threat_type": "c2",
+                    "confidence": 95,
+                    "malware": "Sliver"
+                },
+                {
+                    "indicator": "http://1.2.3.4:8080/drop.bin",
+                    "ioc_type": "url",
+                    "provider": "threatfox",
+                    "threat_type": "payload_delivery",
+                    "confidence": 85
+                },
+                {
+                    "indicator": "evil.example:8443",
+                    "ioc_type": "domain",
+                    "provider": "threatfox",
+                    "threat_type": "c2",
+                    "confidence": 80
+                }
+            ]
+        });
+        std::fs::write(&feed_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let (matcher, prov) = load_ioc_json_file(&feed_path).unwrap();
+        assert!(matcher.lookup("1.117.228.117").is_some(), "bare IPv4 from ip:port must hit");
+        assert!(matcher.lookup("1.117.228.117:8787").is_some(), "verbatim ip:port must still hit");
+        assert!(
+            matcher.lookup("2606:4700:4700::1111").is_some(),
+            "bare IPv6 from [ipv6]:port must hit"
+        );
+        assert!(matcher.lookup("1.2.3.4").is_none(), "URL must not falsely index bare IP");
+        assert!(matcher.lookup("evil.example").is_none(), "domain:port must not falsely index");
+        assert_eq!(infer_ioc_type("1.117.228.117:8787"), "ip:port");
+        assert_eq!(infer_ioc_type("[2606:4700:4700::1111]:8443"), "ip:port");
+
+        let enricher = IngestEnricher::new(EnrichmentSnapshot {
+            ioc_matcher: Some(Arc::new(matcher)),
+            ioc_provenance: prov,
+            ..Default::default()
+        });
+
+        let mut records = vec![
+            OcsfRecord {
+                id: [1u8; 16],
+                event_time_ms: 1_770_000_000_000,
+                ingest_time_ms: 1_770_000_000_000,
+                class_uid: 4001,
+                ocsf_version: crate::types::OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "zeek_conn".to_string(),
+                wire_bytes: 128,
+                payload: serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": { "ip": "10.0.0.5" },
+                    "dst_endpoint": { "ip": "1.117.228.117", "port": 8787 }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+            OcsfRecord {
+                id: [2u8; 16],
+                event_time_ms: 1_770_000_001_000,
+                ingest_time_ms: 1_770_000_001_000,
+                class_uid: 4001,
+                ocsf_version: crate::types::OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "zeek_conn".to_string(),
+                wire_bytes: 128,
+                payload: serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": { "ip": "10.0.0.5" },
+                    "dst_endpoint": { "ip": "2606:4700:4700::1111", "port": 8443 }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+        ];
+
+        let stats = enricher.enrich_batch(&mut records, &EnrichmentGrant::all_enabled());
+        assert_eq!(stats.ioc_hits, 2, "both IPv4 and IPv6 ip:port records must stamp IOC hits");
+
+        let enr0 = records[0].payload["enrichments"]
+            .as_array()
+            .expect("class_uid=4001 event must have enrichments[] stamped");
+        assert_eq!(enr0.len(), 1);
+        assert_eq!(enr0[0]["provider"], "threatfox");
+        assert_eq!(enr0[0]["name"], "ioc_match");
+        assert_eq!(enr0[0]["value"], "1.117.228.117:8787");
+        assert_eq!(enr0[0]["data"]["ioc_type"], "ip:port");
+        assert_eq!(enr0[0]["data"]["threat_type"], "botnet_cc");
+        assert_eq!(enr0[0]["data"]["confidence"], 100);
+        assert_eq!(enr0[0]["data"]["malware"], "CobaltStrike");
+
+        let enr1 = records[1].payload["enrichments"]
+            .as_array()
+            .expect("IPv6 class_uid=4001 event must have enrichments[] stamped");
+        assert_eq!(enr1.len(), 1);
+        assert_eq!(enr1[0]["value"], "[2606:4700:4700::1111]:8443");
+        assert_eq!(enr1[0]["data"]["malware"], "Sliver");
+    }
+
+    #[test]
+    fn ioc_matcher_ip_port_matches_exact_port_skips_wrong_port_and_caps_portless_fallback() {
+        let matcher = IocMatcher::from_entries(vec![
+            IocEntry {
+                indicator: "1.117.228.117:8787".to_string(),
+                ioc_type: "ip:port".to_string(),
+                provider: "threatfox".to_string(),
+                threat_type: "botnet_cc".to_string(),
+                confidence: 100,
+                malware: Some("CobaltStrike".to_string()),
+                expires_at: None,
+            },
+            IocEntry {
+                indicator: "1.117.228.117:4444".to_string(),
+                ioc_type: "ip:port".to_string(),
+                provider: "threatfox".to_string(),
+                threat_type: "c2".to_string(),
+                confidence: 90,
+                malware: Some("Sliver".to_string()),
+                expires_at: None,
+            },
+            IocEntry {
+                indicator: "1.117.228.117:9999".to_string(),
+                ioc_type: "ip:port".to_string(),
+                provider: "threatfox".to_string(),
+                threat_type: "c2".to_string(),
+                confidence: 80,
+                malware: Some("AsyncRAT".to_string()),
+                expires_at: None,
+            },
+        ]);
+
+        let enricher = IngestEnricher::new(EnrichmentSnapshot {
+            ioc_matcher: Some(Arc::new(matcher)),
+            ..Default::default()
+        });
+
+        let make_rec = |id_byte: u8, payload: serde_json::Value| OcsfRecord {
+            id: [id_byte; 16],
+            event_time_ms: 1_770_000_000_000 + (id_byte as i64) * 1_000,
+            ingest_time_ms: 1_770_000_000_000 + (id_byte as i64) * 1_000,
+            class_uid: 4001,
+            ocsf_version: crate::types::OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "zeek_conn".to_string(),
+            wire_bytes: 128,
+            payload,
+            matched_rule_ids: Vec::new(),
+        };
+
+        let mut records = vec![
+            // 0: dst_endpoint exact port 8787 -> ONLY :8787 stamped.
+            make_rec(
+                1,
+                serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": { "ip": "10.0.0.5", "port": 51000 },
+                    "dst_endpoint": { "ip": "1.117.228.117", "port": 8787 }
+                }),
+            ),
+            // 1: src_endpoint exact port 4444 -> ONLY :4444 stamped.
+            make_rec(
+                2,
+                serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": { "ip": "1.117.228.117", "port": 4444 },
+                    "dst_endpoint": { "ip": "10.0.0.5", "port": 51001 }
+                }),
+            ),
+            // 2: non-matching port 443 -> ZERO enrichments stamped.
+            make_rec(
+                3,
+                serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": { "ip": "10.0.0.5", "port": 51002 },
+                    "dst_endpoint": { "ip": "1.117.228.117", "port": 443 }
+                }),
+            ),
+            // 3: portless event (no `port` key) -> bare-IP fallback stamps 1 best entry (NOT 3!).
+            make_rec(
+                4,
+                serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": { "ip": "10.0.0.5" },
+                    "dst_endpoint": { "ip": "1.117.228.117" }
+                }),
+            ),
+            // 4: `port: 0` event -> bare-IP fallback stamps 1 best entry (NOT 3!).
+            make_rec(
+                5,
+                serde_json::json!({
+                    "class_uid": 4001,
+                    "src_endpoint": { "ip": "10.0.0.5" },
+                    "dst_endpoint": { "ip": "1.117.228.117", "port": 0 }
+                }),
+            ),
+        ];
+
+        let stats = enricher.enrich_batch(&mut records, &EnrichmentGrant::all_enabled());
+        assert_eq!(stats.ioc_hits, 4, "4 matching events (1 stamp each); port-443 event skipped");
+
+        let e0 = records[0].payload["enrichments"].as_array().unwrap();
+        assert_eq!(e0.len(), 1);
+        assert_eq!(e0[0]["value"], "1.117.228.117:8787");
+
+        let e1 = records[1].payload["enrichments"].as_array().unwrap();
+        assert_eq!(e1.len(), 1);
+        assert_eq!(e1[0]["value"], "1.117.228.117:4444");
+
+        assert!(
+            records[2].payload.get("enrichments").is_none(),
+            "non-matching port 443 must not stamp ip:port IOCs: {:?}",
+            records[2].payload.get("enrichments")
+        );
+
+        let e3 = records[3].payload["enrichments"].as_array().unwrap();
+        assert_eq!(
+            e3.len(),
+            1,
+            "portless event must cap bare-IP fallback to 1 best entry per provider, not stamp all 3 ports: {e3:?}"
+        );
+        assert_eq!(e3[0]["value"], "1.117.228.117:8787");
+
+        let e4 = records[4].payload["enrichments"].as_array().unwrap();
+        assert_eq!(
+            e4.len(),
+            1,
+            "port=0 event must cap bare-IP fallback to 1 best entry per provider: {e4:?}"
+        );
+        assert_eq!(e4[0]["value"], "1.117.228.117:8787");
     }
 
     #[test]
@@ -7090,5 +8966,911 @@ mod determinism_tests {
             sidecar_2.ip_intervals
         );
         let _ = ENTITY_DIR_PRIORITY_EDR_DEVICE;
+    }
+
+    /// Encode a synthetic `NANOIPC1` binary snapshot matching `nanosiem_core::enrichment::bulk_feed`
+    /// wire layout byte-for-byte for standalone `nano-spool` hot-swap & OCSF stamping tests.
+    fn encode_test_nanoipc1(
+        slug: &str,
+        namespace: &str,
+        slot_kind: u8,
+        replaces_slot: u8,
+        endpoints: &[&str],
+        strings: &[&str],
+        records: &[Vec<(u32, BulkInternedValue)>],
+        v4_buckets: &[(u8, Vec<(u32, u32)>)],
+        v6_buckets: &[(u8, Vec<(u128, u32)>)],
+    ) -> Vec<u8> {
+        let mut raw = Vec::new();
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        write_str(&mut raw, slug);
+        write_str(&mut raw, namespace);
+        raw.push(replaces_slot);
+        raw.push(endpoints.len() as u8);
+        for ep in endpoints {
+            write_str(&mut raw, ep);
+        }
+
+        let mut string_bytes = String::new();
+        let mut offsets = vec![0u32];
+        for s in strings {
+            string_bytes.push_str(s);
+            offsets.push(string_bytes.len() as u32);
+        }
+        raw.extend_from_slice(&(string_bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(string_bytes.as_bytes());
+        raw.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        for off in offsets {
+            raw.extend_from_slice(&off.to_le_bytes());
+        }
+
+        raw.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        for rec in records {
+            raw.extend_from_slice(&(rec.len() as u16).to_le_bytes());
+            for (k_id, val) in rec {
+                raw.extend_from_slice(&k_id.to_le_bytes());
+                match val {
+                    BulkInternedValue::Str(s_id) => {
+                        raw.push(0);
+                        raw.extend_from_slice(&s_id.to_le_bytes());
+                    }
+                    BulkInternedValue::Int(n) => {
+                        raw.push(1);
+                        raw.extend_from_slice(&n.to_le_bytes());
+                    }
+                    BulkInternedValue::Bool(b) => {
+                        raw.push(2);
+                        raw.push(u8::from(*b));
+                    }
+                    BulkInternedValue::StrList(ids) => {
+                        raw.push(3);
+                        raw.extend_from_slice(&(ids.len() as u16).to_le_bytes());
+                        for id in ids {
+                            raw.extend_from_slice(&id.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+
+        raw.push(v4_buckets.len() as u8);
+        for (prefix, entries) in v4_buckets {
+            raw.push(*prefix);
+            raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for (net, rec_id) in entries {
+                raw.extend_from_slice(&net.to_le_bytes());
+                raw.extend_from_slice(&rec_id.to_le_bytes());
+            }
+        }
+
+        raw.push(v6_buckets.len() as u8);
+        for (prefix, entries) in v6_buckets {
+            raw.push(*prefix);
+            raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for (net, rec_id) in entries {
+                raw.extend_from_slice(&net.to_le_bytes());
+                raw.extend_from_slice(&rec_id.to_le_bytes());
+            }
+        }
+
+        let compressed = zstd::bulk::compress(&raw, 3).unwrap();
+        let mut header = [0u8; NANOIPC1_HEADER_LEN];
+        header[0..8].copy_from_slice(&NANOIPC1_MAGIC);
+        header[8] = NANOIPC1_VERSION;
+        header[9] = slot_kind;
+        header[10..12].copy_from_slice(&NANOIPC1_FLAG_ZSTD.to_le_bytes());
+        let hash = compute_nanoipc1_checksum(&header, &compressed);
+        header[12..20].copy_from_slice(&hash.to_le_bytes());
+        let mut out = Vec::with_capacity(NANOIPC1_HEADER_LEN + compressed.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&compressed);
+        out
+    }
+
+    #[test]
+    fn bulk_feed_nanoipc1_spur_ipv4_ipv6_stamping_and_replaces_slot_revert() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let dir = tempfile::tempdir().unwrap();
+
+        // Build Spur IP Context `.snap` covering IPv4 /32 (1.1.1.10) + IPv6 /48 (2606:4700:4700::/48).
+        let spur_ctx_bytes = encode_test_nanoipc1(
+            "spur_anonymous_residential",
+            "spur",
+            NANOIPC1_SLOT_IP_CONTEXT,
+            0,
+            &["src_endpoint", "dst_endpoint"],
+            &[
+                "infrastructure", // 0
+                "RESIDENTIAL",    // 1
+                "proxies",        // 2
+                "LUMINATI_PROXY", // 3
+                "tunnel_operators", // 4
+                "NORDVPN",        // 5
+                "risks",          // 6
+                "CALLBACK_PROXY", // 7
+            ],
+            &[vec![
+                (0, BulkInternedValue::Str(1)),
+                (2, BulkInternedValue::StrList(vec![3])),
+                (4, BulkInternedValue::StrList(vec![5])),
+                (6, BulkInternedValue::StrList(vec![7])),
+            ]],
+            &[(32, vec![(u32::from(Ipv4Addr::new(1, 1, 1, 10)), 0)])],
+            &[(
+                48,
+                vec![(
+                    u128::from("2606:4700:4700::".parse::<Ipv6Addr>().unwrap()),
+                    0,
+                )],
+            )],
+        );
+
+        // Build Spur `replaces_slot: ip_geo` override `.snap` (1.1.1.0/24 -> CA / AS64999).
+        let ip_geo_override_bytes = encode_test_nanoipc1(
+            "spur_ip_context",
+            "spur",
+            NANOIPC1_SLOT_IP_CONTEXT,
+            NANOIPC1_SLOT_IP_GEO,
+            &["src_endpoint", "dst_endpoint"],
+            &[
+                "country",          // 0
+                "CA",               // 1
+                "asn",              // 2
+                "as_name",          // 3
+                "Spur Override AS", // 4
+            ],
+            &[vec![
+                (0, BulkInternedValue::Str(1)),
+                (2, BulkInternedValue::Int(64999)),
+                (3, BulkInternedValue::Str(4)),
+            ]],
+            &[(24, vec![(u32::from(Ipv4Addr::new(1, 1, 1, 0)), 0)])],
+            &[],
+        );
+
+        // Start with baseline IPinfo Lite CIDR table, then hot-swap via EnrichmentFeedReloader.
+        let enricher = Arc::new(IngestEnricher::new_empty());
+        enricher.hot_swap_ipinfo(
+            IpinfoSource::CidrTable(CidrTable::builtin_demo()),
+            EnrichmentProvenanceEntry {
+                feed_id: "ipinfo_lite".to_string(),
+                snapshot_sha256: "baseline".to_string(),
+                revision: "baseline".to_string(),
+                enriched_at_ms: 1_770_000_000_000,
+            },
+        );
+        assert_eq!(enricher.lookup_ip("1.1.1.10").unwrap().asn, 13335);
+
+        let mut reloader = EnrichmentFeedReloader::new(
+            Arc::clone(&enricher),
+            Some(dir.path().join("ipinfo.mmdb")),
+            Some(dir.path().join("ioc.json")),
+        );
+
+        std::fs::write(
+            dir.path().join("ip_context_spur_anonymous_residential.snap"),
+            &spur_ctx_bytes,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(BULK_IP_GEO_SNAP_FILENAME),
+            &ip_geo_override_bytes,
+        )
+        .unwrap();
+
+        let out = reloader.poll_once();
+        assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+        assert!(out.ipinfo_reloaded);
+        assert_eq!(enricher.ip_context_slot_count(), 1);
+
+        let mut batch = vec![OcsfRecord {
+            id: [7u8; 16],
+            event_time_ms: 1_770_000_000_000,
+            ingest_time_ms: 1_770_000_000_000,
+            class_uid: 4001,
+            ocsf_version: crate::types::OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "zeek_conn".to_string(),
+            wire_bytes: 128,
+            payload: serde_json::json!({
+                "class_uid": 4001,
+                "src_endpoint": { "ip": "1.1.1.10" },
+                "dst_endpoint": { "ip": "2606:4700:4700::42" }
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+
+        let stats = enricher.enrich_batch(&mut batch, &EnrichmentGrant::all_enabled());
+        assert_eq!(stats.geo_stamps_applied, 1);
+        assert_eq!(batch[0].payload["src_endpoint"]["location"]["country"], "CA");
+        assert_eq!(
+            batch[0].payload["src_endpoint"]["autonomous_system"]["number"],
+            64999
+        );
+        assert_eq!(
+            batch[0].payload["src_endpoint"]["unmapped"]["spur"]["infrastructure"],
+            "RESIDENTIAL"
+        );
+        assert_eq!(
+            batch[0].payload["src_endpoint"]["unmapped"]["spur"]["proxies"],
+            serde_json::json!(["LUMINATI_PROXY"])
+        );
+        assert_eq!(
+            batch[0].payload["dst_endpoint"]["unmapped"]["spur"]["tunnel_operators"],
+            serde_json::json!(["NORDVPN"])
+        );
+
+        // Removing `ip_geo.snap` cleanly clears the override when no `ipinfo.mmdb` exists.
+        std::fs::remove_file(dir.path().join(BULK_IP_GEO_SNAP_FILENAME)).unwrap();
+        let reverted = reloader.poll_once();
+        assert!(reverted.ipinfo_reloaded);
+        assert!(reverted.ipinfo_cleared);
+        assert!(!enricher.ipinfo_loaded());
+
+        // Removing `ip_context_*.snap` cleanly clears additive slots.
+        std::fs::remove_file(dir.path().join("ip_context_spur_anonymous_residential.snap")).unwrap();
+        let cleared = reloader.poll_once();
+        assert!(cleared.ipinfo_reloaded);
+        assert_eq!(enricher.ip_context_slot_count(), 0);
+    }
+
+    #[test]
+    fn p2_18_spool_nanoipc1_decoder_rejects_dos_counts_tampered_header_and_unmasked_cidrs() {
+        use std::net::Ipv4Addr;
+
+        let valid = encode_test_nanoipc1(
+            "spur_test",
+            "spur",
+            NANOIPC1_SLOT_IP_CONTEXT,
+            0,
+            &["src_endpoint"],
+            &["risk", "VPN"],
+            &[vec![(0, BulkInternedValue::Str(1))]],
+            &[(24, vec![(u32::from(Ipv4Addr::new(198, 51, 100, 0)), 0)])],
+            &[],
+        );
+        assert!(BulkIpCidrSnap::decode_zstd(&valid, 16 * 1024 * 1024).is_ok());
+
+        // 1. Header-inclusive checksum: flipping `hard_expiry_ms` byte fails decode!
+        let mut tampered_header = valid.clone();
+        tampered_header[26] ^= 0x01;
+        assert!(BulkIpCidrSnap::decode_zstd(&tampered_header, 16 * 1024 * 1024).is_err());
+
+        // 2. `0xFFFF_FFFF` string count returns Err safely (no allocator abort!).
+        let mut dos_raw = Vec::new();
+        dos_raw.extend_from_slice(&1u16.to_le_bytes());
+        dos_raw.push(b'a');
+        dos_raw.extend_from_slice(&1u16.to_le_bytes());
+        dos_raw.push(b'b');
+        dos_raw.push(0); // replaces_slot
+        dos_raw.push(0); // endpoints
+        dos_raw.extend_from_slice(&0u32.to_le_bytes()); // string_bytes_len = 0
+        dos_raw.extend_from_slice(&u32::MAX.to_le_bytes()); // string_count = 0xFFFF_FFFF
+        let compressed = zstd::bulk::compress(&dos_raw, 3).unwrap();
+        let mut hdr = [0u8; NANOIPC1_HEADER_LEN];
+        hdr[0..8].copy_from_slice(&NANOIPC1_MAGIC);
+        hdr[8] = NANOIPC1_VERSION;
+        hdr[9] = NANOIPC1_SLOT_IP_CONTEXT;
+        hdr[10..12].copy_from_slice(&NANOIPC1_FLAG_ZSTD.to_le_bytes());
+        let sum = compute_nanoipc1_checksum(&hdr, &compressed);
+        hdr[12..20].copy_from_slice(&sum.to_le_bytes());
+        let mut dos_blob = Vec::with_capacity(hdr.len() + compressed.len());
+        dos_blob.extend_from_slice(&hdr);
+        dos_blob.extend_from_slice(&compressed);
+        assert!(BulkIpCidrSnap::decode_zstd(&dos_blob, 16 * 1024 * 1024).is_err());
+
+        // 3. Unmasked CIDR in `/24` bucket fails decode!
+        let unmasked = encode_test_nanoipc1(
+            "spur_test",
+            "spur",
+            NANOIPC1_SLOT_IP_CONTEXT,
+            0,
+            &["src_endpoint"],
+            &["risk", "VPN"],
+            &[vec![(0, BulkInternedValue::Str(1))]],
+            &[(24, vec![(u32::from(Ipv4Addr::new(198, 51, 100, 1)), 0)])],
+            &[],
+        );
+        assert!(BulkIpCidrSnap::decode_zstd(&unmasked, 16 * 1024 * 1024).is_err());
+
+        // 4. Unsorted IPv4 keys fail decode!
+        let unsorted = encode_test_nanoipc1(
+            "spur_test",
+            "spur",
+            NANOIPC1_SLOT_IP_CONTEXT,
+            0,
+            &["src_endpoint"],
+            &["risk", "VPN"],
+            &[vec![(0, BulkInternedValue::Str(1))]],
+            &[(
+                24,
+                vec![
+                    (u32::from(Ipv4Addr::new(198, 51, 101, 0)), 0),
+                    (u32::from(Ipv4Addr::new(198, 51, 100, 0)), 0),
+                ],
+            )],
+            &[],
+        );
+        assert!(BulkIpCidrSnap::decode_zstd(&unsorted, 16 * 1024 * 1024).is_err());
+    }
+
+    #[test]
+    fn p2_15_corrupt_snaps_never_crash_boot_or_poison_good_siblings() {
+        use std::net::Ipv4Addr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mmdb_path = dir.path().join("ipinfo.mmdb");
+        let ioc_path = dir.path().join("ioc.json");
+        let geo_snap_path = dir.path().join(BULK_IP_GEO_SNAP_FILENAME);
+
+        // Corrupt `ip_geo.snap` + corrupt `ip_context_bad.snap` + valid `ip_context_good.snap` + valid `ioc.json`.
+        std::fs::write(&geo_snap_path, b"CORRUPT_NOT_NANOIPC1").unwrap();
+        std::fs::write(dir.path().join("ip_context_bad.snap"), b"CORRUPT_CTX").unwrap();
+        let good_ctx = encode_test_nanoipc1(
+            "spur_good",
+            "spur",
+            NANOIPC1_SLOT_IP_CONTEXT,
+            0,
+            &["src_endpoint"],
+            &["risks", "TUNNEL"],
+            &[vec![(0, BulkInternedValue::StrList(vec![1]))]],
+            &[(32, vec![(u32::from(Ipv4Addr::new(198, 51, 100, 9)), 0)])],
+            &[],
+        );
+        std::fs::write(dir.path().join("ip_context_good.snap"), &good_ctx).unwrap();
+        std::fs::write(
+            &ioc_path,
+            serde_json::json!({
+                "revision": "1",
+                "provider": "threatfox",
+                "entries": [{
+                    "indicator": "203.0.113.77",
+                    "ioc_type": "ip",
+                    "threat_type": "botnet_cc",
+                    "confidence": 90,
+                    "provider": "threatfox"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Boot MUST succeed despite corrupt `ip_geo.snap` and corrupt `ip_context_bad.snap`!
+        let enricher = Arc::new(
+            IngestEnricher::from_feed_paths_allow_missing(Some(&mmdb_path), Some(&ioc_path), true)
+                .expect("corrupt .snap must not crash boot"),
+        );
+        assert!(!enricher.ip_geo_is_snap(), "corrupt ip_geo.snap must fall back to baseline");
+        assert!(enricher.ipinfo_loaded(), "demo fallback stays active when ip_geo.snap is corrupt");
+        assert_eq!(enricher.ip_context_slot_count(), 1, "good sibling ip_context snap must load");
+        assert_eq!(enricher.ioc_count(), 1, "IOC feed must still load");
+
+        // Reloader records the pre-existing failed boot snap so immediate poll does not error-loop.
+        let mut reloader = EnrichmentFeedReloader::new(
+            Arc::clone(&enricher),
+            Some(mmdb_path),
+            Some(ioc_path),
+        );
+        let initial = reloader.poll_once();
+        assert!(
+            initial.errors.is_empty(),
+            "boot-failed snaps should already be stamped and not spam errors: {:?}",
+            initial.errors
+        );
+
+        // When a NEW corrupt ip_geo.snap and NEW corrupt ip_context snap arrive at runtime,
+        // the first poll surfaces errors (preserving good siblings and baseline ipinfo), and
+        // the second poll does not error-loop on the unchanged corrupt files.
+        std::fs::write(&geo_snap_path, b"NEW_CORRUPT_IP_GEO_SNAP_PAYLOAD").unwrap();
+        std::fs::write(dir.path().join("ip_context_bad2.snap"), b"NEW_CORRUPT_CTX_PAYLOAD").unwrap();
+        let first = reloader.poll_once();
+        assert!(!first.errors.is_empty(), "newly arrived corrupt snaps should surface reload errors");
+        assert!(!enricher.ip_geo_is_snap());
+        assert_eq!(enricher.ip_context_slot_count(), 1);
+        let second = reloader.poll_once();
+        assert!(
+            second.errors.is_empty(),
+            "unchanged corrupt snaps should be stamped as failed and not spam errors: {:?}",
+            second.errors
+        );
+    }
+
+    #[test]
+    fn p2_20_platform_owned_ip_context_strips_and_overwrites_sender_spoofing() {
+        use std::net::Ipv4Addr;
+
+        let spur_bytes = encode_test_nanoipc1(
+            "spur_res",
+            "spur",
+            NANOIPC1_SLOT_IP_CONTEXT,
+            0,
+            &["src_endpoint", "dst_endpoint"],
+            &["infrastructure", "RESIDENTIAL", "risks", "CALLBACK_PROXY"],
+            &[vec![
+                (0, BulkInternedValue::Str(1)),
+                (2, BulkInternedValue::StrList(vec![3])),
+            ]],
+            &[(32, vec![(u32::from(Ipv4Addr::new(198, 51, 100, 42)), 0)])],
+            &[],
+        );
+        let snap = BulkIpCidrSnap::decode_zstd(&spur_bytes, 16 * 1024 * 1024).unwrap();
+        let slot = Arc::new(IpContextSlot {
+            slug: snap.slug.clone(),
+            namespace: snap.namespace.clone(),
+            endpoints: snap.endpoints.clone(),
+            snap: Arc::new(snap),
+        });
+        let enricher = IngestEnricher::new_empty();
+        enricher.hot_swap_ip_context_slots(vec![slot], Vec::new());
+
+        let mut batch = vec![OcsfRecord {
+            id: [9u8; 16],
+            event_time_ms: 1_770_000_000_000,
+            ingest_time_ms: 1_770_000_000_000,
+            class_uid: 4001,
+            ocsf_version: crate::types::OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "firewall".to_string(),
+            wire_bytes: 256,
+            payload: serde_json::json!({
+                "class_uid": 4001,
+                "src_endpoint": {
+                    "ip": "198.51.100.42",
+                    "unmapped": {
+                        "spur": {
+                            "infrastructure": "SPOOFED_CLEAN",
+                            "risks": ["BENIGN"],
+                            "attacker_extra": "should_be_stripped"
+                        },
+                        "vendor_custom": "keep_me"
+                    }
+                },
+                "dst_endpoint": {
+                    "ip": "203.0.113.99",
+                    "unmapped": {
+                        "spur": "non_object_spoof"
+                    }
+                }
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+
+        enricher.enrich_batch(&mut batch, &EnrichmentGrant::all_enabled());
+
+        // Matched IP: platform-owned `unmapped.spur` overwrites sender spoof completely while
+        // preserving unrelated `vendor_custom`.
+        let src_spur = &batch[0].payload["src_endpoint"]["unmapped"]["spur"];
+        assert_eq!(src_spur["infrastructure"], "RESIDENTIAL");
+        assert_eq!(src_spur["risks"], serde_json::json!(["CALLBACK_PROXY"]));
+        assert!(src_spur.get("attacker_extra").is_none(), "sender spoof key must be stripped");
+        assert_eq!(batch[0].payload["src_endpoint"]["unmapped"]["vendor_custom"], "keep_me");
+
+        // Unmatched IP: sender-spoofed `dst_endpoint.unmapped.spur` MUST be stripped!
+        assert!(
+            batch[0].payload["dst_endpoint"]["unmapped"].get("spur").is_none(),
+            "sender-spoofed platform namespace must be stripped even on unmatched IPs"
+        );
+    }
+
+    fn encode_test_nanoipc1_with_expiry(
+        slug: &str,
+        namespace: &str,
+        slot_kind: u8,
+        replaces_slot: u8,
+        endpoints: &[&str],
+        strings: &[&str],
+        records: &[Vec<(u32, BulkInternedValue)>],
+        v4_buckets: &[(u8, Vec<(u32, u32)>)],
+        v6_buckets: &[(u8, Vec<(u128, u32)>)],
+        hard_expiry_ms: i64,
+    ) -> Vec<u8> {
+        let mut blob = encode_test_nanoipc1(
+            slug,
+            namespace,
+            slot_kind,
+            replaces_slot,
+            endpoints,
+            strings,
+            records,
+            v4_buckets,
+            v6_buckets,
+        );
+        // Stamp 48-bit `hard_expiry_ms` at header[26..32] and recompute header-inclusive xxh3_64!
+        let exp = (hard_expiry_ms.max(0) as u64).to_le_bytes();
+        blob[26..32].copy_from_slice(&exp[0..6]);
+        let mut hdr = [0u8; NANOIPC1_HEADER_LEN];
+        hdr.copy_from_slice(&blob[0..NANOIPC1_HEADER_LEN]);
+        let hash = compute_nanoipc1_checksum(&hdr, &blob[NANOIPC1_HEADER_LEN..]);
+        blob[12..20].copy_from_slice(&hash.to_le_bytes());
+        blob
+    }
+
+    #[test]
+    fn r2_11_expired_ip_geo_snap_refused_at_open_and_falls_back_to_mmdb_in_poll_once() {
+        use std::net::Ipv4Addr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mmdb_path = dir.path().join("ipinfo.mmdb");
+        let geo_snap_path = dir.path().join(BULK_IP_GEO_SNAP_FILENAME);
+
+        let mmdb_bytes = build_test_ipinfo_mmdb("DE", "AS24940", "Hetzner Online");
+        std::fs::write(&mmdb_path, &mmdb_bytes).unwrap();
+
+        let now_ms = Utc::now().timestamp_millis();
+
+        // 1. Boot with an already-expired `ip_geo.snap`: open MUST refuse it and fall back to `ipinfo.mmdb`.
+        let expired_snap = encode_test_nanoipc1_with_expiry(
+            "bulk_geo",
+            "bulk_geo",
+            NANOIPC1_SLOT_IP_GEO,
+            NANOIPC1_SLOT_IP_GEO,
+            &["src_endpoint"],
+            &["country", "Canada", "country_code", "CA", "asn", "AS64999"],
+            &[vec![
+                (0, BulkInternedValue::Str(1)),
+                (2, BulkInternedValue::Str(3)),
+                (4, BulkInternedValue::Str(5)),
+            ]],
+            &[(24, vec![(u32::from(Ipv4Addr::new(1, 1, 1, 0)), 0)])],
+            &[],
+            now_ms - 60_000,
+        );
+        std::fs::write(&geo_snap_path, &expired_snap).unwrap();
+
+        assert!(
+            IpinfoSource::open_cidr_snap_with_provenance_at(&geo_snap_path, now_ms).is_err(),
+            "open_cidr_snap_with_provenance must refuse expired ip_geo.snap"
+        );
+        let boot_enricher =
+            IngestEnricher::from_feed_paths_allow_missing(Some(&mmdb_path), None, false)
+                .expect("expired ip_geo.snap at boot must fall back to ipinfo.mmdb");
+        assert!(!boot_enricher.ip_geo_is_snap());
+        let boot_geo = boot_enricher
+            .lookup_ip("1.1.1.1")
+            .expect("ipinfo.mmdb fallback must serve geo");
+        assert_eq!(boot_geo.country, "DE");
+        assert_eq!(boot_geo.asn, 24940);
+
+        // 2. Live `ip_geo.snap` valid at boot, then clock advances past `hard_expiry`:
+        // `poll_once_at` must retire the expired snap and fall back cleanly to `ipinfo.mmdb`!
+        let exp_ms = now_ms + 3_600_000;
+        let fresh_snap = encode_test_nanoipc1_with_expiry(
+            "bulk_geo",
+            "bulk_geo",
+            NANOIPC1_SLOT_IP_GEO,
+            NANOIPC1_SLOT_IP_GEO,
+            &["src_endpoint"],
+            &["country", "Canada", "country_code", "CA", "asn", "AS64999"],
+            &[vec![
+                (0, BulkInternedValue::Str(1)),
+                (2, BulkInternedValue::Str(3)),
+                (4, BulkInternedValue::Str(5)),
+            ]],
+            &[(24, vec![(u32::from(Ipv4Addr::new(1, 1, 1, 0)), 0)])],
+            &[],
+            exp_ms,
+        );
+        std::fs::write(&geo_snap_path, &fresh_snap).unwrap();
+
+        let live_enricher = Arc::new(
+            IngestEnricher::from_feed_paths_allow_missing(Some(&mmdb_path), None, false)
+                .expect("fresh ip_geo.snap at boot must load"),
+        );
+        assert!(live_enricher.ip_geo_is_snap());
+        assert_eq!(live_enricher.lookup_ip("1.1.1.1").unwrap().country, "CA");
+        assert_eq!(live_enricher.lookup_ip("1.1.1.1").unwrap().asn, 64999);
+
+        let mut reloader = EnrichmentFeedReloader::new(
+            Arc::clone(&live_enricher),
+            Some(mmdb_path.clone()),
+            None,
+        );
+
+        let r1 = reloader.poll_once_at(now_ms);
+        assert!(r1.errors.is_empty(), "errors: {:?}", r1.errors);
+        assert!(live_enricher.ip_geo_is_snap());
+        assert_eq!(live_enricher.lookup_ip("1.1.1.1").unwrap().country, "CA");
+
+        // Advance clock past `hard_expiry` without modifying files on disk:
+        let r2 = reloader.poll_once_at(exp_ms + 1_000);
+        assert!(r2.errors.is_empty(), "expiry fallback should not error: {:?}", r2.errors);
+        assert!(r2.ipinfo_reloaded, "must reload ipinfo.mmdb fallback");
+        assert!(!live_enricher.ip_geo_is_snap(), "expired snap must be retired");
+        let fallback_geo = live_enricher
+            .lookup_ip("1.1.1.1")
+            .expect("must serve ipinfo.mmdb instead of empty geo");
+        assert_eq!(fallback_geo.country, "DE");
+        assert_eq!(fallback_geo.asn, 24940);
+
+        // Next poll on unchanged expired snap stays on `ipinfo.mmdb` without error-looping.
+        let r3 = reloader.poll_once_at(exp_ms + 60_000);
+        assert!(r3.errors.is_empty());
+        assert!(!r3.ipinfo_reloaded);
+        assert!(!live_enricher.ip_geo_is_snap());
+        assert_eq!(live_enricher.lookup_ip("1.1.1.1").unwrap().country, "DE");
+    }
+
+    #[test]
+    fn r2_24_transient_object_store_errors_not_pinned_deterministic_validation_errors_pinned() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectMeta, ObjectStore};
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct FlakyStore {
+            inner: InMemoryObjectStore,
+            fail_snap_get: AtomicBool,
+            snap_get_calls: AtomicUsize,
+        }
+        impl ObjectStore for FlakyStore {
+            fn head(&self, key: &str) -> crate::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                if key.ends_with(".snap") {
+                    self.snap_get_calls.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_snap_get.load(Ordering::SeqCst) {
+                        return Err(crate::storage::StorageError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "simulated transient S3 503 timeout",
+                        )));
+                    }
+                }
+                self.inner.get_all(key)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let store = Arc::new(FlakyStore {
+            inner: InMemoryObjectStore::new(),
+            fail_snap_get: AtomicBool::new(true),
+            snap_get_calls: AtomicUsize::new(0),
+        });
+        let cache_dir = tempfile::tempdir().unwrap();
+        let future = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+
+        let geo_bytes = encode_test_nanoipc1(
+            "bulk_geo",
+            "bulk_geo",
+            NANOIPC1_SLOT_IP_GEO,
+            NANOIPC1_SLOT_IP_GEO,
+            &["src_endpoint"],
+            &["country_code", "CA"],
+            &[vec![(0, BulkInternedValue::Str(1))]],
+            &[(24, vec![(u32::from(Ipv4Addr::new(1, 1, 1, 0)), 0)])],
+            &[],
+        );
+        let ctx_bytes = encode_test_nanoipc1(
+            "spur_res",
+            "spur",
+            NANOIPC1_SLOT_IP_CONTEXT,
+            0,
+            &["src_endpoint"],
+            &["risk", "VPN"],
+            &[vec![(0, BulkInternedValue::Str(1))]],
+            &[(32, vec![(u32::from(Ipv4Addr::new(198, 51, 100, 1)), 0)])],
+            &[],
+        );
+        let geo_key = "enrichment_feeds/bulk/ip_geo_1.snap";
+        let ctx_key = "enrichment_feeds/bulk/ip_context_spur_res_1.snap";
+        store.inner.put(geo_key, &geo_bytes).unwrap();
+        store.inner.put(ctx_key, &ctx_bytes).unwrap();
+
+        let mut ctx_map = BTreeMap::new();
+        ctx_map.insert(
+            "ip_context_spur_res.snap".to_string(),
+            ObjectStoreBlobRef {
+                key: ctx_key.to_string(),
+                sha256: sha256_hex(&ctx_bytes),
+                hard_expiry: Some(future.clone()),
+            },
+        );
+        let ptr1 = ObjectStoreFeedPointer {
+            generation: 1,
+            updated_at: Utc::now().to_rfc3339(),
+            sequence: 1,
+            ip_geo_snap: Some(ObjectStoreBlobRef {
+                key: geo_key.to_string(),
+                sha256: sha256_hex(&geo_bytes),
+                hard_expiry: Some(future.clone()),
+            }),
+            ip_context_snaps: ctx_map,
+            ..Default::default()
+        };
+        store
+            .inner
+            .put(ENRICHMENT_FEEDS_POINTER_KEY, &serde_json::to_vec(&ptr1).unwrap())
+            .unwrap();
+
+        let mut syncer = ObjectStoreFeedSync::new(
+            Arc::clone(&store) as Arc<dyn crate::storage::object_store::ObjectStore>,
+            cache_dir.path().to_path_buf(),
+        );
+
+        // Poll 1: transient I/O timeout -> MUST NOT pin as permanently failed!
+        let _ = syncer.sync_once().unwrap();
+        assert!(!cache_dir.path().join(BULK_IP_GEO_SNAP_FILENAME).is_file());
+        assert!(!cache_dir.path().join("ip_context_spur_res.snap").is_file());
+        assert!(syncer.failed_ip_geo_snap_sha256.is_none());
+        assert!(syncer.failed_ip_context_shas.is_empty());
+        assert_eq!(syncer.last_generation(), 0, "transient error must not advance last_generation");
+
+        // Transient outage clears -> Poll 2 MUST retry and succeed!
+        store.fail_snap_get.store(false, Ordering::SeqCst);
+        let _ = syncer.sync_once().unwrap();
+        assert!(cache_dir.path().join(BULK_IP_GEO_SNAP_FILENAME).is_file());
+        assert!(cache_dir.path().join("ip_context_spur_res.snap").is_file());
+        assert_eq!(syncer.last_generation(), 1);
+
+        // Generation 2: deterministic validation errors (sha mismatch on ip_geo + corrupt magic on ip_context)
+        // MUST be pinned so subsequent polls do not re-download them!
+        let corrupt_ctx = b"NOT_A_VALID_NANOIPC1_SNAPSHOT_HEADER_BYTES".to_vec();
+        let bad_geo_key = "enrichment_feeds/bulk/ip_geo_2.snap";
+        let bad_ctx_key = "enrichment_feeds/bulk/ip_context_bad_2.snap";
+        store.inner.put(bad_geo_key, &geo_bytes).unwrap();
+        store.inner.put(bad_ctx_key, &corrupt_ctx).unwrap();
+        let mut bad_ctx_map = BTreeMap::new();
+        bad_ctx_map.insert(
+            "ip_context_bad.snap".to_string(),
+            ObjectStoreBlobRef {
+                key: bad_ctx_key.to_string(),
+                sha256: sha256_hex(&corrupt_ctx),
+                hard_expiry: Some(future.clone()),
+            },
+        );
+        let ptr2 = ObjectStoreFeedPointer {
+            generation: 2,
+            updated_at: Utc::now().to_rfc3339(),
+            sequence: 2,
+            ip_geo_snap: Some(ObjectStoreBlobRef {
+                key: bad_geo_key.to_string(),
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+                hard_expiry: Some(future),
+            }),
+            ip_context_snaps: bad_ctx_map,
+            ..Default::default()
+        };
+        store
+            .inner
+            .put(ENRICHMENT_FEEDS_POINTER_KEY, &serde_json::to_vec(&ptr2).unwrap())
+            .unwrap();
+
+        let calls_before = store.snap_get_calls.load(Ordering::SeqCst);
+        let _ = syncer.sync_once().unwrap();
+        let calls_after_first = store.snap_get_calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_first - calls_before, 2, "attempted both bad blobs once");
+        assert!(syncer.failed_ip_geo_snap_sha256.is_some(), "sha mismatch must be pinned");
+        assert!(
+            syncer.failed_ip_context_shas.contains_key("ip_context_bad.snap"),
+            "corrupt NANOIPC1 header must be pinned"
+        );
+        assert_eq!(syncer.last_generation(), 2);
+
+        // Repeat poll on unchanged generation 2: zero re-downloads because deterministic errors are pinned!
+        let _ = syncer.sync_once().unwrap();
+        assert_eq!(
+            store.snap_get_calls.load(Ordering::SeqCst),
+            calls_after_first,
+            "permanently pinned validation failures must not re-download"
+        );
+    }
+
+    #[test]
+    fn r2_30_ingest_ip_host_stamping_blocks_low_and_distant_medium_allows_high_and_fresh_medium() {
+        use crate::storage::entity_directory::{
+            EntityDirectoryBuilder, IdentityIpIntervalObservation, ResolvedIpLease,
+            SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_DHCP,
+        };
+        use crate::types::OcsfVersion;
+        use serde_json::json;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        // 1. Direct helper boundary assertions.
+        let mk_lease = |conf: &str, from: i64, to: i64, suspected: bool| ResolvedIpLease {
+            ip: "10.10.0.1".to_string(),
+            hostname: Some("host-a".to_string()),
+            user: None,
+            fqdn: None,
+            source: Some("dhcp".to_string()),
+            source_type_id: 10,
+            priority: ENTITY_DIR_PRIORITY_DHCP,
+            valid_from_ms: from,
+            valid_to_ms: to,
+            identity_source: "dhcp".to_string(),
+            identity_confidence: conf.to_string(),
+            reassignment_suspected: suspected,
+            identity_gap_secs: None,
+            identity_candidates: Vec::new(),
+        };
+        let t0 = 1_770_000_000_000i64;
+        let m = 60_000i64;
+        assert!(should_stamp_ingest_ip_lease(&mk_lease("high", t0, t0 + 10 * m, false), t0 + 5 * m));
+        assert!(!should_stamp_ingest_ip_lease(&mk_lease("high", t0, t0 + 10 * m, true), t0 + 5 * m));
+        assert!(should_stamp_ingest_ip_lease(&mk_lease("medium", t0, t0 + 10 * m, false), t0 + 15 * m));
+        assert!(!should_stamp_ingest_ip_lease(&mk_lease("medium", t0, t0 + 10 * m, false), t0 + 15 * m + 1));
+        assert!(!should_stamp_ingest_ip_lease(&mk_lease("low", t0, t0 + 10 * m, false), t0 + 11 * m));
+        assert!(!should_stamp_ingest_ip_lease(&mk_lease("ambiguous", t0, t0 + 10 * m, false), t0 + 5 * m));
+
+        // 2. End-to-end through `IngestEnricher` + real `EntityDirectorySnapshot`.
+        let mut builder = EntityDirectoryBuilder::new(30);
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            segment_id: "r2_30_seed".into(),
+            tenant_id: "tenant-r2".into(),
+            min_event_time_ms: t0,
+            max_event_time_ms: t0 + 10 * m,
+            source_type_names: BTreeMap::from([(10u16, "dhcp".into())]),
+            sid_bindings: Vec::new(),
+            sensor_bindings: Vec::new(),
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
+                hostname: Some("host-dhcp".into()),
+                user: None,
+                priority: ENTITY_DIR_PRIORITY_DHCP,
+                source_type_id: 10,
+                valid_from_ms: t0,
+                valid_to_ms: t0 + 10 * m,
+            }],
+        });
+        let snap = Arc::new(builder.build_snapshot(t0 + 10 * m, 1, "rev-r2-30".into()));
+        let enricher = IngestEnricher::new_empty().with_ingest_ip_stamp_enabled(true);
+        enricher.hot_swap_entity_directory(snap);
+        let grant = EnrichmentGrant {
+            ioc_feeds: false,
+            ipinfo_lite: false,
+            prevalence: false,
+            entity_directory: true,
+        };
+        let mk_rec = |ev_ms: i64, seq: u64| OcsfRecord {
+            id: crate::types::mint_uuidv8(ev_ms, 4001, 10, seq),
+            event_time_ms: ev_ms,
+            ingest_time_ms: ev_ms + 50,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 10,
+            source_type: "firewall".into(),
+            wire_bytes: 128,
+            payload: json!({ "class_uid": 4001, "src_endpoint": { "ip": "10.10.0.1" } }),
+            matched_rule_ids: Vec::new(),
+        };
+
+        let mut batch = vec![
+            mk_rec(t0 + 5 * m, 1),   // Active covering DHCP -> high -> STAMP
+            mk_rec(t0 + 13 * m, 2),  // 3m past DHCP expiry -> medium within 5m -> STAMP
+            mk_rec(t0 + 20 * m, 3),  // 10m past DHCP expiry -> medium > 5m -> DO NOT STAMP
+            mk_rec(t0 + 120 * m, 4), // 110m past DHCP expiry -> low carry-forward -> DO NOT STAMP
+        ];
+        let stats = enricher.enrich_batch_for_tenant("tenant-r2", &mut batch, &grant);
+        assert_eq!(stats.entity_ip_host_stamps, 2, "only high + fresh medium (<=5m) should stamp");
+        assert_eq!(batch[0].payload["src_endpoint"]["hostname"], "host-dhcp");
+        assert_eq!(batch[1].payload["src_endpoint"]["hostname"], "host-dhcp");
+        assert!(
+            batch[2].payload["src_endpoint"].get("hostname").is_none(),
+            "medium attribution >5m from interval must NOT be stamped at ingest"
+        );
+        assert!(
+            batch[3].payload["src_endpoint"].get("hostname").is_none(),
+            "low carry-forward attribution must NOT be stamped at ingest"
+        );
     }
 }

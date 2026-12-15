@@ -4796,7 +4796,7 @@ pub(crate) async fn try_activate_log_source_after_promote(
     }
 }
 
-fn ensure_parser_name_in_scope(parser_name: &str, scope: &ScopeSet) -> Result<(), ApiError> {
+pub(crate) fn ensure_parser_name_in_scope(parser_name: &str, scope: &ScopeSet) -> Result<(), ApiError> {
     if !scope.is_restricted() {
         return Ok(());
     }
@@ -6021,6 +6021,24 @@ pub(crate) async fn forge_promote_inner_with_stores(
     .await
 }
 
+/// Optional CAS and repair-semantics guardrails for internal callers of
+/// [`forge_promote_inner_with_stores_and_backparse_guarded`] (e.g., two-tier
+/// `nano/etch` auto-heal promotion and proposal approval).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ForgePromoteGuardOptions {
+    /// Expected row state verified atomically under the DB advisory lock (`P1-08`).
+    pub expected_state: Option<ExpectedForgeRowState>,
+    /// Marks this promotion as a tenant-scoped override of a global built-in parser.
+    pub is_builtin_override: bool,
+    /// Marks ingest fan-out as a drift-repair hot-swap (`is_repair: true`).
+    pub is_repair: bool,
+    /// Additional structural fingerprints to merge alongside prior + sample + golden fingerprints.
+    pub extra_fingerprints: Vec<String>,
+    /// Optional explicit canonical parser registry key (e.g., when a repaired built-in's
+    /// tracked name differs from its YAML `name:`).
+    pub parser_name_override: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forge_promote_inner_with_stores_and_backparse(
     auth: &AuthContext,
@@ -6030,6 +6048,30 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse(
     store: Option<&dyn ForgeRegistryStore>,
     log_source_store: Option<&dyn ForgeLogSourceStore>,
     backparse_jobs: Option<&Arc<BackparseJobRegistry>>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    forge_promote_inner_with_stores_and_backparse_guarded(
+        auth,
+        req,
+        ingest_base_urls,
+        internal_token,
+        store,
+        log_source_store,
+        backparse_jobs,
+        ForgePromoteGuardOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forge_promote_inner_with_stores_and_backparse_guarded(
+    auth: &AuthContext,
+    req: ParsersForgePromoteRequest,
+    ingest_base_urls: &[String],
+    internal_token: Option<&str>,
+    store: Option<&dyn ForgeRegistryStore>,
+    log_source_store: Option<&dyn ForgeLogSourceStore>,
+    backparse_jobs: Option<&Arc<BackparseJobRegistry>>,
+    guard: ForgePromoteGuardOptions,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     ensure_permission(auth, permissions::PARSERS_EDIT)?;
     if req.yaml.trim().is_empty() {
@@ -6091,10 +6133,16 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse(
         extract_vrl_code_from_yaml(&req.yaml)
     };
 
-    let raw_safe_name = sanitize_safe_path_segment(&details.parser_name).ok_or_else(|| {
+    let candidate_raw_name = guard
+        .parser_name_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&details.parser_name);
+    let raw_safe_name = sanitize_safe_path_segment(candidate_raw_name).ok_or_else(|| {
         ApiError::BadRequest(format!(
             "invalid parser name `{}` in parser.yaml",
-            details.parser_name
+            candidate_raw_name
         ))
     })?;
     // P1-09: Canonicalize parser key identically to ingest (`acme.vpn_ocsf` -> `acme_vpn_ocsf`)
@@ -6102,7 +6150,7 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse(
     let safe_name = canonical_forged_parser_name(&raw_safe_name).ok_or_else(|| {
         ApiError::BadRequest(format!(
             "invalid canonical parser name `{}` in parser.yaml",
-            details.parser_name
+            candidate_raw_name
         ))
     })?;
     ensure_parser_name_in_scope(&safe_name, &auth.effective_viewer_scope())?;
@@ -6230,10 +6278,16 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse(
     } else {
         None
     };
-    let is_builtin_override = prior_rec.as_ref().is_some_and(|r| r.is_builtin_override);
+    // P1-08: Abort stale promotion BEFORE upsert or fleet fan-out if an operator
+    // disabled the parser or saved a newer revision while repair/gating was in flight.
+    if let Some(ref expected) = guard.expected_state {
+        check_expected_forge_row_state(expected, prior_rec.as_ref(), &safe_name)?;
+    }
+    let is_builtin_override =
+        prior_rec.as_ref().is_some_and(|r| r.is_builtin_override) || guard.is_builtin_override;
     let all_fps = collect_bounded_fingerprints(
         prior_rec.as_ref().map_or(&[], |r| r.fingerprints.as_slice()),
-        &[],
+        &guard.extra_fingerprints,
         fingerprint.as_deref(),
         &req.samples,
         Some(&persisted_yaml),
@@ -6259,13 +6313,13 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse(
                 fingerprint: fingerprint.as_deref(),
                 fingerprints: &all_fps,
                 source_hint: req.source_hint.as_deref(),
-                log_source_id: None,
+                log_source_id: prior_rec.as_ref().and_then(|r| r.log_source_id),
                 is_builtin_override,
                 samples_count,
                 verification_json: verification_json.as_ref(),
                 change_reason: &change_reason,
                 actor: Some(&actor),
-                expected_state: None,
+                expected_state: guard.expected_state.clone(),
             })
             .await?,
         )
@@ -6282,7 +6336,7 @@ pub(crate) async fn forge_promote_inner_with_stores_and_backparse(
         req.source_hint.as_deref(),
         &[],
         false,
-        persisted_rec.as_ref().is_some_and(|r| r.is_builtin_override),
+        guard.is_repair || persisted_rec.as_ref().is_some_and(|r| r.is_builtin_override),
         internal_token,
         true,
         FanoutRevision::of(persisted_rec.as_ref()),
@@ -8784,6 +8838,7 @@ pub(crate) async fn forge_repair_inner_with_store_guarded(
                         "parser_name": parser_name,
                         "source_type": repair.artifact.source_type,
                         "tenant_id": tenant_id,
+                        "fingerprint": fingerprint,
                         "allow_global_builtin_override": allow_global_override,
                         "drift_detected": true,
                         "repair_attempted": true,

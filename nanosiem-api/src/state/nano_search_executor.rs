@@ -204,7 +204,9 @@ fn map_nano_search_error(err: NanoSearchError) -> SearchError {
         NanoSearchError::InternalError(msg) => SearchError::Unavailable(msg),
         NanoSearchError::AdmissionDenied(msg) => SearchError::AdmissionDenied(msg),
         NanoSearchError::Cancelled => SearchError::Cancelled,
-        NanoSearchError::JobNotReady(msg) => SearchError::JobResultsUnavailable(msg),
+        NanoSearchError::JobNotReady(msg) | NanoSearchError::JobResultsInvalidated(msg) => {
+            SearchError::JobResultsUnavailable(msg)
+        }
         NanoSearchError::ViewTooLarge(msg) | NanoSearchError::ResourceExhausted(msg) => {
             SearchError::ResourceLimit(msg)
         }
@@ -431,13 +433,17 @@ impl ExternalSearchExecutor for NanoOcsfCoreSearchExecutor {
             limit: Some(fetch_limit),
         };
         let backend = self.effective_backend();
+        let allow_enrichment_views =
+            nanosiem_core::reports::service::current_enrichment_views_access();
         let sql_resp = self
             .sql_executor
-            .execute_sql(
+            .execute_sql_with_quota_and_enrichment_access(
                 &backend,
                 "internal:search_service",
                 &sql_req,
                 &effective_scope,
+                None,
+                allow_enrichment_views,
             )
             .await
             .map_err(map_agentlane_error)?;
@@ -1390,6 +1396,70 @@ mod tests {
             Arc::ptr_eq(&a.sql_executor, &b.sql_executor),
             "all NanoOcsfCoreSearchExecutor instances must share one AgentLaneExecutor"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fable_p1_1_nano_search_executor_raw_sql_fails_closed_without_enrichment_views_scope() {
+        use nano_spool::storage::entity_directory::{
+            save_entity_directory_snapshot, EntityDirectoryBuilder, IdentityIpIntervalObservation,
+            SegmentIdentitySidecar, ENTITY_DIR_PRIORITY_DHCP,
+        };
+
+        let dir = std::env::temp_dir().join(format!("fable_p1_1_exec_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        let dhcp_id = deterministic_source_type_id("dhcp");
+        let mut builder = EntityDirectoryBuilder::new(90);
+        builder.fold_sidecar(&SegmentIdentitySidecar {
+            tenant_id: "default".to_string(),
+            source_type_names: std::collections::BTreeMap::from([(dhcp_id, "dhcp".to_string())]),
+            ip_intervals: vec![IdentityIpIntervalObservation {
+                ip: "10.7.7.7".parse().unwrap(),
+                hostname: Some("report-host-1".to_string()),
+                user: Some("alice".to_string()),
+                source_type_id: dhcp_id,
+                priority: ENTITY_DIR_PRIORITY_DHCP,
+                valid_from_ms: now_ms - 60_000,
+                valid_to_ms: now_ms,
+            }],
+            ..Default::default()
+        });
+        let snap = builder.build_snapshot(now_ms, 0, "rev1".to_string());
+        save_entity_directory_snapshot(&dir, &snap).unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let exec = NanoOcsfCoreSearchExecutor::new(backend);
+        let req = RawSqlRequest {
+            sql: "SELECT ip, hostname FROM entity_directory_leases LIMIT 10".to_string(),
+            time_range: TimeRangeInput::new(
+                Utc::now() - chrono::Duration::hours(1),
+                Utc::now() + chrono::Duration::minutes(1),
+            ),
+            limit: Some(10),
+            offset: None,
+        };
+
+        // 1. Default (no task-local enrichment grant) MUST fail closed!
+        let err = exec
+            .execute_raw_sql(req.clone(), &ScopeSet::unrestricted(), RawSqlAuditAccess::Hidden)
+            .await
+            .expect_err("execute_raw_sql without enrichment views scope must fail closed");
+        assert!(
+            err.to_string().contains("enrichments:view"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Inside `with_enrichment_views_access(true)` (e.g. report owner holds enrichments:view) succeeds.
+        let resp = nanosiem_core::reports::service::with_enrichment_views_access(true, async {
+            exec.execute_raw_sql(req, &ScopeSet::unrestricted(), RawSqlAuditAccess::Hidden)
+                .await
+        })
+        .await
+        .expect("execute_raw_sql with enrichment views scope must succeed");
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0]["hostname"], serde_json::json!("report-host-1"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

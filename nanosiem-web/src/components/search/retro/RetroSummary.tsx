@@ -34,11 +34,13 @@ function StatTile({ label, value, sub, accent }: { label: string; value: string;
 export function RetroSummary({
   indicator: d,
   totalHosts,
+  rowsTruncated,
   onPivot,
   onOpenIndicator,
 }: {
   indicator: RetroIndicator;
   totalHosts: number;
+  rowsTruncated?: boolean;
   /** Pivot to events for a top-entity row. */
   onPivot: (value: string) => void;
   /** Pivot to the raw events for the indicator itself (the observable). */
@@ -134,7 +136,11 @@ export function RetroSummary({
 
         {/* stat tiles */}
         <div className="grid grid-cols-4 gap-3 mt-3">
-          <StatTile label="hits" value={reNum(d.hits)} sub="events all-time" />
+          <StatTile
+            label="hits"
+            value={rowsTruncated ? `${reNum(d.hits)}+` : reNum(d.hits)}
+            sub={rowsTruncated ? 'lower bound · capped' : 'events all-time'}
+          />
           <StatTile label="distinct hosts" value={`${d.distinct_hosts} / ${total}`} sub="prevalence" accent={vc.c} />
           <StatTile label="first seen" value={reFmtD(d.first_seen)} sub={`${reAge(d.first_seen)}d ago`} accent={vc.c} />
           <StatTile label="last seen" value={reFmtD(d.last_seen)} sub={`${reAge(d.last_seen)}d ago`} />

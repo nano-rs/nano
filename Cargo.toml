@@ -14,6 +14,8 @@ members = [
     # NAN-5967: test-only DB URL / pool helper. Dev-dependency only, never in
     # a release binary.
     "nanosiem-test-db",
+    # Unified cgroup/host/disk runtime resource budget & dynamic auto-scaling leaf crate
+    "nano-budget",
     # NAN-5989: stateless native-OCSF storage + Two-Gear Native-nPL engine spike
     "nano-spool",
     # NAN-6003..6006: standalone Auto-OCSF 1.9.0 CEGIS parser compiler crate + CLI
@@ -23,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.6.1"
+version = "2.6.2"
 edition = "2021"
 authors = ["NanoSIEM Team"]
 license = "AGPL-3.0-or-later"

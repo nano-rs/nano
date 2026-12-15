@@ -10,6 +10,7 @@
 //! IPinfo Lite geo/ASN comes only from nano's signed platform feed bundle
 //! (`platform_enrichment`); NAN-4959 removed the native IPinfo download job.
 
+pub mod bulk_feed;
 pub mod ioc;
 pub mod ip_geo;
 pub mod lane_client;

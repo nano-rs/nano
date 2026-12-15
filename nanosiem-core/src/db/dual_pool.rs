@@ -461,6 +461,11 @@ pub(crate) const DISTRIBUTED_TABLES: &[&str] = &[
     // Platform feed bundle commit markers (NAN-4948, migration 184): read with
     // GLOBAL IN by the IP / marketplace-IOC dict refreshes and the IOC readers.
     "platform_feed_commits",
+    // Declarative BulkFeed slot commits and additive IP context rows (migration 205, P1-9):
+    // read with GLOBAL IN across shards by `ip_enrichment_dict_refresh` and
+    // `ip_context_dict_refresh`.
+    "enrichment_slot_commits",
+    "ip_context_enrichments",
     "ip_enrichments",
     "user_registry",
     "lookup_rows",

@@ -7,8 +7,9 @@
 //! and strict fail-closed `ScopeSet` RBAC pruning before reading any cold Parquet object.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use nano_spool::ingest::deterministic_source_type_id;
@@ -18,13 +19,13 @@ use nano_spool::query::cold_parquet_gear1::{
     ColdParquetTelemetry, ColdStorageUnavailableError,
 };
 use nano_spool::query::gear1::{
-    HistogramSpec, LivePlanExecutionOutcome, LiveSegmentOpenFailures,
+    HistogramSpec, LivePlanExecutionOutcome, LiveSegmentOpenFailures, QueryCancelContext,
 };
 use nano_spool::query::gear2_duckdb::{
     configured_cold_parquet_max_rows, ensure_cold_parquet_cached_pinned_gated,
     execute_federated_plan_with_cache_and_pool_cancel,
     execute_federated_plan_with_config_and_pool_cancel, shared_cold_lru_cache,
-    stream_cold_parquet_records,
+    stream_cold_parquet_records, FederatedCancel,
 };
 use nano_spool::query::npl::{CiCompiledFilter, ClassUidSet};
 use nano_spool::query::{
@@ -87,7 +88,6 @@ use crate::error::SearchError;
 const DEFAULT_RAW_LIMIT: usize = 100;
 #[cfg(test)]
 const MAX_RAW_LIMIT: usize = 10_000;
-const POST_PIPELINE_SCAN_CAP: usize = 50_000;
 
 #[cfg(test)]
 thread_local! {
@@ -117,6 +117,153 @@ pub(crate) fn cold_parquet_gear1_enabled() -> bool {
             "false" | "0" | "no" | "off"
         ),
         Err(_) => true,
+    }
+}
+
+/// True iff `err` represents a hot/cold segment open or storage-availability failure
+/// (as opposed to cancellation, timeout, bad request, or unrelated internal error).
+pub(crate) fn is_segment_storage_unavailable_error(err: &SearchError) -> bool {
+    let SearchError::InternalError(msg) = err else {
+        return false;
+    };
+    msg.starts_with("Hot segment storage unavailable:")
+        || msg.starts_with("Cold segment storage unavailable:")
+        || msg.starts_with("Segment storage unavailable:")
+}
+
+/// True iff `err` represents a hot segment open outage eligible for a single Multi-VM
+/// `force_refresh_metadata_snapshot_pinned()` retry (`P1-23` / `CRE P1-8`).
+fn is_hot_open_failure_error(err: &SearchError) -> bool {
+    let SearchError::InternalError(msg) = err else {
+        return false;
+    };
+    msg.starts_with("Hot segment storage unavailable:")
+        || msg.starts_with("Segment storage unavailable:")
+}
+
+struct CancelBridgeEntry {
+    id: u64,
+    flag: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+    token: Arc<AgentLaneCancelToken>,
+}
+
+struct CancelBridgeState {
+    entries: Mutex<Vec<CancelBridgeEntry>>,
+    cvar: Condvar,
+    next_id: AtomicU64,
+}
+
+/// Single shared background poller bridging [`QueryCancelContext`] (post-pipe cancel flag /
+/// deadline) into an [`AgentLaneCancelToken`] whenever a caller passes `cancel: None` with a
+/// live `cancel_ctx` (`CRE P1-9`). Sleeps indefinitely on `Condvar` when 0 entries are active.
+struct CancelCtxBridgeHub {
+    state: Arc<CancelBridgeState>,
+}
+
+impl CancelCtxBridgeHub {
+    fn spawn() -> Self {
+        let state = Arc::new(CancelBridgeState {
+            entries: Mutex::new(Vec::new()),
+            cvar: Condvar::new(),
+            next_id: AtomicU64::new(1),
+        });
+        let bg = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("nano-cancel-ctx-bridge".to_string())
+            .spawn(move || loop {
+                let mut entries = bg.entries.lock().unwrap_or_else(|e| e.into_inner());
+                while entries.is_empty() {
+                    entries = bg.cvar.wait(entries).unwrap_or_else(|e| e.into_inner());
+                }
+                let now = Instant::now();
+                let mut to_cancel: Vec<Arc<AgentLaneCancelToken>> = Vec::new();
+                entries.retain(|entry| {
+                    if entry.flag.load(Ordering::Acquire)
+                        || entry.deadline.is_some_and(|d| now >= d)
+                    {
+                        to_cancel.push(Arc::clone(&entry.token));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let still_active = !entries.is_empty();
+                drop(entries);
+                for tok in to_cancel {
+                    tok.cancel();
+                }
+                if still_active {
+                    let entries = bg.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    if !entries.is_empty() {
+                        let _ = bg
+                            .cvar
+                            .wait_timeout(entries, Duration::from_millis(5))
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            });
+        Self { state }
+    }
+
+    fn register(&self, ctx: &QueryCancelContext) -> BridgedAgentCancelGuard {
+        let token = Arc::new(AgentLaneCancelToken::new());
+        if ctx.is_aborted() {
+            token.cancel();
+            return BridgedAgentCancelGuard {
+                id: 0,
+                token,
+                registered: false,
+            };
+        }
+        let id = self.state.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut entries = self.state.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = entries.is_empty();
+        entries.push(CancelBridgeEntry {
+            id,
+            flag: Arc::clone(ctx.cancel_flag()),
+            deadline: ctx.deadline(),
+            token: Arc::clone(&token),
+        });
+        if was_empty {
+            self.state.cvar.notify_one();
+        }
+        drop(entries);
+        BridgedAgentCancelGuard {
+            id,
+            token,
+            registered: true,
+        }
+    }
+}
+
+static CANCEL_CTX_BRIDGE: LazyLock<CancelCtxBridgeHub> = LazyLock::new(CancelCtxBridgeHub::spawn);
+
+struct BridgedAgentCancelGuard {
+    id: u64,
+    token: Arc<AgentLaneCancelToken>,
+    registered: bool,
+}
+
+impl BridgedAgentCancelGuard {
+    fn token(&self) -> &AgentLaneCancelToken {
+        &self.token
+    }
+}
+
+impl Drop for BridgedAgentCancelGuard {
+    fn drop(&mut self) {
+        if !self.registered {
+            return;
+        }
+        let mut entries = CANCEL_CTX_BRIDGE
+            .state
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = entries.iter().position(|e| e.id == self.id) {
+            entries.swap_remove(pos);
+        }
     }
 }
 
@@ -2494,6 +2641,85 @@ impl NanoOcsfBackend {
         rbac: &RbacScope,
         scope: &ScopeSet,
     ) -> Result<QueryResult, SearchError> {
+        self.execute_plan_live_hot_and_cold_with_cancel(
+            plan, hot_live, snap, rbac, scope, None, None,
+        )
+    }
+
+    /// Cancellable bounded-RAM direct-plan executor operating over lazy [`LiveSegment`] handles
+    /// across both hot `.seg` waves and overlapping cold Parquet segments.
+    ///
+    /// Threads cooperative cancellation (`cancel` / `cancel_ctx`) through `class_uid = 2004`
+    /// scope filtering, cold Parquet Gear-1 / DuckDB fallback, and hot Gear-1 / Gear-2 live
+    /// segment waves, checking cancellation between hot and cold phases and failing closed on any
+    /// hot or cold segment open/read outage.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_plan_live_hot_and_cold_with_cancel(
+        &self,
+        plan: &OptimizedNplPlan,
+        hot_live: &[Arc<LiveSegment>],
+        snap: &LiveStoreSnapshot,
+        rbac: &RbacScope,
+        scope: &ScopeSet,
+        cancel: Option<&AgentLaneCancelToken>,
+        cancel_ctx: Option<&QueryCancelContext>,
+    ) -> Result<QueryResult, SearchError> {
+        let cancel = cancel.or_else(|| self.default_cancel_token());
+        let bridged_fed = if cancel_ctx.is_none() {
+            super::duckdb_pushdown::make_federated_cancel(cancel)
+        } else {
+            None
+        };
+        let effective_cancel_ctx: Option<&QueryCancelContext> = cancel_ctx
+            .or_else(|| bridged_fed.as_ref().map(|(c, _)| c.query_cancel_ctx()));
+        // CRE P1-9: Bridge `effective_cancel_ctx` into an `AgentLaneCancelToken` whenever
+        // `cancel` is `None` (e.g. post-pipe `| resolve_identity` fallback scans) so 2004 hot/cold
+        // scope filtering and DuckDB scratch quota waits cancel immediately on abort/timeout.
+        let bridged_cancel_guard = if cancel.is_none() {
+            effective_cancel_ctx.map(|ctx| CANCEL_CTX_BRIDGE.register(ctx))
+        } else {
+            None
+        };
+        let effective_cancel: Option<&AgentLaneCancelToken> =
+            cancel.or_else(|| bridged_cancel_guard.as_ref().map(BridgedAgentCancelGuard::token));
+        let map_bridged_err = |err: SearchError| -> SearchError {
+            if matches!(err, SearchError::Cancelled)
+                && effective_cancel_ctx.is_some_and(QueryCancelContext::is_timed_out)
+            {
+                return SearchError::QueryTimeout("query timed out (deadline exceeded)".to_string());
+            }
+            err
+        };
+        let check_cancelled = || -> Result<(), SearchError> {
+            if let Some(ctx) = effective_cancel_ctx {
+                ctx.check()
+                    .map_err(|e| map_nano_execution_error(e, effective_cancel))?;
+            }
+            if effective_cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
+                return Err(SearchError::Cancelled);
+            }
+            Ok(())
+        };
+        let map_exec_err = |e: anyhow::Error| -> SearchError {
+            if effective_cancel_ctx.is_some_and(QueryCancelContext::is_timed_out) {
+                return SearchError::QueryTimeout(e.to_string());
+            }
+            if effective_cancel_ctx.is_some_and(QueryCancelContext::is_cancelled) {
+                return SearchError::Cancelled;
+            }
+            map_nano_execution_error(e, effective_cancel)
+        };
+        let map_cold_err = |e: anyhow::Error| -> SearchError {
+            if effective_cancel_ctx.is_some_and(QueryCancelContext::is_timed_out) {
+                return SearchError::QueryTimeout(e.to_string());
+            }
+            if effective_cancel_ctx.is_some_and(QueryCancelContext::is_cancelled) {
+                return SearchError::Cancelled;
+            }
+            map_cold_gear1_error(e, effective_cancel)
+        };
+
+        check_cancelled()?;
         let lane =
             super::lanes::current_active_search_lane().unwrap_or_else(|| self.default_search_lane());
         let engine = self.engine_for_lane(lane);
@@ -2503,8 +2729,10 @@ impl NanoOcsfBackend {
             &mut scoped_rbac,
             scope,
             true,
-            None,
-        )?;
+            effective_cancel,
+        )
+        .map_err(&map_bridged_err)?;
+        check_cancelled()?;
         let rbac = &scoped_rbac;
         if scope_2004_failures.failed > 0 {
             let sample = if scope_2004_failures.failed_segment_ids.is_empty() {
@@ -2520,6 +2748,7 @@ impl NanoOcsfBackend {
 
         let mut cold_2004_truncated = false;
         if !snap.cold_segments.is_empty() {
+            check_cancelled()?;
             let (surviving, _) = prune_cold_segments(
                 &snap.cold_segments,
                 plan.class_uid_hint,
@@ -2553,9 +2782,11 @@ impl NanoOcsfBackend {
                         scope,
                         &cold_store,
                         &cache,
-                        None,
+                        effective_cancel,
                         true,
-                    )?;
+                    )
+                    .map_err(&map_bridged_err)?;
+                    check_cancelled()?;
                     cold_2004_truncated |= filtered_cold.cold_truncated;
                     scoped_hot_live.extend(filtered_cold.extra_scoped_hot_live);
                     let visible_cold = filtered_cold.visible_cold_segments;
@@ -2580,9 +2811,9 @@ impl NanoOcsfBackend {
                                 plan.time_range_hint,
                                 None,
                                 &cold_cfg,
-                                None,
+                                effective_cancel_ctx,
                             )
-                            .map_err(|e| map_cold_gear1_error(e, None))?
+                            .map_err(&map_cold_err)?
                             {
                                 ColdGear1Outcome::Completed {
                                     result, telemetry, ..
@@ -2627,42 +2858,45 @@ impl NanoOcsfBackend {
                                 }
                             }
                         }
+                        check_cancelled()?;
                         let scan_resistant = scoped_hot_live.len()
-                            > nano_spool::query::LIVE_SEGMENT_WAVE_THRESHOLD;
-                        let mut active_hot: Vec<Arc<SegmentReader>> =
-                            Vec::with_capacity(scoped_hot_live.len());
-                        let mut hot_open_failures = LiveSegmentOpenFailures::default();
-                        for live in &scoped_hot_live {
-                            let res = if scan_resistant {
-                                live.open_uncached()
-                            } else {
-                                live.open()
-                            };
-                            match res {
-                                Ok(r) => {
-                                    hot_open_failures.record_opened();
-                                    active_hot.push(r);
-                                }
-                                Err(_) => {
-                                    hot_open_failures.record_failure(live.meta().segment_id.clone());
-                                }
-                            }
-                        }
-                        if hot_open_failures.failed > 0 {
-                            let sample = if hot_open_failures.failed_segment_ids.is_empty() {
+                            > nano_spool::query::LIVE_SEGMENT_WAVE_THRESHOLD
+                            || nano_spool::storage::live_store::live_segments_scan_resistant(
+                                &scoped_hot_live,
+                            );
+                        let opened = nano_spool::storage::live_store::open_live_segment_batch_with_cancel(
+                            &scoped_hot_live,
+                            scan_resistant,
+                            effective_cancel_ctx,
+                            effective_cancel.map(AgentLaneCancelToken::cancel_flag),
+                        );
+                        check_cancelled()?;
+                        if opened.failed > 0 {
+                            let sample = if opened.failed_segment_ids.is_empty() {
                                 String::new()
                             } else {
-                                format!(
-                                    " (e.g. {})",
-                                    hot_open_failures.failed_segment_ids.join(", ")
-                                )
+                                format!(" (e.g. {})", opened.failed_segment_ids.join(", "))
                             };
                             return Err(SearchError::InternalError(format!(
                                 "Hot segment storage unavailable: {} matching hot segment(s) failed to open during federated direct-plan fallback{sample}",
-                                hot_open_failures.failed
+                                opened.failed
                             )));
                         }
-                        let (duck_cfg, _spill_guard) = self.try_duckdb_config_for_lane(lane)?;
+                        let active_hot = opened.readers;
+                        let (duck_cfg, _spill_guard) = self
+                            .try_duckdb_config_for_lane_with_cancel(lane, effective_cancel)
+                            .map_err(&map_bridged_err)?;
+                        let owned_fed_cancel = if bridged_fed.is_none() {
+                            effective_cancel_ctx.map(|ctx| {
+                                FederatedCancel::with_cancel_flag(Arc::clone(ctx.cancel_flag()))
+                            })
+                        } else {
+                            None
+                        };
+                        let duck_cancel = bridged_fed
+                            .as_ref()
+                            .map(|(c, _)| c)
+                            .or(owned_fed_cancel.as_ref());
                         let (mut qres, _, cold_stats) =
                             execute_federated_plan_with_cache_and_pool_cancel(
                                 engine,
@@ -2674,15 +2908,16 @@ impl NanoOcsfBackend {
                                 rbac,
                                 &duck_cfg,
                                 lane.cold_parquet_pool(),
-                                None,
+                                duck_cancel,
                             )
-                            .map_err(|e| map_nano_execution_error(e, None))?;
+                            .map_err(&map_exec_err)?;
                         qres.truncated |= cold_2004_truncated || cold_stats.truncated;
                         return Ok(qres);
                     }
                 }
             }
         }
+        check_cancelled()?;
         if plan.gear == nano_spool::query::ExecutionGear::Gear1PureRust {
             if let LivePlanExecutionOutcome::Completed {
                 mut result,
@@ -2694,9 +2929,9 @@ impl NanoOcsfBackend {
                     &scoped_hot_live,
                     rbac,
                     None,
-                    None,
+                    effective_cancel_ctx,
                 )
-                .map_err(|e| map_nano_execution_error(e, None))?
+                .map_err(&map_exec_err)?
             {
                 if open_failures.failed > 0 {
                     let sample = if open_failures.failed_segment_ids.is_empty() {
@@ -2713,15 +2948,16 @@ impl NanoOcsfBackend {
                 return Ok(result);
             }
         }
+        check_cancelled()?;
         let (mut qres, _, open_failures) = engine
             .execute_gear2_over_live_segments_with_cancel(
                 plan,
                 &scoped_hot_live,
                 rbac,
                 None,
-                None,
+                effective_cancel_ctx,
             )
-            .map_err(|e| map_nano_execution_error(e, None))?;
+            .map_err(&map_exec_err)?;
         if open_failures.failed > 0 {
             let sample = if open_failures.failed_segment_ids.is_empty() {
                 String::new()
@@ -2797,31 +3033,7 @@ impl NanoOcsfBackend {
         let cold_lru_cache = shared_cold_lru_cache(&cache_dir).map_err(|e| {
             SearchError::QueryError(format!("Failed opening cold Parquet LRU cache: {e}"))
         })?;
-        // T3.3 + P0-4: Lazily acquire the DuckDB scratch lease ONLY when a query actually enters a
-        // federated DuckDB branch, so Pure-Rust Native Gear-1 Cold Parquet scans never reserve 2 GiB
-        // NVMe spill quota or spin up DuckDB! Released (via `take()`) before any post-pipeline so
-        // `| join` / `| append` subsearches never self-deadlock on a full scratch budget.
-        let mut duckdb_lease: Option<(DuckDbConfig, ScopedTempDir)> = None;
-        let acquire_duckdb_cfg =
-            |lease: &mut Option<(DuckDbConfig, ScopedTempDir)>| -> Result<DuckDbConfig, SearchError> {
-                if let Some((cfg, _)) = lease.as_ref() {
-                    return Ok(cfg.clone());
-                }
-                let (cfg, guard) = self.try_duckdb_config_for_lane_with_cancel(lane, cancel)?;
-                let out = cfg.clone();
-                *lease = Some((cfg, guard));
-                Ok(out)
-            };
-
-        let mut response_warnings: Vec<QueryWarningOutput> = Vec::new();
-        let mut cold_truncated = false;
         let class_uid_set = super::backend::effective_class_uid_set(compiled);
-
-        // NEW-P0-7 + WS3 P1-1 + T3 Bounded-RAM: Prune hot segments by full `ClassUidSet`, source,
-        // time, RBAC, and pre-open schema FIRST. In local NVMe mode, keep surviving hot segments
-        // as lazy `LiveSegment`s (dropping pure-signal `c2004` segments with 0 file opens!) so
-        // T3.3 Native Gear-1 Cold Parquet streams hot segments in <=48-segment waves and DuckDB
-        // fallback only materializes hot readers on demand.
         let class_hint = compiled.class_uid_hint.or(compiled.plan.class_uid_hint);
         let pre_open_filter =
             nano_spool::query::npl::CiCompiledFilter::compile(&compiled.plan.scan_filter).ok();
@@ -2830,74 +3042,60 @@ impl NanoOcsfBackend {
             .map(std::slice::from_ref)
             .unwrap_or(&[]);
 
-        let mut refreshed_snap_owner: Option<Arc<LiveStoreSnapshot>> = None;
-        let mut scoped_rbac = rbac.clone();
-        let (mut active_hot_live, mut materialized_hot, scope_2004_failures, mut hot_open_failures): (
-            Vec<Arc<LiveSegment>>,
-            Option<Vec<Arc<SegmentReader>>>,
-            LiveSegmentOpenFailures,
-            LiveSegmentOpenFailures,
-        ) = if !self.has_multi_vm_catalog() {
-            let candidate_live = self.filter_live_segments_for_query_with_class_set(
-                snap,
-                &scoped_rbac,
-                class_uid_set.as_ref(),
-                compiled.plan.source_type_hint.as_deref(),
-                start_ms,
-                end_ms,
-                pre_open_slice,
-            );
-            let (scoped_live, scope_failures) = filter_2004_live_segments_with_masks(
-                candidate_live,
-                &mut scoped_rbac,
-                scope,
-                true,
-                cancel,
-            )?;
-            (
-                scoped_live,
-                None,
-                scope_failures,
-                LiveSegmentOpenFailures::default(),
-            )
-        } else {
-            // P1-23: Resolve hot segments strictly against the caller's ALREADY-PINNED
-            // `PinnedMultiVmCatalogView` (captured atomically alongside `snap.cold_segments`!) so
-            // a hot->cold transition between `snap` capture and hot catalog read can NEVER cause
-            // BOTH views to miss the sole matching segment!
-            let mut hot_open_outcome = self.resolve_segments_for_query_from_pinned_view(
-                pinned_hot,
-                snap,
-                &scoped_rbac,
-                class_uid_set.as_ref(),
-                compiled.plan.source_type_hint.as_deref(),
-                start_ms,
-                end_ms,
-                pre_open_slice,
-                cancel,
-            )?;
-            if hot_open_outcome.skipped_corrupt_segments > 0
-                && !cancel.is_some_and(AgentLaneCancelToken::is_cancelled)
-            {
-                let (fresh_snap, fresh_pinned) = self.force_refresh_metadata_snapshot_pinned();
-                let view_moved = fresh_snap.generation != snap.generation
-                    || fresh_pinned.as_ref().map(|p| p.view_version)
-                        != pinned_hot.map(|p| p.view_version);
-                if view_moved {
-                    tracing::info!(
-                        old_generation = snap.generation,
-                        new_generation = fresh_snap.generation,
-                        skipped = hot_open_outcome.skipped_corrupt_segments,
-                        "P1-23: Atomically refreshing federated hot+cold view after hot segment open miss"
-                    );
-                    let mut fresh_rbac = self.scope_set_to_rbac_for_snapshot(scope, &fresh_snap);
-                    if let Some(ref tid) = rbac.tenant_id {
-                        fresh_rbac.tenant_id = Some(tid.clone());
+        // P1-23 + CRE P1-8 + Fable P2-4: Wrap Multi-VM federated execution in a 2-attempt loop so
+        // if a compaction/GC or hot->cold offload race causes ANY lazy hot segment open failure
+        // (during 2004 scope filtering, lazy Gear-1 waves, or DuckDB fallback materialization), we
+        // atomically force-refresh `(snap, pinned_hot)` bypassing the Multi-VM 2s TTL and retry
+        // once whenever the catalog generation / view version moved forward.
+        let initial_snap = snap;
+        let initial_pinned_hot = pinned_hot;
+        let initial_rbac = rbac;
+        let mut owned_snap: Option<Arc<LiveStoreSnapshot>> = None;
+        let mut owned_pinned: Option<Option<super::backend::PinnedMultiVmCatalogView>> = None;
+        let mut owned_rbac: Option<RbacScope> = None;
+
+        for attempt in 0..2usize {
+            let snap: &LiveStoreSnapshot = owned_snap.as_deref().unwrap_or(initial_snap);
+            let pinned_hot: Option<&super::backend::PinnedMultiVmCatalogView> =
+                match owned_pinned.as_ref() {
+                    Some(p) => p.as_ref(),
+                    None => initial_pinned_hot,
+                };
+            let base_rbac: &RbacScope = owned_rbac.as_ref().unwrap_or(initial_rbac);
+
+            let attempt_res: Result<(SearchResponse, usize), SearchError> = (|| {
+                // T3.3 + P0-4: Lazily acquire the DuckDB scratch lease ONLY when a query actually enters a
+                // federated DuckDB branch, so Pure-Rust Native Gear-1 Cold Parquet scans never reserve 2 GiB
+                // NVMe spill quota or spin up DuckDB! Released (via `take()`) before any post-pipeline so
+                // `| join` / `| append` subsearches never self-deadlock on a full scratch budget.
+                let mut duckdb_lease: Option<(DuckDbConfig, ScopedTempDir)> = None;
+                let acquire_duckdb_cfg = |lease: &mut Option<(DuckDbConfig, ScopedTempDir)>| -> Result<DuckDbConfig, SearchError> {
+                    if let Some((cfg, _)) = lease.as_ref() {
+                        return Ok(cfg.clone());
                     }
-                    scoped_rbac = fresh_rbac;
-                    hot_open_outcome = self.resolve_segments_for_query_from_pinned_view(
-                        fresh_pinned.as_ref(),
-                        &fresh_snap,
+                    let (cfg, guard) = self.try_duckdb_config_for_lane_with_cancel(lane, cancel)?;
+                    let out = cfg.clone();
+                    *lease = Some((cfg, guard));
+                    Ok(out)
+                };
+
+                let mut response_warnings: Vec<QueryWarningOutput> = Vec::new();
+                let mut cold_truncated = false;
+                let mut telemetry_open_failures: usize = 0;
+
+                // NEW-P0-7 + WS3 P1-1 + T3 Bounded-RAM + Multi-VM Lazy Wave: Prune hot segments across
+                // BOTH Single-VM and Multi-VM (strictly against the caller's ALREADY-PINNED
+                // `PinnedMultiVmCatalogView`, P1-23) by full `ClassUidSet`, source, time, RBAC, and
+                // pre-open metadata FIRST with 0 eager remote `.seg` opens! Keep surviving hot segments
+                // as lazy `LiveSegment`s (dropping pure-signal `c2004` segments with 0 file opens!) so
+                // T3.3 Native Gear-1 Cold Parquet streams hot segments in bounded waves and DuckDB
+                // fallback only materializes hot readers on demand.
+                let mut scoped_rbac = base_rbac.clone();
+                let pre_fed_cancel = super::duckdb_pushdown::make_federated_cancel(cancel);
+                let candidate_live = self
+                    .resolve_live_segments_for_query_with_class_set_and_filters_and_cancel(
+                        pinned_hot,
+                        snap,
                         &scoped_rbac,
                         class_uid_set.as_ref(),
                         compiled.plan.source_type_hint.as_deref(),
@@ -2905,131 +3103,118 @@ impl NanoOcsfBackend {
                         end_ms,
                         pre_open_slice,
                         cancel,
+                        pre_fed_cancel.as_ref().map(|(c, _)| c.query_cancel_ctx()),
                     )?;
-                    refreshed_snap_owner = Some(fresh_snap);
+                drop(pre_fed_cancel);
+                let (mut active_hot_live, scope_2004_failures) = filter_2004_live_segments_with_masks(
+                    candidate_live,
+                    &mut scoped_rbac,
+                    scope,
+                    true,
+                    cancel,
+                )?;
+                let mut materialized_hot: Option<Vec<Arc<SegmentReader>>> = None;
+                let mut hot_open_failures = LiveSegmentOpenFailures::default();
+                let rbac = &scoped_rbac;
+                let filtered_cold = filter_cold_2004_segments_for_scope(
+                    &snap.cold_segments,
+                    class_hint,
+                    class_uid_set.as_ref(),
+                    pre_open_filter.as_ref(),
+                    (start_ms, end_ms),
+                    rbac,
+                    scope,
+                    &cold_store,
+                    &cold_lru_cache,
+                    cancel,
+                    false,
+                )?;
+                let visible_cold_segments = filtered_cold.visible_cold_segments;
+                if filtered_cold.cold_truncated {
+                    cold_truncated = true;
                 }
-            }
-            let failures = LiveSegmentOpenFailures::new_from_counts(
-                hot_open_outcome.segments.len(),
-                hot_open_outcome.skipped_corrupt_segments,
-                hot_open_outcome.failed_segment_ids,
-            );
-            let active_hot = filter_2004_segments_with_masks(
-                &hot_open_outcome.segments,
-                &mut scoped_rbac,
-                scope,
-                true,
-                cancel,
-                false,
-            )?;
-            let live: Vec<Arc<LiveSegment>> = active_hot
-                .iter()
-                .cloned()
-                .map(LiveSegment::resident)
-                .collect();
-            (live, Some(active_hot), LiveSegmentOpenFailures::default(), failures)
-        };
-        let snap = refreshed_snap_owner.as_deref().unwrap_or(snap);
-        let rbac = &scoped_rbac;
-        let filtered_cold = filter_cold_2004_segments_for_scope(
-            &snap.cold_segments,
-            class_hint,
-            class_uid_set.as_ref(),
-            pre_open_filter.as_ref(),
-            (start_ms, end_ms),
-            rbac,
-            scope,
-            &cold_store,
-            &cold_lru_cache,
-            cancel,
-            false,
-        )?;
-        let visible_cold_segments = filtered_cold.visible_cold_segments;
-        if filtered_cold.cold_truncated {
-            cold_truncated = true;
-        }
-        response_warnings.extend(filtered_cold.warnings);
-        for extra_live in filtered_cold.extra_scoped_hot_live {
-            if let Some(ref mut open) = materialized_hot {
-                if let Ok(r) = extra_live.open_uncached() {
-                    open.push(r);
+                response_warnings.extend(filtered_cold.warnings);
+                for extra_live in filtered_cold.extra_scoped_hot_live {
+                    active_hot_live.push(extra_live);
                 }
-            }
-            active_hot_live.push(extra_live);
-        }
 
-        if (scope_2004_failures.failed > 0 || hot_open_failures.failed > 0)
-            && active_hot_live.is_empty()
-            && visible_cold_segments.is_empty()
-        {
-            let mut combined = scope_2004_failures.clone();
-            combined.merge(&hot_open_failures);
-            return Err(SearchError::InternalError(format!(
-                "Segment storage unavailable: all {} matching hot segment(s) failed to open during federated search",
-                combined.failed
-            )));
-        }
-        let plan = &compiled.plan;
-        let default_tenant =
-            nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id();
-        let tenant_id = rbac.tenant_id.as_deref().unwrap_or(default_tenant.as_str());
-        let lookup_provider = self.lookup_provider();
-
-        let total_hot_stripes: u64 = active_hot_live
-            .iter()
-            .map(|s| s.meta().stripe_count.max(1) as u64)
-            .sum();
-        let total_cold_units: u64 = visible_cold_segments.len() as u64;
-        let total_stripes = total_hot_stripes.saturating_add(total_cold_units);
-        let total_est_rows: u64 = active_hot_live
-            .iter()
-            .map(|s| s.meta().row_count)
-            .sum::<u64>()
-            .saturating_add(visible_cold_segments.iter().map(|c| c.row_count).sum());
-        if let Some(tracker) = progress {
-            tracker.set_totals(total_stripes, total_est_rows);
-        }
-
-        fn materialize_hot_readers_once<'a>(
-            mat: &'a mut Option<Vec<Arc<SegmentReader>>>,
-            active_hot_live: &[Arc<LiveSegment>],
-            visible_cold_empty: bool,
-            failures: &mut LiveSegmentOpenFailures,
-            cancel: Option<&AgentLaneCancelToken>,
-        ) -> Result<&'a [Arc<SegmentReader>], SearchError> {
-            if mat.is_none() {
-                let scan_resistant =
-                    active_hot_live.len() > nano_spool::query::LIVE_SEGMENT_WAVE_THRESHOLD;
-                let mut opened = Vec::with_capacity(active_hot_live.len());
-                for live in active_hot_live {
-                    if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
-                        return Err(SearchError::Cancelled);
-                    }
-                    let res = if scan_resistant {
-                        live.open_uncached()
-                    } else {
-                        live.open()
-                    };
-                    match res {
-                        Ok(r) => {
-                            failures.record_opened();
-                            opened.push(r);
-                        }
-                        Err(_) => {
-                            failures.record_failure(live.meta().segment_id.clone());
-                        }
-                    }
-                }
-                if failures.failed > 0 && opened.is_empty() && visible_cold_empty {
+                if (scope_2004_failures.failed > 0 || hot_open_failures.failed > 0)
+                    && active_hot_live.is_empty()
+                    && visible_cold_segments.is_empty()
+                {
+                    let mut combined = scope_2004_failures.clone();
+                    combined.merge(&hot_open_failures);
                     return Err(SearchError::InternalError(format!(
                         "Segment storage unavailable: all {} matching hot segment(s) failed to open during federated search",
-                        failures.failed
+                        combined.failed
                     )));
                 }
-                *mat = Some(opened);
-            }
-            Ok(mat.as_deref().unwrap_or(&[]))
-        }
+                let plan = &compiled.plan;
+                let default_tenant =
+                    nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id();
+                let tenant_id = rbac.tenant_id.as_deref().unwrap_or(default_tenant.as_str());
+                let lookup_provider = self.lookup_provider();
+
+                let total_hot_stripes: u64 = active_hot_live
+                    .iter()
+                    .map(|s| s.meta().stripe_count.max(1) as u64)
+                    .sum();
+                let total_cold_units: u64 = visible_cold_segments.len() as u64;
+                let total_stripes = total_hot_stripes.saturating_add(total_cold_units);
+                let total_est_rows: u64 = active_hot_live
+                    .iter()
+                    .map(|s| s.meta().row_count)
+                    .sum::<u64>()
+                    .saturating_add(visible_cold_segments.iter().map(|c| c.row_count).sum());
+                if let Some(tracker) = progress {
+                    tracker.set_totals(total_stripes, total_est_rows);
+                }
+
+                fn materialize_hot_readers_once<'a>(
+                    mat: &'a mut Option<Vec<Arc<SegmentReader>>>,
+                    active_hot_live: &[Arc<LiveSegment>],
+                    visible_cold_empty: bool,
+                    failures: &mut LiveSegmentOpenFailures,
+                    cancel: Option<&AgentLaneCancelToken>,
+                ) -> Result<&'a [Arc<SegmentReader>], SearchError> {
+                    if mat.is_none() {
+                        if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
+                            return Err(SearchError::Cancelled);
+                        }
+                        let scan_resistant = active_hot_live.len()
+                            > nano_spool::query::LIVE_SEGMENT_WAVE_THRESHOLD
+                            || nano_spool::storage::live_store::live_segments_scan_resistant(
+                                active_hot_live,
+                            );
+                        let opened =
+                            nano_spool::storage::live_store::open_live_segment_batch_with_cancel(
+                                active_hot_live,
+                                scan_resistant,
+                                None,
+                                cancel.map(AgentLaneCancelToken::cancel_flag),
+                            );
+                        if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
+                            return Err(SearchError::Cancelled);
+                        }
+                        failures.opened = failures.opened.saturating_add(opened.readers.len());
+                        for seg_id in &opened.all_failed_segment_ids {
+                            failures.record_failure(seg_id.clone());
+                        }
+                        if failures.failed > 0 && opened.readers.is_empty() && visible_cold_empty {
+                            let sample = if failures.failed_segment_ids.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (e.g. {})", failures.failed_segment_ids.join(", "))
+                            };
+                            return Err(SearchError::InternalError(format!(
+                                "Segment storage unavailable: all {} matching hot segment(s) failed to open during federated search{sample}",
+                                failures.failed
+                            )));
+                        }
+                        *mat = Some(opened.readers);
+                    }
+                    Ok(mat.as_deref().unwrap_or(&[]))
+                }
 
         let visible_cold_empty = visible_cold_segments.is_empty();
         let max_lane_limit = max_limit_for_lane(lane);
@@ -3057,7 +3242,7 @@ impl NanoOcsfBackend {
                     .unwrap_or(DEFAULT_RAW_LIMIT),
             );
             let push_limit = if has_post {
-                POST_PIPELINE_SCAN_CAP
+                super::backend::configured_post_pipeline_scan_cap()
             } else if compiled.is_aggregation || compiled.has_explicit_limit {
                 max_lane_limit
             } else if req.skip_histogram {
@@ -3278,12 +3463,13 @@ impl NanoOcsfBackend {
                 )
             });
 
+            let post_scan_cap = super::backend::configured_post_pipeline_scan_cap();
             let (mut qres, cstats, applied_scan_cap, effective_cap, sorted_prefix) = if !prefix_is_agg {
                 let (exec_plan, applied_scan_cap, effective_cap) =
                     super::backend::build_post_pipeline_prefix_plan(
                         plan,
                         &compiled.post_stages,
-                        POST_PIPELINE_SCAN_CAP,
+                        post_scan_cap,
                     );
                 let sorted_prefix = exec_plan
                     .stages
@@ -3319,7 +3505,7 @@ impl NanoOcsfBackend {
                     fed_cancel.as_ref().map(|(c, _)| c),
                 )
                 .map_err(|e| map_nano_execution_error(e, cancel))?;
-                (qr, cs, false, POST_PIPELINE_SCAN_CAP, false)
+                (qr, cs, false, post_scan_cap, false)
             };
             // Federated scan finished: release the scratch lease before the post-pipeline's
             // `| join` / `| append` subsearches acquire their own (P0-4).
@@ -3695,6 +3881,7 @@ impl NanoOcsfBackend {
                         start_ms,
                         end_ms,
                         span_ms,
+                        post_cutoff_deadline: None,
                     });
                     let cold_cfg = ColdGear1Config {
                         result_limit: self.engine_for_lane(lane).result_limit(),
@@ -3883,6 +4070,8 @@ impl NanoOcsfBackend {
                                 None
                             };
 
+                            telemetry_open_failures =
+                                telemetry_open_failures.saturating_add(gear1_hot_failures.failed);
                             if !secondary_fallback {
                                 hot_open_failures.merge(&gear1_hot_failures);
                                 push_cold_degraded_warnings(&mut response_warnings, &telemetry);
@@ -4029,6 +4218,14 @@ impl NanoOcsfBackend {
                                         });
                                     }
 
+                                    let is_table_projection = compiled.display_type
+                                        == DisplayType::Table
+                                        && plan
+                                            .stages
+                                            .iter()
+                                            .any(|s| matches!(s, PipeStage::Table(_)));
+                                    let has_timestamp_col =
+                                        result.table.columns.iter().any(|c| c == "timestamp");
                                     let col_order = if compiled.display_type == DisplayType::Table
                                         && !result.table.columns.is_empty()
                                     {
@@ -4038,15 +4235,20 @@ impl NanoOcsfBackend {
                                     } else {
                                         None
                                     };
-                                    let (page_rows, byte_truncated) =
+                                    let (mut page_rows, byte_truncated) =
                                         format_columnar_table_for_ui_bounded(
                                             result.table,
                                             offset,
                                             Some(requested_limit),
-                                            true,
+                                            !is_table_projection,
                                             false,
                                             result_byte_cap,
                                         );
+                                    if is_table_projection && !has_timestamp_col {
+                                        for row in &mut page_rows {
+                                            normalize_table_projection_time(row);
+                                        }
+                                    }
                                     if byte_truncated {
                                         response_warnings.push(QueryWarningOutput {
                                             severity: "warning".to_string(),
@@ -4586,22 +4788,33 @@ impl NanoOcsfBackend {
                         });
                     }
 
+                    let is_table_projection = compiled.display_type == DisplayType::Table
+                        && plan.stages.iter().any(|s| matches!(s, PipeStage::Table(_)));
+                    let has_timestamp_col = qres.columns.iter().any(|c| c == "timestamp");
                     let page_rows: Vec<Value> = qres
                         .rows
                         .into_iter()
                         .skip(offset)
                         .take(requested_limit)
                         .map(|row| {
-                            let raw_id = row
-                                .get("_id")
-                                .or_else(|| row.get("id"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string);
-                            let mut val = format_ocsf_row_for_ui_owned(row, true);
-                            if let Some(ref id_str) = raw_id {
-                                ensure_uuid_id_str_on_row(id_str, &mut val);
+                            if is_table_projection {
+                                let mut val = format_ocsf_row_for_ui_owned(row, false);
+                                if !has_timestamp_col {
+                                    normalize_table_projection_time(&mut val);
+                                }
+                                val
+                            } else {
+                                let raw_id = row
+                                    .get("_id")
+                                    .or_else(|| row.get("id"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string);
+                                let mut val = format_ocsf_row_for_ui_owned(row, true);
+                                if let Some(ref id_str) = raw_id {
+                                    ensure_uuid_id_str_on_row(id_str, &mut val);
+                                }
+                                val
                             }
-                            val
                         })
                         .collect();
 
@@ -4662,6 +4875,8 @@ impl NanoOcsfBackend {
                         if result.truncated || telemetry.cold_stats.truncated {
                             cold_truncated = true;
                         }
+                        telemetry_open_failures = telemetry_open_failures
+                            .saturating_add(telemetry.hot_open_failures.failed);
                         hot_open_failures.merge(&telemetry.hot_open_failures);
                         push_cold_degraded_warnings(&mut response_warnings, &telemetry);
                         let total_rows = result.table.rows.len() as u64;
@@ -4942,21 +5157,89 @@ impl NanoOcsfBackend {
         let warnings = (!response_warnings.is_empty()).then_some(response_warnings);
         let truncated =
             nanosiem_core::search::compute_truncated_from_warnings(warnings.as_deref());
-        Ok(SearchResponse {
-            results: formatted_rows,
-            total_count,
-            execution_time_ms: started.elapsed().as_millis() as u64,
-            server_wall_ms: None,
-            queue_wait_ms: Some(0),
-            fields,
-            generated_sql,
-            histogram,
-            warnings,
-            cost_score: None,
-            display_type: Some(compiled.display_type),
-            column_order,
-            truncated,
-        })
+        let attempt_hot_open_failures =
+            combined_hot_failures.failed.saturating_add(telemetry_open_failures);
+        Ok((
+            SearchResponse {
+                results: formatted_rows,
+                total_count,
+                execution_time_ms: started.elapsed().as_millis() as u64,
+                server_wall_ms: None,
+                queue_wait_ms: Some(0),
+                fields,
+                generated_sql,
+                histogram,
+                warnings,
+                cost_score: None,
+                display_type: Some(compiled.display_type),
+                column_order,
+                truncated,
+            },
+            attempt_hot_open_failures,
+        ))
+            })();
+
+            let should_try_refresh = attempt == 0
+                && self.has_multi_vm_catalog()
+                && !cancel.is_some_and(AgentLaneCancelToken::is_cancelled);
+            match attempt_res {
+                Ok((resp, open_failures)) => {
+                    if open_failures > 0 && should_try_refresh {
+                        let (fresh_snap, fresh_pinned_hot) =
+                            self.force_refresh_metadata_snapshot_pinned();
+                        let view_moved = fresh_snap.generation != snap.generation
+                            || fresh_pinned_hot.as_ref().map(|p| p.view_version)
+                                != pinned_hot.as_ref().map(|p| p.view_version);
+                        if view_moved {
+                            tracing::info!(
+                                old_generation = snap.generation,
+                                new_generation = fresh_snap.generation,
+                                open_failures,
+                                "Refreshing Multi-VM hot+cold catalog after lazy hot segment open miss during federated search"
+                            );
+                            let fresh_rbac = self.rbac_for_scope_and_tenant(
+                                scope,
+                                &fresh_snap,
+                                initial_rbac.tenant_id.as_deref(),
+                            );
+                            owned_snap = Some(fresh_snap);
+                            owned_pinned = Some(fresh_pinned_hot);
+                            owned_rbac = Some(fresh_rbac);
+                            continue;
+                        }
+                    }
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    if should_try_refresh && is_hot_open_failure_error(&err) {
+                        let (fresh_snap, fresh_pinned_hot) =
+                            self.force_refresh_metadata_snapshot_pinned();
+                        let view_moved = fresh_snap.generation != snap.generation
+                            || fresh_pinned_hot.as_ref().map(|p| p.view_version)
+                                != pinned_hot.as_ref().map(|p| p.view_version);
+                        if view_moved {
+                            tracing::info!(
+                                old_generation = snap.generation,
+                                new_generation = fresh_snap.generation,
+                                error = %err,
+                                "Refreshing Multi-VM hot+cold catalog after federated hot segment open outage"
+                            );
+                            let fresh_rbac = self.rbac_for_scope_and_tenant(
+                                scope,
+                                &fresh_snap,
+                                initial_rbac.tenant_id.as_deref(),
+                            );
+                            owned_snap = Some(fresh_snap);
+                            owned_pinned = Some(fresh_pinned_hot);
+                            owned_rbac = Some(fresh_rbac);
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        unreachable!("federated search retry loop always returns on attempt 0 or 1")
     }
 }
 
@@ -4996,6 +5279,26 @@ fn ensure_timechart_iso_ms(ms: i64, ui_val: &mut Value) {
             .or_insert_with(|| Value::String(iso.clone()));
         obj.entry("_time".to_string())
             .or_insert_with(|| Value::String(iso));
+    }
+}
+
+/// Mirror `backend.rs`'s `normalize_table_time` for explicit `| table` projections:
+/// when `| table timestamp, ...` projects `event_time_ms` without an explicit `timestamp`
+/// column, rewrite `event_time_ms` to RFC3339 `timestamp` matching `normalize_ui_column_order`,
+/// without ever synthesizing raw-event fields (`class_uid: 0`, `id: ""`, `1970-01-01`).
+fn normalize_table_projection_time(ui_val: &mut Value) {
+    let Some(obj) = ui_val.as_object_mut() else {
+        return;
+    };
+    if obj.contains_key("timestamp") {
+        return;
+    }
+    if let Some(ms) = obj.get("event_time_ms").and_then(json_to_i64) {
+        obj.remove("event_time_ms");
+        obj.insert(
+            "timestamp".to_string(),
+            Value::String(super::fields::format_epoch_ms_rfc3339(ms)),
+        );
     }
 }
 
@@ -6077,13 +6380,25 @@ mod tests {
                     + DEFAULT_INTERACTIVE_DUCKDB_SCRATCH_BYTES
                     + DEFAULT_HEAVY_DUCKDB_SCRATCH_BYTES
             );
-            // Exhaust remaining quota (32 GiB max: baseline + 14 GiB reserved, requesting two more 12 GiB -> 2nd fails!).
-            let _g_heavy2 = backend.try_heavy_duckdb_config().unwrap();
-            let err = backend.try_heavy_duckdb_config().unwrap_err();
+            // Exhaust remaining dynamic scratch quota until ResourceExhausted fires.
+            let mut extra_guards = Vec::new();
+            let err = loop {
+                match backend.try_heavy_duckdb_config() {
+                    Ok((_cfg, g)) => {
+                        extra_guards.push(g);
+                        assert!(
+                            extra_guards.len() <= 64,
+                            "ScratchQuotaManager failed to exhaust within 64 heavy leases"
+                        );
+                    }
+                    Err(e) => break e,
+                }
+            };
             assert!(
                 matches!(err, SearchError::ResourceExhausted(_)),
                 "exhausted ScratchQuotaManager must return ResourceExhausted, never silently bypass"
             );
+            drop(extra_guards);
         }
         assert_eq!(backend.scratch_quota().reserved_bytes(), baseline);
 
@@ -9910,5 +10225,437 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mvm_resp.total_count, 3, "Multi-VM must query 1 hot + 2 cold .seg rows");
+    }
+
+    #[tokio::test]
+    async fn cold_tier_table_projection_omits_synthetic_raw_event_fields_and_formats_timestamp() {
+        let data_dir = TestTempDir::new("cold_table_data");
+        let cold_dir = TestTempDir::new("cold_table_store");
+        let coord = ManifestCoordinator::open(data_dir.path()).unwrap();
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let old_ms = (now - Duration::days(12)).timestamp_millis();
+
+        let st_id = deterministic_source_type_id("windows_sysmon");
+        let payload = json!({
+            "class_uid": 1007,
+            "time": old_ms,
+            "device": { "hostname": "wkstn-cold-tbl" },
+            "process": { "name": "powershell.exe" }
+        });
+        let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+        let rec = OcsfRecord {
+            id: nano_spool::types::mint_uuidv8(old_ms, 1007, st_id, 1),
+            event_time_ms: old_ms,
+            ingest_time_ms: old_ms,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: st_id,
+            source_type: "windows_sysmon".to_string(),
+            payload,
+            wire_bytes,
+            matched_rule_ids: Vec::new(),
+        };
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            data_dir.path().join("l2_cold_tbl_1007.seg"),
+            vec![rec],
+            WriterConfig {
+                segment_id: "l2_cold_tbl_1007".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "l2_cold_tbl_1007.seg".into(), TIER_L2),
+                None,
+            )
+            .unwrap();
+
+        let mut cold_cfg = ColdTierConfig::local(cold_dir.path(), 7, 90)
+            .with_format(nano_spool::storage::ColdTierFormat::Parquet);
+        cold_cfg.prefix = "archive".to_string();
+        let cold_store = cold_cfg.build_object_store().unwrap().unwrap();
+        let rep = run_cold_tier_cycle_coordinated(
+            &coord,
+            &cold_cfg,
+            cold_store.as_ref(),
+            &ColdTierOptions::from_config(&cold_cfg, 0),
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(rep.segments_tiered, 1, "segment must be tiered to cold Parquet");
+
+        let live = Arc::new(
+            LiveOcsfStore::open_with_cold_tier(data_dir.path(), cold_cfg).unwrap(),
+        );
+        let backend = Arc::new(NanoOcsfBackend::from_store(live));
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(old_ms - 60_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(old_ms + 60_000).unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        // 1. Cold-tier `| eval b64=... | table b64 | head 5` MUST NOT inject synthetic
+        //    `timestamp: 1970-01-01T00:00:00.000Z`, `class_uid: 0`, `id: ""`, or `source_type: ""`.
+        let req_b64 = SearchRequest {
+            query: r#"class_uid=1007 | eval b64=base64_encode(process.name) | table b64 | head 5"#
+                .to_string(),
+            time_range: tr.clone(),
+            limit: Some(10),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: true,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let resp_b64 = backend.execute_search(&req_b64, &scope).await.unwrap();
+        assert_eq!(resp_b64.results.len(), 1);
+        let row_obj = resp_b64.results[0].as_object().unwrap();
+        assert_eq!(
+            row_obj.len(),
+            1,
+            "cold-tier | table b64 must NOT inject synthetic raw-event fields: {row_obj:?}"
+        );
+        assert_eq!(
+            row_obj.get("b64").and_then(Value::as_str),
+            Some("cG93ZXJzaGVsbC5leGU=")
+        );
+        assert!(!row_obj.contains_key("timestamp"));
+        assert!(!row_obj.contains_key("class_uid"));
+        assert!(!row_obj.contains_key("id"));
+        assert!(!row_obj.contains_key("source_type"));
+
+        // 2. Cold-tier `| table timestamp, device.hostname | head 5` formats `timestamp` as
+        //    RFC3339 matching `column_order` without synthetic `class_uid: 0` / `id: ""`.
+        let req_ts = SearchRequest {
+            query: r#"class_uid=1007 | table timestamp, device.hostname | head 5"#.to_string(),
+            ..req_b64
+        };
+        let resp_ts = backend.execute_search(&req_ts, &scope).await.unwrap();
+        assert_eq!(resp_ts.results.len(), 1);
+        assert_eq!(
+            resp_ts.column_order.as_deref(),
+            Some(&["timestamp".to_string(), "device.hostname".to_string()][..])
+        );
+        let ts_obj = resp_ts.results[0].as_object().unwrap();
+        assert_eq!(ts_obj.len(), 2, "unexpected extra columns on cold table: {ts_obj:?}");
+        assert_eq!(
+            ts_obj.get("timestamp").and_then(Value::as_str),
+            Some(crate::nano_ocsf::fields::format_epoch_ms_rfc3339(old_ms).as_str())
+        );
+        assert_eq!(
+            ts_obj.get("device.hostname").and_then(Value::as_str),
+            Some("wkstn-cold-tbl")
+        );
+
+        // 3. Direct unit check of `normalize_table_projection_time` for the federated fallback path.
+        let mut fallback_row = json!({
+            "event_time_ms": old_ms,
+            "device.hostname": "wkstn-cold-tbl"
+        });
+        normalize_table_projection_time(&mut fallback_row);
+        assert_eq!(fallback_row.as_object().unwrap().len(), 2);
+        assert!(fallback_row.get("event_time_ms").is_none());
+        assert_eq!(
+            fallback_row.get("timestamp").and_then(Value::as_str),
+            Some(crate::nano_ocsf::fields::format_epoch_ms_rfc3339(old_ms).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn v262_rc4_r2_cancel_ctx_bridge_and_multi_vm_federated_refresh_retry() {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::catalog::{
+            CatalogSegmentRecord, CatalogTier, InMemorySegmentCatalog, SegmentCatalog,
+            SegmentFormat,
+        };
+        use nano_spool::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use nano_spool::storage::ColdTierConfig;
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+
+        // 1. CRE P1-9: `CANCEL_CTX_BRIDGE` bridges BOTH pre-cancelled and mid-flight
+        //    `QueryCancelContext` cancellations into `AgentLaneCancelToken` when `cancel: None`.
+        let pre_flag = Arc::new(AtomicBool::new(true));
+        let pre_ctx = QueryCancelContext::with_cancel_flag(pre_flag);
+        let pre_guard = CANCEL_CTX_BRIDGE.register(&pre_ctx);
+        assert!(
+            pre_guard.token().is_cancelled(),
+            "pre-cancelled QueryCancelContext must immediately cancel bridged AgentLaneCancelToken"
+        );
+        drop(pre_guard);
+
+        let live_flag = Arc::new(AtomicBool::new(false));
+        let live_ctx = QueryCancelContext::with_cancel_flag(Arc::clone(&live_flag));
+        let live_guard = CANCEL_CTX_BRIDGE.register(&live_ctx);
+        assert!(!live_guard.token().is_cancelled());
+        live_flag.store(true, Ordering::Release);
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !live_guard.token().is_cancelled() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            live_guard.token().is_cancelled(),
+            "mid-flight QueryCancelContext cancel must propagate to bridged AgentLaneCancelToken"
+        );
+        drop(live_guard);
+
+        // 2. CRE P1-8 / Fable P2-4 / P1-23: Multi-VM federated search refreshes atomically via
+        //    `force_refresh_metadata_snapshot_pinned()` and retries once when `attempt == 0` hits
+        //    a stale hot segment 404 from a compaction/GC race!
+        let dir = TestTempDir::new("v262_rc4_r2_mvm_fed_retry");
+        let cold_stage_dir = TestTempDir::new("v262_rc4_r2_mvm_fed_cold_stage");
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::default());
+        let now_ms = Utc::now().timestamp_millis();
+        let old_ms = now_ms - 10 * 86_400_000;
+        let st_id = deterministic_source_type_id("windows_sysmon");
+
+        let mk_rec = |ts_ms: i64, host: &str, seq: u64| {
+            let payload = json!({
+                "class_uid": 1007,
+                "time": ts_ms,
+                "device": { "hostname": host },
+                "process": { "name": "cmd.exe" }
+            });
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: mint_uuidv8(ts_ms, 1007, st_id, seq),
+                event_time_ms: ts_ms,
+                ingest_time_ms: ts_ms,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: st_id,
+                source_type: "windows_sysmon".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        // Stage one cold Parquet segment directly into `store` (puts query on the federated path).
+        let stage_coord = ManifestCoordinator::open(cold_stage_dir.path()).unwrap();
+        let (cold_src_meta, _) = write_segment_atomic_with_sidecar(
+            cold_stage_dir.path().join("seg_cold_src.seg"),
+            vec![mk_rec(old_ms, "cold-host", 1)],
+            WriterConfig {
+                segment_id: "seg_cold_src".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        stage_coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(
+                    &cold_src_meta,
+                    "seg_cold_src.seg".into(),
+                    TIER_L2,
+                ),
+                None,
+            )
+            .unwrap();
+        let mut stage_cold_cfg = ColdTierConfig::local(cold_stage_dir.path(), 7, 90)
+            .with_format(nano_spool::storage::ColdTierFormat::Parquet);
+        stage_cold_cfg.prefix = "archive".to_string();
+        let rep = run_cold_tier_cycle_coordinated(
+            &stage_coord,
+            &stage_cold_cfg,
+            store.as_ref(),
+            &ColdTierOptions::from_config(&stage_cold_cfg, 0),
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(rep.segments_tiered, 1);
+        let cold_ref = stage_coord
+            .with_manifest(|m| m.cold_segments.first().cloned())
+            .expect("tiered cold Parquet ref");
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: cold_ref.segment_id.clone().into(),
+                node_id: "compactor-0".to_string(),
+                tier: CatalogTier::Cold,
+                compaction_level: 2,
+                format: SegmentFormat::Parquet,
+                object_uri: format!("mem://{}", cold_ref.object_key),
+                object_key: cold_ref.object_key.clone(),
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: cold_ref.min_event_time_ms,
+                max_event_time_ms: cold_ref.max_event_time_ms,
+                row_count: cold_ref.row_count,
+                bytes: cold_ref.bytes,
+                raw_wire_bytes: cold_ref.raw_wire_bytes,
+                source_type_ids: cold_ref.source_type_ids.clone(),
+                source_type_names: cold_ref.source_type_names.clone(),
+                tenant_ids: vec!["default".to_string()],
+                sha256: cold_ref.sha256.clone(),
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        // Register stale hot segment `seg_stale_l0` (initially present so snapshot pins it).
+        let (l0_bytes, l0_meta) = SegmentWriter::write_to_vec(
+            vec![mk_rec(now_ms - 30_000, "hot-host", 2)],
+            WriterConfig {
+                segment_id: "seg_stale_l0".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let l0_key = "segments/seg_stale_l0.seg".to_string();
+        let l0_sha = nano_spool::storage::hex_encode(&sha256(&l0_bytes));
+        store.put(&l0_key, &l0_bytes).unwrap();
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_stale_l0".into(),
+                node_id: "ingest-0".to_string(),
+                tier: CatalogTier::Hot,
+                compaction_level: 0,
+                format: SegmentFormat::Seg,
+                object_uri: format!("mem://{l0_key}"),
+                object_key: l0_key.clone(),
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: l0_meta.min_event_time_ms,
+                max_event_time_ms: l0_meta.max_event_time_ms,
+                row_count: l0_meta.row_count,
+                bytes: l0_bytes.len() as u64,
+                raw_wire_bytes: l0_meta.raw_wire_bytes,
+                source_type_ids: vec![st_id],
+                source_type_names: BTreeMap::from([(st_id, "windows_sysmon".to_string())]),
+                tenant_ids: vec!["default".to_string()],
+                sha256: l0_sha,
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        let backend = Arc::new(
+            NanoOcsfBackend::open_with_multi_vm(
+                dir.path(),
+                catalog.clone(),
+                store.clone(),
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        );
+        // Pin stale snapshot BEFORE compaction replaces `seg_stale_l0` -> `seg_fresh_l1`.
+        let (stale_snap, stale_pinned, _) =
+            backend.refresh_metadata_snapshot_checked_pinned().unwrap();
+
+        // Simulate compaction/GC: delete `seg_stale_l0` from store, tombstone it in catalog,
+        // and publish replacement `seg_fresh_l1`!
+        let (l1_bytes, l1_meta) = SegmentWriter::write_to_vec(
+            vec![mk_rec(now_ms - 30_000, "hot-host", 2)],
+            WriterConfig {
+                segment_id: "seg_fresh_l1".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let l1_key = "segments/seg_fresh_l1.seg".to_string();
+        let l1_sha = nano_spool::storage::hex_encode(&sha256(&l1_bytes));
+        store.put(&l1_key, &l1_bytes).unwrap();
+        store.delete(&l0_key).unwrap();
+        catalog
+            .commit_compaction(
+                &["seg_stale_l0".to_string()],
+                CatalogSegmentRecord {
+                    segment_id: "seg_fresh_l1".into(),
+                    node_id: "compactor-0".to_string(),
+                    tier: CatalogTier::Hot,
+                    compaction_level: 1,
+                    format: SegmentFormat::Seg,
+                    object_uri: format!("mem://{l1_key}"),
+                    object_key: l1_key,
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    min_event_time_ms: l1_meta.min_event_time_ms,
+                    max_event_time_ms: l1_meta.max_event_time_ms,
+                    row_count: l1_meta.row_count,
+                    bytes: l1_bytes.len() as u64,
+                    raw_wire_bytes: l1_meta.raw_wire_bytes,
+                    source_type_ids: vec![st_id],
+                    source_type_names: BTreeMap::from([(st_id, "windows_sysmon".to_string())]),
+                    tenant_ids: vec!["default".to_string()],
+                    sha256: l1_sha,
+                    created_at_ms: now_ms + 1,
+                    tombstoned_at_ms: None,
+                },
+                now_ms + 1,
+            )
+            .await
+            .unwrap();
+
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(old_ms - 300_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(now_ms + 60_000).unwrap(),
+        );
+        let req = SearchRequest {
+            query: "class_uid=1007".to_string(),
+            time_range: tr.clone(),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: None,
+        };
+        let compiled =
+            crate::nano_ocsf::adapter::compile_core_query(&req.query, Some(&tr), now_ms).unwrap();
+        let scope = ScopeSet::unrestricted();
+        let rbac = backend.scope_set_to_rbac_for_snapshot(&scope, &stale_snap);
+
+        let resp = backend
+            .execute_federated_parsed_search_sync_with_cancel_and_lane(
+                &req,
+                &stale_snap,
+                stale_pinned.as_ref(),
+                &compiled,
+                &rbac,
+                Some(old_ms - 300_000),
+                Some(now_ms + 60_000),
+                now_ms,
+                &tr,
+                false,
+                &scope,
+                0,
+                Instant::now(),
+                None,
+                SearchLane::Interactive,
+                None,
+            )
+            .expect("Multi-VM federated search must refresh-and-retry after compaction 404");
+        assert_eq!(
+            resp.total_count, 2,
+            "refreshed federated retry must return BOTH cold and compacted hot rows"
+        );
+        let has_degraded = resp
+            .warnings
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .any(|w| w.code == "PARTIAL_RESULTS_DEGRADED");
+        assert!(
+            !has_degraded,
+            "refreshed federated retry must succeed cleanly with zero PARTIAL_RESULTS_DEGRADED warnings: {:?}",
+            resp.warnings
+        );
     }
 }

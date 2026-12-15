@@ -1,0 +1,49 @@
+# Official declarative BulkFeed specification for Spur IP Geo + Context Feed (v2).
+# Serves additive `ip_context` (unmapped.spur) and optionally replaces the `ip_geo`
+# slot (`replaces_slot: ip_geo`) across nano/spool and ClickHouse (IPv4 + IPv6).
+version: 1
+slug: spur_ip_context
+name: "Spur IP Context & Geo Feed"
+description: "Full Spur IP geolocation, ASN, infrastructure, and anonymization context (IPv4 + IPv6); optionally replaces ip_geo."
+kind: ip_cidr
+slot: ip_context
+replaces_slot: ip_geo
+schedule: "0 */6 * * *"
+allow:
+  - host: feeds.spur.us
+    path_prefixes:
+      - "/v2/ipgeo/"
+    redirect_hosts:
+      - "storage.googleapis.com"
+auth:
+  type: api_key_header
+  header: Token
+  credential: SPUR_TOKEN
+source:
+  url: "https://feeds.spur.us/v2/ipgeo/latest.json.gz"
+  compression: gzip
+  format: ndjson
+  max_decompressed_bytes: 2147483648
+key:
+  field: ip
+extract:
+  country: location.country
+  country_code: location.country
+  state: location.state
+  city: location.city
+  asn: as.number
+  as_name: as.organization
+  organization: organization
+  infrastructure: infrastructure
+  proxies: client.proxies
+  behaviors: client.behaviors
+  client_count: client.count
+  tunnel_operators: "tunnels[*].operator"
+  tunnel_types: "tunnels[*].type"
+  risks: risks
+  services: services
+ocsf_stamp:
+  endpoints:
+    - src_endpoint
+    - dst_endpoint
+  namespace: spur

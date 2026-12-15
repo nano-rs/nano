@@ -433,6 +433,31 @@ fn auxiliary_user_limit(per_user_limit: u32) -> u32 {
     per_user_limit - (per_user_limit / 4).max(1)
 }
 
+/// Dedicated per-user concurrency ceiling for [`AdmissionLane::Fast`] queries.
+/// Tracked in an isolated counter pool so `Fast` and `Primary` never consume each
+/// other's slots while keeping per-user fast concurrency strictly bounded.
+fn fast_user_cap(per_user_limit: u32) -> u32 {
+    per_user_limit.max(8)
+}
+
+/// Dedicated global concurrency ceiling for [`AdmissionLane::Fast`] queries.
+/// Tracked in an isolated counter pool so heavy `Primary` queries filling
+/// `global_adhoc_limit` never HoL-starve `Fast`, and saturated `Fast` traffic
+/// can never push `Primary` into `GlobalFull`.
+fn fast_global_cap(global_adhoc_limit: u32) -> u32 {
+    global_adhoc_limit.max(16)
+}
+
+/// Dedicated global concurrency ceiling for [`AdmissionLane::TierA`] zero-I/O
+/// metadata queries, tracked in its own isolated counter pool.
+const TIER_A_GLOBAL_CAP: u32 = 32;
+
+/// Dedicated per-user concurrency ceiling for [`AdmissionLane::TierA`] queries,
+/// preventing any single principal from monopolizing all Tier-A slots.
+fn tier_a_user_cap(per_user_limit: u32) -> u32 {
+    per_user_limit.max(8)
+}
+
 impl Default for AdmissionConfig {
     fn default() -> Self {
         Self {
@@ -454,19 +479,54 @@ impl Default for AdmissionConfig {
 /// Which part of one search run a request is (NAN-3299).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AdmissionLane {
+    /// Zero-I/O Tier-A header-only metadata query (e.g. `* | stats count() by class_uid`):
+    /// uses its own isolated concurrency pool (`tier_a_*`) with dedicated global, per-user,
+    /// and NAN-4703 agent limits so heavy `Primary` scans never HoL-starve it and Tier-A
+    /// traffic never bypasses admission control or erodes `Primary` capacity.
+    TierA,
+    /// Bounded fast-wave interactive query (e.g. Gear-1 `| head K`): uses its own isolated
+    /// concurrency pool (`fast_*`) with dedicated global, per-user, and NAN-4703 agent limits
+    /// so heavy `Primary` scans cannot HoL-starve it and saturated `Fast` traffic can never
+    /// starve `Primary`.
+    Fast,
     /// The rows search itself (and every non-UI caller).
     Primary,
-    /// A companion of a rows search: histogram, field statistics. Capped
-    /// below the per-user limit and queued behind primary searches of the
-    /// same priority.
+    /// A companion of a rows search: histogram, field statistics. Shares the `Primary` pool,
+    /// capped below the per-user limit and queued behind primary searches of the same priority.
     Auxiliary,
+}
+
+/// Isolated counter pool backing one or more [`AdmissionLane`]s.
+/// `Primary` and `Auxiliary` share `LanePool::Primary`; `Fast` and `TierA` each own
+/// strictly disjoint pools so their permits never consume each other's counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LanePool {
+    Primary = 0,
+    Fast = 1,
+    TierA = 2,
+}
+
+impl LanePool {
+    const fn index(self) -> usize {
+        self as usize
+    }
 }
 
 impl AdmissionLane {
     const fn ordinal(self) -> u8 {
         match self {
-            AdmissionLane::Primary => 0,
-            AdmissionLane::Auxiliary => 1,
+            AdmissionLane::TierA => 0,
+            AdmissionLane::Fast => 1,
+            AdmissionLane::Primary => 2,
+            AdmissionLane::Auxiliary => 3,
+        }
+    }
+
+    const fn pool(self) -> LanePool {
+        match self {
+            AdmissionLane::TierA => LanePool::TierA,
+            AdmissionLane::Fast => LanePool::Fast,
+            AdmissionLane::Primary | AdmissionLane::Auxiliary => LanePool::Primary,
         }
     }
 }
@@ -526,6 +586,28 @@ struct LocalLease {
     expires_at: Instant,
 }
 
+/// Per-pool active permit counters. `Primary`/`Auxiliary`, `Fast`, and `TierA` each keep
+/// strictly separate instances so saturating one pool can never starve another pool.
+#[derive(Default)]
+struct PoolCounters {
+    active: u32,
+    per_user: HashMap<AdmissionSubject, u32>,
+    /// Used by `LanePool::Primary` for `AdmissionLane::Auxiliary` companion bounds.
+    per_user_auxiliary: HashMap<AdmissionSubject, u32>,
+    /// NAN-4703: agent-class permits currently held in this pool.
+    agents: u32,
+}
+
+impl PoolCounters {
+    fn user_count(&self, subject: &AdmissionSubject) -> u32 {
+        self.per_user.get(subject).copied().unwrap_or(0)
+    }
+
+    fn user_auxiliary_count(&self, subject: &AdmissionSubject) -> u32 {
+        self.per_user_auxiliary.get(subject).copied().unwrap_or(0)
+    }
+}
+
 /// In-process permit ledger: the local admission fallback and the source of
 /// the gauges and stats. Each permit is a lease with its own deadline, so a
 /// permit that is never dropped is reclaimed when its lease ends instead of
@@ -534,10 +616,9 @@ struct LocalLease {
 struct LocalLedger {
     next_id: u64,
     leases: HashMap<u64, LocalLease>,
-    per_user: HashMap<AdmissionSubject, u32>,
-    per_user_auxiliary: HashMap<AdmissionSubject, u32>,
-    /// NAN-4703: agent-class permits of the process.
-    agents: u32,
+    primary: PoolCounters,
+    fast: PoolCounters,
+    tier_a: PoolCounters,
 }
 
 fn increment<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u32>, key: K) {
@@ -554,20 +635,53 @@ fn decrement<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u32>, key: &K) {
 }
 
 impl LocalLedger {
+    fn pool(&self, lane: AdmissionLane) -> &PoolCounters {
+        match lane.pool() {
+            LanePool::Primary => &self.primary,
+            LanePool::Fast => &self.fast,
+            LanePool::TierA => &self.tier_a,
+        }
+    }
+
+    fn pool_mut(&mut self, lane: AdmissionLane) -> &mut PoolCounters {
+        match lane.pool() {
+            LanePool::Primary => &mut self.primary,
+            LanePool::Fast => &mut self.fast,
+            LanePool::TierA => &mut self.tier_a,
+        }
+    }
+
+    /// Active permits in the `Primary`/`Auxiliary` pool only (never polluted by `Fast` or `TierA`).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn active(&self) -> u32 {
+        self.primary.active
+    }
+
+    /// Total active permits across all admission pools (`Primary` + `Fast` + `TierA`).
+    fn total_active(&self) -> u32 {
         self.leases.len() as u32
     }
 
-    fn user_count(&self, subject: &AdmissionSubject) -> u32 {
-        self.per_user.get(subject).copied().unwrap_or(0)
+    fn pool_active(&self, lane: AdmissionLane) -> u32 {
+        self.pool(lane).active
+    }
+
+    fn pool_user_count(&self, lane: AdmissionLane, subject: &AdmissionSubject) -> u32 {
+        self.pool(lane).user_count(subject)
     }
 
     fn user_auxiliary_count(&self, subject: &AdmissionSubject) -> u32 {
-        self.per_user_auxiliary.get(subject).copied().unwrap_or(0)
+        self.primary.user_auxiliary_count(subject)
     }
 
+    /// Active agent permits in the `Primary`/`Auxiliary` pool.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn agent_count(&self) -> u32 {
-        self.agents
+        self.primary.agents
+    }
+
+    fn pool_agent_count(&self, lane: AdmissionLane) -> u32 {
+        self.pool(lane).agents
     }
 
     fn insert(
@@ -588,12 +702,14 @@ impl LocalLedger {
                 expires_at,
             },
         );
+        let pool = self.pool_mut(lane);
+        pool.active += 1;
         if class == QueryClass::Agent {
-            self.agents += 1;
+            pool.agents += 1;
         }
-        increment(&mut self.per_user, subject);
+        increment(&mut pool.per_user, subject);
         if lane == AdmissionLane::Auxiliary {
-            increment(&mut self.per_user_auxiliary, subject);
+            increment(&mut pool.per_user_auxiliary, subject);
         }
         id
     }
@@ -615,12 +731,14 @@ impl LocalLedger {
         let Some(lease) = self.leases.remove(&id) else {
             return false;
         };
-        decrement(&mut self.per_user, &lease.subject);
+        let pool = self.pool_mut(lease.lane);
+        pool.active = pool.active.saturating_sub(1);
+        decrement(&mut pool.per_user, &lease.subject);
         if lease.lane == AdmissionLane::Auxiliary {
-            decrement(&mut self.per_user_auxiliary, &lease.subject);
+            decrement(&mut pool.per_user_auxiliary, &lease.subject);
         }
         if lease.class == QueryClass::Agent {
-            self.agents = self.agents.saturating_sub(1);
+            pool.agents = pool.agents.saturating_sub(1);
         }
         true
     }
@@ -666,29 +784,66 @@ fn lock_ledger(ledger: &std::sync::Mutex<LocalLedger>) -> std::sync::MutexGuard<
 /// rolling deploy old and new replicas therefore count separate budgets.
 const REDIS_GLOBAL_KEY: &str = "search:admission:v2:active";
 
-/// NAN-4703: every agent-class permit of the deployment.
+/// NAN-4703: every agent-class permit of the deployment in the `Primary` pool.
 const REDIS_AGENT_KEY: &str = "search:admission:v2:agent";
 
+/// Isolated Redis keys for [`AdmissionLane::Fast`] so `Fast` and `Primary`
+/// never consume each other's cluster-wide counters or agent budgets.
+const REDIS_FAST_GLOBAL_KEY: &str = "search:admission:v2:fast:active";
+const REDIS_FAST_AGENT_KEY: &str = "search:admission:v2:fast:agent";
+
+/// Isolated Redis keys for [`AdmissionLane::TierA`] so `TierA` and `Primary`
+/// never consume each other's cluster-wide counters or agent budgets.
+const REDIS_TIER_A_GLOBAL_KEY: &str = "search:admission:v2:tier_a:active";
+const REDIS_TIER_A_AGENT_KEY: &str = "search:admission:v2:tier_a:agent";
+
+fn redis_user_key_for_pool(subject: AdmissionSubject, pool: LanePool) -> String {
+    match pool {
+        LanePool::Primary => format!("search:admission:v2:user:{subject}"),
+        LanePool::Fast => format!("search:admission:v2:fast:user:{subject}"),
+        LanePool::TierA => format!("search:admission:v2:tier_a:user:{subject}"),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn redis_user_key(subject: AdmissionSubject) -> String {
-    format!("search:admission:v2:user:{subject}")
+    redis_user_key_for_pool(subject, LanePool::Primary)
 }
 
-fn redis_user_auxiliary_key(subject: AdmissionSubject) -> String {
-    format!("{}:aux", redis_user_key(subject))
+fn redis_user_auxiliary_key_for_pool(subject: AdmissionSubject, pool: LanePool) -> String {
+    format!("{}:aux", redis_user_key_for_pool(subject, pool))
 }
 
-/// Every key one permit is recorded in, in the order `ACQUIRE_LUA` expects:
-/// global, user, user-auxiliary, then for an agent-class permit the agent key.
-fn redis_permit_keys(subject: AdmissionSubject, class: QueryClass) -> Vec<String> {
+/// Every key one permit is recorded in for `lane`, in the order `ACQUIRE_LUA`
+/// expects: pool-scoped global, user, user-auxiliary, then for an agent-class
+/// permit the pool-scoped agent key.
+fn redis_permit_keys_for_lane(
+    subject: AdmissionSubject,
+    lane: AdmissionLane,
+    class: QueryClass,
+) -> Vec<String> {
+    let pool = lane.pool();
+    let (global_key, agent_key) = match pool {
+        LanePool::Primary => (REDIS_GLOBAL_KEY, REDIS_AGENT_KEY),
+        LanePool::Fast => (REDIS_FAST_GLOBAL_KEY, REDIS_FAST_AGENT_KEY),
+        LanePool::TierA => (REDIS_TIER_A_GLOBAL_KEY, REDIS_TIER_A_AGENT_KEY),
+    };
     let mut keys = vec![
-        REDIS_GLOBAL_KEY.to_string(),
-        redis_user_key(subject),
-        redis_user_auxiliary_key(subject),
+        global_key.to_string(),
+        redis_user_key_for_pool(subject, pool),
+        redis_user_auxiliary_key_for_pool(subject, pool),
     ];
     if class == QueryClass::Agent {
-        keys.push(REDIS_AGENT_KEY.to_string());
+        keys.push(agent_key.to_string());
     }
     keys
+}
+
+/// Every key one `Primary`/`Auxiliary` permit is recorded in, in the order
+/// `ACQUIRE_LUA` expects: global, user, user-auxiliary, then agent (if agent).
+#[cfg_attr(not(test), allow(dead_code))]
+fn redis_permit_keys(subject: AdmissionSubject, class: QueryClass) -> Vec<String> {
+    redis_permit_keys_for_lane(subject, AdmissionLane::Primary, class)
 }
 
 /// Idle-key garbage collection only. Correctness comes from each member's
@@ -804,6 +959,7 @@ struct RedisLease {
 /// (local and Redis) recovers permits after process loss or a lost release.
 pub struct AdmissionPermit {
     subject: AdmissionSubject,
+    lane: AdmissionLane,
     class: QueryClass,
     local_lease: Option<u64>,
     ledger: Arc<std::sync::Mutex<LocalLedger>>,
@@ -879,7 +1035,7 @@ impl Drop for AdmissionPermit {
                     "search admission permit released after its lease was reclaimed"
                 );
             }
-            ledger.active()
+            ledger.total_active()
         };
         gauge!("nanosiem_search_active_queries").set(active as f64);
         self.slot_available.notify_one();
@@ -892,10 +1048,11 @@ impl Drop for AdmissionPermit {
         }) = self.redis.take()
         {
             let subject = self.subject;
+            let lane = self.lane;
             let class = self.class;
             let slot_available = self.slot_available.clone();
             tokio::spawn(async move {
-                let keys = redis_permit_keys(subject, class);
+                let keys = redis_permit_keys_for_lane(subject, lane, class);
                 let mut command = redis::cmd("EVAL");
                 command
                     .arg(RELEASE_LUA)
@@ -1086,6 +1243,7 @@ fn lock_queue(queue: &std::sync::Mutex<WaitQueue>) -> std::sync::MutexGuard<'_, 
 /// dead waiter never holds a queue slot and is never admitted.
 struct QueuedGuard<'a> {
     queue: &'a std::sync::Mutex<WaitQueue>,
+    slot_available: &'a Notify,
     seq: u64,
     armed: bool,
 }
@@ -1095,15 +1253,22 @@ impl Drop for QueuedGuard<'_> {
         if !self.armed {
             return;
         }
-        let depth = {
+        let (depth, notify) = {
             let mut queue = lock_queue(self.queue);
-            if queue.take(self.seq).is_some() {
+            let mut wake = false;
+            if let Some(removed) = queue.take(self.seq) {
                 counter!("nanosiem_search_jobs_rejected_total", "reason" => "client_gone")
                     .increment(1);
+                if removed.class == QueryClass::Human && !queue.is_empty() {
+                    wake = true;
+                }
             }
-            queue.len()
+            (queue.len(), wake)
         };
         gauge!("nanosiem_search_queue_depth").set(depth as f64);
+        if notify {
+            self.slot_available.notify_one();
+        }
     }
 }
 
@@ -1238,6 +1403,7 @@ impl AdmissionController {
                 .increment(1);
             return Ok(AdmissionPermit {
                 subject,
+                lane,
                 class: QueryClass::Human,
                 local_lease: None,
                 ledger: self.ledger.clone(),
@@ -1247,27 +1413,38 @@ impl AdmissionController {
             });
         }
 
-        // Try immediate admission, but never barge past waiters: with anyone
-        // queued, a new arrival takes its turn through the fair drain. In a
-        // closed-loop fleet an agent re-acquires the instant it releases, so
-        // barging let it re-take its own freed slot ahead of every waiter
-        // (NAN-4664). The drain still admits it at once when the waiters
-        // ahead are blocked on their own principal or class caps.
+        // Try immediate admission, but never barge past waiters in the same
+        // counter pool: with someone queued in this pool, a new arrival takes
+        // its turn through the fair drain (NAN-4664). Separate pools (`Primary`,
+        // `Fast`, `TierA`) never block each other's immediate admission, while
+        // NAN-4703 guarantees an `Agent` NEVER barges past any waiting `Human`
+        // in any lane.
         let class = current_query_class();
-        let (queue_idle, human_waiting) = {
+        let pool = lane.pool();
+        let (pool_has_waiter, pool_has_human_waiter) = {
             let mut queue = lock_queue(&self.queue);
             queue.purge_abandoned();
-            let human_waiting = queue
+            let pool_has_waiter = queue
                 .waiters
                 .iter()
-                .any(|queued| queued.class == QueryClass::Human);
-            (queue.is_empty(), human_waiting)
+                .any(|queued| queued.lane.pool() == pool);
+            let pool_has_human_waiter = queue
+                .waiters
+                .iter()
+                .any(|queued| queued.lane.pool() == pool && queued.class == QueryClass::Human);
+            (pool_has_waiter, pool_has_human_waiter)
         };
         // A fail-fast caller (budget 0) never waits, so it only ever takes a
-        // slot that is free right now. NAN-4703: a fail-fast agent never
-        // takes it past a waiting human (agents are the lowest priority).
+        // slot that is free right now. NAN-4703: humans may claim reserved human
+        // slots even when capped agents wait in the same pool, while agents do
+        // not barge past waiters in their own pool (and never stall behind a
+        // `UserFull` human in an unrelated disjoint pool — Fable R2 N-P2-1).
         let fail_fast = current_wait_budget().is_some_and(|budget| budget.is_zero());
-        if queue_idle || (fail_fast && !(class == QueryClass::Agent && human_waiting)) {
+        let can_try_now = match class {
+            QueryClass::Human => !pool_has_human_waiter || fail_fast,
+            QueryClass::Agent => (!pool_has_waiter || fail_fast) && !pool_has_human_waiter,
+        };
+        if can_try_now {
             match self.try_admit(subject, priority, lane, class).await? {
                 AdmissionAttempt::Admitted(permit) => {
                     counter!("nanosiem_search_jobs_admitted_total", "priority" => priority.to_string())
@@ -1351,6 +1528,7 @@ impl AdmissionController {
         // Dropping this future (client gone) removes the waiter at once.
         let mut guard = QueuedGuard {
             queue: &self.queue,
+            slot_available: &self.slot_available,
             seq,
             armed: true,
         };
@@ -1390,8 +1568,15 @@ impl AdmissionController {
             }
             Err(_) => {
                 // The wait budget ended first.
-                lock_queue(&self.queue).take(seq);
+                let wake_drain = {
+                    let mut queue = lock_queue(&self.queue);
+                    let removed = queue.take(seq);
+                    removed.is_some_and(|w| w.class == QueryClass::Human) && !queue.is_empty()
+                };
                 guard.armed = false;
+                if wake_drain {
+                    self.slot_available.notify_one();
+                }
                 counter!("nanosiem_search_jobs_rejected_total", "reason" => "queue_timeout")
                     .increment(1);
                 histogram!("nanosiem_search_queue_wait_seconds", "outcome" => "rejected")
@@ -1419,11 +1604,16 @@ impl AdmissionController {
             lease_id,
             lease,
             redis.as_ref().map(|lease| {
-                (lease.conn.clone(), redis_permit_keys(subject, class), lease.permit_id.clone())
+                (
+                    lease.conn.clone(),
+                    redis_permit_keys_for_lane(subject, lane, class),
+                    lease.permit_id.clone(),
+                )
             }),
         );
         AdmissionPermit {
             subject,
+            lane,
             class,
             local_lease: Some(lease_id),
             ledger: self.ledger.clone(),
@@ -1446,18 +1636,24 @@ impl AdmissionController {
         let user_limit = config.per_user_limit;
         drop(config);
         let lease = self.lease_for(priority);
+        let (effective_global_limit, effective_user_limit) = match lane {
+            AdmissionLane::TierA => (TIER_A_GLOBAL_CAP, tier_a_user_cap(user_limit)),
+            AdmissionLane::Fast => (fast_global_cap(global_limit), fast_user_cap(user_limit)),
+            AdmissionLane::Primary | AdmissionLane::Auxiliary => (global_limit, user_limit),
+        };
         let auxiliary_limit = match lane {
-            AdmissionLane::Primary => None,
+            AdmissionLane::TierA | AdmissionLane::Fast | AdmissionLane::Primary => None,
             AdmissionLane::Auxiliary => Some(auxiliary_user_limit(user_limit)),
         };
-        // NAN-4703: agents share the process's slots less the human reserve.
-        let agent_limit = (class == QueryClass::Agent).then(|| agent_class_limit(global_limit));
+        // NAN-4703: agents share each lane pool's own ceiling less its human reserve.
+        let agent_limit =
+            (class == QueryClass::Agent).then(|| agent_class_limit(effective_global_limit));
 
         // Try Redis first if available
         let mut degraded = false;
         let redis_conn = self.redis_conn.lock().await.clone();
         if let Some(mut conn) = redis_conn {
-            let keys = redis_permit_keys(subject, class);
+            let keys = redis_permit_keys_for_lane(subject, lane, class);
             let permit_id = uuid::Uuid::now_v7().to_string();
             let now_ms = unix_millis_now();
             let expires_ms = now_ms.saturating_add(lease.as_millis() as i64);
@@ -1469,8 +1665,8 @@ impl AdmissionController {
                 .arg(now_ms)
                 .arg(expires_ms)
                 .arg(&permit_id)
-                .arg(global_limit)
-                .arg(user_limit)
+                .arg(effective_global_limit)
+                .arg(effective_user_limit)
                 .arg(auxiliary_limit.map_or(-1, i64::from))
                 .arg(REDIS_ADMISSION_KEY_TTL_SECS)
                 .arg(agent_limit.map_or(-1, i64::from));
@@ -1544,7 +1740,7 @@ impl AdmissionController {
         // the full global limit; a configured-but-failing Redis gets this
         // replica's share for a short grace, then fails closed.
         let local_global = if degraded {
-            match self.redis_outage_limit(global_limit) {
+            match self.redis_outage_limit(effective_global_limit) {
                 Some(limit) => limit,
                 None => {
                     tracing::error!(
@@ -1554,7 +1750,7 @@ impl AdmissionController {
                 }
             }
         } else {
-            global_limit
+            effective_global_limit
         };
         Ok(self.try_admit_local(
             subject,
@@ -1562,7 +1758,7 @@ impl AdmissionController {
             class,
             lease,
             local_global,
-            user_limit,
+            effective_user_limit,
             auxiliary_limit,
             agent_limit,
         ))
@@ -1584,16 +1780,16 @@ impl AdmissionController {
         let mut ledger = lock_ledger(&self.ledger);
         ledger.reclaim_expired(Instant::now());
 
-        if ledger.user_count(&subject) >= user_limit {
+        if ledger.pool_user_count(lane, &subject) >= user_limit {
             return AdmissionAttempt::UserFull;
         }
         if auxiliary_limit.is_some_and(|limit| ledger.user_auxiliary_count(&subject) >= limit) {
             return AdmissionAttempt::UserFull;
         }
-        if agent_limit.is_some_and(|limit| ledger.agent_count() >= limit) {
+        if agent_limit.is_some_and(|limit| ledger.pool_agent_count(lane) >= limit) {
             return AdmissionAttempt::AgentFull;
         }
-        if ledger.active() >= global_limit {
+        if ledger.pool_active(lane) >= global_limit {
             return AdmissionAttempt::GlobalFull;
         }
 
@@ -1635,7 +1831,7 @@ impl AdmissionController {
     }
 
     fn local_active(&self) -> u32 {
-        lock_ledger(&self.ledger).active()
+        lock_ledger(&self.ledger).total_active()
     }
 
     /// Update Prometheus gauges for queue depth and active queries
@@ -1676,13 +1872,22 @@ impl AdmissionController {
             queue.len() as u32
         };
         let ledger = lock_ledger(&self.ledger);
+        let mut per_user_totals: HashMap<AdmissionSubject, u32> = HashMap::new();
+        for map in [
+            &ledger.primary.per_user,
+            &ledger.fast.per_user,
+            &ledger.tier_a.per_user,
+        ] {
+            for (&subject, &count) in map {
+                *per_user_totals.entry(subject).or_insert(0) += count;
+            }
+        }
         AdmissionStats {
-            active_adhoc: ledger.active(),
+            active_adhoc: ledger.total_active(),
             queued,
-            per_user_counts: ledger
-                .per_user
-                .iter()
-                .map(|(subject, count)| (subject.to_string(), *count))
+            per_user_counts: per_user_totals
+                .into_iter()
+                .map(|(subject, count)| (subject.to_string(), count))
                 .collect(),
         }
     }
@@ -1762,6 +1967,7 @@ impl AdmissionController {
                 .map(|index| queue.waiters[index].seq)
                 .collect()
         };
+        let mut pool_global_full = [false; 3];
         for seq in order {
             // Never hold the queue lock while awaiting Redis. Apart from
             // keeping cancellation responsive, this lets a dropping permit
@@ -1776,14 +1982,27 @@ impl AdmissionController {
                         queue.take(seq);
                         None
                     }
-                    Some(queued) => {
-                        Some((queued.subject, queued.priority, queued.lane, queued.class))
-                    }
+                    Some(queued) => Some((
+                        queued.subject,
+                        queued.priority,
+                        queued.lane,
+                        queued.class,
+                    )),
                 }
             };
             let Some((subject, priority, lane, class)) = candidate else {
                 continue;
             };
+            let pool_idx = lane.pool().index();
+            if pool_global_full[pool_idx] {
+                continue;
+            }
+            // Note (NAN-4703 + Fable R2 N-P2-1): `service_order` already tries every
+            // queued Human waiter in this pool before any Agent waiter in this pool.
+            // If a Human hits `GlobalFull`, `pool_global_full[pool_idx]` becomes true
+            // and blocks all subsequent Agent waiters in this pool; if a Human only
+            // hits its own `UserFull` cap, free global slots stay available to other
+            // principals (including Agents) instead of stalling idle.
 
             match self.try_admit(subject, priority, lane, class).await {
                 Ok(AdmissionAttempt::Admitted(permit)) => {
@@ -1813,9 +2032,9 @@ impl AdmissionController {
                     }
                 }
                 Ok(AdmissionAttempt::GlobalFull) => {
-                    // The process ceiling is still full; every waiter keeps
-                    // its seq and tag, so its place in line too.
-                    break;
+                    // Only this lane's counter pool is full; other disjoint pools
+                    // (`Primary`, `Fast`, `TierA`) may still admit queued waiters.
+                    pool_global_full[pool_idx] = true;
                 }
                 Ok(AdmissionAttempt::UserFull | AdmissionAttempt::AgentFull) => {
                     // Do not let a saturated principal or agent class first in
@@ -1844,16 +2063,26 @@ impl AdmissionController {
 
     /// Remove a job from the queue
     async fn remove_from_queue(&self, job_id: &str) {
-        let mut queue = lock_queue(&self.queue);
-        let mut kept = Vec::with_capacity(queue.waiters.len());
-        for queued in std::mem::take(&mut queue.waiters) {
-            if queued.job_id == job_id {
-                let _ = queued.tx.send(Err(AdmissionError::Cancelled));
-            } else {
-                kept.push(queued);
+        let wake_drain = {
+            let mut queue = lock_queue(&self.queue);
+            let mut kept = Vec::with_capacity(queue.waiters.len());
+            let mut removed_human = false;
+            for queued in std::mem::take(&mut queue.waiters) {
+                if queued.job_id == job_id {
+                    if queued.class == QueryClass::Human {
+                        removed_human = true;
+                    }
+                    let _ = queued.tx.send(Err(AdmissionError::Cancelled));
+                } else {
+                    kept.push(queued);
+                }
             }
+            queue.waiters = kept;
+            removed_human && !queue.is_empty()
+        };
+        if wake_drain {
+            self.slot_available.notify_one();
         }
-        queue.waiters = kept;
     }
 }
 
@@ -1864,3 +2093,698 @@ mod tests;
 #[cfg(test)]
 #[path = "admission_cancellation_tests.rs"]
 mod cancellation_tests;
+
+#[cfg(test)]
+mod fast_lane_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Invariant 1: Saturated `Primary` (`per_user_limit` & `global_adhoc_limit` 100% full,
+    /// plus queued `Primary` waiters) must NEVER block `Fast` or `TierA`. Both admit
+    /// immediately into their own isolated counter pools and respect their own caps.
+    #[tokio::test]
+    async fn fast_and_tier_a_admit_immediately_when_primary_is_100pct_saturated() {
+        let controller = Arc::new(AdmissionController::new(AdmissionConfig {
+            global_adhoc_limit: 5,
+            per_user_limit: 5,
+            max_queue_depth: 50,
+            queue_timeout_ms: 5_000,
+        }));
+        controller.start_drain_loop();
+
+        let user = uuid::Uuid::now_v7();
+
+        // 1. Saturate 100% of both `per_user_limit` (5) and `global_adhoc_limit` (5) with Primary.
+        let mut primary_permits = Vec::new();
+        for i in 0..5 {
+            let p = controller
+                .acquire(&format!("slow-{i}"), user, QueryPriority::Interactive)
+                .await
+                .expect("primary slot available");
+            primary_permits.push(p);
+        }
+
+        // 2. Also queue a 6th Primary query so WaitQueue is non-empty (simulating mixed storm).
+        let queued_ctrl = Arc::clone(&controller);
+        let queued_primary = tokio::spawn(async move {
+            queued_ctrl
+                .acquire("slow-queued", user, QueryPriority::Interactive)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(controller.queue_depth().await, 1);
+
+        // 3. Both `AdmissionLane::Fast` AND `AdmissionLane::TierA` MUST admit immediately!
+        let started = Instant::now();
+        let fast_permit = tokio::time::timeout(
+            Duration::from_millis(200),
+            controller.acquire_in_lane(
+                "fast-wave-1",
+                user,
+                QueryPriority::Interactive,
+                AdmissionLane::Fast,
+            ),
+        )
+        .await
+        .expect("Fast lane must not block when Primary is 100% saturated")
+        .expect("Fast lane permit");
+        let tier_a_permit = tokio::time::timeout(
+            Duration::from_millis(200),
+            controller.acquire_in_lane(
+                "tier-a-1",
+                user,
+                QueryPriority::Interactive,
+                AdmissionLane::TierA,
+            ),
+        )
+        .await
+        .expect("TierA lane must not block when Primary is 100% saturated")
+        .expect("TierA lane permit");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "Fast/TierA lanes waited unexpectedly: {:?}",
+            started.elapsed()
+        );
+
+        // Verify counter isolation: Primary ledger stays strictly at 5 (never incremented by Fast/TierA).
+        {
+            let ledger = lock_ledger(&controller.ledger);
+            assert_eq!(ledger.active(), 5);
+            assert_eq!(ledger.pool_active(AdmissionLane::Fast), 1);
+            assert_eq!(ledger.pool_active(AdmissionLane::TierA), 1);
+        }
+
+        // 4. Abuse bound on `Fast`: `fast_user_cap(5) = 8`, so 7 more permits admit and the 9th
+        //    fail-fast Fast request is rejected.
+        let mut fast_permits = vec![fast_permit];
+        for i in 2..=8 {
+            let p = controller
+                .acquire_in_lane(
+                    &format!("fast-wave-{i}"),
+                    user,
+                    QueryPriority::Interactive,
+                    AdmissionLane::Fast,
+                )
+                .await
+                .expect("fast pool slot");
+            fast_permits.push(p);
+        }
+        let capped = with_wait_budget(
+            Duration::ZERO,
+            controller.acquire_in_lane(
+                "fast-wave-over-cap",
+                user,
+                QueryPriority::Interactive,
+                AdmissionLane::Fast,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(capped, Err(AdmissionError::QueueTimeout { timeout_ms: 0 })),
+            "Fast lane must enforce strict bounded fast_user_cap"
+        );
+
+        // 5. When both Fast and Primary wait in WaitQueue, Fast ranks strictly ahead of Primary.
+        let fast_waiter_ctrl = Arc::clone(&controller);
+        let fast_waiter = tokio::spawn(async move {
+            fast_waiter_ctrl
+                .acquire_in_lane(
+                    "fast-queued",
+                    user,
+                    QueryPriority::Interactive,
+                    AdmissionLane::Fast,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            controller.queue_position("fast-queued").await,
+            Some(1),
+            "Fast waiter must rank strictly ahead of Primary waiter in service_order"
+        );
+        assert_eq!(controller.queue_position("slow-queued").await, Some(2));
+
+        // Dropping 1 fast permit unblocks the queued Fast waiter while Primary remains queued.
+        fast_permits.pop();
+        let fast_unblocked = tokio::time::timeout(Duration::from_millis(500), fast_waiter)
+            .await
+            .expect("fast waiter unblocked")
+            .unwrap()
+            .expect("fast waiter permit");
+        drop((fast_unblocked, fast_permits, tier_a_permit, primary_permits));
+
+        let slow_unblocked = tokio::time::timeout(Duration::from_millis(500), queued_primary)
+            .await
+            .expect("primary waiter unblocked after permits freed")
+            .unwrap()
+            .expect("primary waiter permit");
+        drop(slow_unblocked);
+    }
+
+    /// Invariant 2: Saturated `Fast` (`fast_global_cap` 100% full, including `Agent + Fast`
+    /// and queued `Fast` waiters) must NEVER push `Human + Primary` into `GlobalFull` or
+    /// `PerUserLimit` (0 Primary starvation!).
+    #[tokio::test]
+    async fn saturated_fast_pool_never_starves_human_primary() {
+        let controller = Arc::new(AdmissionController::new(AdmissionConfig {
+            global_adhoc_limit: 5,
+            per_user_limit: 5,
+            max_queue_depth: 50,
+            queue_timeout_ms: 5_000,
+        }));
+        controller.start_drain_loop();
+
+        let fast_cap = fast_global_cap(5); // 16
+        let fast_agent_cap = agent_class_limit(fast_cap); // 12
+        let shared_user = uuid::Uuid::now_v7();
+
+        // Fill `Fast` 100%: `fast_agent_cap` Agent + Fast permits (across distinct agent users),
+        // plus the remaining 4 human-reserved Fast slots held by `shared_user`!
+        let mut fast_permits = Vec::new();
+        for i in 0..fast_agent_cap {
+            let p = with_query_class(
+                QueryClass::Agent,
+                controller.acquire_in_lane(
+                    &format!("agent-fast-{i}"),
+                    uuid::Uuid::now_v7(),
+                    QueryPriority::Interactive,
+                    AdmissionLane::Fast,
+                ),
+            )
+            .await
+            .expect("agent fast slot within cap");
+            fast_permits.push(p);
+        }
+        for i in 0..(fast_cap - fast_agent_cap) {
+            let p = controller
+                .acquire_in_lane(
+                    &format!("human-fast-{i}"),
+                    shared_user,
+                    QueryPriority::Interactive,
+                    AdmissionLane::Fast,
+                )
+                .await
+                .expect("human reserved fast slot");
+            fast_permits.push(p);
+        }
+        assert_eq!(
+            lock_ledger(&controller.ledger).pool_active(AdmissionLane::Fast),
+            fast_cap
+        );
+        assert_eq!(
+            lock_ledger(&controller.ledger).active(),
+            0,
+            "Fast permits must NEVER consume Primary active counters"
+        );
+
+        // Confirm `Fast` itself is 100% full (fail-fast Fast rejects).
+        let fast_full = with_wait_budget(
+            Duration::ZERO,
+            controller.acquire_in_lane(
+                "fast-overflow",
+                uuid::Uuid::now_v7(),
+                QueryPriority::Interactive,
+                AdmissionLane::Fast,
+            ),
+        )
+        .await;
+        assert!(matches!(
+            fast_full,
+            Err(AdmissionError::QueueTimeout { timeout_ms: 0 })
+        ));
+
+        // Even with `Fast` 100% full AND a queued `Fast` waiter, `shared_user` MUST still
+        // acquire all 5/5 `Primary` slots immediately with ZERO Primary starvation!
+        let queued_fast_ctrl = Arc::clone(&controller);
+        let queued_fast = tokio::spawn(async move {
+            queued_fast_ctrl
+                .acquire_in_lane(
+                    "fast-waiter",
+                    uuid::Uuid::now_v7(),
+                    QueryPriority::Interactive,
+                    AdmissionLane::Fast,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(controller.queue_depth().await, 1);
+
+        let mut primary_permits = Vec::new();
+        for i in 0..5 {
+            let p = with_wait_budget(
+                Duration::ZERO,
+                controller.acquire(
+                    &format!("human-primary-{i}"),
+                    shared_user,
+                    QueryPriority::Interactive,
+                ),
+            )
+            .await
+            .expect("Human + Primary must admit immediately even when Fast is 100% full");
+            primary_permits.push(p);
+        }
+        assert_eq!(lock_ledger(&controller.ledger).active(), 5);
+
+        drop(fast_permits);
+        let fast_admitted = tokio::time::timeout(Duration::from_millis(500), queued_fast)
+            .await
+            .expect("queued fast waiter drains once fast permits drop")
+            .unwrap()
+            .expect("fast waiter permit");
+        drop((fast_admitted, primary_permits));
+    }
+
+    /// Invariant 3: `Agent + Fast` strictly respects `agent_class_limit(fast_global_cap)`,
+    /// never starves `Human + Fast` or `Human + Primary`, never barges past a queued `Human`
+    /// waiter in `acquire_in_lane` or `drain_queue`, and fails closed on Redis outage.
+    #[tokio::test]
+    async fn agent_fast_preserves_human_reserve_never_barges_and_fails_closed_without_redis() {
+        let controller = Arc::new(AdmissionController::new(AdmissionConfig {
+            global_adhoc_limit: 4,
+            per_user_limit: 4,
+            max_queue_depth: 40,
+            queue_timeout_ms: 5_000,
+        }));
+        controller.start_drain_loop();
+
+        let fast_cap = fast_global_cap(4); // 16
+        let fast_agent_cap = agent_class_limit(fast_cap); // 12 (4 reserved for humans)
+
+        // 1. Fill all `fast_agent_cap` Agent slots in `Fast`.
+        let mut agent_fast = Vec::new();
+        for i in 0..fast_agent_cap {
+            agent_fast.push(
+                with_query_class(
+                    QueryClass::Agent,
+                    controller.acquire_in_lane(
+                        &format!("agent-fast-{i}"),
+                        uuid::Uuid::now_v7(),
+                        QueryPriority::Interactive,
+                        AdmissionLane::Fast,
+                    ),
+                )
+                .await
+                .expect("agent fast slot under cap"),
+            );
+        }
+
+        // 13th Agent + Fast MUST be refused (human reserve intact inside Fast!).
+        let over_agent_fast = with_query_class(
+            QueryClass::Agent,
+            with_wait_budget(
+                Duration::ZERO,
+                controller.acquire_in_lane(
+                    "agent-fast-over",
+                    uuid::Uuid::now_v7(),
+                    QueryPriority::Interactive,
+                    AdmissionLane::Fast,
+                ),
+            ),
+        )
+        .await;
+        assert!(
+            matches!(
+                over_agent_fast,
+                Err(AdmissionError::QueueTimeout { timeout_ms: 0 })
+            ),
+            "Agent + Fast must stop at agent_class_limit(fast_global_cap)"
+        );
+
+        // Meanwhile `Human + Fast` gets all 4 human-reserved Fast slots immediately, AND
+        // `Human + Primary` gets all 4 Primary slots immediately!
+        let mut human_fast = Vec::new();
+        for i in 0..(fast_cap - fast_agent_cap) {
+            human_fast.push(
+                with_wait_budget(
+                    Duration::ZERO,
+                    controller.acquire_in_lane(
+                        &format!("human-fast-{i}"),
+                        uuid::Uuid::now_v7(),
+                        QueryPriority::Interactive,
+                        AdmissionLane::Fast,
+                    ),
+                )
+                .await
+                .expect("Human + Fast takes reserved human slots"),
+            );
+        }
+        let mut human_primary = Vec::new();
+        for i in 0..4 {
+            human_primary.push(
+                with_wait_budget(
+                    Duration::ZERO,
+                    controller.acquire(
+                        &format!("human-primary-{i}"),
+                        uuid::Uuid::now_v7(),
+                        QueryPriority::Interactive,
+                    ),
+                )
+                .await
+                .expect("Human + Primary unaffected by Agent + Fast"),
+            );
+        }
+
+        // 2. Release all Fast permits so Fast is 0/16 empty, while Primary stays 4/4 full with
+        //    a queued `Human + Primary` waiter. An arriving `Agent + Fast` must NEVER barge
+        //    past the queued `Human` waiter (neither immediately nor via `drain_queue`)!
+        // 2. When `Fast` is globally full with a queued Human waiter, an `Agent + Fast`
+        //    must NOT barge past that Human waiter (NAN-4703); once 1 Fast slot frees,
+        //    the queued Human admits first!
+        let queued_human_ctrl = Arc::clone(&controller);
+        let queued_human = tokio::spawn(async move {
+            queued_human_ctrl
+                .acquire_in_lane(
+                    "human-fast-waiter",
+                    uuid::Uuid::now_v7(),
+                    QueryPriority::Interactive,
+                    AdmissionLane::Fast,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(controller.queue_depth().await, 1);
+
+        let fail_fast_agent = with_query_class(
+            QueryClass::Agent,
+            with_wait_budget(
+                Duration::ZERO,
+                controller.acquire_in_lane(
+                    "agent-fast-barge",
+                    uuid::Uuid::now_v7(),
+                    QueryPriority::Interactive,
+                    AdmissionLane::Fast,
+                ),
+            ),
+        )
+        .await;
+        assert!(
+            fail_fast_agent.is_err(),
+            "fail-fast Agent + Fast must not barge past a queued Human + Fast waiter"
+        );
+
+        let agent_queued_ctrl = Arc::clone(&controller);
+        let agent_fast_waiter = tokio::spawn(with_query_class(QueryClass::Agent, async move {
+            agent_queued_ctrl
+                .acquire_in_lane(
+                    "agent-fast-queued",
+                    uuid::Uuid::now_v7(),
+                    QueryPriority::Interactive,
+                    AdmissionLane::Fast,
+                )
+                .await
+        }));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !agent_fast_waiter.is_finished(),
+            "drain_queue must not admit Agent + Fast while Fast is globally full behind a Human waiter"
+        );
+
+        // Once 1 Fast slot frees, Human admits first; once an Agent slot also frees, Agent unblocks!
+        human_fast.pop();
+        let human_got = tokio::time::timeout(Duration::from_millis(500), queued_human)
+            .await
+            .expect("human admitted first")
+            .unwrap()
+            .expect("human permit");
+        agent_fast.pop();
+        let agent_got = tokio::time::timeout(Duration::from_millis(500), agent_fast_waiter)
+            .await
+            .expect("agent admitted once an agent slot opens")
+            .unwrap()
+            .expect("agent permit");
+        drop((human_got, agent_got, agent_fast, human_fast, human_primary));
+
+        // 3. Redis outage fail-closed for `QueryClass::Agent` in BOTH `Fast` and `TierA`.
+        let redis_ctrl = AdmissionController::new(AdmissionConfig {
+            global_adhoc_limit: 4,
+            per_user_limit: 4,
+            max_queue_depth: 10,
+            queue_timeout_ms: 1_000,
+        });
+        redis_ctrl.expect_redis();
+        for lane in [AdmissionLane::Fast, AdmissionLane::TierA] {
+            let res = with_query_class(
+                QueryClass::Agent,
+                redis_ctrl.acquire_in_lane(
+                    "agent-no-redis",
+                    uuid::Uuid::now_v7(),
+                    QueryPriority::Interactive,
+                    lane,
+                ),
+            )
+            .await;
+            assert!(
+                matches!(res, Err(AdmissionError::Unavailable)),
+                "Agent in {lane:?} must fail closed when configured Redis is unreachable"
+            );
+        }
+    }
+
+    /// Invariant 4: `TierA` enforces strict per-user, global, and NAN-4703 agent caps (no
+    /// unbounded DoS bypass), keeps counters & Redis keys strictly isolated from `Primary`.
+    #[tokio::test]
+    async fn tier_a_enforces_per_user_and_agent_caps_and_isolates_redis_keys() {
+        let controller = Arc::new(AdmissionController::new(AdmissionConfig {
+            global_adhoc_limit: 5,
+            per_user_limit: 5,
+            max_queue_depth: 50,
+            queue_timeout_ms: 5_000,
+        }));
+        controller.start_drain_loop();
+
+        // 1. Per-user cap in `TierA`: `tier_a_user_cap(5) = 8`.
+        let one_user = uuid::Uuid::now_v7();
+        let mut user_permits = Vec::new();
+        for i in 0..tier_a_user_cap(5) {
+            user_permits.push(
+                with_wait_budget(
+                    Duration::ZERO,
+                    controller.acquire_in_lane(
+                        &format!("tier-a-user-{i}"),
+                        one_user,
+                        QueryPriority::Interactive,
+                        AdmissionLane::TierA,
+                    ),
+                )
+                .await
+                .expect("TierA slot within per-user cap"),
+            );
+        }
+        let user_over = with_wait_budget(
+            Duration::ZERO,
+            controller.acquire_in_lane(
+                "tier-a-user-over",
+                one_user,
+                QueryPriority::Interactive,
+                AdmissionLane::TierA,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(user_over, Err(AdmissionError::QueueTimeout { timeout_ms: 0 })),
+            "TierA must enforce per-user cap (no unbounded single-user DoS)"
+        );
+        drop(user_permits);
+
+        // 2. Agent cap in `TierA`: `agent_class_limit(32) = 24`, reserving 8 slots for humans!
+        let tier_a_agent_cap = agent_class_limit(TIER_A_GLOBAL_CAP);
+        assert_eq!(tier_a_agent_cap, 24);
+        let mut agent_permits = Vec::new();
+        for i in 0..tier_a_agent_cap {
+            agent_permits.push(
+                with_query_class(
+                    QueryClass::Agent,
+                    with_wait_budget(
+                        Duration::ZERO,
+                        controller.acquire_in_lane(
+                            &format!("tier-a-agent-{i}"),
+                            uuid::Uuid::now_v7(),
+                            QueryPriority::Interactive,
+                            AdmissionLane::TierA,
+                        ),
+                    ),
+                )
+                .await
+                .expect("TierA agent slot within agent cap"),
+            );
+        }
+        let agent_over = with_query_class(
+            QueryClass::Agent,
+            with_wait_budget(
+                Duration::ZERO,
+                controller.acquire_in_lane(
+                    "tier-a-agent-over",
+                    uuid::Uuid::now_v7(),
+                    QueryPriority::Interactive,
+                    AdmissionLane::TierA,
+                ),
+            ),
+        )
+        .await;
+        assert!(
+            matches!(agent_over, Err(AdmissionError::QueueTimeout { timeout_ms: 0 })),
+            "TierA must enforce agent_class_limit(32) = 24"
+        );
+
+        // Humans can still claim all 8 reserved TierA slots AND all 5 Primary slots!
+        let mut human_tier_a = Vec::new();
+        for i in 0..(TIER_A_GLOBAL_CAP - tier_a_agent_cap) {
+            human_tier_a.push(
+                with_wait_budget(
+                    Duration::ZERO,
+                    controller.acquire_in_lane(
+                        &format!("tier-a-human-{i}"),
+                        uuid::Uuid::now_v7(),
+                        QueryPriority::Interactive,
+                        AdmissionLane::TierA,
+                    ),
+                )
+                .await
+                .expect("Human claims reserved TierA slot"),
+            );
+        }
+        // Global cap (32) now 100% full -> 33rd fail-fast Human TierA rejects!
+        let global_over = with_wait_budget(
+            Duration::ZERO,
+            controller.acquire_in_lane(
+                "tier-a-global-over",
+                uuid::Uuid::now_v7(),
+                QueryPriority::Interactive,
+                AdmissionLane::TierA,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(global_over, Err(AdmissionError::QueueTimeout { timeout_ms: 0 })),
+            "TierA must enforce global cap 32"
+        );
+
+        // Primary is STILL 0/5 and admits 5/5 immediately!
+        assert_eq!(lock_ledger(&controller.ledger).active(), 0);
+        let mut primary = Vec::new();
+        for i in 0..5 {
+            primary.push(
+                with_wait_budget(
+                    Duration::ZERO,
+                    controller.acquire(&format!("p-{i}"), one_user, QueryPriority::Interactive),
+                )
+                .await
+                .expect("Primary unaffected by full TierA pool"),
+            );
+        }
+        drop((agent_permits, human_tier_a, primary));
+
+        // 3. Verify Redis keys across Primary, Fast, and TierA are strictly disjoint.
+        let subject = uuid::Uuid::from_u128(42);
+        let p_keys = redis_permit_keys_for_lane(subject, AdmissionLane::Primary, QueryClass::Agent);
+        let f_keys = redis_permit_keys_for_lane(subject, AdmissionLane::Fast, QueryClass::Agent);
+        let t_keys = redis_permit_keys_for_lane(subject, AdmissionLane::TierA, QueryClass::Agent);
+        for k in &f_keys {
+            assert!(!p_keys.contains(k), "Fast Redis key {k} collides with Primary");
+            assert!(!t_keys.contains(k), "Fast Redis key {k} collides with TierA");
+        }
+        for k in &t_keys {
+            assert!(!p_keys.contains(k), "TierA Redis key {k} collides with Primary");
+        }
+        assert_eq!(p_keys[0], REDIS_GLOBAL_KEY);
+        assert_eq!(p_keys[3], REDIS_AGENT_KEY);
+        assert_eq!(f_keys[0], REDIS_FAST_GLOBAL_KEY);
+        assert_eq!(f_keys[3], REDIS_FAST_AGENT_KEY);
+        assert_eq!(t_keys[0], REDIS_TIER_A_GLOBAL_KEY);
+        assert_eq!(t_keys[3], REDIS_TIER_A_AGENT_KEY);
+    }
+
+    #[tokio::test]
+    async fn human_at_per_user_cap_does_not_stall_agents_when_global_slots_free() {
+        // Fable R2 N-P2-1: a single human principal hitting its own `per_user_limit` (2)
+        // with a queued waiter while global slots (10) are free MUST NOT stall Agent
+        // queries in Primary, Fast, or TierA.
+        let controller = Arc::new(AdmissionController::new(AdmissionConfig {
+            global_adhoc_limit: 10,
+            per_user_limit: 2,
+            max_queue_depth: 50,
+            queue_timeout_ms: 5_000,
+        }));
+        controller.start_drain_loop();
+        let human = uuid::Uuid::now_v7();
+        let p1 = controller
+            .acquire("h-1", human, QueryPriority::Interactive)
+            .await
+            .unwrap();
+        let p2 = controller
+            .acquire("h-2", human, QueryPriority::Interactive)
+            .await
+            .unwrap();
+
+        // 3rd query from the same human queues on `UserFull` (global is only 2/10).
+        let c_wait = Arc::clone(&controller);
+        let human_queued = tokio::spawn(async move {
+            with_wait_budget(
+                Duration::from_secs(3),
+                c_wait.acquire("h-3-queued", human, QueryPriority::Interactive),
+            )
+            .await
+        });
+        // Wait briefly until the human waiter is in the queue.
+        for _ in 0..50 {
+            if controller.queue_depth().await >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(controller.queue_depth().await, 1);
+
+        // Agents in Primary, Fast, AND TierA MUST admit immediately into free global slots!
+        let agent_primary = with_wait_budget(
+            Duration::from_millis(500),
+            with_query_class(
+                QueryClass::Agent,
+                controller.acquire_in_lane(
+                    "agent-primary",
+                    uuid::Uuid::now_v7(),
+                    QueryPriority::Interactive,
+                    AdmissionLane::Primary,
+                ),
+            ),
+        )
+        .await
+        .expect("Agent in Primary must admit when human waiter is only UserFull");
+
+        let agent_fast = with_wait_budget(
+            Duration::from_millis(500),
+            with_query_class(
+                QueryClass::Agent,
+                controller.acquire_in_lane(
+                    "agent-fast",
+                    uuid::Uuid::now_v7(),
+                    QueryPriority::Interactive,
+                    AdmissionLane::Fast,
+                ),
+            ),
+        )
+        .await
+        .expect("Agent in Fast must admit when human waiter is UserFull in Primary");
+
+        let agent_tiera = with_wait_budget(
+            Duration::from_millis(500),
+            with_query_class(
+                QueryClass::Agent,
+                controller.acquire_in_lane(
+                    "agent-tiera",
+                    uuid::Uuid::now_v7(),
+                    QueryPriority::Interactive,
+                    AdmissionLane::TierA,
+                ),
+            ),
+        )
+        .await
+        .expect("Agent in TierA must admit when human waiter is UserFull in Primary");
+
+        drop((agent_primary, agent_fast, agent_tiera, p1, p2));
+        let p3 = human_queued
+            .await
+            .unwrap()
+            .expect("queued human admits once its own slot frees");
+        drop(p3);
+    }
+}

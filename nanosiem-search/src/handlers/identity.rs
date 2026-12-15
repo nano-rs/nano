@@ -23,6 +23,47 @@ pub struct IdentityResolveParams {
     pub timestamp: Option<String>,
 }
 
+/// Candidate host/user binding observed on the queried IP inside the `[-20m, +20m]`
+/// non-DHCP reassignment confidence window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct IdentityCandidateDto {
+    /// Candidate hostname (GDPR-redacted at read time when applicable)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// Candidate username (GDPR-redacted at read time when applicable)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Raw telemetry source type that produced the candidate observation
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Classified identity provenance (`dhcp`, `fdr_aidmaster`, `edr_observed`, `auth_observed`,
+    /// `network_observed`, `static_asset`)
+    pub identity_source: String,
+    /// Priority tier (`100` static asset, `90` DHCP, `85` EDR/FDR, `75` auth, `65` network)
+    pub priority: u8,
+    /// Interval start (epoch milliseconds)
+    pub valid_from_ms: i64,
+    /// Interval end (epoch milliseconds)
+    pub valid_to_ms: i64,
+    /// Distance in seconds between the queried timestamp and this candidate interval
+    pub gap_secs: i64,
+}
+
+impl From<nano_spool::storage::entity_directory::IdentityCandidate> for IdentityCandidateDto {
+    fn from(c: nano_spool::storage::entity_directory::IdentityCandidate) -> Self {
+        Self {
+            hostname: c.hostname,
+            user: c.user,
+            source: c.source,
+            identity_source: c.identity_source,
+            priority: c.priority,
+            valid_from_ms: c.valid_from_ms,
+            valid_to_ms: c.valid_to_ms,
+            gap_secs: c.gap_secs,
+        }
+    }
+}
+
 /// Response from identity resolution
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct IdentityResolveResponse {
@@ -34,16 +75,33 @@ pub struct IdentityResolveResponse {
     /// Resolved user
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
-    /// Confidence level: high (<1hr), medium (<4hr), low (<24hr), stale (>24hr), none (not found)
+    /// Confidence level: high, medium, low, ambiguous, stale, none
     pub confidence: String,
     /// When the identity observation was recorded
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<String>,
-    /// Log source type the observation was derived from (the `logs.source_type`
-    /// of the event that carried the src_ip↔src_host pairing, e.g.
-    /// `windows_event_log`, `sysmon`)
+    /// Log source type the observation was derived from (the `metadata.log_source`
+    /// of the event that carried the `src_endpoint.ip`↔`device.hostname` pairing, e.g.
+    /// `windows_event_log`, `sysmon`, `crowdstrike_fdr_aidmaster`)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Classified identity provenance (`dhcp`, `fdr_aidmaster`, `edr_observed`, `auth_observed`,
+    /// `network_observed`, `static_asset`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_source: Option<String>,
+    /// Confidence level computed by the entity directory reassignment guard
+    /// (`high`, `medium`, `low`, `ambiguous`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_confidence: Option<String>,
+    /// `true` when >=2 distinct non-DHCP hosts were observed on this IP inside `[-20m, +20m]`
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reassignment_suspected: bool,
+    /// Gap in seconds between the queried timestamp and the winning identity interval
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_gap_secs: Option<i64>,
+    /// Deduplicated candidate hosts observed on this IP inside `[-20m, +20m]`
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub identity_candidates: Vec<IdentityCandidateDto>,
     /// Fully qualified domain name
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fqdn: Option<String>,
@@ -71,26 +129,61 @@ async fn redact_identity_response(
     else {
         return;
     };
-    let redact_str = |s: &mut String| {
-        let scrubbed =
-            nanosiem_core::search::external_executor::redact_string(s, &tombstones, salt.as_deref());
-        if scrubbed != *s {
-            *s = scrubbed;
-        }
+    redact_identity_response_with_tombstones(resp, &tombstones, salt.as_deref());
+}
+
+fn redact_identity_response_with_tombstones(
+    resp: &mut IdentityResolveResponse,
+    tombstones: &[nanosiem_core::search::external_executor::GdprTombstone],
+    salt: Option<&str>,
+) {
+    if tombstones.is_empty() {
+        return;
+    }
+    let matches_tombstone = |val: &str| -> bool {
+        !val.is_empty()
+            && nanosiem_core::search::external_executor::redact_string(val, tombstones, salt) != val
     };
-    let redact_opt = |opt: &mut Option<String>| {
-        if let Some(ref mut s) = opt {
-            redact_str(s);
+    // Fable R1 P2-10a: If ANY identity attribute (`ip`, `hostname`, `user`, `fqdn`,
+    // `display_name`, `email`, `department`, `title`) OR ANY candidate (`hostname`, `user`)
+    // matches an active GDPR Art. 17 tombstone, drop the ENTIRE profile, candidates, and
+    // binding so secondary profile attributes (`display_name`, `email`, `department`, `title`)
+    // of an erased subject can NEVER be returned.
+    let any_erased = matches_tombstone(&resp.ip)
+        || resp.hostname.as_deref().is_some_and(matches_tombstone)
+        || resp.user.as_deref().is_some_and(matches_tombstone)
+        || resp.fqdn.as_deref().is_some_and(matches_tombstone)
+        || resp.display_name.as_deref().is_some_and(matches_tombstone)
+        || resp.email.as_deref().is_some_and(matches_tombstone)
+        || resp.department.as_deref().is_some_and(matches_tombstone)
+        || resp.title.as_deref().is_some_and(matches_tombstone)
+        || resp.identity_candidates.iter().any(|cand| {
+            cand.hostname.as_deref().is_some_and(matches_tombstone)
+                || cand.user.as_deref().is_some_and(matches_tombstone)
+        });
+
+    if any_erased {
+        let scrubbed_ip =
+            nanosiem_core::search::external_executor::redact_string(&resp.ip, tombstones, salt);
+        if scrubbed_ip != resp.ip {
+            resp.ip = scrubbed_ip;
         }
-    };
-    redact_str(&mut resp.ip);
-    redact_opt(&mut resp.hostname);
-    redact_opt(&mut resp.user);
-    redact_opt(&mut resp.fqdn);
-    redact_opt(&mut resp.display_name);
-    redact_opt(&mut resp.department);
-    redact_opt(&mut resp.email);
-    redact_opt(&mut resp.title);
+        resp.hostname = None;
+        resp.user = None;
+        resp.confidence = "none".to_string();
+        resp.observed_at = None;
+        resp.source = None;
+        resp.identity_source = None;
+        resp.identity_confidence = None;
+        resp.reassignment_suspected = false;
+        resp.identity_gap_secs = None;
+        resp.identity_candidates.clear();
+        resp.fqdn = None;
+        resp.display_name = None;
+        resp.department = None;
+        resp.email = None;
+        resp.title = None;
+    }
 }
 
 /// Resolve an IP address to identity context
@@ -163,32 +256,73 @@ pub async fn resolve_identity(
             .await?
         {
             let age_seconds = (reference_dt - obs.observed_at).num_seconds().max(0);
-            let confidence = match age_seconds {
-                s if s < 3600 => "high",
-                s if s < 14400 => "medium",
-                s if s < 86400 => "low",
-                _ => "stale",
-            };
-            let (display_name, department, reg_email, title) = match obs.user.as_deref() {
-                Some(u) => nano.enrich_user_registry_metadata(u).await,
-                None => (None, None, None, None),
-            };
+            // Preserve EntityDirectorySnapshot's non-DHCP confidence guard ("ambiguous" / "low" /
+            // gap-capped "medium") — NEVER overwrite it upward with naive age-only logic.
+            let confidence = obs
+                .identity_confidence
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| {
+                    match age_seconds {
+                        s if s < 3600 => "high",
+                        s if s < 14400 => "medium",
+                        s if s < 86400 => "low",
+                        _ => "stale",
+                    }
+                    .to_string()
+                });
+            // Fable R1 P2-12: Use the tenant-correct `obs.*` profile fields already resolved by
+            // `resolve_identity_ip_for_tenant`, and only fall back to tenant-scoped
+            // `enrich_user_registry_metadata_for_tenant` when missing (never `"default"`).
+            let (fallback_dn, fallback_dept, fallback_email, fallback_title) =
+                if obs.display_name.is_none()
+                    || obs.department.is_none()
+                    || obs.email.is_none()
+                    || obs.title.is_none()
+                {
+                    match obs.user.as_deref() {
+                        Some(u) => {
+                            nano.enrich_user_registry_metadata_for_tenant(
+                                u,
+                                caller_tenant.as_deref(),
+                            )
+                            .await
+                        }
+                        None => (None, None, None, None),
+                    }
+                } else {
+                    (None, None, None, None)
+                };
+            let display_name = obs.display_name.or(fallback_dn);
+            let department = obs.department.or(fallback_dept);
+            let email = obs.email.or(fallback_email);
+            let title = obs.title.or(fallback_title);
             let fqdn = obs
                 .hostname
                 .as_deref()
                 .filter(|h| h.contains('.'))
                 .map(str::to_string);
+            let identity_candidates: Vec<IdentityCandidateDto> = obs
+                .identity_candidates
+                .into_iter()
+                .map(IdentityCandidateDto::from)
+                .collect();
             let mut resp = IdentityResolveResponse {
                 ip,
                 hostname: obs.hostname,
                 user: obs.user,
-                confidence: confidence.to_string(),
+                confidence: confidence.clone(),
                 observed_at: Some(obs.observed_at.to_rfc3339()),
                 source: obs.source,
+                identity_source: obs.identity_source,
+                identity_confidence: obs.identity_confidence.or(Some(confidence)),
+                reassignment_suspected: obs.reassignment_suspected,
+                identity_gap_secs: obs.identity_gap_secs,
+                identity_candidates,
                 fqdn,
                 display_name,
                 department,
-                email: reg_email.or(obs.email),
+                email,
                 title,
             };
             redact_identity_response(&mut resp, caller_tenant.as_deref()).await;
@@ -201,6 +335,11 @@ pub async fn resolve_identity(
             confidence: "none".to_string(),
             observed_at: None,
             source: None,
+            identity_source: None,
+            identity_confidence: None,
+            reassignment_suspected: false,
+            identity_gap_secs: None,
+            identity_candidates: Vec::new(),
             fqdn: None,
             display_name: None,
             department: None,
@@ -303,6 +442,11 @@ LIMIT 1"#,
                 confidence: confidence.to_string(),
                 observed_at: opt_str("observed_at"),
                 source: opt_str("source"),
+                identity_source: None,
+                identity_confidence: None,
+                reassignment_suspected: false,
+                identity_gap_secs: None,
+                identity_candidates: Vec::new(),
                 fqdn: opt_str("fqdn"),
                 display_name: opt_str("display_name"),
                 department: opt_str("department"),
@@ -322,6 +466,11 @@ LIMIT 1"#,
         confidence: "none".to_string(),
         observed_at: None,
         source: None,
+        identity_source: None,
+        identity_confidence: None,
+        reassignment_suspected: false,
+        identity_gap_secs: None,
+        identity_candidates: Vec::new(),
         fqdn: None,
         display_name: None,
         department: None,
@@ -340,5 +489,136 @@ use utoipa::OpenApi;
 
 /// OpenAPI sub-document for identity resolution endpoints
 #[derive(OpenApi)]
-#[openapi(paths(resolve_identity), components(schemas(IdentityResolveResponse)))]
+#[openapi(
+    paths(resolve_identity),
+    components(schemas(IdentityResolveResponse, IdentityCandidateDto))
+)]
 pub struct IdentityApiDoc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_response_redacts_candidate_hostnames_and_users() {
+        let mut resp = IdentityResolveResponse {
+            ip: "10.50.1.77".to_string(),
+            hostname: Some("erased-laptop".to_string()),
+            user: Some("erased.user".to_string()),
+            confidence: "ambiguous".to_string(),
+            observed_at: Some("2026-12-14T12:00:00Z".to_string()),
+            source: Some("crowdstrike_fdr_aidmaster".to_string()),
+            identity_source: Some("fdr_aidmaster".to_string()),
+            identity_confidence: Some("ambiguous".to_string()),
+            reassignment_suspected: true,
+            identity_gap_secs: Some(600),
+            identity_candidates: vec![
+                IdentityCandidateDto {
+                    hostname: Some("erased-laptop".to_string()),
+                    user: Some("erased.user".to_string()),
+                    source: Some("crowdstrike_fdr_aidmaster".to_string()),
+                    identity_source: "fdr_aidmaster".to_string(),
+                    priority: 85,
+                    valid_from_ms: 1_770_000_000_000,
+                    valid_to_ms: 1_770_000_000_000,
+                    gap_secs: 600,
+                },
+                IdentityCandidateDto {
+                    hostname: Some("other-laptop".to_string()),
+                    user: Some("bob".to_string()),
+                    source: Some("crowdstrike_fdr_aidmaster".to_string()),
+                    identity_source: "fdr_aidmaster".to_string(),
+                    priority: 85,
+                    valid_from_ms: 1_770_001_080_000,
+                    valid_to_ms: 1_770_001_080_000,
+                    gap_secs: 480,
+                },
+            ],
+            fqdn: Some("erased-laptop.corp.local".to_string()),
+            display_name: Some("Alice Erased".to_string()),
+            department: Some("Executive".to_string()),
+            email: Some("alice.hidden@corp.local".to_string()),
+            title: Some("CFO".to_string()),
+        };
+
+        let tombstones = vec![
+            nanosiem_core::search::external_executor::GdprTombstone {
+                tenant_id: "default".to_string(),
+                subject_identifier: "erased-laptop".to_string(),
+                subject_hash: None,
+                subject_type: "hostname".to_string(),
+                request_id: uuid::Uuid::nil(),
+            },
+            nanosiem_core::search::external_executor::GdprTombstone {
+                tenant_id: "default".to_string(),
+                subject_identifier: "erased.user".to_string(),
+                subject_hash: None,
+                subject_type: "username".to_string(),
+                request_id: uuid::Uuid::nil(),
+            },
+        ];
+        redact_identity_response_with_tombstones(&mut resp, &tombstones, None);
+
+        // P2-10a: entire profile, binding, and candidates must be dropped when ANY field or
+        // candidate matches a GDPR tombstone (never leaking email/display_name/department/title).
+        assert_eq!(resp.confidence, "none");
+        assert!(resp.hostname.is_none());
+        assert!(resp.user.is_none());
+        assert!(resp.fqdn.is_none());
+        assert!(resp.display_name.is_none());
+        assert!(resp.department.is_none());
+        assert!(resp.email.is_none());
+        assert!(resp.title.is_none());
+        assert!(resp.observed_at.is_none());
+        assert!(resp.source.is_none());
+        assert!(resp.identity_source.is_none());
+        assert!(resp.identity_confidence.is_none());
+        assert!(!resp.reassignment_suspected);
+        assert!(resp.identity_gap_secs.is_none());
+        assert!(resp.identity_candidates.is_empty());
+    }
+
+    #[test]
+    fn fable_p2_10_tombstone_on_candidate_only_drops_entire_profile_and_candidates() {
+        let mut resp = IdentityResolveResponse {
+            ip: "10.50.1.88".to_string(),
+            hostname: Some("clean-host".to_string()),
+            user: Some("clean.user".to_string()),
+            confidence: "ambiguous".to_string(),
+            observed_at: Some("2026-12-14T12:00:00Z".to_string()),
+            source: Some("crowdstrike_fdr_aidmaster".to_string()),
+            identity_source: Some("fdr_aidmaster".to_string()),
+            identity_confidence: Some("ambiguous".to_string()),
+            reassignment_suspected: true,
+            identity_gap_secs: Some(120),
+            identity_candidates: vec![IdentityCandidateDto {
+                hostname: Some("erased-host".to_string()),
+                user: Some("someone".to_string()),
+                source: Some("dhcp".to_string()),
+                identity_source: "dhcp".to_string(),
+                priority: 90,
+                valid_from_ms: 1_770_000_000_000,
+                valid_to_ms: 1_770_000_000_000,
+                gap_secs: 60,
+            }],
+            fqdn: None,
+            display_name: Some("Clean User".to_string()),
+            department: Some("Ops".to_string()),
+            email: Some("clean@corp.local".to_string()),
+            title: Some("Engineer".to_string()),
+        };
+        let tombstones = vec![nanosiem_core::search::external_executor::GdprTombstone {
+            tenant_id: "default".to_string(),
+            subject_identifier: "erased-host".to_string(),
+            subject_hash: None,
+            subject_type: "hostname".to_string(),
+            request_id: uuid::Uuid::nil(),
+        }];
+        redact_identity_response_with_tombstones(&mut resp, &tombstones, None);
+        assert_eq!(resp.confidence, "none");
+        assert!(resp.hostname.is_none());
+        assert!(resp.display_name.is_none());
+        assert!(resp.email.is_none());
+        assert!(resp.identity_candidates.is_empty());
+    }
+}

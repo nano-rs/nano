@@ -33,10 +33,32 @@ pub(crate) const DICT_FINGERPRINT_PLACEHOLDER: &str = "{clickhouse_dict_fingerpr
 pub(crate) const SELF_FINGERPRINT: &str = "nano-dict-source:self";
 /// Default dictionary identity (users.d/nanosiem-users.xml).
 pub const DICT_SOURCE_DEFAULT_USER: &str = "nanosiem_dict";
-/// The migration that (re)defines every ClickHouse-sourced dictionary with the
-/// dictionary identity.
+/// The migration that (re)defines every pre-205 ClickHouse-sourced dictionary
+/// with the dictionary identity.
 pub const DICT_SOURCE_MIGRATION_FILE: &str = "202_dictionary_source_user.sql";
-/// Every dictionary migration 202 defines.
+/// The migration that defines the BulkFeed IP context split dictionaries with
+/// the dictionary identity (P1-9).
+pub const BULK_FEED_DICT_SOURCE_MIGRATION_FILE: &str = "205_bulk_feed_slots.sql";
+/// Dictionaries defined by migration 202.
+pub const MIGRATION_202_DICTIONARIES: &[&str] = &[
+    "hash_prevalence_dict",
+    "domain_prevalence_dict",
+    "ip_prevalence_dict",
+    "ip_geo_attrs_dict",
+    "ip_geo_trie_dict",
+    "ip_enrichment_dict",
+    "ioc_enrichment_dict",
+    "custom_ioc_enrichment_dict",
+    "custom_enrichment_dict",
+    "user_registry_dict",
+];
+/// Dictionaries defined by migration 205 (BulkFeed IP context split pair).
+pub const BULK_FEED_DICT_SOURCE_DICTIONARIES: &[&str] = &[
+    "ip_context_attrs_dict",
+    "ip_context_trie_dict",
+];
+/// Every ClickHouse-sourced dictionary managed under the dictionary identity
+/// (migration 202 + migration 205).
 pub const DICT_SOURCE_DICTIONARIES: &[&str] = &[
     "hash_prevalence_dict",
     "domain_prevalence_dict",
@@ -48,6 +70,8 @@ pub const DICT_SOURCE_DICTIONARIES: &[&str] = &[
     "custom_ioc_enrichment_dict",
     "custom_enrichment_dict",
     "user_registry_dict",
+    "ip_context_attrs_dict",
+    "ip_context_trie_dict",
 ];
 /// A table only the dictionary identity's grants cover. The readiness probe
 /// reads zero rows of it through `remote()`, which proves the login, the
@@ -265,26 +289,87 @@ impl ClickHouseMigrator {
         if stale.is_empty() {
             return Ok(false);
         }
-        let path = migrations_dir.join(DICT_SOURCE_MIGRATION_FILE);
-        let sql = std::fs::read_to_string(&path).map_err(|e| {
-            ClickHouseMigrateError::ClickHouse(format!("reading {}: {e}", path.display()))
-        })?;
-        tracing::info!(
-            user = %user,
-            dictionaries = ?stale,
-            "NAN-5470: re-pointing dictionary sources at the dictionary identity (re-applying {})",
-            DICT_SOURCE_MIGRATION_FILE
-        );
-        let migration = Migration {
-            version: "202".to_string(),
-            name: "dictionary_source_user".to_string(),
-            filename: DICT_SOURCE_MIGRATION_FILE.to_string(),
-            sql,
-        };
+        let stale_202: Vec<&str> = stale
+            .iter()
+            .copied()
+            .filter(|name| MIGRATION_202_DICTIONARIES.contains(name))
+            .collect();
+        let stale_205: Vec<&str> = stale
+            .iter()
+            .copied()
+            .filter(|name| BULK_FEED_DICT_SOURCE_DICTIONARIES.contains(name))
+            .collect();
+
         let cluster = self.detect_cluster().await?;
-        self.apply_migration(&migration, is_cloud, cluster.as_deref()).await?;
-        Ok(true)
+        let mut applied = false;
+
+        if !stale_202.is_empty() {
+            let path = migrations_dir.join(DICT_SOURCE_MIGRATION_FILE);
+            let sql = std::fs::read_to_string(&path).map_err(|e| {
+                ClickHouseMigrateError::ClickHouse(format!("reading {}: {e}", path.display()))
+            })?;
+            tracing::info!(
+                user = %user,
+                dictionaries = ?stale_202,
+                "NAN-5470: re-pointing dictionary sources at the dictionary identity (re-applying {})",
+                DICT_SOURCE_MIGRATION_FILE
+            );
+            let migration = Migration {
+                version: "202".to_string(),
+                name: "dictionary_source_user".to_string(),
+                filename: DICT_SOURCE_MIGRATION_FILE.to_string(),
+                sql,
+            };
+            self.apply_migration(&migration, is_cloud, cluster.as_deref())
+                .await?;
+            applied = true;
+        }
+
+        if !stale_205.is_empty() {
+            let path = migrations_dir.join(BULK_FEED_DICT_SOURCE_MIGRATION_FILE);
+            let full_sql = std::fs::read_to_string(&path).map_err(|e| {
+                ClickHouseMigrateError::ClickHouse(format!("reading {}: {e}", path.display()))
+            })?;
+            let dict_only_sql = extract_dictionary_ddl(&full_sql);
+            if !dict_only_sql.is_empty() {
+                tracing::info!(
+                    user = %user,
+                    dictionaries = ?stale_205,
+                    "P1-9: re-pointing BulkFeed IP context dictionary sources at the dictionary identity (re-applying dictionary DDL from {})",
+                    BULK_FEED_DICT_SOURCE_MIGRATION_FILE
+                );
+                let migration = Migration {
+                    version: "205".to_string(),
+                    name: "bulk_feed_slots_dict_source_user".to_string(),
+                    filename: BULK_FEED_DICT_SOURCE_MIGRATION_FILE.to_string(),
+                    sql: dict_only_sql,
+                };
+                self.apply_migration(&migration, is_cloud, cluster.as_deref())
+                    .await?;
+                applied = true;
+            }
+        }
+
+        Ok(applied)
     }
+}
+
+/// Extract ONLY `CREATE OR REPLACE DICTIONARY ...;` statements from a migration
+/// SQL file so password rotation re-applies dictionary definitions without
+/// touching tables, refresh MVs, or grants.
+pub(crate) fn extract_dictionary_ddl(sql: &str) -> String {
+    let stripped = ClickHouseMigrator::strip_sql_line_comments(sql);
+    let mut out = Vec::new();
+    for raw in stripped.split(';') {
+        let stmt = raw.trim();
+        if stmt
+            .to_ascii_uppercase()
+            .starts_with("CREATE OR REPLACE DICTIONARY")
+        {
+            out.push(format!("{stmt};"));
+        }
+    }
+    out.join("\n\n")
 }
 
 /// Never echo the probed password back in a log line.

@@ -62,27 +62,11 @@ pub const ENV_GLOBAL_MIB: &str = "NANO_SEARCH_VIEW_MEMORY_MIB";
 pub const ENV_REQUEST_MIB: &str = "NANO_SEARCH_VIEW_REQUEST_MIB";
 pub const ENV_WAIT_MS: &str = "NANO_SEARCH_VIEW_MEMORY_WAIT_MS";
 
-const CGROUP_V2_MEMORY_MAX: &str = "/sys/fs/cgroup/memory.max";
-const CGROUP_V1_MEMORY_LIMIT: &str = "/sys/fs/cgroup/memory/memory.limit_in_bytes";
-
 /// Parse a cgroup memory limit file (`memory.max` on v2,
 /// `memory.limit_in_bytes` on v1). `max`, empty, garbage and the v1
 /// "unlimited" sentinel (a page-aligned value near `i64::MAX`) are `None`.
 pub fn parse_cgroup_memory_limit(contents: &str) -> Option<u64> {
-    let value = contents.trim();
-    if value.is_empty() || value == "max" {
-        return None;
-    }
-    let bytes = value.parse::<u64>().ok()?;
-    // v1 reports "no limit" as 0x7FFFFFFFFFFFF000; anything past 1 PiB is
-    // not a real container limit.
-    (bytes > 0 && bytes < (1 << 50)).then_some(bytes)
-}
-
-fn read_cgroup_memory_limit() -> Option<u64> {
-    [CGROUP_V2_MEMORY_MAX, CGROUP_V1_MEMORY_LIMIT]
-        .into_iter()
-        .find_map(|path| std::fs::read_to_string(path).ok().and_then(|text| parse_cgroup_memory_limit(&text)))
+    nano_budget::parse_cgroup_memory_limit(contents)
 }
 
 /// The derived budgets.
@@ -97,9 +81,8 @@ pub struct ViewMemoryConfig {
 }
 
 impl ViewMemoryConfig {
-    /// Derive the budgets: overrides win; otherwise the global budget is
-    /// [`GLOBAL_SHARE_PERCENT`] of the container limit (or a conservative
-    /// constant) and one request gets a third of it.
+    /// Derive the budgets from an explicit container limit or fallback constant
+    /// (retained for backwards-compatible deterministic callers and unit tests).
     pub fn derive(
         cgroup_limit_bytes: Option<u64>,
         global_override_mib: Option<u64>,
@@ -120,16 +103,64 @@ impl ViewMemoryConfig {
         Self { global_bytes, request_bytes, wait }
     }
 
-    /// From the process environment and the container's cgroup limit.
+    /// Derive the budgets from a resolved [`nano_budget::RuntimeResourceBudget`]:
+    /// explicit overrides win; otherwise global = `max(35% RAM, 64 MiB)` and
+    /// per-request = `clamp(global / 3, 32 MiB, 4 GiB)` across K8s pods,
+    /// `--cgroupns=host` containers, bare-metal Linux VMs, and macOS hosts.
+    pub fn from_budget(
+        budget: &nano_budget::RuntimeResourceBudget,
+        global_override_mib: Option<u64>,
+        request_override_mib: Option<u64>,
+        wait_override_ms: Option<u64>,
+    ) -> Self {
+        let global_bytes = global_override_mib
+            .map(|mib| mib.saturating_mul(MIB))
+            .unwrap_or(budget.view_memory_global_bytes() as u64)
+            .max(MIN_BUDGET_BYTES);
+        let request_bytes = request_override_mib
+            .map(|mib| mib.saturating_mul(MIB))
+            .unwrap_or_else(|| {
+                if global_override_mib.is_some() {
+                    global_bytes / REQUEST_SHARE_DIVISOR
+                } else {
+                    budget.view_memory_request_bytes() as u64
+                }
+            })
+            .max(MIN_BUDGET_BYTES)
+            .min(global_bytes);
+        let wait = wait_override_ms.map(Duration::from_millis).unwrap_or(DEFAULT_WAIT);
+        Self { global_bytes, request_bytes, wait }
+    }
+
+    /// From the process environment and [`nano_budget::RuntimeResourceBudget::detect`].
     pub fn from_environment() -> Self {
+        Self::from_env_with_budget(
+            nano_budget::RuntimeResourceBudget::detect(),
+            |name| std::env::var(name).ok(),
+        )
+    }
+
+    /// Alias for [`Self::from_environment`].
+    pub fn from_env() -> Self {
+        Self::from_environment()
+    }
+
+    /// Pure deterministic env+budget resolver for unit tests.
+    pub fn from_env_with_budget<F>(
+        budget: &nano_budget::RuntimeResourceBudget,
+        lookup: F,
+    ) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let env_u64 = |name: &str| {
-            std::env::var(name)
-                .ok()
+            lookup(name)
+                .filter(|value| !nano_budget::is_auto_or_empty(value))
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .filter(|value| *value > 0)
         };
-        Self::derive(
-            read_cgroup_memory_limit(),
+        Self::from_budget(
+            budget,
             env_u64(ENV_GLOBAL_MIB),
             env_u64(ENV_REQUEST_MIB),
             env_u64(ENV_WAIT_MS),
@@ -158,8 +189,11 @@ impl ViewMemoryBudget {
     /// The process budget, derived once from the environment.
     pub fn global() -> &'static Arc<Self> {
         GLOBAL.get_or_init(|| {
+            let hw = nano_budget::RuntimeResourceBudget::detect();
             let budget = Self::new(ViewMemoryConfig::from_environment());
             tracing::info!(
+                memory_source = %hw.memory_source,
+                effective_memory_mib = hw.memory_mib(),
                 global_mib = budget.config.global_bytes / MIB,
                 request_mib = budget.config.request_bytes / MIB,
                 wait_ms = budget.config.wait.as_millis() as u64,
@@ -331,3 +365,43 @@ pub fn charge_wire_bytes(wire_bytes: u64) -> BoxFuture<'static, Result<(), Searc
 #[cfg(test)]
 #[path = "view_memory_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod budget_scaling_tests {
+    use super::*;
+    use nano_budget::{BudgetSource, RuntimeResourceBudget, GIB};
+
+    #[test]
+    fn bare_metal_vm_and_host_ram_scale_via_nano_budget_not_128mib_wall() {
+        // Uncapped 256 GiB VM (no cgroup limit) must NOT throttle to 128 MiB!
+        let b256 = RuntimeResourceBudget::detect_with(None, Some(256 * GIB), None, 64, |_| None);
+        assert_eq!(b256.memory_source, BudgetSource::HostRam);
+        let cfg256 = ViewMemoryConfig::from_env_with_budget(&b256, |_| None);
+        assert_eq!(cfg256.global_bytes, b256.view_memory_global_bytes() as u64);
+        assert_eq!(cfg256.request_bytes, 4 * GIB);
+
+        // 4 GiB pod -> ~1.4 GiB global, ~478 MiB per request (well above 128 MiB wall).
+        let b4 = RuntimeResourceBudget::for_testing(4 * GIB, 4);
+        let cfg4 = ViewMemoryConfig::from_env_with_budget(&b4, |_| None);
+        assert_eq!(cfg4.global_bytes, b4.view_memory_global_bytes() as u64);
+        assert_eq!(cfg4.request_bytes, b4.view_memory_request_bytes() as u64);
+        assert!(cfg4.request_bytes > 400 * MIB);
+
+        // "auto" env values fall through to nano-budget; explicit env values still win.
+        let cfg_auto = ViewMemoryConfig::from_env_with_budget(&b256, |k| match k {
+            ENV_GLOBAL_MIB | ENV_REQUEST_MIB => Some("auto".to_string()),
+            _ => None,
+        });
+        assert_eq!(cfg_auto, cfg256);
+
+        let cfg_override = ViewMemoryConfig::from_env_with_budget(&b256, |k| match k {
+            ENV_GLOBAL_MIB => Some("2048".to_string()),
+            ENV_REQUEST_MIB => Some("512".to_string()),
+            ENV_WAIT_MS => Some("1500".to_string()),
+            _ => None,
+        });
+        assert_eq!(cfg_override.global_bytes, 2048 * MIB);
+        assert_eq!(cfg_override.request_bytes, 512 * MIB);
+        assert_eq!(cfg_override.wait, Duration::from_millis(1500));
+    }
+}

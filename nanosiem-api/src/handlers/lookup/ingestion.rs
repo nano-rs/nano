@@ -18,7 +18,9 @@ use nanosiem_core::audit::{
     AuditEvent, AuditSource, ClientContext, LOOKUP_INGESTION_URL_CHANGED,
 };
 use nanosiem_core::auth::permissions;
-use nanosiem_core::scheduler::MAX_CRON_PREVIEW_COUNT;
+use nanosiem_core::scheduler::{
+    calculate_next_run, SchedulerRepository, SchedulerRepositoryError, MAX_CRON_PREVIEW_COUNT,
+};
 use nanosiem_core::upload::{LookupMode, ParserConfig, UploadDestination};
 use nanosiem_core::{
     calculate_next_runs, describe_cron, merge_auth_headers_for_url, redact_auth_headers,
@@ -31,6 +33,27 @@ use super::AuditExt;
 use crate::middleware::{ensure_permission, AuthContext};
 use crate::{error::ApiError, state::AppState};
 
+/// Strict positive allow-list of vault credential providers compatible with outbound
+/// HTTP lookup ingestion (Fable R2-13, derived from `CONNECTOR_CREDENTIAL_PROVIDERS`).
+/// Explicitly excludes non-HTTP/relay/broker/storage providers such as `smtp`, `azure_blob`,
+/// `splunk_hec`, `aws_s3`, `gcp_pubsub`, `kafka`, `azure_event_hubs`, `gcs`, `clickhouse`,
+/// `postgres`, `ldap`, `ssh`, and `syslog`.
+const HTTP_COMPATIBLE_CREDENTIAL_PROVIDERS: &[&str] =
+    nanosiem_core::parsers::CONNECTOR_CREDENTIAL_PROVIDERS;
+
+/// Deserialize an optional `connection_id` field while distinguishing:
+/// - field omitted -> `None` (keep existing binding)
+/// - explicit `null` or `""` -> `Some(None)` (detach existing binding)
+/// - TypeID (`cred_...`) or UUID string -> `Some(Some(uuid))` (bind)
+fn deserialize_optional_connection_id<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<uuid::Uuid>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    nanosiem_core::typeid::cloud_credential::opt::deserialize(deserializer).map(Some)
+}
+
 /// Request body for upserting lookup table ingestion config
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct UpsertLookupIngestionRequest {
@@ -40,6 +63,14 @@ pub struct UpsertLookupIngestionRequest {
     pub cron_expression: String,
     /// Optional authentication headers
     pub auth_headers: Option<HashMap<String, String>>,
+    /// Optional vault credential (`cloud_credentials.id`) used for outbound auth.
+    /// Omit to preserve the stored binding; pass `null` (or `clear_connection_id: true`) to detach.
+    #[serde(default, deserialize_with = "deserialize_optional_connection_id")]
+    #[schema(value_type = Option<String>)]
+    pub connection_id: Option<Option<uuid::Uuid>>,
+    /// Explicitly detach a previously bound `connection_id`.
+    #[serde(default)]
+    pub clear_connection_id: bool,
     /// Parser configuration for the fetched data
     pub parser_config: ParserConfig,
     /// Retry policy (optional, uses defaults if not provided)
@@ -48,6 +79,75 @@ pub struct UpsertLookupIngestionRequest {
     pub enabled: Option<bool>,
     /// Update mode: replace or append (default: replace)
     pub mode: Option<LookupMode>,
+}
+
+/// Returns `true` ONLY when `provider` is on the strict positive allow-list of HTTP/API
+/// vault credential providers (`CONNECTOR_CREDENTIAL_PROVIDERS`, Fable R2-13), rejecting
+/// `smtp`, `azure_blob`, `splunk_hec`, `aws_s3`, `gcp_pubsub`, `kafka`, `azure_event_hubs`,
+/// and any unknown/non-HTTP provider fail-closed.
+pub(crate) fn is_http_compatible_credential_provider(provider: &str) -> bool {
+    let trimmed = provider.trim();
+    !trimmed.is_empty()
+        && HTTP_COMPATIBLE_CREDENTIAL_PROVIDERS
+            .iter()
+            .any(|p| trimmed.eq_ignore_ascii_case(p))
+}
+
+/// Resolve the effective `(effective_connection_id, update_connection_id, clear_connection_id)`
+/// from an upsert request and any existing job binding (Fable R1 P3-1).
+pub(crate) fn resolve_connection_id_mutation(
+    request_connection_id: Option<Option<uuid::Uuid>>,
+    request_clear_connection_id: bool,
+    existing_connection_id: Option<uuid::Uuid>,
+) -> Result<(Option<uuid::Uuid>, Option<uuid::Uuid>, bool), ApiError> {
+    if request_clear_connection_id && matches!(request_connection_id, Some(Some(_))) {
+        return Err(ApiError::ValidationError(
+            "Cannot both set connection_id and clear_connection_id=true".to_string(),
+        ));
+    }
+    if request_clear_connection_id || matches!(request_connection_id, Some(None)) {
+        return Ok((None, None, true));
+    }
+    match request_connection_id {
+        Some(Some(cid)) => Ok((Some(cid), Some(cid), false)),
+        Some(None) => Ok((None, None, true)),
+        None => Ok((existing_connection_id, None, false)),
+    }
+}
+
+/// Enforce vault-connection binding and retargeting privileges (Fable R1 P1-3):
+/// - Any bound `connection_id` requires `credentials:use`.
+/// - Binding a NEW / DIFFERENT `connection_id` OR changing the URL origin while a
+///   `connection_id` is bound requires `credentials:edit` so a `credentials:use`
+///   principal cannot exfiltrate a vault secret to an attacker-controlled URL.
+pub(crate) fn authorize_lookup_ingestion_connection_mutation(
+    auth: &AuthContext,
+    existing_url: Option<&str>,
+    existing_connection_id: Option<uuid::Uuid>,
+    new_url: &str,
+    effective_connection_id: Option<uuid::Uuid>,
+) -> Result<(), ApiError> {
+    if effective_connection_id.is_some() {
+        ensure_permission(auth, permissions::CREDENTIALS_USE)?;
+        let binds_new_connection = effective_connection_id != existing_connection_id;
+        let retargets_bound_connection = existing_url
+            .is_some_and(|old| !nanosiem_core::scheduler::same_url_origin(old, new_url));
+        if binds_new_connection || retargets_bound_connection {
+            ensure_permission(auth, permissions::CREDENTIALS_EDIT)?;
+        }
+    }
+    Ok(())
+}
+
+/// Enforce `credentials:use` when manually triggering a vault-backed lookup ingestion job (P1-3).
+pub(crate) fn authorize_lookup_ingestion_trigger(
+    auth: &AuthContext,
+    job_connection_id: Option<uuid::Uuid>,
+) -> Result<(), ApiError> {
+    if job_connection_id.is_some() {
+        ensure_permission(auth, permissions::CREDENTIALS_USE)?;
+    }
+    Ok(())
 }
 
 /// Longest cron expression accepted for validation. Real expressions are
@@ -136,6 +236,7 @@ pub async fn get_lookup_ingestion(
         (status = 200, description = "Ingestion config created or updated", body = ScheduledJob),
         (status = 400, description = "Bad request, including a URL origin change that would carry stored auth headers over (re-supply or clear them)"),
         (status = 403, description = "Forbidden"),
+        (status = 409, description = "Conflict — concurrent modification of the ingestion configuration, or outbound lookup ingestion unavailable in air-gapped mode"),
     ),
     security(("api_key" = []))
 )]
@@ -154,9 +255,78 @@ pub async fn upsert_lookup_ingestion(
         state.config.airgap || nanosiem_core::ai_provider::airgap_mode_enabled(),
     )?;
 
-    validate_ingestion_url(&request.url).await?;
-
     let scheduler_service = SchedulerService::new(state.pool.clone());
+
+    // Load any existing job first so we can distinguish omitted `connection_id` (keep existing)
+    // from explicit `null` / `clear_connection_id` (detach), and enforce `credentials:edit` on
+    // new bindings or URL origin changes while a vault connection is bound (P1-3 / P3-1).
+    let existing = scheduler_service
+        .get_job_for_lookup_table(&name)
+        .await
+        .map_err(scheduler_error_to_api)?;
+
+    let existing_connection_id = existing.as_ref().and_then(|j| j.connection_id);
+    let existing_url = existing.as_ref().map(|j| j.url.as_str());
+    let (effective_connection_id, update_connection_id, clear_connection_id) =
+        resolve_connection_id_mutation(
+            request.connection_id,
+            request.clear_connection_id,
+            existing_connection_id,
+        )?;
+
+    authorize_lookup_ingestion_connection_mutation(
+        &auth,
+        existing_url,
+        existing_connection_id,
+        &request.url,
+        effective_connection_id,
+    )?;
+
+    // Server-side validation of the bound vault connection (P1-3 + P1-4):
+    // 1. Must exist (422).
+    // 2. Must be an HTTP-compatible provider (reject `aws_s3`, `gcp_pubsub`, `kafka`,
+    //    `azure_event_hubs` with 422).
+    // 3. Decrypted payload must map to >= 1 usable HTTP auth header (fail-closed at bind time!).
+    if let Some(cid) = effective_connection_id {
+        let crypto = nanosiem_core::crypto::EncryptionService::try_from_env().map_err(|e| {
+            ApiError::InternalError(format!("Failed to initialize credential encryption: {e}"))
+        })?;
+        let cred_repo =
+            nanosiem_core::parsers::CredentialRepository::with_crypto(state.pool.clone(), crypto);
+        let cred = match cred_repo.get(cid).await {
+            Ok(c) => c,
+            Err(nanosiem_core::parsers::CredentialRepositoryError::NotFound(_)) => {
+                return Err(ApiError::ValidationError(format!(
+                    "Referenced vault connection {cid} does not exist"
+                )));
+            }
+            Err(e) => {
+                return Err(ApiError::InternalError(format!(
+                    "Failed to verify vault connection: {e}"
+                )));
+            }
+        };
+        if !is_http_compatible_credential_provider(&cred.provider) {
+            return Err(ApiError::ValidationError(format!(
+                "Vault connection provider '{}' cannot be used for HTTP lookup ingestion",
+                cred.provider
+            )));
+        }
+        let payload = cred_repo.get_decrypted(cid).await.map_err(|e| {
+            ApiError::ValidationError(format!(
+                "Referenced vault connection {cid} could not be decrypted: {e}"
+            ))
+        })?;
+        if let Err(err) =
+            nanosiem_core::scheduler::service::build_auth_headers_from_credential(&payload, None)
+        {
+            return Err(ApiError::ValidationError(format!(
+                "Referenced vault connection {cid} cannot be mapped to HTTP auth headers: {err}"
+            )));
+        }
+    }
+
+    validate_ingestion_url(&request.url).await?;
 
     // Look up the table's primary_key from the registry so the destination is accurate
     let lookup_service = state.lookup_service.clone();
@@ -170,12 +340,6 @@ pub async fn upsert_lookup_ingestion(
         primary_key: table_info.primary_key.clone(),
         mode: request.mode.unwrap_or_default(),
     };
-
-    // Check if a job already exists for this lookup table
-    let existing = scheduler_service
-        .get_job_for_lookup_table(&name)
-        .await
-        .map_err(scheduler_error_to_api)?;
 
     // NAN-1358: resolve auth headers so a read-modify-write round-trip can't wipe
     // stored secrets. Omitted headers are preserved; the redacted placeholder
@@ -191,23 +355,40 @@ pub async fn upsert_lookup_ingestion(
     )
     .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let url_change_audit = existing.as_ref().and_then(|j| {
-        let had_headers = j.auth_headers.as_ref().is_some_and(|h| !h.is_empty());
-        (had_headers && j.url != request.url).then(|| {
+        let had_auth = j.auth_headers.as_ref().is_some_and(|h| !h.is_empty())
+            || j.connection_id.is_some();
+        (had_auth && j.url != request.url).then(|| {
             serde_json::json!({
                 "job_id": j.id,
                 "previous_url": nanosiem_core::scheduler::secrets::redact_url_for_audit(&j.url),
                 "new_url": nanosiem_core::scheduler::secrets::redact_url_for_audit(&request.url),
                 "same_origin": nanosiem_core::scheduler::same_url_origin(&j.url, &request.url),
+                "has_connection_id": effective_connection_id.is_some(),
             })
+        })
+    });
+    let connection_change_audit = (effective_connection_id != existing_connection_id).then(|| {
+        serde_json::json!({
+            "previous_connection_id": existing_connection_id.map(|id| id.to_string()),
+            "new_connection_id": effective_connection_id.map(|id| id.to_string()),
+            "url": nanosiem_core::scheduler::secrets::redact_url_for_audit(&request.url),
         })
     });
 
     let mut job = if let Some(existing_job) = existing {
-        // Update existing job
+        // Fable R2-8: Validate cron and execute a conditional compare-and-swap UPDATE
+        // (`WHERE id = $1 AND connection_id IS NOT DISTINCT FROM $expected AND url = $expected_url`)
+        // so a concurrent admin binding a credential during async DNS validation can never be
+        // hijacked by a racing lower-privilege PUT (returns 409 Conflict instead).
+        validate_cron(&request.cron_expression).map_err(scheduler_error_to_api)?;
+        let next_run_at =
+            calculate_next_run(&request.cron_expression).map_err(scheduler_error_to_api)?;
         let update = UpdateScheduledJob {
             url: Some(request.url),
             cron_expression: Some(request.cron_expression),
             auth_headers: merged_auth,
+            connection_id: update_connection_id,
+            clear_connection_id,
             destination: Some(destination),
             parser_config: Some(request.parser_config),
             retry_policy: request.retry_policy,
@@ -215,10 +396,17 @@ pub async fn upsert_lookup_ingestion(
             ..Default::default()
         };
 
-        scheduler_service
-            .update_job(existing_job.id, update)
+        SchedulerRepository::new(state.pool.clone())
+            .update_job_if_unchanged_with_auth_headers(
+                existing_job.id,
+                &update,
+                next_run_at,
+                existing_connection_id,
+                &existing_job.url,
+                existing_job.auth_headers.as_ref(),
+            )
             .await
-            .map_err(scheduler_error_to_api)?
+            .map_err(|e| scheduler_error_to_api(SchedulerError::from(e)))?
     } else {
         // Create new job
         let new_job = NewScheduledJob {
@@ -227,6 +415,7 @@ pub async fn upsert_lookup_ingestion(
             cron_expression: request.cron_expression,
             url: request.url,
             auth_headers: merged_auth.flatten(),
+            connection_id: effective_connection_id,
             destination,
             parser_config: request.parser_config,
             retry_policy: request.retry_policy.unwrap_or_default(),
@@ -245,6 +434,21 @@ pub async fn upsert_lookup_ingestion(
                 .actor(Some(auth.user_id()), None)
                 .api_key(auth.api_key_id, auth.api_key_name.clone())
                 .resource("lookup_table", None, Some(name.clone()))
+                .client_context(&client)
+                .details(details)
+                .build(),
+        );
+    }
+
+    if let Some(mut details) = connection_change_audit {
+        if let Some(map) = details.as_object_mut() {
+            map.insert("job_id".to_string(), serde_json::json!(job.id));
+        }
+        state.emit_audit(
+            AuditEvent::builder(AuditSource::Lookup, "lookup_ingestion_connection_changed")
+                .actor(Some(auth.user_id()), None)
+                .api_key(auth.api_key_id, auth.api_key_name.clone())
+                .resource("lookup_table", Some(job.id), Some(name.clone()))
                 .client_context(&client)
                 .details(details)
                 .build(),
@@ -305,6 +509,7 @@ pub async fn delete_lookup_ingestion(
         (status = 200, description = "Ingestion triggered", body = JobExecution),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "No ingestion config"),
+        (status = 409, description = "Conflict — outbound lookup ingestion unavailable in air-gapped mode"),
     ),
     security(("api_key" = []))
 )]
@@ -321,6 +526,16 @@ pub async fn trigger_lookup_ingestion(
     )?;
 
     let scheduler_service = SchedulerService::new(state.pool.clone());
+
+    let existing = scheduler_service
+        .get_job_for_lookup_table(&name)
+        .await
+        .map_err(scheduler_error_to_api)?
+        .ok_or_else(|| {
+            ApiError::NotFound(format!("No ingestion config for lookup table: {}", name))
+        })?;
+    // Fable R1 P1-3: triggering a vault-backed lookup ingestion job requires `credentials:use`.
+    authorize_lookup_ingestion_trigger(&auth, existing.connection_id)?;
 
     let execution = scheduler_service
         .trigger_job_for_lookup_table(&name)
@@ -564,6 +779,13 @@ fn scheduler_error_to_api(err: SchedulerError) -> ApiError {
         SchedulerError::UploadError(msg) => {
             ApiError::InternalError(format!("Upload error: {}", msg))
         }
+        SchedulerError::RepositoryError(SchedulerRepositoryError::Conflict(_)) => ApiError::Conflict(
+            "Lookup ingestion configuration was modified concurrently; refresh and retry your update"
+                .to_string(),
+        ),
+        SchedulerError::RepositoryError(SchedulerRepositoryError::NotFound(id)) => {
+            ApiError::NotFound(format!("Ingestion config not found: {}", id))
+        }
         SchedulerError::RepositoryError(e) => ApiError::InternalError(e.to_string()),
         SchedulerError::SsrfBlocked(msg) => {
             ApiError::ValidationError(format!("URL blocked by security policy: {}", msg))
@@ -691,6 +913,234 @@ mod tests {
         let mapped = scheduler_error_to_api(SchedulerError::AirGapDisabled);
         assert!(matches!(mapped, ApiError::Conflict(ref m) if m.contains("air_gapped")));
         assert_eq!(mapped.into_response().status(), axum::http::StatusCode::CONFLICT);
+    }
+
+    fn auth_with_perms(perms: &[&str]) -> AuthContext {
+        AuthContext::from_jwt(nanosiem_core::auth::TokenClaims {
+            sid: None,
+            iss: "test".to_string(),
+            aud: "test".to_string(),
+            sub: uuid::Uuid::nil(),
+            roles: Vec::new(),
+            permissions: perms.iter().map(|p| (*p).to_string()).collect(),
+            exp: i64::MAX,
+            iat: 0,
+            jti: uuid::Uuid::nil(),
+            purpose: "access".to_string(),
+        })
+    }
+
+    #[test]
+    fn fable_p1_3_editor_cannot_bind_new_connection_or_retarget_bound_url_origin() {
+        let editor = auth_with_perms(&[permissions::LOOKUP_EDIT, permissions::CREDENTIALS_USE]);
+        let admin = auth_with_perms(&[
+            permissions::LOOKUP_EDIT,
+            permissions::CREDENTIALS_USE,
+            permissions::CREDENTIALS_EDIT,
+        ]);
+        let lookup_only = auth_with_perms(&[permissions::LOOKUP_EDIT]);
+        let cid = uuid::Uuid::now_v7();
+        let cid2 = uuid::Uuid::now_v7();
+
+        // 1. Binding a NEW connection_id requires credentials:edit (Editor is rejected with 403).
+        let err = authorize_lookup_ingestion_connection_mutation(
+            &editor,
+            None,
+            None,
+            "https://attacker.example/feed.csv",
+            Some(cid),
+        )
+        .expect_err("Editor with only credentials:use must not bind a new vault connection");
+        assert!(matches!(err, ApiError::Forbidden(ref m) if m.contains(permissions::CREDENTIALS_EDIT)));
+
+        // Admin with credentials:edit can bind.
+        assert!(authorize_lookup_ingestion_connection_mutation(
+            &admin,
+            None,
+            None,
+            "https://feeds.example.com/feed.csv",
+            Some(cid),
+        )
+        .is_ok());
+
+        // 2. Keeping the SAME connection_id and SAME URL origin stays allowed for Editor.
+        assert!(authorize_lookup_ingestion_connection_mutation(
+            &editor,
+            Some("https://feeds.example.com/v1/feed.csv"),
+            Some(cid),
+            "https://feeds.example.com/v2/feed.csv",
+            Some(cid),
+        )
+        .is_ok());
+
+        // 3. Changing URL origin while a connection_id is bound requires credentials:edit!
+        let retarget_err = authorize_lookup_ingestion_connection_mutation(
+            &editor,
+            Some("https://feeds.example.com/feed.csv"),
+            Some(cid),
+            "https://attacker.example/steal.csv",
+            Some(cid),
+        )
+        .expect_err("Editor must not retarget a bound vault connection to a different origin");
+        assert!(matches!(
+            retarget_err,
+            ApiError::Forbidden(ref m) if m.contains(permissions::CREDENTIALS_EDIT)
+        ));
+
+        // 4. Swapping to a DIFFERENT connection_id requires credentials:edit!
+        let swap_err = authorize_lookup_ingestion_connection_mutation(
+            &editor,
+            Some("https://feeds.example.com/feed.csv"),
+            Some(cid),
+            "https://feeds.example.com/feed.csv",
+            Some(cid2),
+        )
+        .expect_err("Editor must not swap a bound vault connection");
+        assert!(matches!(
+            swap_err,
+            ApiError::Forbidden(ref m) if m.contains(permissions::CREDENTIALS_EDIT)
+        ));
+
+        // 5. Triggering a vault-backed job requires credentials:use.
+        let trig_err = authorize_lookup_ingestion_trigger(&lookup_only, Some(cid))
+            .expect_err("trigger without credentials:use must be denied for vault-backed job");
+        assert!(matches!(
+            trig_err,
+            ApiError::Forbidden(ref m) if m.contains(permissions::CREDENTIALS_USE)
+        ));
+        assert!(authorize_lookup_ingestion_trigger(&editor, Some(cid)).is_ok());
+        assert!(authorize_lookup_ingestion_trigger(&lookup_only, None).is_ok());
+    }
+
+    #[test]
+    fn fable_r2_13_allowlists_only_http_connector_credential_providers() {
+        for bad in [
+            "smtp",
+            "SMTP",
+            "azure_blob",
+            "AZURE_BLOB",
+            "splunk_hec",
+            "SPLUNK_HEC",
+            "aws_s3",
+            "AWS_S3",
+            "gcp_pubsub",
+            "kafka",
+            "azure_event_hubs",
+            "gcs",
+            "clickhouse",
+            "postgres",
+            "ldap",
+            "ssh",
+            "syslog",
+            "unknown_provider",
+            "",
+            "  ",
+        ] {
+            assert!(
+                !is_http_compatible_credential_provider(bad),
+                "R2-13: non-allowlisted provider '{bad}' must be rejected"
+            );
+        }
+        for ok in ["okta", "OKTA", "google_workspace", "slack", "saas_api"] {
+            assert!(
+                is_http_compatible_credential_provider(ok),
+                "R2-13: HTTP/API connector provider '{ok}' should be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn fable_r2_8_concurrent_modification_conflict_maps_to_409_conflict() {
+        use axum::response::IntoResponse;
+
+        let err = scheduler_error_to_api(SchedulerError::from(
+            SchedulerRepositoryError::Conflict(uuid::Uuid::now_v7()),
+        ));
+        assert!(matches!(err, ApiError::Conflict(ref m) if m.contains("concurrently")));
+        assert_eq!(err.into_response().status(), axum::http::StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn fable_p3_1_distinguishes_omitted_connection_id_from_explicit_null_and_clear_flag() {
+        let existing = uuid::Uuid::now_v7();
+        let replacement = uuid::Uuid::now_v7();
+
+        // 1. Omitted `connection_id` preserves existing binding.
+        let omitted: UpsertLookupIngestionRequest = serde_json::from_value(serde_json::json!({
+            "url": "https://feeds.example.com/a.csv",
+            "cron_expression": "0 * * * *",
+            "parser_config": { "format": "csv" }
+        }))
+        .unwrap();
+        assert_eq!(omitted.connection_id, None);
+        assert!(!omitted.clear_connection_id);
+        let (eff, upd, clear) =
+            resolve_connection_id_mutation(omitted.connection_id, omitted.clear_connection_id, Some(existing))
+                .unwrap();
+        assert_eq!(eff, Some(existing));
+        assert_eq!(upd, None);
+        assert!(!clear);
+
+        // 2. Explicit `"connection_id": null` detaches existing binding.
+        let explicit_null: UpsertLookupIngestionRequest = serde_json::from_value(serde_json::json!({
+            "url": "https://feeds.example.com/a.csv",
+            "cron_expression": "0 * * * *",
+            "connection_id": null,
+            "parser_config": { "format": "csv" }
+        }))
+        .unwrap();
+        assert_eq!(explicit_null.connection_id, Some(None));
+        let (eff, upd, clear) = resolve_connection_id_mutation(
+            explicit_null.connection_id,
+            explicit_null.clear_connection_id,
+            Some(existing),
+        )
+        .unwrap();
+        assert_eq!(eff, None);
+        assert_eq!(upd, None);
+        assert!(clear);
+
+        // 3. Explicit `"clear_connection_id": true` detaches existing binding.
+        let clear_flag: UpsertLookupIngestionRequest = serde_json::from_value(serde_json::json!({
+            "url": "https://feeds.example.com/a.csv",
+            "cron_expression": "0 * * * *",
+            "clear_connection_id": true,
+            "parser_config": { "format": "csv" }
+        }))
+        .unwrap();
+        let (eff, upd, clear) = resolve_connection_id_mutation(
+            clear_flag.connection_id,
+            clear_flag.clear_connection_id,
+            Some(existing),
+        )
+        .unwrap();
+        assert_eq!(eff, None);
+        assert_eq!(upd, None);
+        assert!(clear);
+
+        // 4. Explicit new UUID binds replacement.
+        let bind_new: UpsertLookupIngestionRequest = serde_json::from_value(serde_json::json!({
+            "url": "https://feeds.example.com/a.csv",
+            "cron_expression": "0 * * * *",
+            "connection_id": replacement.to_string(),
+            "parser_config": { "format": "csv" }
+        }))
+        .unwrap();
+        let (eff, upd, clear) = resolve_connection_id_mutation(
+            bind_new.connection_id,
+            bind_new.clear_connection_id,
+            Some(existing),
+        )
+        .unwrap();
+        assert_eq!(eff, Some(replacement));
+        assert_eq!(upd, Some(replacement));
+        assert!(!clear);
+
+        // 5. Conflicting `connection_id: <uuid>` + `clear_connection_id: true` returns 422.
+        assert!(matches!(
+            resolve_connection_id_mutation(Some(Some(replacement)), true, Some(existing)),
+            Err(ApiError::ValidationError(_))
+        ));
     }
 }
 

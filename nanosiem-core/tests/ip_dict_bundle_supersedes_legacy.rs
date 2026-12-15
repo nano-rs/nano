@@ -25,6 +25,7 @@
 const MIGRATION_186: &str = include_str!("../../clickhouse/186_ip_dict_bundle_supersedes_legacy.sql");
 const MIGRATION_184: &str = include_str!("../../clickhouse/184_platform_feed_commits.sql");
 const MIGRATION_185: &str = include_str!("../../clickhouse/185_ip_geo_dict_split.sql");
+const MIGRATION_205: &str = include_str!("../../clickhouse/205_bulk_feed_slots.sql");
 const INIT_SQL: &str = include_str!("../../clickhouse/init.sql");
 
 fn uncommented(sql: &str) -> String {
@@ -77,16 +78,73 @@ fn migration_186_is_185s_refresh_body_with_only_the_where_changed() {
     let new_where = "WHERE (platform_feed = 0 AND 'ipinfo_lite' GLOBAL NOT IN (SELECT feed_id FROM nanosiem.platform_feed_commits WHERE storage_key != '')) OR (platform_feed = 1 AND source_id GLOBAL IN (SELECT argMax(storage_key, (sequence, committed_at)) FROM nanosiem.platform_feed_commits GROUP BY feed_id))";
     assert!(body_185.contains(old_where), "185's WHERE moved: {body_185}");
     assert_eq!(refresh_select().replace(new_where, old_where), body_185, "186 must only change 185's WHERE");
-    // No migration after 186 redefines the IP refresh view (186 stays latest).
+    // Only migration 205 (BulkFeed slot precedence, P1-6) may redefine the IP
+    // refresh view after 186; no other migration may touch it.
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../clickhouse");
     for entry in std::fs::read_dir(dir).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         let num: u32 = name.split('_').next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        if num > 186 {
+        if num > 186 && num != 205 {
             let text = std::fs::read_to_string(format!("{dir}/{name}")).unwrap();
             assert!(!text.contains("ALTER TABLE nanosiem.ip_enrichment_dict_refresh"), "{name} redefines the IP refresh view after 186");
         }
     }
+}
+
+/// P1-6 + P1-9: migration 205 isolates BulkFeed `ip_geo` overrides on
+/// `platform_feed = 2` + `enrichment_slot_commits`, preserves `ipinfo_lite`
+/// signed bundle precedence when no active bulk override is committed, keeps
+/// legacy rows retired after an `ipinfo_lite` commit, and merges multiple
+/// `ip_context` feeds per `(slug, network)` without shadowing.
+#[test]
+fn migration_205_preserves_ipinfo_lite_precedence_and_isolates_bulk_override() {
+    let sql = uncommented(MIGRATION_205);
+    let head = "ALTER TABLE nanosiem.ip_enrichment_dict_refresh\nMODIFY QUERY ";
+    let start = sql
+        .find(head)
+        .expect("205 must update ip_enrichment_dict_refresh")
+        + head.len();
+    let body = sql[start..].split(';').next().unwrap().trim();
+
+    assert!(body.starts_with("SELECT "), "MODIFY QUERY takes SELECT directly: {body}");
+    assert!(!body.contains("_distributed"), "must use bare local table names for cluster repoint");
+
+    // 1. Active bulk `ip_geo` override lives strictly on `platform_feed = 2` + `enrichment_slot_commits`.
+    assert!(
+        body.contains("(platform_feed = 2 AND source_id GLOBAL IN (SELECT storage_key FROM (SELECT argMax(storage_key, (generation, committed_at)) AS storage_key FROM nanosiem.enrichment_slot_commits WHERE slot = 'ip_geo' GROUP BY slot) WHERE storage_key != ''))"),
+        "bulk ip_geo override must be isolated on platform_feed = 2 + enrichment_slot_commits: {body}"
+    );
+    // 2. When no active `ip_geo` bulk override exists, signed `ipinfo_lite` (`platform_feed = 1`) wins.
+    assert!(
+        body.contains("(platform_feed = 1 AND 'ip_geo' GLOBAL NOT IN (SELECT slot FROM (SELECT slot, argMax(storage_key, (generation, committed_at)) AS storage_key FROM nanosiem.enrichment_slot_commits WHERE slot = 'ip_geo' GROUP BY slot) WHERE storage_key != '') AND source_id GLOBAL IN (SELECT argMax(storage_key, (sequence, committed_at)) FROM nanosiem.platform_feed_commits GROUP BY feed_id))"),
+        "signed ipinfo_lite must stay active whenever no bulk ip_geo override is committed: {body}"
+    );
+    // 3. Legacy rows (`platform_feed = 0`) stay retired once any `ipinfo_lite` commit exists or bulk override is active.
+    assert!(
+        body.contains("(platform_feed = 0 AND 'ip_geo' GLOBAL NOT IN (SELECT slot FROM (SELECT slot, argMax(storage_key, (generation, committed_at)) AS storage_key FROM nanosiem.enrichment_slot_commits WHERE slot = 'ip_geo' GROUP BY slot) WHERE storage_key != '') AND 'ipinfo_lite' GLOBAL NOT IN (SELECT feed_id FROM nanosiem.platform_feed_commits WHERE storage_key != ''))"),
+        "legacy rows must stay gated by both active bulk override and ipinfo_lite commits: {body}"
+    );
+    // 4. Memory bounds match 185/186.
+    for setting in [
+        "max_bytes_before_external_group_by = 268435456",
+        "max_memory_usage = 1500000000",
+        "max_threads = 2",
+        "min_insert_block_size_rows = 262144",
+    ] {
+        assert!(body.contains(setting), "205 ip_enrichment_dict_refresh missing {setting}");
+    }
+
+    // 5. `ip_context_dict_refresh` groups by `(slug, network)` before merging per `network` (P1-9).
+    let ctx_head = "ALTER TABLE nanosiem.ip_context_dict_refresh\nMODIFY QUERY ";
+    let ctx_start = sql
+        .find(ctx_head)
+        .expect("205 must define ip_context_dict_refresh MODIFY QUERY")
+        + ctx_head.len();
+    let ctx_body = sql[ctx_start..].split(';').next().unwrap().trim();
+    assert!(ctx_body.contains("GROUP BY slug, network"), "must deduplicate per (slug, network): {ctx_body}");
+    assert!(ctx_body.contains("GROUP BY network"), "must merge surviving feeds per network: {ctx_body}");
+    assert!(ctx_body.contains("WHERE storage_key != ''"), "must ignore withdrawn slot commits: {ctx_body}");
+    assert!(sql.contains("TTL toDateTime(updated_at) + toIntervalDay(90)"), "ip_context_enrichments must have TTL");
 }
 
 fn ch() -> Option<clickhouse::Client> {

@@ -9,7 +9,7 @@
 //! - `export` — dashboard export/import and validation
 
 mod crud;
-mod export;
+pub(crate) mod export;
 mod query;
 mod types;
 

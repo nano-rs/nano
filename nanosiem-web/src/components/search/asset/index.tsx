@@ -7,8 +7,12 @@ import { api } from '@/lib/api';
 import type { CacheMeta } from '@/lib/api';
 import { useIsLiveRun } from '@/components/search/live-run-context';
 import type {
+  AssetDossierIdentity,
   AssetDossierResponse,
   EntityContextResponse,
+  IdentityCandidateDto,
+  IdentityConfidenceLevel,
+  IdentitySourceProvenance,
   TimeRange,
 } from '@/lib/api/types';
 import { CachedNotice } from '@/components/search/CachedNotice';
@@ -68,11 +72,143 @@ function assetNpl(m: SchemaFieldMap) {
 // Types (mirrors the shape SearchResults passes today)
 // ---------------------------------------------------------------------------
 
-interface AssetIdentityRecord {
+export interface AssetIdentityRecord {
   ip?: string | null;
   hostname?: string | null;
   mac?: string | null;
   user?: string | null;
+  identity_source?: IdentitySourceProvenance | null;
+  identity_confidence?: IdentityConfidenceLevel | null;
+  reassignment_suspected?: boolean;
+  identity_gap_secs?: number | null;
+  identity_candidates?: IdentityCandidateDto[];
+}
+
+const CONFIDENCE_SEVERITY: Record<string, number> = {
+  ambiguous: 0,
+  stale: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+};
+
+function pickWorstIdentityConfidence(
+  levels: Array<IdentityConfidenceLevel | null | undefined>,
+): IdentityConfidenceLevel | null | undefined {
+  let worst: IdentityConfidenceLevel | null | undefined = undefined;
+  let worstRank = Number.POSITIVE_INFINITY;
+  for (const level of levels) {
+    if (!level || level === 'none') continue;
+    const rank = Object.prototype.hasOwnProperty.call(CONFIDENCE_SEVERITY, level)
+      ? CONFIDENCE_SEVERITY[level]
+      : 5;
+    if (rank < worstRank) {
+      worstRank = rank;
+      worst = level;
+    }
+  }
+  return worst;
+}
+
+function hasIdentityGuardSignal(id: AssetIdentityRecord): boolean {
+  return Boolean(
+    id.reassignment_suspected ||
+      id.identity_confidence ||
+      id.identity_source ||
+      id.identity_gap_secs != null ||
+      (id.identity_candidates && id.identity_candidates.length > 0),
+  );
+}
+
+/**
+ * Merge multi-identity profile guard signals into the asset header identity (R2-27):
+ * - `reassignment_suspected` is OR'd across all identities (`identities.some(...)`) so a later
+ *   suspected tuple is never masked by an earlier clean tuple.
+ * - `identity_confidence` reports the worst confidence across base + all identities
+ *   (`ambiguous` < `stale` < `low` < `medium` < `high`).
+ * - Detail fields (`identity_source`, `identity_gap_secs`, `identity_candidates`) prefer the
+ *   tuple matching the header's own host/IP (prioritizing suspected tuples when flagged).
+ */
+export function mergeAssetHeaderIdentity(
+  base: AssetDossierIdentity,
+  identities: AssetIdentityRecord[],
+  identifierValue?: string,
+): AssetDossierIdentity {
+  const withSignal = identities.filter(hasIdentityGuardSignal);
+  if (withSignal.length === 0) return base;
+
+  const reassignmentSuspected =
+    Boolean(base.reassignment_suspected) ||
+    identities.some((id) => Boolean(id.reassignment_suspected));
+
+  const worstConfidence = pickWorstIdentityConfidence([
+    base.identity_confidence,
+    ...identities.map((id) => id.identity_confidence),
+  ]);
+
+  const norm = (v?: string | null) => (v ?? '').trim().toLowerCase();
+  const targetIp = norm(base.ip);
+  const targetHost = norm(base.hostname);
+  const targetEntity = norm(identifierValue);
+  const matchesHeader = (id: AssetIdentityRecord): boolean => {
+    const idIp = norm(id.ip);
+    const idHost = norm(id.hostname);
+    if (idIp && (idIp === targetIp || idIp === targetEntity)) return true;
+    if (idHost && (idHost === targetHost || idHost === targetEntity)) return true;
+    return false;
+  };
+
+  const detailIdent = reassignmentSuspected
+    ? withSignal.find((id) => id.reassignment_suspected && matchesHeader(id)) ??
+      withSignal.find((id) => id.reassignment_suspected) ??
+      withSignal.find(matchesHeader) ??
+      withSignal[0]
+    : withSignal.find(matchesHeader) ?? withSignal[0];
+
+  const detailCandidates =
+    detailIdent.identity_candidates && detailIdent.identity_candidates.length > 0
+      ? detailIdent.identity_candidates
+      : undefined;
+  const baseCandidates =
+    base.identity_candidates && base.identity_candidates.length > 0
+      ? base.identity_candidates
+      : undefined;
+  const fallbackSuspectedCandidates = reassignmentSuspected
+    ? withSignal.find(
+        (id) =>
+          id.reassignment_suspected &&
+          id.identity_candidates &&
+          id.identity_candidates.length > 0,
+      )?.identity_candidates
+    : undefined;
+
+  const mergedCandidates = reassignmentSuspected
+    ? detailCandidates ?? fallbackSuspectedCandidates ?? baseCandidates
+    : baseCandidates ?? detailCandidates;
+
+  const mergedSource =
+    reassignmentSuspected && detailIdent.reassignment_suspected
+      ? detailIdent.identity_source ?? base.identity_source
+      : matchesHeader(detailIdent)
+        ? detailIdent.identity_source ?? base.identity_source
+        : base.identity_source ?? detailIdent.identity_source;
+
+  const mergedGapSecs =
+    reassignmentSuspected && detailIdent.reassignment_suspected
+      ? detailIdent.identity_gap_secs ?? base.identity_gap_secs
+      : matchesHeader(detailIdent)
+        ? detailIdent.identity_gap_secs ?? base.identity_gap_secs
+        : base.identity_gap_secs ?? detailIdent.identity_gap_secs;
+
+  return {
+    ...base,
+    identity_source: mergedSource,
+    identity_confidence:
+      worstConfidence ?? base.identity_confidence ?? detailIdent.identity_confidence,
+    reassignment_suspected: reassignmentSuspected,
+    identity_gap_secs: mergedGapSecs,
+    identity_candidates: mergedCandidates,
+  };
 }
 
 interface AssetProfile {
@@ -444,7 +580,7 @@ export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFi
                 entityValue={identifierValue}
                 entityField={identifierField}
                 onInvestigate={onDrilldown ? handleInvestigate : undefined}
-                identity={
+                identity={mergeAssetHeaderIdentity(
                   dossier?.identity ?? {
                     hostname: null,
                     ip: null,
@@ -455,8 +591,10 @@ export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFi
                     last_seen_in_range: null,
                     log_sources: [],
                     domain: null,
-                  }
-                }
+                  },
+                  assetProfile?.identities ?? [],
+                  identifierValue,
+                )}
                 risk={entityContext?.risk ?? null}
                 tags={[]}
               />

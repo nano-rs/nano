@@ -43,7 +43,8 @@ use nano_spool::query::compat::{
 };
 use nano_spool::query::filter_eval::{parse_numeric_lit, CompiledOp, NumericLit, StripeColumnView};
 use nano_spool::query::gear1::{
-    estimate_stripe_decompressed_bytes, query_cpu_pool_par_map, QueryTelemetry,
+    estimate_stripe_decompressed_bytes, query_cpu_pool_par_map, LiveSegmentOpenFailures,
+    QueryCancelContext, QueryTelemetry, DEFAULT_LIVE_SEGMENT_BATCH_SIZE,
 };
 use nano_spool::query::gear2_duckdb::{
     build_arrow_batch, cold_parquet_duckdb_pool, duckdb_cap_list_cell_sql, duckdb_entropy_sql,
@@ -68,7 +69,10 @@ use nano_spool::storage::dremel::{
     ColumnValues, PresenceBitmap, StripeBatch, COL_CLASS_UID, COL_EVENT_TIME_MS,
     COL_INGEST_TIME_MS, COL_SOURCE_TYPE_ID, UNMAPPED_TAIL_COLUMN, UNMAPPED_TAIL_SPILLED_ROOT_KEY,
 };
-use nano_spool::storage::{ColdSegmentRef, ObjectStore, SegmentReader};
+use nano_spool::storage::{
+    live_segments_scan_resistant, open_live_segment_batch_with_cancel, ColdSegmentRef, LiveSegment,
+    ObjectStore, SegmentReader,
+};
 use nano_spool::types::{CmpOp, FilterExpr, OcsfVersion, RbacScope};
 use nanosiem_core::auth::ScopeSet;
 use nanosiem_core::query::{
@@ -3951,6 +3955,37 @@ pub(super) fn decode_hot_stripe_task(
     stop_flag: &AtomicBool,
     telemetry: Option<&Arc<QueryTelemetry>>,
 ) -> Result<HotStripeDecodeOutcome, String> {
+    decode_hot_stripe_task_with_row_addr_seg(
+        task,
+        segments,
+        scan_filter,
+        compiled_filter,
+        filter_arrays,
+        filter_scalars,
+        col_specs,
+        needs_all_text,
+        include_row_addr.then_some(task.seg_idx),
+        cancel,
+        stop_flag,
+        telemetry,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_hot_stripe_task_with_row_addr_seg(
+    task: &HotStripeTask,
+    segments: &[Arc<SegmentReader>],
+    scan_filter: &FilterExpr,
+    compiled_filter: &CiCompiledFilter,
+    filter_arrays: &BTreeSet<String>,
+    filter_scalars: &BTreeSet<String>,
+    col_specs: &[ScanColSpec],
+    needs_all_text: bool,
+    row_addr_seg_idx: Option<usize>,
+    cancel: Option<&AgentLaneCancelToken>,
+    stop_flag: &AtomicBool,
+    telemetry: Option<&Arc<QueryTelemetry>>,
+) -> Result<HotStripeDecodeOutcome, String> {
     if stop_flag.load(Ordering::Relaxed) {
         return Ok(HotStripeDecodeOutcome::Cancelled);
     }
@@ -4127,7 +4162,7 @@ pub(super) fn decode_hot_stripe_task(
         col_specs,
         &hits,
         needs_all_text,
-        include_row_addr.then_some((task.seg_idx, task.stripe_idx)),
+        row_addr_seg_idx.map(|sidx| (sidx, task.stripe_idx)),
     )?;
 
     if let Some(t) = telemetry {
@@ -4723,6 +4758,767 @@ pub fn execute_duckdb_pushdown_with_telemetry(
         telemetry,
         LateMatMode::Auto,
     )
+}
+
+/// Bounded-RAM wave-scoped deep-pagination raw listing over lazy [`LiveSegment`] handles (`P2-1`):
+/// opens segments in bounded parallel waves (`DEFAULT_LIVE_SEGMENT_BATCH_SIZE`) newest-first via
+/// `open_live_segment_batch_with_cancel` (honoring BOTH `cancel` and `cancel_ctx` deadlines!),
+/// streams only `(_row_addr, event_time_ms, _id)` into DuckDB `ORDER BY event_time_ms DESC, _id DESC
+/// LIMIT page_limit OFFSET page_offset`, drops each wave's readers before opening the next wave,
+/// prunes older waves once `page_offset + page_limit + 1` strictly newer rows are seen, and in
+/// Pass 2 re-opens ONLY the `<= page_limit` winning segments to hydrate the final page!
+#[allow(clippy::too_many_arguments)]
+pub fn execute_duckdb_deep_page_raw_over_live(
+    scan_filter: &FilterExpr,
+    live_segments: &[Arc<LiveSegment>],
+    rbac: &RbacScope,
+    duckdb_cfg: DuckDbConfig,
+    now_ms: i64,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    class_uid_hint: Option<u32>,
+    page_offset: usize,
+    page_limit: usize,
+    cancel_ctx: Option<&QueryCancelContext>,
+    cancel: Option<&AgentLaneCancelToken>,
+    lane: SearchLane,
+    telemetry: Option<Arc<QueryTelemetry>>,
+    open_failures: &mut LiveSegmentOpenFailures,
+) -> Result<DuckDbPushdownResult, String> {
+    let check_all_cancel = || -> Result<(), String> {
+        if let Some(ctx) = cancel_ctx {
+            ctx.check().map_err(|e| e.to_string())?;
+        }
+        check_cancel(cancel)
+    };
+    check_all_cancel()?;
+    if page_offset > DEEP_PAGE_MAX_OFFSET || page_limit > DEEP_PAGE_MAX_OFFSET {
+        return Err(format!(
+            "page OFFSET {page_offset} / LIMIT {page_limit} exceeds the maximum of {DEEP_PAGE_MAX_OFFSET}"
+        ));
+    }
+    if live_segments.len() > u32::MAX as usize {
+        return Err(format!(
+            "segment count {} exceeds Two-Pass _row_addr limit",
+            live_segments.len()
+        ));
+    }
+    if live_segments.is_empty() || page_limit == 0 {
+        return Ok(DuckDbPushdownResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            rows_scanned: 0,
+            executed_gear: EXECUTED_GEAR_GEAR2_DUCKDB.to_string(),
+            generated_sql: String::new(),
+            is_aggregated: false,
+            truncated: false,
+            bytes_truncated: false,
+            cold_stats: ColdQueryStats::default(),
+            late_materialized: true,
+            duckdb_input_cols: 0,
+            duckdb_streamed_bytes: 0,
+            maxout_truncated_caps: Vec::new(),
+        });
+    }
+
+    let compiled_filter =
+        CiCompiledFilter::compile(scan_filter).map_err(|e| format!("filter compile error: {e}"))?;
+    let stages = deep_page_raw_stages(page_limit);
+    let scan_resistant = live_segments_scan_resistant(live_segments);
+
+    // Order lazy handles newest-first (invalid-bound segments FIRST so early cutoff never skips
+    // them), matching `gear1.rs` bounded sort-head wave order.
+    let mut ordered_live: Vec<Arc<LiveSegment>> = live_segments.to_vec();
+    ordered_live.sort_by(|a, b| {
+        let ma = a.meta();
+        let mb = b.meta();
+        let a_valid = ma.row_count > 0 && ma.min_event_time_ms <= ma.max_event_time_ms;
+        let b_valid = mb.row_count > 0 && mb.min_event_time_ms <= mb.max_event_time_ms;
+        match (a_valid, b_valid) {
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, false) => ma.segment_id.cmp(&mb.segment_id),
+            (true, true) => mb
+                .max_event_time_ms
+                .cmp(&ma.max_event_time_ms)
+                .then_with(|| ma.segment_id.cmp(&mb.segment_id)),
+        }
+    });
+    let seg_id_to_global: HashMap<&str, usize> = ordered_live
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.meta().segment_id.as_str(), i))
+        .collect();
+
+    let pass1_col_specs = vec![
+        ScanColSpec {
+            name: ROW_ADDR_COL.to_string(),
+            dtype: DataType::UInt64,
+            nullable: false,
+            is_array_leaf: false,
+        },
+        ScanColSpec {
+            name: "event_time_ms".to_string(),
+            dtype: DataType::Int64,
+            nullable: false,
+            is_array_leaf: false,
+        },
+        ScanColSpec {
+            name: "_id".to_string(),
+            dtype: DataType::Utf8,
+            nullable: false,
+            is_array_leaf: false,
+        },
+    ];
+    let schema = Arc::new(Schema::new(
+        pass1_col_specs
+            .iter()
+            .map(|s| Field::new(&s.name, s.dtype.clone(), s.nullable))
+            .collect::<Vec<_>>(),
+    ));
+    let duckdb_input_cols = schema.fields().len();
+    let input_cols: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    let input_types: HashMap<String, DataType> = schema
+        .fields()
+        .iter()
+        .map(|f| (f.name().clone(), f.data_type().clone()))
+        .collect();
+    let array_leaf_cols: HashSet<String> = HashSet::new();
+
+    check_all_cancel()?;
+    let _duck_permit = acquire_duckdb_gate_with_cancel(lane, cancel, rbac.tenant_id.as_deref())?;
+    check_all_cancel()?;
+
+    let effective_byte_budget = nano_spool::query::gear2_duckdb::gear2_max_result_bytes();
+    let probe_limit = page_limit.saturating_add(1);
+    let mut pooled_exec = lane
+        .duckdb_pool()
+        .acquire_stream(duckdb_cfg)
+        .map_err(|e| format!("failed acquiring pooled Gear-2 DuckDB executor: {e}"))?;
+    pooled_exec
+        .executor_mut()
+        .set_result_limit(probe_limit);
+    pooled_exec
+        .executor_mut()
+        .set_result_byte_cap(effective_byte_budget);
+    let _ = pooled_exec.executor().take_result_bytes_capped();
+    let _interrupt_scope = PooledInterruptScope::register(cancel, &pooled_exec)?;
+    struct DeepPageDeadlineGuard {
+        done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for DeepPageDeadlineGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.done;
+            {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *g = true;
+                cvar.notify_all();
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let _ctx_deadline_guard = cancel_ctx.and_then(|ctx| {
+        let deadline = ctx.deadline()?;
+        let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let done_bg = Arc::clone(&done);
+        let ctx_bg = ctx.clone();
+        let ih_bg = pooled_exec.executor().interrupt_handle();
+        let dirty_bg = pooled_exec.dirty_flag();
+        let handle = std::thread::Builder::new()
+            .name("ocsf-deep-page-deadline".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*done_bg;
+                let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*finished {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        dirty_bg.store(true, Ordering::Release);
+                        ctx_bg.trigger_timeout();
+                        ih_bg.interrupt();
+                        break;
+                    }
+                    let (g, _) = cvar
+                        .wait_timeout(finished, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    finished = g;
+                }
+            })
+            .ok()?;
+        Some(DeepPageDeadlineGuard {
+            done,
+            handle: Some(handle),
+        })
+    });
+    let executor = pooled_exec.executor();
+
+    let (tx, rx) =
+        std::sync::mpsc::sync_channel::<anyhow::Result<RecordBatch>>(HOT_STRIPE_CHANNEL_CAP);
+    let mut compiled_meta: Option<(Vec<String>, HashSet<String>, bool)> = None;
+    let stop_flag = AtomicBool::new(false);
+    let telemetry_ref = telemetry.as_ref();
+    let ordered_ref = &ordered_live;
+    let seg_id_map_ref = &seg_id_to_global;
+    let pass1_specs_ref = &pass1_col_specs;
+
+    let (query_res, prod_res) = std::thread::scope(|scope_handle| {
+        let stop_flag_ref = &stop_flag;
+        let producer = scope_handle.spawn(
+            move || -> Result<(usize, u64, LiveSegmentOpenFailures), String> {
+                let mut local_scanned = 0usize;
+                let mut streamed_bytes = 0u64;
+                let mut prod_failures = LiveSegmentOpenFailures::default();
+
+                let filter_arrays = compiled_filter.referenced_array_paths();
+                let filter_scalars = compiled_filter.referenced_scalar_fields();
+                let topk_prune_k = page_offset.saturating_add(probe_limit);
+                let can_topk_time_prune = topk_prune_k > 0 && topk_prune_k < i64::MAX as usize;
+                let mut topk_ts_counts: BTreeMap<i64, usize> = BTreeMap::new();
+                let mut topk_ts_total: usize = 0;
+
+                let stripe_wave_size = hot_stripe_wave_size_for(
+                    nano_spool::sizing::effective_container_memory_mib(),
+                    pass1_specs_ref.len(),
+                    can_topk_time_prune,
+                );
+                let seg_batch_size = DEFAULT_LIVE_SEGMENT_BATCH_SIZE.max(1);
+
+                'seg_waves: for (chunk_idx, seg_chunk) in
+                    ordered_ref.chunks(seg_batch_size).enumerate()
+                {
+                    if stop_flag_ref.load(Ordering::Relaxed) {
+                        break 'seg_waves;
+                    }
+                    if let Some(ctx) = cancel_ctx {
+                        if let Err(e) = ctx.check() {
+                            stop_flag_ref.store(true, Ordering::Relaxed);
+                            let _ = tx.send(Err(anyhow::anyhow!("{e}")));
+                            return Err(e.to_string());
+                        }
+                    }
+                    if let Err(e) = check_cancel(cancel) {
+                        stop_flag_ref.store(true, Ordering::Relaxed);
+                        let _ = tx.send(Err(anyhow::anyhow!("{e}")));
+                        return Err(e);
+                    }
+
+                    let chunk_base = chunk_idx * seg_batch_size;
+                    let mut filtered_chunk: Vec<Arc<LiveSegment>> =
+                        Vec::with_capacity(seg_chunk.len());
+                    let mut filtered_gidxs: Vec<usize> = Vec::with_capacity(seg_chunk.len());
+                    let cutoff_opt = if can_topk_time_prune && topk_ts_total >= topk_prune_k {
+                        topk_ts_counts.first_key_value().map(|(&c, _)| c)
+                    } else {
+                        None
+                    };
+                    for (off, s) in seg_chunk.iter().enumerate() {
+                        let m = s.meta();
+                        let valid = m.row_count > 0 && m.min_event_time_ms <= m.max_event_time_ms;
+                        let keep = match cutoff_opt {
+                            Some(cutoff) => !valid || m.max_event_time_ms >= cutoff,
+                            None => true,
+                        };
+                        if keep {
+                            filtered_chunk.push(Arc::clone(s));
+                            filtered_gidxs.push(chunk_base + off);
+                        }
+                    }
+                    if filtered_chunk.is_empty() {
+                        // Ordered newest-first: every subsequent wave is strictly older too.
+                        break 'seg_waves;
+                    }
+
+                    let opened = open_live_segment_batch_with_cancel(
+                        &filtered_chunk,
+                        scan_resistant,
+                        cancel_ctx,
+                        Some(stop_flag_ref),
+                    );
+                    if let Some(ctx) = cancel_ctx {
+                        if let Err(e) = ctx.check() {
+                            stop_flag_ref.store(true, Ordering::Relaxed);
+                            let _ = tx.send(Err(anyhow::anyhow!("{e}")));
+                            return Err(e.to_string());
+                        }
+                    }
+                    if let Err(e) = check_cancel(cancel) {
+                        stop_flag_ref.store(true, Ordering::Relaxed);
+                        let _ = tx.send(Err(anyhow::anyhow!("{e}")));
+                        return Err(e);
+                    }
+                    prod_failures.record(&opened);
+                    if opened.readers.is_empty() {
+                        continue;
+                    }
+
+                    let mut local_to_global: Vec<usize> = Vec::with_capacity(opened.readers.len());
+                    let mut cursor = 0usize;
+                    for reader in &opened.readers {
+                        let stripes = &reader.footer().stripes;
+                        if stripes.len() > u16::MAX as usize
+                            || stripes
+                                .iter()
+                                .any(|s| s.stripe_idx > u16::MAX as u32 || s.row_count > u16::MAX as u32)
+                        {
+                            let msg = format!(
+                                "segment {} exceeds Two-Pass _row_addr stripe/row bounds",
+                                reader.meta().segment_id
+                            );
+                            stop_flag_ref.store(true, Ordering::Relaxed);
+                            let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+                            return Err(msg);
+                        }
+                        let rid = &reader.meta().segment_id;
+                        let mut found = None;
+                        while cursor < filtered_gidxs.len() {
+                            let gidx = filtered_gidxs[cursor];
+                            cursor += 1;
+                            if ordered_ref[gidx].meta().segment_id == *rid {
+                                found = Some(gidx);
+                                break;
+                            }
+                        }
+                        let Some(gidx) = found
+                            .or_else(|| seg_id_map_ref.get(rid.as_str()).copied())
+                        else {
+                            let msg = format!(
+                                "deep-page segment reader {rid} missing from catalog wave mapping"
+                            );
+                            stop_flag_ref.store(true, Ordering::Relaxed);
+                            let _ = tx.send(Err(anyhow::anyhow!("{msg}")));
+                            return Err(msg);
+                        };
+                        local_to_global.push(gidx);
+                    }
+
+                    let tasks = collect_hot_stripe_tasks(
+                        &opened.readers,
+                        rbac,
+                        start_ms,
+                        end_ms,
+                        can_topk_time_prune,
+                    );
+                    if let Some(t) = telemetry_ref {
+                        t.add_stripes_total(tasks.len() as u64);
+                    }
+
+                    for wave in tasks.chunks(stripe_wave_size) {
+                        if stop_flag_ref.load(Ordering::Relaxed) {
+                            break 'seg_waves;
+                        }
+                        if let Some(ctx) = cancel_ctx {
+                            if let Err(e) = ctx.check() {
+                                stop_flag_ref.store(true, Ordering::Relaxed);
+                                let _ = tx.send(Err(anyhow::anyhow!("{e}")));
+                                return Err(e.to_string());
+                            }
+                        }
+                        if let Err(e) = check_cancel(cancel) {
+                            stop_flag_ref.store(true, Ordering::Relaxed);
+                            let _ = tx.send(Err(anyhow::anyhow!("{e}")));
+                            return Err(e);
+                        }
+
+                        let active_wave: &[HotStripeTask] =
+                            if can_topk_time_prune && topk_ts_total >= topk_prune_k {
+                                if let Some((&cutoff, _)) = topk_ts_counts.first_key_value() {
+                                    if wave[0].max_event_time_ms < cutoff {
+                                        break;
+                                    }
+                                    let keep_n = wave
+                                        .iter()
+                                        .take_while(|t| t.max_event_time_ms >= cutoff)
+                                        .count();
+                                    &wave[..keep_n]
+                                } else {
+                                    wave
+                                }
+                            } else {
+                                wave
+                            };
+                        if active_wave.is_empty() {
+                            break;
+                        }
+
+                        let readers_ref = &opened.readers;
+                        let l2g_ref = &local_to_global;
+                        let outcomes = query_cpu_pool_par_map(active_wave, |task| {
+                            decode_hot_stripe_task_with_row_addr_seg(
+                                task,
+                                readers_ref,
+                                scan_filter,
+                                &compiled_filter,
+                                &filter_arrays,
+                                &filter_scalars,
+                                pass1_specs_ref,
+                                false,
+                                Some(l2g_ref[task.seg_idx]),
+                                cancel,
+                                stop_flag_ref,
+                                telemetry_ref,
+                            )
+                        });
+
+                        for outcome in outcomes {
+                            if let Some(ctx) = cancel_ctx {
+                                if let Err(e) = ctx.check() {
+                                    stop_flag_ref.store(true, Ordering::Relaxed);
+                                    let _ = tx.send(Err(anyhow::anyhow!("{e}")));
+                                    return Err(e.to_string());
+                                }
+                            }
+                            if let Err(e) = check_cancel(cancel) {
+                                stop_flag_ref.store(true, Ordering::Relaxed);
+                                let _ = tx.send(Err(anyhow::anyhow!("{e}")));
+                                return Err(e);
+                            }
+                            match outcome {
+                                Ok(HotStripeDecodeOutcome::Cancelled) => break 'seg_waves,
+                                Ok(HotStripeDecodeOutcome::Pruned) => {}
+                                Ok(HotStripeDecodeOutcome::Empty { rows_scanned: n }) => {
+                                    local_scanned = local_scanned.saturating_add(n);
+                                }
+                                Ok(HotStripeDecodeOutcome::Batch {
+                                    batch,
+                                    rows_scanned: n,
+                                    hit_count,
+                                    min_event_time_ms,
+                                }) => {
+                                    local_scanned = local_scanned.saturating_add(n);
+                                    if batch.num_rows() > 0 {
+                                        streamed_bytes = streamed_bytes
+                                            .saturating_add(batch.get_array_memory_size() as u64);
+                                        if tx.send(Ok(batch)).is_err() {
+                                            stop_flag_ref.store(true, Ordering::Relaxed);
+                                            break 'seg_waves;
+                                        }
+                                    }
+                                    if can_topk_time_prune && hit_count > 0 {
+                                        *topk_ts_counts.entry(min_event_time_ms).or_insert(0) +=
+                                            hit_count;
+                                        topk_ts_total = topk_ts_total.saturating_add(hit_count);
+                                        while topk_ts_total > topk_prune_k {
+                                            let Some(mut first) = topk_ts_counts.first_entry()
+                                            else {
+                                                break;
+                                            };
+                                            let excess = topk_ts_total - topk_prune_k;
+                                            if *first.get() <= excess {
+                                                topk_ts_total -= *first.get();
+                                                first.remove();
+                                            } else {
+                                                *first.get_mut() -= excess;
+                                                topk_ts_total -= excess;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    stop_flag_ref.store(true, Ordering::Relaxed);
+                                    let _ = tx.send(Err(anyhow::anyhow!("{e}")));
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+                    drop(opened);
+                }
+
+                Ok((local_scanned, streamed_bytes, prod_failures))
+            },
+        );
+
+        let stream_cancel = cancel_ctx
+            .map(|c| Arc::clone(c.cancel_flag()))
+            .or_else(|| cancel.map(AgentLaneCancelToken::cancel_flag_arc));
+        let qres = executor.query_sql_over_stream_limited_with_cancel(
+            Arc::clone(&schema),
+            rx,
+            |base_rel| {
+                let c = compile_duckdb_pipeline_paged(
+                    base_rel,
+                    &input_cols,
+                    &input_types,
+                    &array_leaf_cols,
+                    &stages,
+                    now_ms,
+                    start_ms,
+                    end_ms,
+                    class_uid_hint,
+                    Some(probe_limit),
+                    true,
+                    page_offset,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                compiled_meta = Some((c.output_cols, c.output_array_leaf_cols, c.is_aggregated));
+                Ok(c.sql)
+            },
+            probe_limit,
+            stream_cancel,
+        );
+
+        stop_flag_ref.store(true, Ordering::Relaxed);
+        let pres = producer
+            .join()
+            .unwrap_or_else(|_| Err("Gear-2 deep-page Arrow stream producer panicked".to_string()));
+        (qres, pres)
+    });
+
+    let mut rows_scanned = 0usize;
+    let mut duckdb_streamed_bytes = 0u64;
+    match prod_res {
+        Ok((p_scanned, p_bytes, prod_failures)) => {
+            rows_scanned = p_scanned;
+            duckdb_streamed_bytes = p_bytes;
+            open_failures.merge(&prod_failures);
+        }
+        Err(prod_err) => {
+            pooled_exec.mark_dirty();
+            if query_res.is_ok() {
+                return Err(prod_err);
+            }
+        }
+    }
+
+    let (batches, executed_sql) = match query_res {
+        Ok(pair) => pair,
+        Err(e) => {
+            pooled_exec.mark_dirty();
+            if let Some(ctx) = cancel_ctx {
+                if let Err(ce) = ctx.check() {
+                    return Err(ce.to_string());
+                }
+            }
+            return Err(if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
+                "Query cancelled or timed out".to_string()
+            } else {
+                format!("Gear-2 DuckDB SQL execution error: {e}")
+            });
+        }
+    };
+    if let Err(e) = check_all_cancel() {
+        pooled_exec.mark_dirty();
+        return Err(e);
+    }
+
+    drop(_ctx_deadline_guard);
+    drop(_interrupt_scope);
+    let result_bytes_capped = executor.take_result_bytes_capped();
+    if rows_scanned >= nano_spool::query::DUCKDB_DROP_AFTER_SCAN_ROWS {
+        pooled_exec.mark_dirty();
+    }
+    drop(pooled_exec);
+    drop(_duck_permit);
+
+    let (_compiled_output_cols, output_array_leaf_cols, is_aggregated) =
+        compiled_meta.unwrap_or_else(|| (Vec::new(), HashSet::new(), false));
+
+    // Pass 2: collect ONLY the unique winning global segment indices from `<= page_limit` rows,
+    // re-open ONLY those winning handles in bounded parallel chunks, remap `_row_addr`, and
+    // hydrate the final page!
+    let mut win_global_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut seen_rows = 0usize;
+    for batch in &batches {
+        if seen_rows >= page_limit {
+            break;
+        }
+        let b_schema = batch.schema();
+        let addr_idx = b_schema
+            .fields()
+            .iter()
+            .position(|f| f.name() == ROW_ADDR_COL)
+            .ok_or_else(|| "Two-Pass deep-page missing `_row_addr` column".to_string())?;
+        let addr_arr = batch
+            .column(addr_idx)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| "Two-Pass `_row_addr` column has non-UInt64 Arrow type".to_string())?;
+        let take = batch.num_rows().min(page_limit - seen_rows);
+        for r in 0..take {
+            if !addr_arr.is_null(r) {
+                let (gidx, _, _) = decode_row_addr(addr_arr.value(r));
+                if gidx < ordered_live.len() {
+                    win_global_indices.insert(gidx);
+                }
+            }
+        }
+        seen_rows += take;
+    }
+
+    let winning_handles: Vec<(usize, Arc<LiveSegment>)> = win_global_indices
+        .into_iter()
+        .map(|gidx| (gidx, Arc::clone(&ordered_live[gidx])))
+        .collect();
+    let mut winning_readers: Vec<Arc<SegmentReader>> = Vec::with_capacity(winning_handles.len());
+    let mut global_to_compact: HashMap<usize, usize> = HashMap::with_capacity(winning_handles.len());
+    let p2_batch_size = DEFAULT_LIVE_SEGMENT_BATCH_SIZE.max(1);
+    for chunk in winning_handles.chunks(p2_batch_size) {
+        check_all_cancel()?;
+        let segs_only: Vec<Arc<LiveSegment>> = chunk.iter().map(|(_, s)| Arc::clone(s)).collect();
+        let reopened = open_live_segment_batch_with_cancel(&segs_only, scan_resistant, cancel_ctx, None);
+        check_all_cancel()?;
+        open_failures.record(&reopened);
+        let mut cursor = 0usize;
+        for reader in reopened.readers {
+            let rid = &reader.meta().segment_id;
+            let mut found = None;
+            while cursor < chunk.len() {
+                let (gidx, ref h) = chunk[cursor];
+                cursor += 1;
+                if h.meta().segment_id == *rid {
+                    found = Some(gidx);
+                    break;
+                }
+            }
+            let gidx = found.or_else(|| seg_id_to_global.get(rid.as_str()).copied());
+            if let Some(g) = gidx {
+                let cidx = winning_readers.len();
+                winning_readers.push(reader);
+                global_to_compact.insert(g, cidx);
+            }
+        }
+    }
+
+    let remapped_batches: Vec<RecordBatch> = batches
+        .into_iter()
+        .filter_map(|batch| {
+            let b_schema = batch.schema();
+            let addr_idx = b_schema
+                .fields()
+                .iter()
+                .position(|f| f.name() == ROW_ADDR_COL)?;
+            let addr_arr = batch
+                .column(addr_idx)
+                .as_any()
+                .downcast_ref::<UInt64Array>()?;
+            let mut keep_indices: Vec<u32> = Vec::with_capacity(batch.num_rows());
+            let mut new_addrs: Vec<u64> = Vec::with_capacity(batch.num_rows());
+            for r in 0..batch.num_rows() {
+                if addr_arr.is_null(r) {
+                    continue;
+                }
+                let (gidx, stripe_idx, row_idx) = decode_row_addr(addr_arr.value(r));
+                if let Some(&cidx) = global_to_compact.get(&gidx) {
+                    keep_indices.push(r as u32);
+                    new_addrs.push(encode_row_addr(cidx, stripe_idx, row_idx));
+                }
+            }
+            if keep_indices.is_empty() {
+                return None;
+            }
+            let take_idx = UInt32Array::from(keep_indices);
+            let mut cols: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
+            for (ci, col) in batch.columns().iter().enumerate() {
+                if ci == addr_idx {
+                    cols.push(Arc::new(UInt64Array::from(new_addrs.clone())));
+                } else if let Ok(taken) = nano_spool::arrow::compute::take(col.as_ref(), &take_idx, None) {
+                    cols.push(taken);
+                } else {
+                    return None;
+                }
+            }
+            RecordBatch::try_new(b_schema, cols).ok()
+        })
+        .collect();
+
+    let (mut required_cols, select_all_fields, _) =
+        collect_required_columns_for_duckdb(scan_filter, &stages, class_uid_hint, true);
+    let mut max_single_seg_cols = 0usize;
+    if select_all_fields {
+        let mut seg_visible_cols: HashSet<&str> = HashSet::new();
+        for seg in &winning_readers {
+            seg_visible_cols.clear();
+            let masked_visible_cols = rbac
+                .segment_row_mask(
+                    &seg.meta().segment_id,
+                    seg.file_len(),
+                    seg.expected_sha256(),
+                )
+                .map(|m| {
+                    m.visible_columns
+                        .as_ref()
+                        .map(|c| c.as_ref().clone())
+                        .unwrap_or_else(|| seg.compute_visible_columns_for_row_mask(m))
+                });
+            for c in seg.scalar_columns() {
+                if !is_internal_envelope_disk_col(c)
+                    && masked_visible_cols
+                        .as_ref()
+                        .is_none_or(|vis| vis.contains(c.as_str()))
+                {
+                    required_cols.insert(c.clone());
+                    seg_visible_cols.insert(c.as_str());
+                }
+            }
+            for arr_path in seg.array_paths() {
+                if !arr_path.is_empty()
+                    && masked_visible_cols
+                        .as_ref()
+                        .is_none_or(|vis| vis.contains(arr_path.as_str()))
+                {
+                    required_cols.insert(arr_path.clone());
+                    seg_visible_cols.insert(arr_path.as_str());
+                }
+            }
+            max_single_seg_cols = max_single_seg_cols.max(seg_visible_cols.len());
+        }
+    }
+    if required_cols.is_empty() {
+        required_cols.insert("event_time_ms".to_string());
+    }
+    let allow_multiclass_deep_page_two_pass = page_offset > 0
+        && max_single_seg_cols
+            <= nano_spool::query::gear2_duckdb::MAX_CROSS_TENANT_SELECT_ALL_COLS
+        && required_cols.len() <= MAX_TWO_PASS_DEEP_PAGE_UNION_COLS;
+    if !allow_multiclass_deep_page_two_pass {
+        nano_spool::query::gear2_duckdb::check_cross_tenant_select_all_width(
+            select_all_fields,
+            rbac.tenant_id.is_none(),
+            required_cols.len(),
+        )?;
+    }
+
+    let wide_logical_cols: Vec<String> = required_cols.into_iter().collect();
+    let wide_col_specs = infer_column_specs(&winning_readers, &wide_logical_cols, None);
+    let (wide_final_cols, dropped_orig_cols) =
+        compute_wide_output_columns_and_drops(&wide_logical_cols, &stages, class_uid_hint);
+    let (hydrated_rows, is_trunc, budget_hit) = hydrate_winning_rows_from_segments(
+        &remapped_batches,
+        page_limit,
+        &winning_readers,
+        &wide_col_specs,
+        &wide_final_cols,
+        &dropped_orig_cols,
+        &output_array_leaf_cols,
+        effective_byte_budget,
+        cancel,
+    )?;
+    check_all_cancel()?;
+    let any_byte_stop = result_bytes_capped || budget_hit;
+    if any_byte_stop && hydrated_rows.is_empty() {
+        return Err(format!(
+            "Result byte limit exceeded: matching row exceeds max_result_bytes ({effective_byte_budget} bytes); \
+             project fewer columns with `| table` or narrow the query"
+        ));
+    }
+
+    Ok(DuckDbPushdownResult {
+        columns: wide_final_cols,
+        rows: hydrated_rows,
+        rows_scanned,
+        executed_gear: EXECUTED_GEAR_GEAR2_DUCKDB.to_string(),
+        generated_sql: executed_sql,
+        is_aggregated,
+        truncated: is_trunc || any_byte_stop,
+        bytes_truncated: any_byte_stop,
+        cold_stats: ColdQueryStats::default(),
+        late_materialized: true,
+        duckdb_input_cols,
+        duckdb_streamed_bytes,
+        maxout_truncated_caps: Vec::new(),
+    })
 }
 
 /// Deep-pagination raw listing (`>>` last page on >1M-row tables, 2026-12-05): executes
@@ -13085,7 +13881,25 @@ mod tests {
         base_ms: i64,
         step_ms: i64,
     ) -> Vec<Arc<SegmentReader>> {
-        use nano_spool::storage::{MemoryByteReader, SegmentWriter, WriterConfig};
+        use nano_spool::storage::MemoryByteReader;
+        build_wide_ocsf_segment_bytes_with_step(num_segs, rows_per_seg, stripe_rows, base_ms, step_ms)
+            .into_iter()
+            .map(|seg_bytes| {
+                Arc::new(
+                    SegmentReader::open_header(Arc::new(MemoryByteReader::new(seg_bytes))).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn build_wide_ocsf_segment_bytes_with_step(
+        num_segs: usize,
+        rows_per_seg: usize,
+        stripe_rows: usize,
+        base_ms: i64,
+        step_ms: i64,
+    ) -> Vec<Vec<u8>> {
+        use nano_spool::storage::{SegmentWriter, WriterConfig};
         use nano_spool::types::{mint_uuidv8, OcsfRecord};
 
         let mut segs = Vec::with_capacity(num_segs);
@@ -13205,9 +14019,7 @@ mod tests {
                 },
             )
             .unwrap();
-            segs.push(Arc::new(
-                SegmentReader::open_header(Arc::new(MemoryByteReader::new(seg_bytes))).unwrap(),
-            ));
+            segs.push(seg_bytes);
         }
         segs
     }
@@ -13297,6 +14109,79 @@ mod tests {
                 assert!(
                     body.contains(&format!("\"conn-{expect}\"")),
                     "offset {offset} row {k} expected conn-{expect}, got {body:.200}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn n2_deep_page_raw_over_live_matches_eager_deep_page_row_for_row() {
+        use nano_spool::storage::{LiveSegment, MemoryByteReader};
+
+        let base_ms = 1_760_000_000_000i64;
+        for step_ms in [1_000i64, 0i64] {
+            let raw_bytes = build_wide_ocsf_segment_bytes_with_step(3, 600, 200, base_ms, step_ms);
+            let eager_segs: Vec<Arc<SegmentReader>> = raw_bytes
+                .iter()
+                .map(|b| Arc::new(SegmentReader::open_header(Arc::new(MemoryByteReader::new(b.clone()))).unwrap()))
+                .collect();
+            let live_segs: Vec<Arc<LiveSegment>> = raw_bytes
+                .iter()
+                .map(|b| LiveSegment::from_temp_segment_bytes(b).unwrap())
+                .collect();
+
+            let rbac = RbacScope::unrestricted();
+            let scope = ScopeSet::unrestricted();
+            let now_ms = base_ms + 100_000_000;
+
+            for (offset, limit) in [(0usize, 25usize), (450, 50), (1_785, 50)] {
+                let eager = execute_duckdb_deep_page_raw(
+                    &FilterExpr::True,
+                    &eager_segs,
+                    &rbac,
+                    &scope,
+                    DuckDbConfig::default(),
+                    now_ms,
+                    None,
+                    None,
+                    None,
+                    offset,
+                    limit,
+                    None,
+                    SearchLane::Interactive,
+                    None,
+                )
+                .unwrap();
+
+                let mut open_failures = LiveSegmentOpenFailures::default();
+                let live = execute_duckdb_deep_page_raw_over_live(
+                    &FilterExpr::True,
+                    &live_segs,
+                    &rbac,
+                    DuckDbConfig::default(),
+                    now_ms,
+                    None,
+                    None,
+                    None,
+                    offset,
+                    limit,
+                    None,
+                    None,
+                    SearchLane::Interactive,
+                    None,
+                    &mut open_failures,
+                )
+                .unwrap();
+
+                assert!(
+                    open_failures.failed_segment_ids.is_empty(),
+                    "step_ms={step_ms} offset={offset} failures={:?}",
+                    open_failures.failed_segment_ids
+                );
+                assert_eq!(live.late_materialized, eager.late_materialized);
+                assert_eq!(
+                    live.rows, eager.rows,
+                    "live vs eager deep-page rows diverged at step_ms={step_ms} offset={offset} limit={limit}"
                 );
             }
         }
