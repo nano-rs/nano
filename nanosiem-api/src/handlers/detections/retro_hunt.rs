@@ -546,6 +546,7 @@ const RETRO_IOC_VALUE_COLS: &[&str] = &[
 /// `artifact_types`, and optional keyset cursor, then hunt the selected indicators across
 /// historical `[now - lookback_days, now]` non-`2004` OCSF data on BOTH the hot tier and the
 /// cold Parquet tier (zero ClickHouse).
+#[cfg(test)]
 pub(crate) fn scan_nano_retro_hunt_candidates_and_hits(
     nano: &nanosiem_search::NanoOcsfBackend,
     feeds: &[String],
@@ -630,10 +631,68 @@ where
     Ok((to_hunt, truncated, cursor_after))
 }
 
+/// Hard safety bounds on dynamically scaled `nano/spool` retro-hunt caps (`nano/spool` Wave 2 #17)
+/// so large RAM hosts unlock deeper scans without risking OOM.
+pub(crate) const MIN_NANO_RETRO_CANDIDATE_HEAD_CAP: usize = 50_000;
+pub(crate) const MAX_NANO_RETRO_CANDIDATE_HEAD_CAP: usize = 400_000;
+pub(crate) const MIN_NANO_RETRO_HIT_HEAD_CAP: usize = 25_000;
+pub(crate) const MAX_NANO_RETRO_HIT_HEAD_CAP: usize = 200_000;
+pub(crate) const MAX_NANO_RETRO_SCALED_INDICATORS: usize = 4_000;
+pub(crate) const MAX_NANO_RETRO_FEED_CANDIDATE_CAP: usize = 131_072;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NanoRetroHuntCaps {
+    pub candidate_head_cap: usize,
+    pub hit_head_cap: usize,
+    pub max_indicators: usize,
+    pub feed_candidate_cap: usize,
+}
+
+/// Resolve `nano/spool` retro-hunt scan & indicator caps dynamically from `post_pipeline_scan_cap`
+/// (`50k / 100k / 200k / 400k` across cgroup RAM tiers, or explicit `NANO_OCSF_POST_PIPELINE_SCAN_CAP`),
+/// preserving explicit smaller per-rule overrides (`< 500`) and keeping ClickHouse retro-hunt
+/// defaults untouched.
+pub(crate) fn resolve_nano_retro_hunt_caps(
+    post_pipeline_scan_cap: usize,
+    configured_max_indicators: i32,
+) -> NanoRetroHuntCaps {
+    let scan_cap = post_pipeline_scan_cap.clamp(
+        MIN_NANO_RETRO_CANDIDATE_HEAD_CAP,
+        MAX_NANO_RETRO_CANDIDATE_HEAD_CAP,
+    );
+    let scale = (scan_cap / MIN_NANO_RETRO_CANDIDATE_HEAD_CAP).clamp(1, 8);
+    let candidate_head_cap = scan_cap;
+    let hit_head_cap = (scan_cap / 2).clamp(
+        MIN_NANO_RETRO_HIT_HEAD_CAP,
+        MAX_NANO_RETRO_HIT_HEAD_CAP,
+    );
+    let configured = configured_max_indicators.max(1) as usize;
+    let legacy_default =
+        nanosiem_core::models::retro_hunt::DEFAULT_RETRO_HUNT_MAX_INDICATORS as usize;
+    let max_indicators = if configured < legacy_default {
+        configured
+    } else {
+        configured
+            .saturating_mul(scale)
+            .min(MAX_NANO_RETRO_SCALED_INDICATORS)
+    };
+    let feed_ceiling = (32_768usize)
+        .saturating_mul(scale)
+        .min(MAX_NANO_RETRO_FEED_CANDIDATE_CAP);
+    let feed_candidate_cap = max_indicators.saturating_mul(8).clamp(4_096, feed_ceiling);
+    NanoRetroHuntCaps {
+        candidate_head_cap,
+        hit_head_cap,
+        max_indicators,
+        feed_candidate_cap,
+    }
+}
+
 /// [`scan_nano_retro_hunt_candidates_and_hits`] with the already-hunted
 /// anti-join supplied as a lookup, so ONE call discovers candidates, filters
 /// them, and hunts the survivors: one candidate pass plus one hunt pass over
 /// hot + cold storage (Fable rc15 P2-2: the run used to scan everything twice).
+#[cfg(test)]
 pub(crate) fn scan_nano_retro_hunt_with_antijoin<F>(
     nano: &nanosiem_search::NanoOcsfBackend,
     feeds: &[String],
@@ -647,6 +706,50 @@ pub(crate) fn scan_nano_retro_hunt_with_antijoin<F>(
 where
     F: FnMut(&[String]) -> anyhow::Result<std::collections::HashSet<String>>,
 {
+    let post_pipeline_scan_cap =
+        nanosiem_search::nano_ocsf::detections::LateArrivalBackcheckConfig::from_env()
+            .post_pipeline_scan_cap;
+    let exact_max_indicators = max_indicators.max(1);
+    let mut caps = resolve_nano_retro_hunt_caps(
+        post_pipeline_scan_cap,
+        i32::try_from(exact_max_indicators).unwrap_or(i32::MAX),
+    );
+    // Direct callers/tests specify an exact indicator budget; preserve it verbatim while
+    // dynamically scaling raw-event scan caps and sizing `feed_candidate_cap` to match.
+    caps.max_indicators = exact_max_indicators;
+    let scale = (caps.candidate_head_cap / MIN_NANO_RETRO_CANDIDATE_HEAD_CAP).clamp(1, 8);
+    let feed_ceiling = (32_768usize)
+        .saturating_mul(scale)
+        .min(MAX_NANO_RETRO_FEED_CANDIDATE_CAP);
+    caps.feed_candidate_cap = exact_max_indicators
+        .saturating_mul(8)
+        .clamp(4_096, feed_ceiling);
+    scan_nano_retro_hunt_with_antijoin_and_caps(
+        nano,
+        feeds,
+        artifact_types,
+        cursor_before,
+        already_hunted,
+        lookback_days,
+        caps,
+        now,
+    )
+}
+
+pub(crate) fn scan_nano_retro_hunt_with_antijoin_and_caps<F>(
+    nano: &nanosiem_search::NanoOcsfBackend,
+    feeds: &[String],
+    artifact_types: &[String],
+    cursor_before: Option<(i64, &str)>,
+    already_hunted: F,
+    lookback_days: i32,
+    caps: NanoRetroHuntCaps,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<NanoRetroScan>
+where
+    F: FnMut(&[String]) -> anyhow::Result<std::collections::HashSet<String>>,
+{
+    let max_indicators = caps.max_indicators.max(1);
     use nano_spool::query::npl::CiCompiledFilter;
     use nano_spool::query::{filter_may_match_live_segment, optimize_plan, NplPlan, PipeStage, SortKey};
     use nano_spool::types::{CmpOp, FilterExpr, RbacScope};
@@ -727,7 +830,7 @@ where
                 field: "event_time_ms".to_string(),
                 descending: false,
             }]),
-            PipeStage::Head(50_000),
+            PipeStage::Head(caps.candidate_head_cap),
             PipeStage::Table(vec![
                 "event_time_ms".to_string(),
                 "enrichments.ioc_value".to_string(),
@@ -827,7 +930,7 @@ where
     // `custom_enrichment_results` candidates.
     // Carbon #480 #6: stream-parse IOC feed JSON via `BufReader` into a bounded top-K
     // collector instead of loading 128 MiB raw bytes + full `FeedFile` + full `unique_cands`.
-    let feed_candidate_cap = max_indicators.saturating_mul(8).clamp(4_096, 32_768);
+    let feed_candidate_cap = caps.feed_candidate_cap.max(4_096);
     let mut feed_evicted = false;
     let mut feed_eviction_ceiling: Option<(i64, String)> = None;
     if let Some(feeds_dir) = nanosiem_core::enrichment::nano_feeds::resolve_enrichment_feeds_dir(
@@ -918,7 +1021,7 @@ where
                 field: "event_time_ms".to_string(),
                 descending: true,
             }]),
-            PipeStage::Head(25_000),
+            PipeStage::Head(caps.hit_head_cap),
             PipeStage::Table(
                 ["event_time_ms", "source_type", "device.hostname", "src_endpoint.hostname"]
                     .iter()
@@ -1687,7 +1790,11 @@ pub(crate) async fn execute_nano_retro_hunt_rule(
         .map_err(|e| ApiError::DatabaseError(e.to_string()))?;
 
     let now = chrono::Utc::now();
-    let max_indicators = config.max_indicators_per_run.max(1) as usize;
+    let post_pipeline_scan_cap =
+        nanosiem_search::nano_ocsf::detections::LateArrivalBackcheckConfig::from_env()
+            .post_pipeline_scan_cap;
+    let retro_caps =
+        resolve_nano_retro_hunt_caps(post_pipeline_scan_cap, config.max_indicators_per_run);
     // Carbon-33 P0-1 + Wave 2 P1 #11: if caller already pinned a tenant filter on `nano`
     // (manual trigger), never let editable `rule.tags` override it; otherwise fail closed to
     // `rule_tenant_scope(rule)` (explicit `tenant:`/`tenant=` tag or deployment default tenant),
@@ -1716,7 +1823,7 @@ pub(crate) async fn execute_nano_retro_hunt_rule(
     // for hits, instead of a full discovery+hunt pre-scan whose hits were
     // thrown away followed by a second full discovery+hunt.
     let scan_res = tokio::task::spawn_blocking(move || {
-        scan_nano_retro_hunt_with_antijoin(
+        scan_nano_retro_hunt_with_antijoin_and_caps(
             &nano_clone,
             &feeds,
             &artifact_types,
@@ -1728,7 +1835,7 @@ pub(crate) async fn execute_nano_retro_hunt_rule(
                     .map_err(|e| anyhow::anyhow!("retro-hunt already-hunted lookup failed: {e}"))
             },
             lookback_days,
-            max_indicators,
+            retro_caps,
             now,
         )
     })
@@ -2418,5 +2525,86 @@ mod nano_retro_hunt_tests {
             hunted_order, expected,
             "every evicted feed IOC and newer log IOC must be hunted with zero permanent skips"
         );
+    }
+
+    #[test]
+    fn wave2_nano_retro_hunt_caps_scale_with_scan_cap_and_honor_smaller_override() {
+        // ClickHouse default stays untouched at 500.
+        assert_eq!(
+            nanosiem_core::models::retro_hunt::DEFAULT_RETRO_HUNT_MAX_INDICATORS,
+            500
+        );
+
+        // Baseline 50k scan cap preserves legacy 50k / 25k / 500 caps.
+        assert_eq!(
+            resolve_nano_retro_hunt_caps(50_000, 500),
+            NanoRetroHuntCaps {
+                candidate_head_cap: 50_000,
+                hit_head_cap: 25_000,
+                max_indicators: 500,
+                feed_candidate_cap: 4_096,
+            }
+        );
+
+        // 100k -> 2x, 200k -> 4x, 400k -> 8x with safe upper bounds.
+        assert_eq!(
+            resolve_nano_retro_hunt_caps(100_000, 500),
+            NanoRetroHuntCaps {
+                candidate_head_cap: 100_000,
+                hit_head_cap: 50_000,
+                max_indicators: 1_000,
+                feed_candidate_cap: 8_000,
+            }
+        );
+        assert_eq!(
+            resolve_nano_retro_hunt_caps(200_000, 500),
+            NanoRetroHuntCaps {
+                candidate_head_cap: 200_000,
+                hit_head_cap: 100_000,
+                max_indicators: 2_000,
+                feed_candidate_cap: 16_000,
+            }
+        );
+        assert_eq!(
+            resolve_nano_retro_hunt_caps(400_000, 500),
+            NanoRetroHuntCaps {
+                candidate_head_cap: 400_000,
+                hit_head_cap: 200_000,
+                max_indicators: 4_000,
+                feed_candidate_cap: 32_000,
+            }
+        );
+
+        // Enormous scan cap is clamped cleanly so OOM is impossible.
+        assert_eq!(
+            resolve_nano_retro_hunt_caps(10_000_000, 500),
+            NanoRetroHuntCaps {
+                candidate_head_cap: MAX_NANO_RETRO_CANDIDATE_HEAD_CAP,
+                hit_head_cap: MAX_NANO_RETRO_HIT_HEAD_CAP,
+                max_indicators: MAX_NANO_RETRO_SCALED_INDICATORS,
+                feed_candidate_cap: 32_000,
+            }
+        );
+
+        // Explicit smaller per-rule indicator override (< 500) is honored verbatim even on large RAM.
+        let narrowed = resolve_nano_retro_hunt_caps(400_000, 120);
+        assert_eq!(narrowed.max_indicators, 120);
+        assert_eq!(narrowed.candidate_head_cap, 400_000);
+        assert_eq!(narrowed.hit_head_cap, 200_000);
+        assert_eq!(narrowed.feed_candidate_cap, 4_096);
+
+        // Wave 2 P1 #8: high configured_max_indicators (> 4_000) MUST clamp safely, NEVER panic!
+        let high_cfg = resolve_nano_retro_hunt_caps(400_000, 10_000);
+        assert_eq!(high_cfg.max_indicators, MAX_NANO_RETRO_SCALED_INDICATORS);
+        assert_eq!(high_cfg.candidate_head_cap, 400_000);
+        assert_eq!(high_cfg.hit_head_cap, 200_000);
+        assert_eq!(high_cfg.feed_candidate_cap, 32_000);
+
+        let high_cfg_small_ram = resolve_nano_retro_hunt_caps(50_000, 10_000);
+        assert_eq!(
+            high_cfg_small_ram.max_indicators,
+            MAX_NANO_RETRO_SCALED_INDICATORS
+        );
+        assert_eq!(high_cfg_small_ram.candidate_head_cap, 50_000);
     }
 }

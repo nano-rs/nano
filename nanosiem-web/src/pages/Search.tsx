@@ -150,7 +150,8 @@ import { AddToDashboardDialog } from '@/components/dashboard';
 import { nplQuotedBody } from '@/lib/npl-quote';
 // NAN-2209: shared with SearchResults so both group-by entry points and the
 // query-rewrite paths split the pipeline identically (regex-aware).
-import { getBaseSearch, getPipeCommands, buildGroupByQuery } from '@/lib/npl-pipeline';
+import { getBaseSearch, getPipeCommands, buildGroupByQuery, nplFilterFieldRef } from '@/lib/npl-pipeline';
+import { vendorFieldQueryName } from '@/lib/vendor-fields';
 import { Checkbox } from '@/components/ui/checkbox';
 import { resultRowKeyFields, resultRowSource } from '@/lib/result-row-source';
 import { Term } from '@/components/ui/term';
@@ -3105,19 +3106,20 @@ export function Search() {
     const isNumeric = !isNaN(Number(value)) && value.trim() !== '';
 
     let newQuery: string;
+    const safeField = nplFilterFieldRef(field);
 
     if (isEnrichedField) {
       // For enriched fields, append a | where clause at the end
       const op = exclude ? '!=' : '=';
       const formattedValue = isNumeric ? value : `"${nplQuotedBody(value)}"`;
-      const whereClause = `| where ${field} ${op} ${formattedValue}`;
+      const whereClause = `| where ${safeField} ${op} ${formattedValue}`;
       newQuery = query ? `${query} ${whereClause}` : `* ${whereClause}`;
     } else {
       // For regular fields, add to the search clause BEFORE pipe commands
       const op = exclude ? '!=' : '=';
       // NAN-2184: double backslashes and strip `"` — nPL has no `\"` escape.
       const escapedValue = nplQuotedBody(value);
-      const newFilter = `${field}${op}"${escapedValue}"`;
+      const newFilter = `${safeField}${op}"${escapedValue}"`;
 
       if (!query) {
         newQuery = newFilter;
@@ -3171,6 +3173,18 @@ export function Search() {
         }
       : null;
 
+    // Read active schema & promoted columns from the shared React Query cache
+    // so bare vendor drilldowns stay collision-safe and UDM-compatible.
+    const cachedSchema = queryClient?.getQueryData?.<{
+      schema?: string;
+      fields?: ReadonlyArray<{ name: string }>;
+    }>(['schema-fields']);
+    const isOcsf = cachedSchema?.schema !== 'udm';
+    const knownSchemaFields =
+      cachedSchema?.fields && cachedSchema.fields.length > 0
+        ? new Set(cachedSchema.fields.map((f) => f.name))
+        : undefined;
+
     // Build filter clauses from the row's grouping fields
     const filterClauses = Object.entries(filters)
       .filter(([field, value]) => value !== null && value !== undefined && !excludeFromDrilldown.has(field))
@@ -3178,7 +3192,8 @@ export function Search() {
         const strValue = typeof value === 'string' ? value : String(value);
         // NAN-2184: double backslashes and strip `"` — nPL has no `\"` escape.
         const escapedValue = nplQuotedBody(strValue);
-        return `${field}="${escapedValue}"`;
+        const queryField = vendorFieldQueryName(field, { knownSchemaFields, isOcsf });
+        return `${nplFilterFieldRef(queryField)}="${escapedValue}"`;
       });
 
     // Add identity clause if present (from asset view drilldown)
@@ -3341,7 +3356,7 @@ export function Search() {
       
       runDrilldownSearch();
     }, 0);
-  }, [query, timeRange, search, pageSize, updateUrl, beginRunScope, addToSearchHistory, refreshHistory, captureSearch, startBackgroundFieldStats, dataset]);
+  }, [query, timeRange, search, pageSize, updateUrl, beginRunScope, addToSearchHistory, refreshHistory, captureSearch, startBackgroundFieldStats, dataset, queryClient]);
 
   // NAN-5950: the timeline's callbacks keep one identity across renders, so
   // typing in the query editor (which re-renders this page per key) does not

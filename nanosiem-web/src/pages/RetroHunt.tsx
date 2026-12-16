@@ -231,6 +231,16 @@ export function RetroHunt() {
 
   const lookbackInvalid = lookbackDays < 1 || lookbackDays > MAX_LOOKBACK_DAYS;
   const capInvalid = maxIndicators < 1 || maxIndicators > MAX_MAX_INDICATORS;
+  const isDirty = useMemo(() => {
+    if (isNew) return true;
+    if (!view?.config) return false;
+    return (
+      lookbackDays !== view.config.lookback_days ||
+      maxIndicators !== view.config.max_indicators_per_run ||
+      JSON.stringify(feeds) !== JSON.stringify(view.config.feeds) ||
+      JSON.stringify(artifactTypes) !== JSON.stringify(view.config.artifact_types)
+    );
+  }, [isNew, view?.config, lookbackDays, maxIndicators, feeds, artifactTypes]);
   const canSubmit = name.trim().length > 0 && !lookbackInvalid && !capInvalid;
 
   // NAN-6140: a failed load of the rule or its retro-hunt state is said.
@@ -317,20 +327,35 @@ export function RetroHunt() {
               View hits
             </Link>
           )}
-          <button
-            type="button"
-            disabled={!canSubmit || createMut.isPending || saveMut.isPending}
-            onClick={() => (isNew ? createMut.mutate() : saveMut.mutate())}
-            className="h-8 px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[11.5px] font-medium disabled:opacity-50"
+          <span
+            className="inline-flex"
+            title={
+              !isNew && !isDirty
+                ? view?.config
+                  ? 'All changes saved'
+                  : viewError
+                    ? 'Configuration failed to load'
+                    : 'Loading configuration…'
+                : undefined
+            }
           >
-            {isNew
-              ? createMut.isPending
-                ? 'Creating…'
-                : 'Create rule'
-              : saveMut.isPending
-                ? 'Saving…'
-                : 'Save config'}
-          </button>
+            <button
+              type="button"
+              disabled={!canSubmit || (!isNew && !isDirty) || createMut.isPending || saveMut.isPending}
+              onClick={() => (isNew ? createMut.mutate() : saveMut.mutate())}
+              className="h-8 px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[11.5px] font-medium disabled:opacity-50"
+            >
+              {isNew
+                ? createMut.isPending
+                  ? 'Creating…'
+                  : 'Create rule'
+                : saveMut.isPending
+                  ? 'Saving…'
+                  : !isDirty && view?.config
+                    ? 'Saved'
+                    : 'Save config'}
+            </button>
+          </span>
         </div>
       </div>
 

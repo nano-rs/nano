@@ -3147,6 +3147,8 @@ export interface DeploymentFlags {
   /** NAN-6108: the managed AI gateway URL is set. Optional so an older API
    *  that omits it reads as unknown. */
   ai_gateway?: boolean;
+  /** Active storage engine ("nanostore" | "clickhouse"). Optional so older APIs read as unknown. */
+  storage_engine?: 'nanostore' | 'clickhouse' | string;
 }
 
 export interface SearchSummary {
@@ -3658,6 +3660,7 @@ export interface PanelQueryRequest {
    * server-side result cache so late-arriving events in a fixed window appear.
    */
   bypass_cache?: boolean;
+  dataset?: string;
 }
 
 export interface PanelQueryResponse {
@@ -3684,6 +3687,38 @@ export interface PanelQueryResponse {
    */
   cached?: boolean;
   cache_age_secs?: number;
+}
+
+export interface BatchPanelQueryItem {
+  panel_id: string;
+  query: string;
+  query_mode: string;
+  time_range: TimeRange;
+  variables?: Record<string, string>;
+  bypass_cache?: boolean;
+  dataset?: string;
+}
+
+export interface BatchPanelQueryRequest {
+  panels: BatchPanelQueryItem[];
+}
+
+export interface BatchPanelQueryError {
+  status: number;
+  code: string;
+  message: string;
+  details?: unknown;
+}
+
+export interface BatchPanelQueryResult {
+  panel_id: string;
+  response?: PanelQueryResponse;
+  error?: BatchPanelQueryError;
+}
+
+export interface BatchPanelQueryResponse {
+  results: BatchPanelQueryResult[];
+  execution_time_ms: number;
 }
 
 export interface DashboardExport {

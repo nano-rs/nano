@@ -237,4 +237,80 @@ describe('selectable field-value keyboard menu', () => {
     await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
     expect(document.activeElement).toBe(trigger);
   });
+
+  it('preserves colliding dotted roots and dynamic knownSchemaFields on Add to filter (P2-10 + P2-11)', async () => {
+    const onAddToQuery = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(['schema-fields'], {
+      schema: 'ocsf',
+      fields: [{ name: 'custom_promoted_col', type: 'String', category: 'custom' }],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <FieldValueMenu
+            fieldName="unmapped.timestamp.seconds"
+            value="1733400000"
+            displayValue="1733400000"
+            onAddToQuery={onAddToQuery}
+            query="*"
+          />
+          <FieldValueMenu
+            fieldName="unmapped.custom_promoted_col"
+            value="dyn-val"
+            displayValue="dyn-val"
+            onAddToQuery={onAddToQuery}
+            query="*"
+          />
+          <FieldValueMenu
+            fieldName="unmapped.gcp_resource_type"
+            value="gce_instance"
+            displayValue="gce_instance"
+            onAddToQuery={onAddToQuery}
+            query="*"
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole('button', { name: '1733400000' }));
+    await user.click(await screen.findByText('Add to filter'));
+    expect(onAddToQuery).toHaveBeenLastCalledWith('unmapped.timestamp.seconds', '1733400000', false);
+
+    await user.click(screen.getByRole('button', { name: 'dyn-val' }));
+    await user.click(await screen.findByText('Add to filter'));
+    expect(onAddToQuery).toHaveBeenLastCalledWith('unmapped.custom_promoted_col', 'dyn-val', false);
+
+    await user.click(screen.getByRole('button', { name: 'gce_instance' }));
+    await user.click(await screen.findByText('Add to filter'));
+    expect(onAddToQuery).toHaveBeenLastCalledWith('gcp_resource_type', 'gce_instance', false);
+  });
+
+  it('keeps contextual prevalence actions for non-colliding vendor fields like unmapped.sha256', async () => {
+    const onSetQuery = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(['schema-fields'], { schema: 'ocsf', fields: [] });
+    const hash = 'a'.repeat(64);
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <FieldValueMenu
+            fieldName="unmapped.sha256"
+            value={hash}
+            displayValue={hash}
+            onAddToQuery={vi.fn()}
+            onSetQuery={onSetQuery}
+            query="*"
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: hash }));
+    await user.click(await screen.findByText('Check prevalence'));
+    expect(onSetQuery).toHaveBeenCalledWith(`sha256="${hash}" | prevalence enrich=true window=24h`);
+  });
 });

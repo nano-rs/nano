@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::DateTime;
+use nano_spool::query::npl::{OptimizedNplPlan, PipeStage};
 use nano_spool::types::{PrevalenceEntityKind, PrevalenceSnapshot};
 use nanosiem_core::extensions::{AiClient, AiPipeCharge};
 use nanosiem_core::inputlookup::{InputLookupFormat, InputLookupParams, UrlTemplate};
@@ -5404,7 +5405,7 @@ pub(crate) fn validate_rex_pattern_safety(pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_named_capture_groups(pattern: &str) -> Vec<String> {
+pub(super) fn extract_named_capture_groups(pattern: &str) -> Vec<String> {
     let mut names = Vec::new();
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0usize;
@@ -5468,12 +5469,11 @@ fn apply_rex_stage(
         validate_rex_pattern_safety(sed_pat)?;
     }
 
-    let resolved_field = field.map(|f| map_udm_to_ocsf_field(f).into_owned());
     let group_names = extract_named_capture_groups(pattern);
 
     // Validate pattern compiles cleanly even when `rows` is empty.
     let probe_cmd = Command::Rex {
-        field: resolved_field.clone(),
+        field: field.map(str::to_string),
         pattern: pattern.to_string(),
         mode: mode.clone(),
     };
@@ -5484,6 +5484,17 @@ fn apply_rex_stage(
         return Ok(rows);
     }
 
+    // Resolve `field` row-awarely after checking rows: derived top-level keys created by
+    // upstream `eval`/`spath`/`lookup` stay unprefixed, while bare vendor keys still fall
+    // back to `unmapped.<field>` when absent at top level.
+    let empty_created = HashSet::new();
+    let resolved_field = field.map(|f| normalize_post_field_name_for_rows(f, &rows, &empty_created));
+    let exec_cmd = Command::Rex {
+        field: resolved_field.clone(),
+        pattern: pattern.to_string(),
+        mode: mode.clone(),
+    };
+
     // Standard single-match extract, unnamed extract, or sed mode -> direct linear-time
     // `regex::Regex` execution via `nanosiem-core`'s post-processor.
     let wants_multi_match = matches!(mode, RexMode::Extract)
@@ -5491,7 +5502,7 @@ fn apply_rex_stage(
         && matches!(max_match, Some(0) | Some(2..));
 
     if !wants_multi_match {
-        let pp = apply_post_prevalence_commands(rows, &[probe_cmd]).map_err(|e| e.to_string())?;
+        let pp = apply_post_prevalence_commands(rows, &[exec_cmd]).map_err(|e| e.to_string())?;
         return Ok(pp.results);
     }
 
@@ -5637,7 +5648,6 @@ fn apply_spath_stage_with_budget(
     path: Option<&str>,
     max_resident_bytes: usize,
 ) -> Result<Vec<Value>, String> {
-    let input_mapped = input.map(|f| map_udm_to_ocsf_field(f).into_owned());
     let mut out = Vec::with_capacity(rows.len());
     let mut resident_bytes = 0usize;
 
@@ -5645,7 +5655,9 @@ fn apply_spath_stage_with_budget(
         if idx % 256 == 0 {
             check_post_pipe_cancelled()?;
         }
-        let parsed_doc: Option<Value> = if let Some(ref field) = input_mapped {
+        // Pass raw `input` to `get_row_field`, which checks top-level derived keys first
+        // (`row.get(raw_input)`) before falling back to `map_udm_to_ocsf_field` (`unmapped.*`).
+        let parsed_doc: Option<Value> = if let Some(field) = input {
             get_row_field(&row, field).and_then(parse_json_or_clone)
         } else {
             // Default SPL/OCSF fallback chain: `raw_data` -> `event` -> `message` -> `unmapped` -> row itself.
@@ -5922,15 +5934,17 @@ fn apply_mvexpand_stage_with_budget_and_head(
             }
             break;
         }
-        // Remove BOTH `field` and its mapped OCSF alias (when aliased) BEFORE cloning sibling
-        // rows so the unexpanded source array is never duplicated across 100k expanded clones.
-        let direct_val = remove_row_field(&mut row, field);
-        let mapped_val = if resolved.as_ref() != field {
-            remove_row_field(&mut row, resolved.as_ref())
-        } else {
-            None
-        };
-        let Some(val) = direct_val.or(mapped_val) else {
+        // Remove `field` first and ONLY fall back to removing its mapped OCSF alias lazily
+        // when `field` itself is absent — so expanding a derived `foo` never deletes an
+        // unrelated `unmapped.foo` on the same row while still stripping aliased arrays
+        // (`src_ip` -> `src_endpoint.ip`) before cloning sibling rows.
+        let Some(val) = remove_row_field(&mut row, field).or_else(|| {
+            if resolved.as_ref() != field {
+                remove_row_field(&mut row, resolved.as_ref())
+            } else {
+                None
+            }
+        }) else {
             continue;
         };
 
@@ -8720,9 +8734,34 @@ fn rows_contain_key<R: Borrow<Value>>(rows: &[R], key: &str) -> bool {
         .any(|r| r.borrow().as_object().is_some_and(|o| o.contains_key(key)))
 }
 
+/// Return the leading object root of a dotted field path (`root.sub...`) when it
+/// can name a derived/nested row object (excluding the reserved `unmapped` and
+/// `ext` spill namespaces, matching `get_row_field`, `Fable R2 P1-3`).
+fn derived_object_root(key: &str) -> Option<&str> {
+    key.split_once('.').map(|(root, _)| root).filter(|root| {
+        !root.is_empty()
+            && !root.eq_ignore_ascii_case("unmapped")
+            && !root.eq_ignore_ascii_case("ext")
+    })
+}
+
+/// Returns `true` when `key` exists verbatim as a top-level key in any row OR when
+/// `key` is a dotted path (`root.sub...`) whose non-`unmapped`/`ext` root exists as a
+/// JSON object in any row (e.g. `| spath output=j` followed by `j.user.type`, or
+/// OTel `attributes.env` over `{"attributes": {"env": "prod"}}`, `Fable R2 P1-3`).
+fn rows_contain_key_or_object_root<R: Borrow<Value>>(rows: &[R], key: &str) -> bool {
+    let dot_root = derived_object_root(key);
+    rows.iter().any(|r| {
+        r.borrow().as_object().is_some_and(|o| {
+            o.contains_key(key)
+                || dot_root.is_some_and(|root| o.get(root).is_some_and(Value::is_object))
+        })
+    })
+}
+
 fn post_filter_candidate_fields<R: Borrow<Value>>(field: &str, rows: &[R]) -> Vec<String> {
     let trimmed = field.trim();
-    if trimmed.is_empty() || rows_contain_key(rows, trimmed) {
+    if trimmed.is_empty() || rows_contain_key_or_object_root(rows, trimmed) {
         return vec![trimmed.to_string()];
     }
     if matches!(trimmed, "user" | "username" | "src_user") {
@@ -8862,8 +8901,13 @@ fn normalize_post_field_name_for_rows<R: Borrow<Value>>(
     if trimmed.is_empty() {
         return String::new();
     }
-    // Preserve eval-created / already-present top-level keys on post-pipeline rows (A3.9).
-    if created_in_stage.contains(trimmed) || rows_contain_key(rows, trimmed) {
+    // Preserve eval-created / already-present top-level keys AND dotted paths into
+    // derived/nested JSON objects (e.g. `spath output=j` -> `j.user.type`, OTel
+    // `attributes.env`, `A3.9` + `Fable R2 P1-3`).
+    if created_in_stage.contains(trimmed)
+        || derived_object_root(trimmed).is_some_and(|root| created_in_stage.contains(root))
+        || rows_contain_key_or_object_root(rows, trimmed)
+    {
         return trimmed.to_string();
     }
     if matches!(trimmed, "user" | "username" | "src_user") {
@@ -9938,6 +9982,11 @@ pub fn get_row_field<'a>(row: &'a Value, path: &str) -> Option<&'a Value> {
     if let Some(v) = row.get(path) {
         return Some(v);
     }
+    if path.contains('.') && !path.starts_with("ext.") {
+        if let Some(v) = path.split('.').try_fold(row, |cur, seg| cur.get(seg)) {
+            return Some(v);
+        }
+    }
     let norm = normalize_post_field_name(path);
     if norm != path {
         if let Some(v) = row.get(&norm) {
@@ -10299,15 +10348,257 @@ pub fn command_needs_post_pipeline(cmd: &Command) -> bool {
     }
 }
 
+const PREVALENCE_OUTPUT_COLUMNS: &[&str] = &[
+    "host_count",
+    "is_rare",
+    "prevalence_score",
+    "prevalence_type",
+    "prevalence_artifact",
+    "total_occurrences",
+    "first_seen",
+    "last_seen",
+    "hash_prevalence",
+    "hash_first_seen",
+    "domain_prevalence",
+    "domain_first_seen",
+    "registered_domain_prevalence",
+    "registered_domain_first_seen",
+    "ip_prevalence",
+    "ip_first_seen",
+    "src_ip_prevalence",
+    "src_ip_first_seen",
+    "web_src_ip_prevalence",
+    "web_src_ip_first_seen",
+    "process_prevalence",
+    "process_first_seen",
+    "parent_child_prevalence",
+    "parent_child_first_seen",
+];
+
+/// Collect `(non_rename_derived, rename_targets)` produced by native prefix [`PipeStage`]s
+/// so downstream post-pipeline required-column planning:
+/// - Skips fields computed by prefix `eval`/`stats`/`eventstats`/`timechart`/`top`/`rare`/
+///   `bin`/`rex`/`prevalence`/`fillnull` (preventing phantom `unmapped.<derived>` scans and
+///   unnecessary `unmapped_tail` decompression).
+/// - Keeps prefix `rename` targets unprefixed so reverse-walk rename back-propagation matches
+///   `required_columns.contains(new)` and pulls the pre-rename storage source column into
+///   `required_columns`.
+pub fn collect_prefix_stage_derived_fields(
+    stages: &[PipeStage],
+) -> (HashSet<String>, HashSet<String>) {
+    let mut non_rename_derived = HashSet::new();
+    let mut rename_targets = HashSet::new();
+    for stage in stages {
+        match stage {
+            PipeStage::Eval { target, .. } => {
+                non_rename_derived.insert(target.clone());
+                rename_targets.remove(target);
+            }
+            PipeStage::Rename(mappings) => {
+                for (old, new) in mappings {
+                    if non_rename_derived.contains(old) {
+                        non_rename_derived.insert(new.clone());
+                        rename_targets.remove(new);
+                    } else {
+                        rename_targets.insert(new.clone());
+                        non_rename_derived.remove(new);
+                    }
+                }
+            }
+            PipeStage::Stats { aggs, .. } | PipeStage::Eventstats { aggs, .. } => {
+                for a in aggs {
+                    non_rename_derived.insert(a.alias.clone());
+                    rename_targets.remove(&a.alias);
+                }
+            }
+            PipeStage::Timechart { aggs, .. } => {
+                for col in ["time_bucket", "_time"] {
+                    non_rename_derived.insert(col.to_string());
+                    rename_targets.remove(col);
+                }
+                for a in aggs {
+                    non_rename_derived.insert(a.alias.clone());
+                    rename_targets.remove(&a.alias);
+                }
+            }
+            PipeStage::Top { show_percent, .. } => {
+                non_rename_derived.insert("count".to_string());
+                rename_targets.remove("count");
+                if *show_percent {
+                    non_rename_derived.insert("percent".to_string());
+                    rename_targets.remove("percent");
+                }
+            }
+            PipeStage::Rare { .. } => {
+                for col in ["count", "percent"] {
+                    non_rename_derived.insert(col.to_string());
+                    rename_targets.remove(col);
+                }
+            }
+            PipeStage::Bin { field, alias, .. } => {
+                if let Some(a) = alias {
+                    non_rename_derived.insert(a.clone());
+                    rename_targets.remove(a);
+                } else if matches!(
+                    field.as_str(),
+                    "event_time_ms" | "time" | "_time" | "timestamp"
+                ) {
+                    non_rename_derived.insert("time_bucket".to_string());
+                    rename_targets.remove("time_bucket");
+                }
+            }
+            PipeStage::Rex {
+                pattern,
+                sed_replacement,
+                ..
+            } => {
+                if sed_replacement.is_none() {
+                    let caps = extract_named_capture_groups(pattern);
+                    if caps.is_empty() {
+                        non_rename_derived.insert("rex_matches".to_string());
+                        rename_targets.remove("rex_matches");
+                    } else {
+                        for g in caps {
+                            rename_targets.remove(&g);
+                            non_rename_derived.insert(g);
+                        }
+                    }
+                }
+            }
+            PipeStage::Prevalence { .. } => {
+                for &col in PREVALENCE_OUTPUT_COLUMNS {
+                    non_rename_derived.insert(col.to_string());
+                    rename_targets.remove(col);
+                }
+            }
+            PipeStage::FillNull { fields, .. } => {
+                for f in fields {
+                    non_rename_derived.insert(f.clone());
+                    rename_targets.remove(f);
+                }
+            }
+            PipeStage::Where(_)
+            | PipeStage::DropColumns(_)
+            | PipeStage::Dedup { .. }
+            | PipeStage::Sort(_)
+            | PipeStage::Head(_)
+            | PipeStage::Table(_)
+            | PipeStage::Join { .. }
+            | PipeStage::AsofJoin { .. } => {}
+        }
+    }
+    (non_rename_derived, rename_targets)
+}
+
+/// Merge post-pipeline required columns into `exec_plan` using prefix-stage derived-field
+/// tracking and reverse-walk `Rename` back-propagation, then remove synthetic post-rename
+/// target names that were not real pre-rename storage columns.
+pub fn apply_post_stage_required_columns(
+    exec_plan: &mut OptimizedNplPlan,
+    post_stages: &[PostPipeStage],
+) {
+    let (prefix_derived, prefix_rename_targets) =
+        collect_prefix_stage_derived_fields(&exec_plan.stages);
+    let pre_existing_req = exec_plan.required_columns.clone();
+    let pre_existing_pre = exec_plan.pre_join_columns.clone();
+    let mut synthetic_req: HashSet<String> = HashSet::new();
+    let mut synthetic_pre: HashSet<String> = HashSet::new();
+
+    for col in collect_post_stage_required_fields_with_derived(
+        post_stages,
+        &prefix_derived,
+        &prefix_rename_targets,
+    ) {
+        let is_rename_target = prefix_rename_targets.contains(&col);
+        if exec_plan.required_columns.insert(col.clone())
+            && is_rename_target
+            && !pre_existing_req.contains(&col)
+        {
+            synthetic_req.insert(col.clone());
+        }
+        if exec_plan.pre_join_columns.insert(col.clone())
+            && is_rename_target
+            && !pre_existing_pre.contains(&col)
+        {
+            synthetic_pre.insert(col);
+        }
+    }
+
+    // Back-propagate post-stage required columns through prefix `Rename` stages
+    // (walking in reverse to handle chained renames) BEFORE disabling `select_all_fields`,
+    // because `optimize_plan` left `old` out of `required_columns` while
+    // `select_all_fields` was `true`.
+    for stage in exec_plan.stages.iter().rev() {
+        if let PipeStage::Rename(mappings) = stage {
+            for (old, new) in mappings.iter().rev() {
+                let hit_req = exec_plan.required_columns.contains(new);
+                let hit_pre = exec_plan.pre_join_columns.contains(new);
+                if hit_req || hit_pre {
+                    let old_is_chained_target = prefix_rename_targets.contains(old);
+                    if old != new {
+                        if synthetic_req.remove(new) {
+                            exec_plan.required_columns.remove(new);
+                        }
+                        if synthetic_pre.remove(new) {
+                            exec_plan.pre_join_columns.remove(new);
+                        }
+                    }
+                    if exec_plan.required_columns.insert(old.clone())
+                        && old_is_chained_target
+                        && !pre_existing_req.contains(old)
+                    {
+                        synthetic_req.insert(old.clone());
+                    }
+                    if exec_plan.pre_join_columns.insert(old.clone())
+                        && old_is_chained_target
+                        && !pre_existing_pre.contains(old)
+                    {
+                        synthetic_pre.insert(old.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Collect ALL OCSF column names explicitly referenced by post-pipeline stages (including
 /// `where`, `eval`, `stats`, `timechart`, `top`, `rare`, `dedup`, `sort`, `join`, `lookup`,
 /// `sequence`, `funnel`, `anomaly`, `transaction`, `mvexpand`, `spath`, `rex`, `fillnull`,
 /// `table`, `fields`, `rename`, `risk`, `bin`, `prevalence`) so the prefix scan materializes
 /// every referenced scalar & Dremel array leaf column instead of pruning them away as `null`.
 pub fn collect_post_stage_required_fields(stages: &[PostPipeStage]) -> Vec<String> {
-    fn insert_field(out: &mut BTreeSet<String>, field: &str) {
+    let empty = HashSet::new();
+    collect_post_stage_required_fields_with_derived(stages, &empty, &empty)
+}
+
+/// Like [`collect_post_stage_required_fields`], seeded with fields already derived by
+/// prefix stages (`initial_derived`) and prefix `rename` targets (`initial_rename_targets`):
+/// - Fields in `initial_derived` are skipped so references never map through
+///   `map_udm_to_ocsf_field` into phantom `unmapped.<derived>` storage requests.
+/// - Fields in `initial_rename_targets` emit their raw target name so callers can
+///   back-propagate them through prefix `Rename` stages to the real source column.
+pub fn collect_post_stage_required_fields_with_derived(
+    stages: &[PostPipeStage],
+    initial_derived: &HashSet<String>,
+    initial_rename_targets: &HashSet<String>,
+) -> Vec<String> {
+    fn insert_field(
+        out: &mut BTreeSet<String>,
+        field: &str,
+        derived: &HashSet<String>,
+        rename_targets: &HashSet<String>,
+    ) {
         let trimmed = field.trim();
-        if trimmed.is_empty() || trimmed == "*" || trimmed.contains('*') {
+        if trimmed.is_empty()
+            || trimmed == "*"
+            || trimmed.contains('*')
+            || derived.contains(trimmed)
+            || derived_object_root(trimmed).is_some_and(|root| derived.contains(root))
+        {
+            return;
+        }
+        if rename_targets.contains(trimmed) {
+            out.insert(trimmed.to_string());
             return;
         }
         let mapped = map_udm_to_ocsf_field(trimmed).into_owned();
@@ -10319,64 +10610,104 @@ pub fn collect_post_stage_required_fields(stages: &[PostPipeStage]) -> Vec<Strin
         }
     }
 
-    fn collect_eval_fields(expr: &EvalExpression, out: &mut BTreeSet<String>) {
+    fn collect_eval_fields(
+        expr: &EvalExpression,
+        out: &mut BTreeSet<String>,
+        derived: &HashSet<String>,
+        rename_targets: &HashSet<String>,
+    ) {
         match expr {
-            EvalExpression::Field(f) => insert_field(out, f),
+            EvalExpression::Field(f) => insert_field(out, f, derived, rename_targets),
             EvalExpression::Literal(_) => {}
             EvalExpression::BinaryOp { left, right, .. } => {
-                collect_eval_fields(left, out);
-                collect_eval_fields(right, out);
+                collect_eval_fields(left, out, derived, rename_targets);
+                collect_eval_fields(right, out, derived, rename_targets);
             }
             EvalExpression::FunctionCall { args, .. } => {
                 for a in args {
-                    collect_eval_fields(a, out);
+                    collect_eval_fields(a, out, derived, rename_targets);
                 }
             }
         }
     }
 
-    fn collect_search_fields(expr: &SearchExpr, out: &mut BTreeSet<String>) {
+    fn collect_search_fields(
+        expr: &SearchExpr,
+        out: &mut BTreeSet<String>,
+        derived: &HashSet<String>,
+        rename_targets: &HashSet<String>,
+    ) {
         match expr {
             SearchExpr::FieldFilter { field, .. }
             | SearchExpr::InList { field, .. }
-            | SearchExpr::InSubsearch { field, .. } => insert_field(out, field),
+            | SearchExpr::InSubsearch { field, .. } => {
+                insert_field(out, field, derived, rename_targets)
+            }
             SearchExpr::FieldFunctionFilter {
                 field, function, ..
             } => {
-                insert_field(out, field);
-                collect_eval_fields(function, out);
+                insert_field(out, field, derived, rename_targets);
+                collect_eval_fields(function, out, derived, rename_targets);
             }
-            SearchExpr::FunctionFilter { function, .. } => collect_eval_fields(function, out),
+            SearchExpr::FunctionFilter { function, .. } => {
+                collect_eval_fields(function, out, derived, rename_targets)
+            }
             SearchExpr::BooleanFunction(e) | SearchExpr::EvalPredicate(e) => {
-                collect_eval_fields(e, out)
+                collect_eval_fields(e, out, derived, rename_targets)
             }
             SearchExpr::And(l, r) | SearchExpr::Or(l, r) => {
-                collect_search_fields(l, out);
-                collect_search_fields(r, out);
+                collect_search_fields(l, out, derived, rename_targets);
+                collect_search_fields(r, out, derived, rename_targets);
             }
-            SearchExpr::Not(inner) | SearchExpr::Group(inner) => collect_search_fields(inner, out),
+            SearchExpr::Not(inner) | SearchExpr::Group(inner) => {
+                collect_search_fields(inner, out, derived, rename_targets)
+            }
             SearchExpr::Keyword(_)
             | SearchExpr::LiteralComparison { .. }
             | SearchExpr::IocMatch { .. } => {}
         }
     }
 
-    fn collect_agg_fields(aggs: &[Aggregation], out: &mut BTreeSet<String>) {
+    fn collect_agg_fields(
+        aggs: &[Aggregation],
+        out: &mut BTreeSet<String>,
+        derived: &HashSet<String>,
+        rename_targets: &HashSet<String>,
+    ) {
         for agg in aggs {
             if let Some(ref f) = agg.field {
-                insert_field(out, f);
+                insert_field(out, f, derived, rename_targets);
             }
             if let Some(ref expr) = agg.field_expr {
-                collect_eval_fields(expr, out);
+                collect_eval_fields(expr, out, derived, rename_targets);
             }
             if let Some(ref cond) = agg.condition {
-                collect_eval_fields(cond, out);
+                collect_eval_fields(cond, out, derived, rename_targets);
             }
             if matches!(
                 agg.func,
-                CoreAggFunc::Earliest | CoreAggFunc::Latest | CoreAggFunc::Sparkline | CoreAggFunc::Rate
+                CoreAggFunc::Earliest
+                    | CoreAggFunc::Latest
+                    | CoreAggFunc::Sparkline
+                    | CoreAggFunc::Rate
             ) {
                 out.insert("event_time_ms".to_string());
+            }
+        }
+    }
+
+    fn record_agg_outputs(aggs: &[Aggregation], derived: &mut HashSet<String>) {
+        for agg in aggs {
+            if let Some(ref alias) = agg.alias {
+                derived.insert(alias.clone());
+            }
+            let func_name = agg.func.as_str();
+            derived.insert(func_name.to_string());
+            if let Some(ref f) = agg.field {
+                if f != "*" {
+                    derived.insert(format!("{func_name}_{f}"));
+                    derived.insert(format!("{func_name}({f})"));
+                }
             }
         }
     }
@@ -10385,9 +10716,11 @@ pub fn collect_post_stage_required_fields(stages: &[PostPipeStage]) -> Vec<Strin
         field: Option<&str>,
         conditions: &[PrevalenceCondition],
         fields: &mut BTreeSet<String>,
+        derived: &HashSet<String>,
+        rename_targets: &HashSet<String>,
     ) {
         if let Some(f) = field {
-            insert_field(fields, f);
+            insert_field(fields, f, derived, rename_targets);
             // Bare `| prevalence src_endpoint.ip` routes web rows to `WebSrcIp`, so retain web classifiers.
             let lower_f = f.to_ascii_lowercase();
             if lower_f == "src_endpoint.ip" || lower_f.contains("src_ip") {
@@ -10460,10 +10793,20 @@ pub fn collect_post_stage_required_fields(stages: &[PostPipeStage]) -> Vec<Strin
     }
 
     let mut fields = BTreeSet::new();
+    let mut derived: HashSet<String> = initial_derived.clone();
+    let rename_targets = initial_rename_targets;
     for stage in stages {
         match stage {
-            PostPipeStage::Rex { field, .. } => {
-                insert_field(&mut fields, field.as_deref().unwrap_or("message"));
+            PostPipeStage::Rex { field, pattern, .. } => {
+                insert_field(
+                    &mut fields,
+                    field.as_deref().unwrap_or("message"),
+                    &derived,
+                    rename_targets,
+                );
+                for g in extract_named_capture_groups(pattern) {
+                    derived.insert(g);
+                }
             }
             PostPipeStage::Transaction {
                 fields: tx_fields,
@@ -10473,36 +10816,68 @@ pub fn collect_post_stage_required_fields(stages: &[PostPipeStage]) -> Vec<Strin
             } => {
                 fields.insert("event_time_ms".to_string());
                 for f in tx_fields {
-                    insert_field(&mut fields, f);
+                    insert_field(&mut fields, f, &derived, rename_targets);
                 }
                 if let Some(sw) = startswith {
-                    collect_search_fields(sw, &mut fields);
+                    collect_search_fields(sw, &mut fields, &derived, rename_targets);
                 }
                 if let Some(ew) = endswith {
-                    collect_search_fields(ew, &mut fields);
+                    collect_search_fields(ew, &mut fields, &derived, rename_targets);
+                }
+                for out_col in ["duration", "eventcount", "closed_txn"] {
+                    derived.insert(out_col.to_string());
                 }
             }
             PostPipeStage::Prevalence { field, conditions } => {
-                collect_prevalence_fields(field.as_deref(), conditions, &mut fields);
+                collect_prevalence_fields(
+                    field.as_deref(),
+                    conditions,
+                    &mut fields,
+                    &derived,
+                    rename_targets,
+                );
+                for &out_col in PREVALENCE_OUTPUT_COLUMNS {
+                    derived.insert(out_col.to_string());
+                }
             }
             PostPipeStage::Command(cmd) => match cmd {
-                Command::Where { condition } => collect_search_fields(condition, &mut fields),
+                Command::Where { condition } => {
+                    collect_search_fields(condition, &mut fields, &derived, rename_targets)
+                }
                 Command::Eval { assignments } => {
                     for a in assignments {
-                        collect_eval_fields(&a.expression, &mut fields);
+                        collect_eval_fields(&a.expression, &mut fields, &derived, rename_targets);
+                        derived.insert(a.field.clone());
                     }
                 }
-                Command::Mvexpand { field, .. } => insert_field(&mut fields, field),
-                Command::Spath { input, .. } => {
+                Command::Mvexpand { field, .. } => {
+                    insert_field(&mut fields, field, &derived, rename_targets)
+                }
+                Command::Spath {
+                    input,
+                    output,
+                    path,
+                } => {
                     if let Some(f) = input {
-                        insert_field(&mut fields, f);
+                        insert_field(&mut fields, f, &derived, rename_targets);
                     } else {
                         fields.insert("raw_data".to_string());
                         fields.insert("message".to_string());
                     }
+                    if let Some(out_col) = output.as_deref().or(path.as_deref()) {
+                        derived.insert(out_col.to_string());
+                    }
                 }
-                Command::Rex { field, .. } => {
-                    insert_field(&mut fields, field.as_deref().unwrap_or("message"));
+                Command::Rex { field, pattern, .. } => {
+                    insert_field(
+                        &mut fields,
+                        field.as_deref().unwrap_or("message"),
+                        &derived,
+                        rename_targets,
+                    );
+                    for g in extract_named_capture_groups(pattern) {
+                        derived.insert(g);
+                    }
                 }
                 Command::Stats {
                     aggregations,
@@ -10521,12 +10896,13 @@ pub fn collect_post_stage_required_fields(stages: &[PostPipeStage]) -> Vec<Strin
                     group_by,
                     ..
                 } => {
-                    collect_agg_fields(aggregations, &mut fields);
+                    collect_agg_fields(aggregations, &mut fields, &derived, rename_targets);
                     if let Some(gb) = group_by {
                         for g in gb {
-                            insert_field(&mut fields, g);
+                            insert_field(&mut fields, g, &derived, rename_targets);
                         }
                     }
+                    record_agg_outputs(aggregations, &mut derived);
                 }
                 Command::Timechart {
                     aggregations,
@@ -10534,10 +10910,13 @@ pub fn collect_post_stage_required_fields(stages: &[PostPipeStage]) -> Vec<Strin
                     ..
                 } => {
                     fields.insert("event_time_ms".to_string());
-                    collect_agg_fields(aggregations, &mut fields);
+                    collect_agg_fields(aggregations, &mut fields, &derived, rename_targets);
                     for s in split_by {
-                        insert_field(&mut fields, s);
+                        insert_field(&mut fields, s, &derived, rename_targets);
                     }
+                    record_agg_outputs(aggregations, &mut derived);
+                    derived.insert("time_bucket".to_string());
+                    derived.insert("_time".to_string());
                 }
                 Command::Top {
                     field, by_fields, ..
@@ -10545,49 +10924,61 @@ pub fn collect_post_stage_required_fields(stages: &[PostPipeStage]) -> Vec<Strin
                 | Command::Rare {
                     field, by_fields, ..
                 } => {
-                    insert_field(&mut fields, field);
+                    insert_field(&mut fields, field, &derived, rename_targets);
                     for bf in by_fields {
-                        insert_field(&mut fields, bf);
+                        insert_field(&mut fields, bf, &derived, rename_targets);
                     }
+                    derived.insert("count".to_string());
+                    derived.insert("percent".to_string());
                 }
                 Command::Dedup { fields: dfs, .. } => {
                     for f in dfs {
-                        insert_field(&mut fields, f);
+                        insert_field(&mut fields, f, &derived, rename_targets);
                     }
                 }
                 Command::Sort { fields: sfs, .. } => {
                     for sf in sfs {
-                        insert_field(&mut fields, &sf.field);
+                        insert_field(&mut fields, &sf.field, &derived, rename_targets);
                     }
                 }
                 Command::Table { fields: tfs } => {
                     for tf in tfs {
-                        insert_field(&mut fields, &tf.name);
+                        insert_field(&mut fields, &tf.name, &derived, rename_targets);
+                        if let Some(ref alias) = tf.alias {
+                            derived.insert(alias.clone());
+                        }
                     }
                 }
                 Command::Fields { fields: flds, .. } => {
                     for f in flds {
-                        insert_field(&mut fields, f);
+                        insert_field(&mut fields, f, &derived, rename_targets);
                     }
                 }
                 Command::Rename { mappings } => {
                     for m in mappings {
-                        insert_field(&mut fields, &m.from);
+                        insert_field(&mut fields, &m.from, &derived, rename_targets);
+                        derived.insert(m.to.clone());
                     }
                 }
                 Command::Fillnull {
                     fields: Some(flds), ..
                 } => {
                     for f in flds {
-                        insert_field(&mut fields, f);
+                        insert_field(&mut fields, f, &derived, rename_targets);
                     }
                 }
-                Command::Bin { field, .. } => {
+                Command::Bin { field, alias, .. } => {
                     if let Some(f) = field {
-                        insert_field(&mut fields, f);
+                        insert_field(&mut fields, f, &derived, rename_targets);
                     } else {
                         fields.insert("event_time_ms".to_string());
                     }
+                    derived.insert(
+                        alias
+                            .clone()
+                            .or_else(|| field.clone())
+                            .unwrap_or_else(|| "time_bucket".to_string()),
+                    );
                 }
                 Command::Transaction {
                     fields: tx_fields,
@@ -10597,13 +10988,16 @@ pub fn collect_post_stage_required_fields(stages: &[PostPipeStage]) -> Vec<Strin
                 } => {
                     fields.insert("event_time_ms".to_string());
                     for f in tx_fields {
-                        insert_field(&mut fields, f);
+                        insert_field(&mut fields, f, &derived, rename_targets);
                     }
                     if let Some(sw) = startswith {
-                        collect_search_fields(sw, &mut fields);
+                        collect_search_fields(sw, &mut fields, &derived, rename_targets);
                     }
                     if let Some(ew) = endswith {
-                        collect_search_fields(ew, &mut fields);
+                        collect_search_fields(ew, &mut fields, &derived, rename_targets);
+                    }
+                    for out_col in ["duration", "eventcount", "closed_txn"] {
+                        derived.insert(out_col.to_string());
                     }
                 }
                 Command::Sequence {
@@ -10614,13 +11008,13 @@ pub fn collect_post_stage_required_fields(stages: &[PostPipeStage]) -> Vec<Strin
                 } => {
                     fields.insert("event_time_ms".to_string());
                     for g in group_by {
-                        insert_field(&mut fields, g);
+                        insert_field(&mut fields, g, &derived, rename_targets);
                     }
                     for c in conditions {
-                        collect_search_fields(c, &mut fields);
+                        collect_search_fields(c, &mut fields, &derived, rename_targets);
                     }
                     for cf in capture_fields {
-                        insert_field(&mut fields, cf);
+                        insert_field(&mut fields, cf, &derived, rename_targets);
                     }
                 }
                 Command::Funnel {
@@ -10628,45 +11022,68 @@ pub fn collect_post_stage_required_fields(stages: &[PostPipeStage]) -> Vec<Strin
                 } => {
                     fields.insert("event_time_ms".to_string());
                     for g in group_by {
-                        insert_field(&mut fields, g);
+                        insert_field(&mut fields, g, &derived, rename_targets);
                     }
                     for (_, step) in steps {
-                        collect_search_fields(step, &mut fields);
+                        collect_search_fields(step, &mut fields, &derived, rename_targets);
                     }
                 }
                 Command::Anomaly {
                     field, by_fields, ..
                 } => {
                     if let Some((_, arg)) = parse_inline_agg_call(field) {
-                        insert_field(&mut fields, arg);
+                        insert_field(&mut fields, arg, &derived, rename_targets);
                     } else {
-                        insert_field(&mut fields, field);
+                        insert_field(&mut fields, field, &derived, rename_targets);
                     }
                     for bf in by_fields {
-                        insert_field(&mut fields, bf);
+                        insert_field(&mut fields, bf, &derived, rename_targets);
+                    }
+                    for out_col in [
+                        "anomaly_score",
+                        "is_anomaly",
+                        "avg_val",
+                        "stddev_val",
+                        "median_val",
+                        "mad_val",
+                    ] {
+                        derived.insert(out_col.to_string());
                     }
                 }
                 Command::Join { fields: jfs, .. } => {
                     for f in jfs {
-                        insert_field(&mut fields, f);
+                        insert_field(&mut fields, f, &derived, rename_targets);
                     }
                 }
                 Command::Lookup {
                     event_field,
                     key_field,
+                    output_fields,
+                    output_renames,
                     ..
                 } => {
                     let ef = Command::lookup_event_field(event_field, key_field);
-                    insert_field(&mut fields, &ef);
+                    insert_field(&mut fields, &ef, &derived, rename_targets);
+                    if let Some(ofs) = output_fields {
+                        for f in ofs {
+                            derived.insert(f.clone());
+                        }
+                    }
+                    for r in output_renames {
+                        derived.insert(r.to.clone());
+                    }
                 }
                 Command::InputLookup {
                     key_field: Some(kf),
                     ..
                 } => {
-                    insert_field(&mut fields, kf);
+                    insert_field(&mut fields, kf, &derived, rename_targets);
                 }
                 Command::Prevalence { conditions, .. } => {
-                    collect_prevalence_fields(None, conditions, &mut fields);
+                    collect_prevalence_fields(None, conditions, &mut fields, &derived, rename_targets);
+                    for &out_col in PREVALENCE_OUTPUT_COLUMNS {
+                        derived.insert(out_col.to_string());
+                    }
                 }
                 Command::Risk {
                     score,
@@ -10675,17 +11092,26 @@ pub fn collect_post_stage_required_fields(stages: &[PostPipeStage]) -> Vec<Strin
                     ..
                 } => {
                     if let nanosiem_core::query::RiskScoreExpr::Dynamic(expr) = score {
-                        collect_eval_fields(expr, &mut fields);
+                        collect_eval_fields(expr, &mut fields, &derived, rename_targets);
                     }
                     if let Some(ef) = entity_field {
-                        insert_field(&mut fields, ef);
+                        insert_field(&mut fields, ef, &derived, rename_targets);
                     }
                     if let Some(fac) = factor {
-                        collect_eval_fields(fac, &mut fields);
+                        collect_eval_fields(fac, &mut fields, &derived, rename_targets);
+                    }
+                    for out_col in [
+                        "risk_score",
+                        "raw_risk_score",
+                        "risk_entity",
+                        "risk_level",
+                        "risk_factors",
+                    ] {
+                        derived.insert(out_col.to_string());
                     }
                 }
                 Command::ResolveIdentity { field, .. } => {
-                    insert_field(&mut fields, field);
+                    insert_field(&mut fields, field, &derived, rename_targets);
                 }
                 _ => {}
             },
@@ -14265,5 +14691,235 @@ mod tests {
         )
         .unwrap();
         resolve_non_duckdb_in_subsearches(&mut q_in, &ctx, false).unwrap();
+    }
+
+    #[test]
+    fn bare_vendor_review_rex_spath_mvexpand_and_required_fields_regressions() {
+        use nanosiem_core::query::parse_query;
+
+        // 1. P0 #1: `eval -> spath` and `rex -> spath` MUST read derived top-level keys, not `unmapped.<derived>`.
+        let eval_spath_rows = vec![json!({
+            "message": "hello",
+            "unmapped.vendor_blob": "{\"k\":\"from_vendor\"}"
+        })];
+        let q1 = parse_query(r#"* | eval my_blob="{\"k\":\"from_eval\"}" | spath input=my_blob path=k output=extracted"#).unwrap();
+        let stages1 = unwind_cmds(&q1);
+        let res1 = execute_post_pipeline(eval_spath_rows, &stages1, &PostPipeContext::standalone(100))
+            .expect("eval -> spath succeeds");
+        assert_eq!(res1.rows[0]["extracted"], json!("from_eval"));
+
+        // `spath` on bare vendor field still resolves `unmapped.vendor_blob`!
+        let q1b = parse_query(r#"* | spath input=vendor_blob path=k output=extracted_vendor"#).unwrap();
+        let stages1b = unwind_cmds(&q1b);
+        let res1b = execute_post_pipeline(
+            vec![json!({ "unmapped.vendor_blob": "{\"k\":\"from_vendor\"}" })],
+            &stages1b,
+            &PostPipeContext::standalone(100),
+        )
+        .expect("bare vendor spath succeeds");
+        assert_eq!(res1b.rows[0]["extracted_vendor"], json!("from_vendor"));
+
+        // `rex -> spath`
+        let q1c = parse_query(r#"* | rex field=message "payload=(?<raw_json>\{.*\})" | spath input=raw_json path=role output=parsed_role"#).unwrap();
+        let stages1c = unwind_cmds(&q1c);
+        let res1c = execute_post_pipeline(
+            vec![json!({ "message": "payload={\"role\":\"admin\"}" })],
+            &stages1c,
+            &PostPipeContext::standalone(100),
+        )
+        .expect("rex -> spath succeeds");
+        assert_eq!(res1c.rows[0]["parsed_role"], json!("admin"));
+
+        // 2. P0 #1: `eval -> rex` (extract, mode=sed, and max_match=0) reads derived key!
+        let q2 = parse_query(r#"* | eval tmp_line="u=alice v=bob" | rex field=tmp_line "u=(?<who>\w+)""#).unwrap();
+        let stages2 = unwind_cmds(&q2);
+        let res2 = execute_post_pipeline(
+            vec![json!({ "message": "unused" })],
+            &stages2,
+            &PostPipeContext::standalone(100),
+        )
+        .expect("eval -> rex extract succeeds");
+        assert_eq!(res2.rows[0]["who"], json!("alice"));
+
+        let q2_sed = parse_query(r#"* | eval tmp_line="secret=1234" | rex field=tmp_line mode=sed "s/1234/REDACTED/""#).unwrap();
+        let stages2_sed = unwind_cmds(&q2_sed);
+        let res2_sed = execute_post_pipeline(
+            vec![json!({ "message": "unused" })],
+            &stages2_sed,
+            &PostPipeContext::standalone(100),
+        )
+        .expect("eval -> rex sed succeeds");
+        assert_eq!(res2_sed.rows[0]["tmp_line"], json!("secret=REDACTED"));
+
+        let q2_multi = parse_query(r#"* | eval tmp_line="a=1 a=2 a=3""#).unwrap();
+        let mut stages2_multi = unwind_cmds(&q2_multi);
+        stages2_multi.push(PostPipeStage::Rex {
+            field: Some("tmp_line".to_string()),
+            pattern: r"a=(?P<num>\d+)".to_string(),
+            mode: RexMode::Extract,
+            max_match: Some(0),
+        });
+        let res2_multi = execute_post_pipeline(
+            vec![json!({ "message": "unused" })],
+            &stages2_multi,
+            &PostPipeContext::standalone(100),
+        )
+        .expect("eval -> rex max_match=0 succeeds");
+        assert_eq!(res2_multi.rows[0]["num"], json!(["1", "2", "3"]));
+
+        // `rex` on bare vendor field still resolves `unmapped.vendor_msg`!
+        let q2_vendor = parse_query(r#"* | rex field=vendor_msg "code=(?<err_code>\d+)""#).unwrap();
+        let stages2_vendor = unwind_cmds(&q2_vendor);
+        let res2_vendor = execute_post_pipeline(
+            vec![json!({ "unmapped.vendor_msg": "code=503" })],
+            &stages2_vendor,
+            &PostPipeContext::standalone(100),
+        )
+        .expect("bare vendor rex succeeds");
+        assert_eq!(res2_vendor.rows[0]["err_code"], json!("503"));
+
+        // 3. P1 #5: `collect_post_stage_required_fields` does NOT map derived fields to `unmapped.<derived>`.
+        let q3 = parse_query(
+            r#"* | eval computed_val=message | rex field=computed_val "(?<cap_x>\w+)" | where cap_x="ok" | table computed_val, cap_x, gcp_resource_type"#,
+        )
+        .unwrap();
+        let stages3 = unwind_cmds(&q3);
+        let required = collect_post_stage_required_fields(&stages3);
+        assert!(required.contains(&"message".to_string()), "{required:?}");
+        assert!(
+            required.contains(&"unmapped.gcp_resource_type".to_string()),
+            "{required:?}"
+        );
+        assert!(
+            !required.iter().any(|c| c.contains("computed_val") || c.contains("cap_x")),
+            "derived fields must never request unmapped.* storage columns: {required:?}"
+        );
+
+        // 4. P2 #11: `mvexpand` on derived `foo` preserves unrelated `unmapped.foo` on the same row!
+        let mut warnings = Vec::new();
+        let mv_rows = vec![json!({
+            "foo": ["x", "y"],
+            "unmapped.foo": "keep_me"
+        })];
+        let expanded = apply_mvexpand_stage_with_budget(
+            mv_rows,
+            "foo",
+            None,
+            100,
+            MAX_POST_STAGE_RESIDENT_BYTES,
+            &mut warnings,
+        )
+        .expect("mvexpand derived foo succeeds");
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0]["foo"], json!("x"));
+        assert_eq!(expanded[0]["unmapped.foo"], json!("keep_me"));
+        assert_eq!(expanded[1]["foo"], json!("y"));
+        assert_eq!(expanded[1]["unmapped.foo"], json!("keep_me"));
+    }
+
+    #[test]
+    fn fable_r2_p1_3_dotted_access_into_derived_and_nested_objects_in_where_eval_rex() {
+        fn unwind_cmds(q: &Query) -> Vec<PostPipeStage> {
+            match q {
+                Query::Search(_) => Vec::new(),
+                Query::Piped { source, command } => {
+                    let mut out = unwind_cmds(source);
+                    out.push(PostPipeStage::Command(command.clone()));
+                    out
+                }
+            }
+        }
+
+        let raw_payload = r#"{"user":{"type":"Root","name":"admin"},"msg":"hello world"}"#;
+        let non_matching_payload = r#"{"user":{"type":"IAMUser","name":"bob"},"msg":"bye now"}"#;
+
+        // 1. `* | spath input=raw_data output=j | where j.user.type="Root"` matches the row!
+        let q_where = parse_query(
+            r#"* | spath input=raw_data output=j | where j.user.type="Root""#,
+        )
+        .unwrap();
+        let res_where = execute_post_pipeline(
+            vec![
+                json!({ "id": "1", "raw_data": raw_payload }),
+                json!({ "id": "2", "raw_data": non_matching_payload }),
+            ],
+            &unwind_cmds(&q_where),
+            &PostPipeContext::standalone(100),
+        )
+        .expect("spath -> where j.user.type succeeds");
+        assert_eq!(res_where.rows.len(), 1, "expected 1 matching row, got {:?}", res_where.rows);
+        assert_eq!(res_where.rows[0]["id"], json!("1"));
+
+        // 2. `* | spath input=raw_data output=j | eval t=j.user.type` produces `"Root"`!
+        let q_eval =
+            parse_query(r#"* | spath input=raw_data output=j | eval t=j.user.type"#).unwrap();
+        let res_eval = execute_post_pipeline(
+            vec![json!({ "raw_data": raw_payload })],
+            &unwind_cmds(&q_eval),
+            &PostPipeContext::standalone(100),
+        )
+        .expect("spath -> eval t=j.user.type succeeds");
+        assert_eq!(res_eval.rows.len(), 1);
+        assert_eq!(res_eval.rows[0]["t"], json!("Root"));
+
+        // 3. `* | spath input=raw_data output=j | rex field=j.msg "(?P<word>\w+)"` extracts cleanly!
+        let q_rex = parse_query(
+            r#"* | spath input=raw_data output=j | rex field=j.msg "(?P<word>\w+)""#,
+        )
+        .unwrap();
+        let res_rex = execute_post_pipeline(
+            vec![json!({ "raw_data": raw_payload })],
+            &unwind_cmds(&q_rex),
+            &PostPipeContext::standalone(100),
+        )
+        .expect("spath -> rex field=j.msg succeeds");
+        assert_eq!(res_rex.rows.len(), 1);
+        assert_eq!(res_rex.rows[0]["word"], json!("hello"));
+
+        // 4. Nested OTel `attributes.env="prod"` over rows with `{"attributes": {"env": "prod"}}`!
+        let q_otel = parse_query(r#"attributes.env="prod""#).unwrap();
+        let otel_expr = match q_otel {
+            Query::Search(expr) => expr,
+            other => panic!("expected Search query, got {other:?}"),
+        };
+        let otel_rows = vec![
+            json!({ "span_id": "s1", "attributes": { "env": "prod", "region": "us-east-1" } }),
+            json!({ "span_id": "s2", "attributes": { "env": "staging" } }),
+        ];
+        let mask = eval_condition_mask(&otel_rows, &otel_expr).expect("otel filter succeeds");
+        assert_eq!(mask, vec![true, false]);
+
+        // 5. Bare vendor dotted path inside `unmapped` still resolves to `unmapped.<path>`
+        //    (and `unmapped` itself is never mistaken for a derived object root).
+        let q_vendor = parse_query(r#"* | where vendor_ctx.tier="gold""#).unwrap();
+        let res_vendor = execute_post_pipeline(
+            vec![
+                json!({ "id": "v1", "unmapped": { "vendor_ctx": { "tier": "gold" } } }),
+                json!({ "id": "v2", "unmapped": { "vendor_ctx": { "tier": "silver" } } }),
+            ],
+            &unwind_cmds(&q_vendor),
+            &PostPipeContext::standalone(100),
+        )
+        .expect("bare vendor nested path in unmapped still matches");
+        assert_eq!(res_vendor.rows.len(), 1);
+        assert_eq!(res_vendor.rows[0]["id"], json!("v1"));
+
+        // 6. `collect_post_stage_required_fields` must NOT emit phantom `unmapped.j.user.type`
+        //    when `j` was derived by an upstream `spath output=j` stage.
+        let required_spath = collect_post_stage_required_fields(&unwind_cmds(&q_where));
+        assert!(
+            required_spath.contains(&"raw_data".to_string()),
+            "spath input=raw_data must still be requested: {required_spath:?}"
+        );
+        assert!(
+            !required_spath.iter().any(|c| c.contains("j.user.type")),
+            "derived object path `j.user.type` must not request phantom unmapped column: {required_spath:?}"
+        );
+
+        // 7. Reserved `ext.` spill namespace is excluded from derived-object root detection,
+        //    so `ext.vendor_key` still maps to `unmapped.vendor_key`.
+        assert_eq!(derived_object_root("ext.vendor_key"), None);
+        assert_eq!(derived_object_root("unmapped.vendor_key"), None);
+        assert_eq!(derived_object_root("j.user.type"), Some("j"));
     }
 }

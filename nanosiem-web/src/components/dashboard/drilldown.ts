@@ -11,6 +11,8 @@
 
 import type { TimeRangeValue } from '@/hooks/use-api';
 import { nplQuotedBody } from '@/lib/npl-quote';
+import { nplFilterFieldRef } from '@/lib/npl-pipeline';
+import { vendorFieldQueryName, type FormatVendorFieldOptions } from '@/lib/vendor-fields';
 
 // Drilldown filter interface - represents a single field filter
 export interface DrilldownFilter {
@@ -43,6 +45,10 @@ export interface BuildSearchUrlOptions {
   endTime?: string;
   /** Custom drilldown template (`drilldownTemplate`); `$value`/`$field` substituted. */
   template?: string;
+  /** Active schema is OCSF (default `true`); controls `unmapped.*` bare drilldown normalization. */
+  isOcsf?: boolean;
+  /** Active schema's known promoted columns for dynamic bare vendor collision checks. */
+  knownSchemaFields?: ReadonlySet<string>;
 }
 
 // Extended drilldown context with all data from clicked element
@@ -147,12 +153,14 @@ export function escapeFilterValue(value: string): string {
  * @returns Query string in piped format (e.g., 'field1="value1" field2="value2"')
  */
 export function constructFilterQuery(
-  filters: Array<{ field: string; value: string; operator?: DrilldownFilter['operator'] }>
+  filters: Array<{ field: string; value: string; operator?: DrilldownFilter['operator'] }>,
+  opts: FormatVendorFieldOptions = {},
 ): string {
   return filters
     .map(filter => {
       const escapedValue = escapeFilterValue(filter.value);
-      return `${filter.field}${filter.operator ?? '='}"${escapedValue}"`;
+      const fieldRef = nplFilterFieldRef(vendorFieldQueryName(filter.field, opts));
+      return `${fieldRef}${filter.operator ?? '='}"${escapedValue}"`;
     })
     .join(' ');
 }
@@ -160,19 +168,22 @@ export function constructFilterQuery(
 /**
  * Apply a custom drilldown template, substituting `$value`/`$field` with the
  * primary (first) clicked filter. `$value` is sanitized for an nPL string
- * literal; `$field` is used verbatim (it is a column name). Only whole
- * `$value`/`$field` tokens are replaced (a following identifier char blocks the
- * match, so `$value_x` is left alone).
+ * literal; `$field` is normalized for safe bare vendor / nPL LHS syntax. Only
+ * whole `$value`/`$field` tokens are replaced (a following identifier char
+ * blocks the match, so `$value_x` is left alone).
  */
 export function applyDrilldownTemplate(
   template: string,
-  primary: { field: string; value: string } | undefined
+  primary: { field: string; value: string } | undefined,
+  opts: FormatVendorFieldOptions = {},
 ): string {
-  const field = primary?.field ?? '';
-  const value = primary?.value ?? '';
-  return template
-    .replace(/\$value\b/g, escapeFilterValue(value))
-    .replace(/\$field\b/g, field);
+  const field = primary?.field
+    ? nplFilterFieldRef(vendorFieldQueryName(primary.field, opts))
+    : '';
+  const escapedValue = escapeFilterValue(primary?.value ?? '');
+  return template.replace(/\$(value|field)\b/g, (_, token: string) =>
+    token === 'value' ? escapedValue : field,
+  );
 }
 
 /**
@@ -237,12 +248,17 @@ export function buildSearchUrl(
 ): string {
   const params = new URLSearchParams();
 
+  const vendorOpts: FormatVendorFieldOptions = {
+    isOcsf: opts.isOcsf,
+    knownSchemaFields: opts.knownSchemaFields,
+  };
+
   let query: string;
   if (opts.template && opts.template.trim()) {
-    const templated = applyDrilldownTemplate(opts.template, filters[0]);
+    const templated = applyDrilldownTemplate(opts.template, filters[0], vendorOpts);
     query = opts.baseQuery ? `${opts.baseQuery} ${templated}`.trim() : templated;
   } else {
-    const filterQuery = constructFilterQuery(filters);
+    const filterQuery = constructFilterQuery(filters, vendorOpts);
     query = opts.baseQuery
       ? `${opts.baseQuery} ${filterQuery}`.trim()
       : filterQuery;

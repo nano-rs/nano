@@ -154,8 +154,12 @@ pub async fn get_asset_events(
         if let Some(cache) = state.result_cache.as_ref() {
             let cache = cache.clone();
             let resp = response.clone();
+            let ttl_secs = super::search::nano_search_cache_ttl_secs(
+                request.time_range.end,
+                chrono::Utc::now(),
+            );
             tokio::spawn(async move {
-                cache.set_cached(&cache_key, &resp).await;
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
             });
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
@@ -345,8 +349,12 @@ pub async fn get_cloud_events(
         if let Some(cache) = state.result_cache.as_ref() {
             let cache = cache.clone();
             let resp = response.clone();
+            let ttl_secs = super::search::nano_search_cache_ttl_secs(
+                request.time_range.end,
+                chrono::Utc::now(),
+            );
             tokio::spawn(async move {
-                cache.set_cached(&cache_key, &resp).await;
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
             });
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
@@ -497,8 +505,12 @@ pub async fn get_cloud_user_timeline(
         if let Some(cache) = state.result_cache.as_ref() {
             let cache = cache.clone();
             let resp = response.clone();
+            let ttl_secs = super::search::nano_search_cache_ttl_secs(
+                request.time_range.end,
+                chrono::Utc::now(),
+            );
             tokio::spawn(async move {
-                cache.set_cached(&cache_key, &resp).await;
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
             });
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
@@ -641,8 +653,12 @@ pub async fn get_cloud_entity_pivot(
         if let Some(cache) = state.result_cache.as_ref() {
             let cache = cache.clone();
             let resp = response.clone();
+            let ttl_secs = super::search::nano_search_cache_ttl_secs(
+                request.time_range.end,
+                chrono::Utc::now(),
+            );
             tokio::spawn(async move {
-                cache.set_cached(&cache_key, &resp).await;
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
             });
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
@@ -1048,8 +1064,12 @@ pub async fn get_asset_artifacts(
         if let Some(cache) = state.result_cache.as_ref() {
             let cache = cache.clone();
             let resp = response.clone();
+            let ttl_secs = super::search::nano_search_cache_ttl_secs(
+                request.time_range.end,
+                chrono::Utc::now(),
+            );
             tokio::spawn(async move {
-                cache.set_cached(&cache_key, &resp).await;
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
             });
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));

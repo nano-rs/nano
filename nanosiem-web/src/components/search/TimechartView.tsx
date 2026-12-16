@@ -22,6 +22,8 @@ import { cn } from '@/lib/utils';
 import { CHART_OTHER, seriesColor as chartSeriesColor } from '@/lib/chart-colors';
 import { csvExportFilename, csvFromRows, downloadCsv } from '@/lib/csv-download';
 import { parseTimestampAsUTC } from '@/lib/parse-timestamp-utc';
+import { formatVendorField } from '@/lib/vendor-fields';
+import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
 
 interface SearchResult {
   id: string;
@@ -98,17 +100,20 @@ function setSpanInQuery(query: string, span: string): string {
   return query.replace(/\|\s*timechart\s+/i, `| timechart span=${span} `);
 }
 
-function parseTimechartHeader(query: string | undefined): { aggLabel: string; by: string | null } {
-  if (!query) return { aggLabel: 'count', by: null };
+function parseTimechartHeader(query: string | undefined): {
+  agg: string;
+  aggField: string | null;
+  by: string | null;
+} {
+  if (!query) return { agg: 'count', aggField: null, by: null };
   const m = query.match(/\|\s*timechart\b[^|]*/i);
-  if (!m) return { aggLabel: 'count', by: null };
+  if (!m) return { agg: 'count', aggField: null, by: null };
   const clause = m[0];
   const aggM = clause.match(/\b(?!span\b)(\w+)\s*(?:\(\s*([^)]*)\s*\))?(?=\s*(?:by\b|$|,))/i);
-  const byM = clause.match(/\bby\s+([A-Za-z_][\w.]*)/i);
+  const byM = clause.match(/\bby\s+([A-Za-z_](?:[\w.]|~[01]|[-/](?=[A-Za-z0-9_]))*)/i);
   const agg = aggM ? aggM[1] : 'count';
-  const aggField = aggM?.[2]?.trim();
-  const aggLabel = aggField ? `${agg}(${aggField})` : agg;
-  return { aggLabel, by: byM?.[1] ?? null };
+  const aggField = aggM?.[2]?.trim() || null;
+  return { agg, aggField, by: byM?.[1] ?? null };
 }
 
 // ────────────────────────── data transform ─────────────────────────
@@ -479,6 +484,8 @@ export function TimechartView({
   fieldsCount,
   onExpandFields,
 }: TimechartViewProps) {
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
   const transformed = React.useMemo(() => transformResults(results), [results]);
   const { rows, seriesKeys, seriesTotals, timeKey } = transformed;
 
@@ -524,7 +531,16 @@ export function TimechartView({
         ? { n: seconds / 60, unit: 'm' }
         : { n: seconds, unit: 's' }
     : parseSpan(query);
-  const { aggLabel, by } = parseTimechartHeader(query);
+  const { agg, aggField, by } = parseTimechartHeader(query);
+  const formatField = (field: string) =>
+    formatVendorField(field, { knownSchemaFields, isOcsf }).displayName;
+  const formatAggArg = (raw: string) => {
+    const commaIdx = raw.indexOf(',');
+    if (commaIdx === -1) return formatField(raw);
+    return `${formatField(raw.slice(0, commaIdx).trim())}${raw.slice(commaIdx)}`;
+  };
+  const aggLabel = aggField ? `${agg}(${formatAggArg(aggField)})` : agg;
+  const byLabel = by ? formatField(by) : null;
 
   const handleSpan = (s: string) => {
     if (!onSetQuery || !query) return;
@@ -561,7 +577,7 @@ export function TimechartView({
           <span>Timechart</span>
           <span className="text-muted-foreground/60">·</span>
           <span className="normal-case tracking-normal text-foreground">
-            {aggLabel} by {by || '(none)'}
+            {aggLabel} by {byLabel || '(none)'}
           </span>
         </span>
         {query && onSetQuery && <SpanChip span={span} onPick={handleSpan} />}

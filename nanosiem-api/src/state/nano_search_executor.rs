@@ -137,10 +137,17 @@ impl NanoOcsfCoreSearchExecutor {
                 // Trusted internal services (scheduled/manual reports, analytics jobs)
                 // route to `QueryLane::Background` + `SearchLane::HeavyLongHaul` so
                 // report exports honor `REPORT_RESULT_ROW_CAP` (50,000 rows) on the
-                // isolated heavy DuckDB pool. Untrusted user-facing traffic stays on
-                // `Interactive` so user searches can never starve background jobs.
+                // isolated heavy DuckDB pool.
                 if self.allow_priority0 {
                     return (QueryLane::Background, SearchLane::HeavyLongHaul);
+                }
+                // Fable R2 P2-18: explicit `"background"` demotion (used by detection
+                // trips and background asset refreshes on `user_search_service`) enters
+                // the lower-priority `QueryLane::Background` admission lane while
+                // keeping `SearchLane::Interactive` (never elevated to `HeavyLongHaul`).
+                // Untrusted `"analytics"` remains clamped to `Interactive`.
+                if raw.trim().eq_ignore_ascii_case("background") {
+                    return (QueryLane::Background, SearchLane::Interactive);
                 }
                 return (QueryLane::Interactive, SearchLane::Interactive);
             }
@@ -517,6 +524,555 @@ impl ExternalSearchExecutor for NanoOcsfCoreSearchExecutor {
         }
         Ok(cancelled)
     }
+
+    async fn resolve_window_source_types_from_metadata(
+        &self,
+        query: &str,
+        time_range: &TimeRangeInput,
+        scope: &ScopeSet,
+    ) -> Result<
+        Option<nanosiem_core::search::external_executor::MetadataProvenanceResolution>,
+        SearchError,
+    > {
+        let raw_tenant = current_gdpr_tenant()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(resolve_default_gdpr_tenant_id);
+        let tenant_id = nanosiem_core::search::external_executor::normalize_gdpr_tenant_id(&raw_tenant);
+        let backend = self.backend.for_tenant(Some(tenant_id.clone()));
+        // P0 #1: use the checked pinned snapshot path so any Multi-VM catalog
+        // refresh warning/degradation/error fails closed (`Ok(None)`) instead of
+        // trusting a potentially stale mirror.
+        let Some(snapshot) =
+            nanosiem_search::internal_dashboards::metadata_snapshot_checked_for_provenance(&backend)
+        else {
+            return Ok(None);
+        };
+        Ok(resolve_provenance_from_metadata_snapshot(
+            query,
+            time_range,
+            scope,
+            &tenant_id,
+            &snapshot,
+            None,
+        ))
+    }
+}
+
+#[derive(Default)]
+struct MetadataProvenanceConstraints {
+    allowed_classes: Option<std::collections::BTreeSet<u32>>,
+    allowed_sources: Option<std::collections::BTreeSet<String>>,
+    /// `true` when the expression contains any predicate beyond `*` and exact
+    /// `class_uid` / `metadata.log_source` / `source_type` equality/IN constraints.
+    has_additional_predicates: bool,
+}
+
+fn value_as_u32(val: &nanosiem_core::query::Value) -> Option<u32> {
+    match val {
+        nanosiem_core::query::Value::Number(n)
+            if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= u32::MAX as f64 =>
+        {
+            Some(*n as u32)
+        }
+        nanosiem_core::query::Value::String(s) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn value_as_source_type(val: &nanosiem_core::query::Value) -> Option<String> {
+    match val {
+        nanosiem_core::query::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.contains('*') || trimmed.contains('?') {
+                None
+            } else {
+                Some(trimmed.to_ascii_lowercase())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_source_type_filter_key(key: &str) -> bool {
+    matches!(
+        key,
+        "metadata.log_source" | "source_type" | "_source_type" | "sourcetype"
+    )
+}
+
+/// Walk a `FilterExpr` returned by `expand_source_type_alias_positive` and collect every
+/// canonical `source_type` equality literal that the alias can match at query execution time.
+///
+/// Returns `true` ONLY when every branch strictly constrains `source_type` via equality (sound
+/// upper bound); sets `has_composite_predicate = true` whenever any branch also constrains a
+/// non-source field (e.g. `zeek_dns` -> `zeek` + `class_uid=4003`, `zeek_conn` -> `zeek` +
+/// `class_uid=4001` + `metadata.log_name="conn"`). Any unrecognized or non-equality source
+/// expression returns `false` so the caller fails closed to an unconstrained source superset.
+fn collect_expanded_source_types(
+    expr: &nano_spool::types::FilterExpr,
+    sources: &mut std::collections::BTreeSet<String>,
+    has_composite_predicate: &mut bool,
+) -> bool {
+    use nano_spool::types::{CmpOp, FilterExpr};
+    match expr {
+        FilterExpr::Or(children) => {
+            !children.is_empty()
+                && children
+                    .iter()
+                    .all(|child| collect_expanded_source_types(child, sources, has_composite_predicate))
+        }
+        FilterExpr::And(children) => {
+            // Conjunction inside an alias expansion narrows rows beyond segment source_type alone.
+            *has_composite_predicate = true;
+            let mut has_source_eq = false;
+            for child in children {
+                match child {
+                    FilterExpr::Compare {
+                        field,
+                        op: CmpOp::Eq,
+                        value,
+                    } if is_source_type_filter_key(&field.trim().to_ascii_lowercase()) => {
+                        let norm = value.trim().to_ascii_lowercase();
+                        if norm.is_empty() {
+                            return false;
+                        }
+                        sources.insert(norm);
+                        has_source_eq = true;
+                    }
+                    FilterExpr::Compare { field, .. }
+                        if !is_source_type_filter_key(&field.trim().to_ascii_lowercase()) =>
+                    {
+                        // Additional row/class predicate (e.g. `class_uid=4003`, `metadata.log_name`).
+                    }
+                    _ => return false,
+                }
+            }
+            has_source_eq
+        }
+        FilterExpr::Compare {
+            field,
+            op: CmpOp::Eq,
+            value,
+        } if is_source_type_filter_key(&field.trim().to_ascii_lowercase()) => {
+            let norm = value.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                return false;
+            }
+            sources.insert(norm);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Expand a single normalized `source_type` / `metadata.log_source` filter literal through the
+/// exact `nanosiem_search::nano_ocsf::expand_source_type_alias_positive` table used at query
+/// execution time (zero drift — Fable R1 P0-1).
+///
+/// Returns `Some((expanded_sources, has_composite_predicate))` or `None` if expansion cannot be
+/// soundly bounded by a finite set of equality literals.
+fn expand_source_type_literal(
+    raw_lower: &str,
+) -> Option<(std::collections::BTreeSet<String>, bool)> {
+    let mut sources = std::collections::BTreeSet::from([raw_lower.to_string()]);
+    let Some(expanded) =
+        nanosiem_search::nano_ocsf::expand_source_type_alias_positive("source_type", raw_lower)
+    else {
+        return Some((sources, false));
+    };
+    let mut has_composite_predicate = false;
+    if collect_expanded_source_types(&expanded, &mut sources, &mut has_composite_predicate) {
+        Some((sources, has_composite_predicate))
+    } else {
+        None
+    }
+}
+
+/// Extract sound `class_uid` and `metadata.log_source`/`source_type` constraints from
+/// the leading `SearchExpr` of an nPL pipeline:
+/// - `AND`: intersects each dimension and ORs `has_additional_predicates`.
+/// - `OR`: unions a dimension ONLY when BOTH branches constrain it (never drops an
+///   unconstrained branch); ORs `has_additional_predicates`.
+/// - `NOT` / wildcards / arbitrary field predicates: stay unconstrained and set
+///   `has_additional_predicates = true` so `ReportService` can fall back when needed.
+fn extract_metadata_constraints(
+    expr: &nanosiem_core::query::SearchExpr,
+) -> MetadataProvenanceConstraints {
+    use nanosiem_core::query::{Comparator, SearchExpr};
+    let mut out = MetadataProvenanceConstraints::default();
+    match expr {
+        SearchExpr::Keyword(k) if k.trim() == "*" => {}
+        SearchExpr::Group(inner) => return extract_metadata_constraints(inner),
+        SearchExpr::And(l, r) => {
+            let left = extract_metadata_constraints(l);
+            let right = extract_metadata_constraints(r);
+            out.allowed_classes = match (left.allowed_classes, right.allowed_classes) {
+                (Some(mut a), Some(b)) => {
+                    a.retain(|v| b.contains(v));
+                    Some(a)
+                }
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            out.allowed_sources = match (left.allowed_sources, right.allowed_sources) {
+                (Some(mut a), Some(b)) => {
+                    a.retain(|v| b.contains(v));
+                    Some(a)
+                }
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            out.has_additional_predicates =
+                left.has_additional_predicates || right.has_additional_predicates;
+        }
+        SearchExpr::Or(l, r) => {
+            let left = extract_metadata_constraints(l);
+            let right = extract_metadata_constraints(r);
+            out.allowed_classes = match (left.allowed_classes, right.allowed_classes) {
+                (Some(mut a), Some(b)) => {
+                    a.extend(b);
+                    Some(a)
+                }
+                _ => None,
+            };
+            out.allowed_sources = match (left.allowed_sources, right.allowed_sources) {
+                (Some(mut a), Some(b)) => {
+                    a.extend(b);
+                    Some(a)
+                }
+                _ => None,
+            };
+            out.has_additional_predicates =
+                left.has_additional_predicates || right.has_additional_predicates;
+        }
+        SearchExpr::FieldFilter {
+            field,
+            op: Comparator::Eq,
+            value,
+        } => {
+            let key = field.trim().to_ascii_lowercase();
+            if key == "class_uid" {
+                if let Some(uid) = value_as_u32(value) {
+                    out.allowed_classes = Some(std::collections::BTreeSet::from([uid]));
+                } else {
+                    out.has_additional_predicates = true;
+                }
+            } else if is_source_type_filter_key(&key) {
+                if let Some((expanded, has_composite)) =
+                    value_as_source_type(value).and_then(|st| expand_source_type_literal(&st))
+                {
+                    out.allowed_sources = Some(expanded);
+                    if has_composite {
+                        out.has_additional_predicates = true;
+                    }
+                } else {
+                    out.has_additional_predicates = true;
+                }
+            } else {
+                out.has_additional_predicates = true;
+            }
+        }
+        SearchExpr::InList {
+            field,
+            values,
+            negated: false,
+        } => {
+            let key = field.trim().to_ascii_lowercase();
+            if key == "class_uid" {
+                let mut set = std::collections::BTreeSet::new();
+                let mut all_valid = !values.is_empty();
+                for v in values {
+                    match value_as_u32(v) {
+                        Some(uid) => {
+                            set.insert(uid);
+                        }
+                        None => {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                }
+                if all_valid {
+                    out.allowed_classes = Some(set);
+                } else {
+                    out.has_additional_predicates = true;
+                }
+            } else if is_source_type_filter_key(&key) {
+                let mut set = std::collections::BTreeSet::new();
+                let mut all_valid = !values.is_empty();
+                let mut any_composite = false;
+                for v in values {
+                    match value_as_source_type(v).and_then(|st| expand_source_type_literal(&st)) {
+                        Some((expanded, has_composite)) => {
+                            set.extend(expanded);
+                            any_composite |= has_composite;
+                        }
+                        None => {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                }
+                if all_valid {
+                    out.allowed_sources = Some(set);
+                    if any_composite {
+                        out.has_additional_predicates = true;
+                    }
+                } else {
+                    out.has_additional_predicates = true;
+                }
+            } else {
+                out.has_additional_predicates = true;
+            }
+        }
+        _ => {
+            out.has_additional_predicates = true;
+        }
+    }
+    out
+}
+
+/// Zero-I/O segment-catalog provenance resolution for `ReportService` on `nano/spool`.
+///
+/// Returns `Some(MetadataProvenanceResolution)` when `snapshot_warning` is `None`,
+/// every overlapping segment for the caller's normalized tenant has complete,
+/// non-zero `class_uid` and non-zero `source_type_ids`/`source_type_names` metadata,
+/// and the query is a single-table `logs` nPL scan without inline time modifiers or
+/// subsearches. Fails closed (`None`) on any ambiguity so `ReportService` falls back
+/// cleanly to its companion provenance scan.
+pub(crate) fn resolve_provenance_from_metadata_snapshot(
+    query: &str,
+    time_range: &TimeRangeInput,
+    scope: &ScopeSet,
+    tenant_id: &str,
+    snapshot: &nanosiem_search::NanoMetadataSnapshot,
+    snapshot_warning: Option<&str>,
+) -> Option<nanosiem_core::search::external_executor::MetadataProvenanceResolution> {
+    use nanosiem_core::query::{parse_query, Command, Query};
+    use nanosiem_core::search::external_executor::{
+        normalize_gdpr_tenant_id, MetadataProvenanceResolution,
+    };
+
+    if snapshot_warning.is_some() {
+        return None;
+    }
+
+    let (without_dataset, dataset) =
+        nanosiem_core::search::query_processing::resolve_dataset_selector(query, None).ok()?;
+    if let Some(ds) = dataset.as_deref() {
+        if !ds.eq_ignore_ascii_case("logs") {
+            return None;
+        }
+    }
+    // Inline `earliest=`/`latest=` can widen the scanned window beyond `time_range`.
+    if nanosiem_core::query::has_outer_time_modifiers(&without_dataset) {
+        return None;
+    }
+
+    let parsed = parse_query(&without_dataset).ok()?;
+    let mut cur = &parsed;
+    let mut has_filtering_pipe = false;
+    let leading_expr = loop {
+        match cur {
+            Query::Search(expr) => {
+                if nanosiem_core::search::query_processing::query_manipulation::search_expr_has_subsearch(expr) {
+                    return None;
+                }
+                break expr;
+            }
+            Query::Piped { source, command } => {
+                match command {
+                    Command::Join { .. }
+                    | Command::Append { .. }
+                    | Command::Lateral { .. }
+                    | Command::Asset { .. }
+                    | Command::Cloud { .. }
+                    | Command::Retro { .. }
+                    | Command::Baseline { .. }
+                    | Command::Tree { .. }
+                    | Command::ResolveIdentity { .. }
+                    | Command::Risk { .. }
+                    | Command::Services
+                    | Command::Service { .. }
+                    | Command::Trace { .. }
+                    | Command::Metric { .. } => return None,
+                    other
+                        if nanosiem_core::search::query_processing::query_manipulation::command_has_subsearch(other) =>
+                    {
+                        return None;
+                    }
+                    Command::Stats { .. }
+                    | Command::Chart { .. }
+                    | Command::Timechart { .. }
+                    | Command::EventStats { .. }
+                    | Command::StreamStats { .. }
+                    | Command::Fields { .. }
+                    | Command::Table { .. }
+                    | Command::Sort { limit: None, .. }
+                    | Command::Rename { .. }
+                    | Command::Eval { .. } => cur = source,
+                    _ => {
+                        has_filtering_pipe = true;
+                        cur = source;
+                    }
+                }
+            }
+        }
+    };
+
+    let constraints = extract_metadata_constraints(leading_expr);
+    let normalized_caller_tenant = normalize_gdpr_tenant_id(tenant_id);
+
+    let start_ms = time_range.start.timestamp_millis();
+    let end_ms = time_range.end.timestamp_millis();
+    let mut touched = std::collections::BTreeSet::new();
+
+    let inspect_segment = |is_cold_ref: bool,
+                           seg_tenant_id: &str,
+                           seg_tenant_ids: &[String],
+                           class_uid: u32,
+                           min_event_time_ms: i64,
+                           max_event_time_ms: i64,
+                           row_count: u64,
+                           source_type_ids: &[u16],
+                           source_type_names: &std::collections::BTreeMap<u16, String>,
+                           touched: &mut std::collections::BTreeSet<String>|
+     -> Option<()> {
+        if row_count == 0 {
+            return Some(());
+        }
+        if max_event_time_ms < start_ms || min_event_time_ms > end_ms {
+            return Some(());
+        }
+        // Fail closed on missing/ambiguous/multi-tenant segment attribution so a cold
+        // segment without explicit `tenant_ids` or a multi-tenant segment sharing
+        // `source_type_names` across tenants never silently skips or misattributes rows.
+        if is_cold_ref {
+            if seg_tenant_ids.is_empty() || seg_tenant_ids.iter().any(|t| t.trim().is_empty()) {
+                return None;
+            }
+            let distinct_tenants: std::collections::BTreeSet<String> = seg_tenant_ids
+                .iter()
+                .map(|t| normalize_gdpr_tenant_id(t))
+                .collect();
+            if !distinct_tenants.contains(&normalized_caller_tenant) {
+                return Some(());
+            }
+            if distinct_tenants.len() > 1 {
+                return None;
+            }
+        } else if !seg_tenant_ids.is_empty() {
+            if seg_tenant_ids.iter().any(|t| t.trim().is_empty())
+                && normalized_caller_tenant != "default"
+            {
+                return None;
+            }
+            let distinct_tenants: std::collections::BTreeSet<String> = seg_tenant_ids
+                .iter()
+                .map(|t| normalize_gdpr_tenant_id(t))
+                .collect();
+            if !distinct_tenants.contains(&normalized_caller_tenant) {
+                return Some(());
+            }
+            if distinct_tenants.len() > 1 {
+                return None;
+            }
+        } else {
+            if seg_tenant_id.trim().is_empty() && normalized_caller_tenant != "default" {
+                return None;
+            }
+            if normalize_gdpr_tenant_id(seg_tenant_id) != normalized_caller_tenant {
+                return Some(());
+            }
+        }
+        // P0 #1: mixed-class segments (`class_uid == 0`) can contain masked classes
+        // or `class_uid == 2004`; always fail closed before class filtering.
+        if class_uid == 0 {
+            return None;
+        }
+        if let Some(ref allowed_classes) = constraints.allowed_classes {
+            if !allowed_classes.contains(&class_uid) {
+                return Some(());
+            }
+        }
+        if class_uid == 2004 {
+            if scope.signals_denied() {
+                return Some(());
+            }
+            // Detection finding rows carry per-row origin provenance inside the event
+            // payload; fall back to the companion scan when class 2004 is readable.
+            return None;
+        }
+        // P0 #1: `source_type_id == 0` merges distinct unparsed/quarantined sources,
+        // and an empty `source_type_ids` list cannot certify complete attribution.
+        if source_type_ids.is_empty()
+            || source_type_ids.contains(&0)
+            || source_type_names.contains_key(&0)
+            || source_type_names.is_empty()
+            || source_type_ids
+                .iter()
+                .any(|id| !source_type_names.contains_key(id))
+        {
+            return None;
+        }
+        for name in source_type_names.values() {
+            let norm = name.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                return None;
+            }
+            if norm == "audit" || scope.deny_set().contains(&norm) {
+                continue;
+            }
+            if let Some(ref allowed_sources) = constraints.allowed_sources {
+                if !allowed_sources.contains(&norm) {
+                    continue;
+                }
+            }
+            if !nanosiem_core::auth::is_reserved_source_type(&norm) {
+                touched.insert(norm);
+            }
+        }
+        Some(())
+    };
+
+    for seg in &snapshot.hot_segments {
+        inspect_segment(
+            seg.is_cold,
+            &seg.tenant_id,
+            &seg.tenant_ids,
+            seg.class_uid,
+            seg.min_event_time_ms,
+            seg.max_event_time_ms,
+            seg.row_count,
+            &seg.source_type_ids,
+            &seg.source_type_names,
+            &mut touched,
+        )?;
+    }
+    for seg in &snapshot.cold_segments {
+        inspect_segment(
+            true,
+            "",
+            &seg.tenant_ids,
+            seg.class_uid,
+            seg.min_event_time_ms,
+            seg.max_event_time_ms,
+            seg.row_count,
+            &seg.source_type_ids,
+            &seg.source_type_names,
+            &mut touched,
+        )?;
+    }
+
+    if touched.is_empty() {
+        // Non-empty rows with empty metadata attribution falls back to companion scan.
+        return None;
+    }
+    Some(MetadataProvenanceResolution {
+        source_types: touched,
+        exact_for_filters: !constraints.has_additional_predicates && !has_filtering_pipe,
+    })
 }
 
 #[cfg(test)]
@@ -1139,6 +1695,65 @@ mod tests {
         assert_eq!(resp.results[0].get("cnt").and_then(|v| v.as_i64()), Some(1));
     }
 
+    #[test]
+    fn fable_r2_p2_18_resolve_lanes_allows_background_demotion_when_priority0_disabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            NanoOcsfBackend::open(dir.path()).expect("open NanoOcsfBackend"),
+        );
+        let user_exec = NanoOcsfCoreSearchExecutor::for_user_traffic(Arc::clone(&backend));
+        let internal_exec = NanoOcsfCoreSearchExecutor::new(Arc::clone(&backend));
+        let now = Utc::now();
+
+        let make_req = |priority: Option<&str>| SearchRequest {
+            query: "class_uid=3002".to_string(),
+            time_range: TimeRangeInput::new(now - Duration::minutes(10), now),
+            limit: Some(100),
+            offset: None,
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: priority.map(str::to_string),
+            dataset: None,
+        };
+
+        // `allow_priority0 == false` MUST honor `priority: "background"` demotion to
+        // `QueryLane::Background` (never elevated to `SearchLane::HeavyLongHaul`).
+        let mut bg_req = make_req(Some("background"));
+        assert_eq!(
+            user_exec.resolve_lanes(&mut bg_req),
+            (QueryLane::Background, SearchLane::Interactive)
+        );
+        assert_eq!(bg_req.priority.as_deref(), Some("background"));
+
+        // `allow_priority0 == false` MUST still refuse escalation to `Priority0`.
+        let denied_before = backend.lane_controller().lane_headroom_snapshot().elevation_denied_total;
+        let mut p0_req = make_req(Some("priority0"));
+        assert_eq!(
+            user_exec.resolve_lanes(&mut p0_req),
+            (QueryLane::Interactive, SearchLane::Interactive)
+        );
+        assert_eq!(p0_req.priority, None, "denied P0 priority must be stripped");
+        let denied_after = backend.lane_controller().lane_headroom_snapshot().elevation_denied_total;
+        assert_eq!(denied_after, denied_before + 1);
+
+        // Trusted internal executor (`allow_priority0 == true`) retains full Background/HeavyLongHaul and P0.
+        let mut internal_bg = make_req(Some("background"));
+        assert_eq!(
+            internal_exec.resolve_lanes(&mut internal_bg),
+            (QueryLane::Background, SearchLane::HeavyLongHaul)
+        );
+        let mut internal_p0 = make_req(Some("priority0"));
+        assert_eq!(
+            internal_exec.resolve_lanes(&mut internal_p0),
+            (QueryLane::Priority0, SearchLane::Priority0)
+        );
+    }
+
     #[tokio::test]
     async fn cancel_queries_cancels_registered_inflight_search_and_companion_ids() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1461,6 +2076,532 @@ mod tests {
         assert_eq!(resp.results[0]["hostname"], serde_json::json!("report-host-1"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wave3_native_metadata_provenance_resolves_zero_io_and_fails_closed() {
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wave3_meta_prov_{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now();
+        let base_ms = (now - Duration::minutes(10)).timestamp_millis();
+        let sysmon_id = deterministic_source_type_id("windows_sysmon");
+        let okta_id = deterministic_source_type_id("okta_auth");
+        let hr_id = deterministic_source_type_id("hr_payroll");
+        let audit_id = deterministic_source_type_id("audit");
+
+        let make_rec = |offset_ms: i64, class_uid: u32, st: &str, stid: u16, rand: u64| {
+            let payload = serde_json::json!({
+                "class_uid": class_uid,
+                "metadata": { "log_source": st },
+            });
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: mint_uuidv8(base_ms + offset_ms, class_uid, 1, rand),
+                event_time_ms: base_ms + offset_ms,
+                ingest_time_ms: base_ms + offset_ms + 5,
+                class_uid,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: stid,
+                source_type: st.to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        for (seg_id, recs) in [
+            ("prov_sysmon", vec![make_rec(10_000, 1007, "windows_sysmon", sysmon_id, 1)]),
+            ("prov_okta", vec![make_rec(20_000, 3002, "okta_auth", okta_id, 2)]),
+            ("prov_hr", vec![make_rec(30_000, 3002, "hr_payroll", hr_id, 3)]),
+            ("prov_audit", vec![make_rec(40_000, 6003, "audit", audit_id, 4)]),
+        ] {
+            let rel = format!("{seg_id}.seg");
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                &dir.join(&rel),
+                recs,
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            coord
+                .commit_segment(ManifestSegmentEntry::from_meta(&meta, rel, "l0"), None)
+                .unwrap();
+        }
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let exec = NanoOcsfCoreSearchExecutor::new(backend);
+        let tr = TimeRangeInput::new(now - Duration::hours(1), now + Duration::minutes(1));
+        let restricted = ScopeSet::from_denied(["hr_payroll".to_string()].into_iter().collect());
+
+        // 1. Wildcard query resolves all allowed non-audit source types without hr_payroll or audit.
+        let all_res = exec
+            .resolve_window_source_types_from_metadata("* | stats count", &tr, &restricted)
+            .await
+            .unwrap()
+            .expect("metadata provenance should resolve");
+        assert!(all_res.exact_for_filters);
+        assert_eq!(
+            all_res.source_types,
+            ["okta_auth".to_string(), "windows_sysmon".to_string()]
+                .into_iter()
+                .collect()
+        );
+
+        // 2. Class-filtered query narrows strictly to matching segments.
+        let proc_res = exec
+            .resolve_window_source_types_from_metadata(
+                "class_uid=1007 | stats count by device.hostname",
+                &tr,
+                &ScopeSet::unrestricted(),
+            )
+            .await
+            .unwrap()
+            .expect("class_uid filter should resolve");
+        assert!(proc_res.exact_for_filters);
+        assert_eq!(
+            proc_res.source_types,
+            ["windows_sysmon".to_string()].into_iter().collect()
+        );
+
+        // 3. Explicit metadata.log_source filter and OR union narrow soundly.
+        let okta_res = exec
+            .resolve_window_source_types_from_metadata(
+                "metadata.log_source=\"okta_auth\" | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+            )
+            .await
+            .unwrap()
+            .expect("log_source filter should resolve");
+        assert!(okta_res.exact_for_filters);
+        assert_eq!(
+            okta_res.source_types,
+            ["okta_auth".to_string()].into_iter().collect()
+        );
+
+        let or_res = exec
+            .resolve_window_source_types_from_metadata(
+                "metadata.log_source=\"okta_auth\" OR metadata.log_source=\"windows_sysmon\" | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+            )
+            .await
+            .unwrap()
+            .expect("OR union over source_type should resolve");
+        assert!(or_res.exact_for_filters);
+        assert_eq!(
+            or_res.source_types,
+            ["okta_auth".to_string(), "windows_sysmon".to_string()]
+                .into_iter()
+                .collect()
+        );
+
+        // Selective row predicate marks exact_for_filters = false so ReportService checks restricted registry.
+        let selective_res = exec
+            .resolve_window_source_types_from_metadata(
+                "class_uid=3002 device.hostname=\"web-01\" | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+            )
+            .await
+            .unwrap()
+            .expect("selective query resolves sound superset with exact_for_filters=false");
+        assert!(!selective_res.exact_for_filters);
+        assert_eq!(
+            selective_res.source_types,
+            ["hr_payroll".to_string(), "okta_auth".to_string()]
+                .into_iter()
+                .collect()
+        );
+
+        // 4. Non-logs dataset, inline time modifiers, and join fall back cleanly (Ok(None)).
+        for fallback_q in [
+            "dataset=signals * | stats count",
+            "earliest=-24h * | stats count",
+            "* | join user.name [search class_uid=3002]",
+        ] {
+            let res = exec
+                .resolve_window_source_types_from_metadata(
+                    fallback_q,
+                    &tr,
+                    &ScopeSet::unrestricted(),
+                )
+                .await
+                .unwrap();
+            assert!(res.is_none(), "expected Ok(None) fallback for `{fallback_q}`");
+        }
+
+        // 5. P0 #1 fail-closed checks on synthetic snapshots:
+        //    - class_uid == 0 (mixed-class segment) -> None
+        //    - source_type_id == 0 (unparsed/quarantined) or empty source_type_ids -> None
+        //    - stale/degraded Multi-VM snapshot warning -> None
+        //    - legacy empty tenant_id "" normalizes to "default"
+        let base_snap = exec.backend.metadata_snapshot().unwrap();
+        assert!(
+            resolve_provenance_from_metadata_snapshot(
+                "* | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+                "default",
+                &base_snap,
+                Some("Multi-VM background catalog refresher lagging"),
+            )
+            .is_none(),
+            "stale/degraded snapshot warning MUST fail closed to None"
+        );
+
+        let mut mixed_class_snap = base_snap.clone();
+        mixed_class_snap.hot_segments[0].class_uid = 0;
+        assert!(
+            resolve_provenance_from_metadata_snapshot(
+                "class_uid=1007 | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+                "default",
+                &mixed_class_snap,
+                None,
+            )
+            .is_none(),
+            "mixed-class segment (class_uid == 0) MUST fail closed to None"
+        );
+
+        let mut zero_stid_snap = base_snap.clone();
+        zero_stid_snap.hot_segments[0].source_type_ids.push(0);
+        zero_stid_snap.hot_segments[0]
+            .source_type_names
+            .insert(0, "unparsed".to_string());
+        assert!(
+            resolve_provenance_from_metadata_snapshot(
+                "* | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+                "default",
+                &zero_stid_snap,
+                None,
+            )
+            .is_none(),
+            "source_type_id == 0 MUST fail closed to None"
+        );
+
+        let mut empty_stids_snap = base_snap.clone();
+        empty_stids_snap.hot_segments[0].source_type_ids.clear();
+        assert!(
+            resolve_provenance_from_metadata_snapshot(
+                "* | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+                "default",
+                &empty_stids_snap,
+                None,
+            )
+            .is_none(),
+            "empty source_type_ids MUST fail closed to None"
+        );
+
+        let mut legacy_empty_tenant_snap = base_snap.clone();
+        for seg in &mut legacy_empty_tenant_snap.hot_segments {
+            seg.tenant_id.clear();
+            seg.tenant_ids.clear();
+        }
+        let legacy_res = resolve_provenance_from_metadata_snapshot(
+            "class_uid=1007 | stats count",
+            &tr,
+            &ScopeSet::unrestricted(),
+            "default",
+            &legacy_empty_tenant_snap,
+            None,
+        )
+        .expect("legacy empty tenant_id must normalize to default");
+        assert_eq!(
+            legacy_res.source_types,
+            ["windows_sysmon".to_string()].into_iter().collect()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fable_p0_1_metadata_provenance_expands_source_type_aliases_and_checks_cold_tenants() {
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ColdSegmentRef, ColdTierProvider,
+            ManifestCoordinator, ManifestSegmentEntry, WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let now = Utc::now();
+        let base_ms = (now - Duration::minutes(10)).timestamp_millis();
+        let okta_id = deterministic_source_type_id("okta");
+        let sysmon_id = deterministic_source_type_id("windows_sysmon");
+        let zeek_id = deterministic_source_type_id("zeek");
+        let foo_id = deterministic_source_type_id("foo");
+        let gws_id = deterministic_source_type_id("gws_login");
+
+        let make_rec = |offset_ms: i64, class_uid: u32, st: &str, stid: u16, rand: u64| {
+            let payload = serde_json::json!({
+                "class_uid": class_uid,
+                "metadata": { "log_source": st },
+            });
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: mint_uuidv8(base_ms + offset_ms, class_uid, 1, rand),
+                event_time_ms: base_ms + offset_ms,
+                ingest_time_ms: base_ms + offset_ms + 5,
+                class_uid,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: stid,
+                source_type: st.to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let coord = ManifestCoordinator::open(dir.path()).unwrap();
+        for (seg_id, recs) in [
+            ("p0_okta", vec![make_rec(10_000, 3002, "okta", okta_id, 1)]),
+            ("p0_sysmon", vec![make_rec(20_000, 1007, "windows_sysmon", sysmon_id, 2)]),
+            ("p0_zeek", vec![make_rec(30_000, 4003, "zeek", zeek_id, 3)]),
+            ("p0_foo", vec![make_rec(40_000, 4001, "foo", foo_id, 4)]),
+            ("p0_gws", vec![make_rec(50_000, 3002, "gws_login", gws_id, 5)]),
+        ] {
+            let rel = format!("{seg_id}.seg");
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                &dir.path().join(&rel),
+                recs,
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            coord
+                .commit_segment(ManifestSegmentEntry::from_meta(&meta, rel, "l0"), None)
+                .unwrap();
+        }
+
+        let backend = Arc::new(NanoOcsfBackend::open(dir.path()).unwrap());
+        let exec = NanoOcsfCoreSearchExecutor::new(backend);
+        let tr = TimeRangeInput::new(now - Duration::hours(1), now + Duration::minutes(1));
+
+        // 1. P0-1 regression: `okta_system_log OR windows_sysmon` MUST include BOTH `okta` and `windows_sysmon`.
+        let or_alias = exec
+            .resolve_window_source_types_from_metadata(
+                "source_type=\"okta_system_log\" OR source_type=\"windows_sysmon\" | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+            )
+            .await
+            .unwrap()
+            .expect("OR with source_type alias must resolve");
+        assert!(or_alias.exact_for_filters);
+        assert_eq!(
+            or_alias.source_types,
+            ["okta".to_string(), "windows_sysmon".to_string()]
+                .into_iter()
+                .collect()
+        );
+
+        // 2. `IN (...)` list with source_type alias MUST include `okta` and `windows_sysmon`.
+        let in_alias = exec
+            .resolve_window_source_types_from_metadata(
+                "source_type IN (\"okta_system_log\", \"windows_sysmon\") | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+            )
+            .await
+            .unwrap()
+            .expect("InList with source_type alias must resolve");
+        assert!(in_alias.exact_for_filters);
+        assert_eq!(
+            in_alias.source_types,
+            ["okta".to_string(), "windows_sysmon".to_string()]
+                .into_iter()
+                .collect()
+        );
+
+        // 3. Composite alias `zeek_dns` (and `zeek_conn`) MUST include `zeek` AND mark `exact_for_filters = false`.
+        for composite_q in [
+            "source_type=\"zeek_dns\" | stats count",
+            "source_type=\"zeek_conn\" | stats count",
+            "source_type=\"zeek_dns\" OR source_type=\"windows_sysmon\" | stats count",
+        ] {
+            let res = exec
+                .resolve_window_source_types_from_metadata(
+                    composite_q,
+                    &tr,
+                    &ScopeSet::unrestricted(),
+                )
+                .await
+                .unwrap()
+                .expect("composite zeek alias must resolve");
+            assert!(
+                res.source_types.contains("zeek"),
+                "expected `zeek` in provenance for `{composite_q}`, got {:?}",
+                res.source_types
+            );
+            assert!(
+                !res.exact_for_filters,
+                "composite alias `{composite_q}` must set exact_for_filters = false"
+            );
+        }
+
+        // 4. Generic `*_ocsf` suffix stripping: `foo_ocsf` expands to include `foo`.
+        let ocsf_res = exec
+            .resolve_window_source_types_from_metadata(
+                "source_type=\"foo_ocsf\" | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+            )
+            .await
+            .unwrap()
+            .expect("foo_ocsf must resolve to foo");
+        assert_eq!(
+            ocsf_res.source_types,
+            ["foo".to_string()].into_iter().collect()
+        );
+
+        // 5. Multi-target alias `google_workspace` expands to include `gws_login`.
+        let gws_res = exec
+            .resolve_window_source_types_from_metadata(
+                "metadata.log_source=\"google_workspace\" | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+            )
+            .await
+            .unwrap()
+            .expect("google_workspace must resolve to gws_login");
+        assert_eq!(
+            gws_res.source_types,
+            ["gws_login".to_string()].into_iter().collect()
+        );
+
+        // 6. Cold segment tenant metadata fail-closed checks (Fable R1 line 47):
+        let base_snap = exec.backend.metadata_snapshot().unwrap();
+        let make_cold = |seg_id: &str, tenant_ids: Vec<String>, st: &str, stid: u16| ColdSegmentRef {
+            segment_id: seg_id.to_string(),
+            object_key: format!("cold/{seg_id}.seg"),
+            object_uri: format!("s3://bucket/cold/{seg_id}.seg"),
+            provider: ColdTierProvider::S3,
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_9,
+            min_event_time_ms: base_ms + 5_000,
+            max_event_time_ms: base_ms + 15_000,
+            row_count: 10,
+            raw_wire_bytes: 1_024,
+            bytes: 512,
+            source_type_ids: vec![stid],
+            source_type_names: std::collections::BTreeMap::from([(stid, st.to_string())]),
+            source_type_counts: std::collections::BTreeMap::from([(stid, 10)]),
+            tenant_ids,
+            sha256: "0".repeat(64),
+            trailer_sha256: None,
+            tiered_at_ms: base_ms + 20_000,
+        };
+
+        // Empty cold `tenant_ids` MUST fail closed (`None`) even for `"default"`.
+        let mut empty_cold_tenant_snap = base_snap.clone();
+        empty_cold_tenant_snap.cold_segments.push(make_cold(
+            "cold_empty_tenant",
+            Vec::new(),
+            "okta",
+            okta_id,
+        ));
+        assert!(
+            resolve_provenance_from_metadata_snapshot(
+                "* | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+                "default",
+                &empty_cold_tenant_snap,
+                None,
+            )
+            .is_none(),
+            "cold segment with empty tenant_ids MUST fail closed to None"
+        );
+
+        // Multi-tenant cold segment matching caller MUST fail closed (`None`).
+        let mut multi_tenant_cold_snap = base_snap.clone();
+        multi_tenant_cold_snap.hot_segments.clear();
+        multi_tenant_cold_snap.cold_segments.push(make_cold(
+            "cold_multi_tenant",
+            vec!["tenant-a".to_string(), "tenant-b".to_string()],
+            "okta",
+            okta_id,
+        ));
+        assert!(
+            resolve_provenance_from_metadata_snapshot(
+                "* | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+                "tenant-a",
+                &multi_tenant_cold_snap,
+                None,
+            )
+            .is_none(),
+            "multi-tenant cold segment MUST fail closed to None"
+        );
+
+        // Single-tenant cold segment matching caller resolves cleanly while non-matching tenant is skipped.
+        let mut isolated_cold_snap = base_snap.clone();
+        isolated_cold_snap.hot_segments.clear();
+        isolated_cold_snap.cold_segments.push(make_cold(
+            "cold_tenant_a",
+            vec!["tenant-a".to_string()],
+            "okta",
+            okta_id,
+        ));
+        isolated_cold_snap.cold_segments.push(make_cold(
+            "cold_tenant_b",
+            vec!["tenant-b".to_string()],
+            "foo",
+            foo_id,
+        ));
+        let tenant_a_res = resolve_provenance_from_metadata_snapshot(
+            "* | stats count",
+            &tr,
+            &ScopeSet::unrestricted(),
+            "tenant-a",
+            &isolated_cold_snap,
+            None,
+        )
+        .expect("single-tenant cold segment must resolve for matching tenant");
+        assert_eq!(
+            tenant_a_res.source_types,
+            ["okta".to_string()].into_iter().collect()
+        );
+
+        // Hydrated cold segment present in `hot_segments` (`is_cold == true`) with empty
+        // `tenant_ids` MUST also hit the strict cold fail-closed branch (`None`).
+        let mut hydrated_cold_snap = base_snap.clone();
+        hydrated_cold_snap.hot_segments[0].is_cold = true;
+        hydrated_cold_snap.hot_segments[0].tenant_ids.clear();
+        assert!(
+            resolve_provenance_from_metadata_snapshot(
+                "* | stats count",
+                &tr,
+                &ScopeSet::unrestricted(),
+                "default",
+                &hydrated_cold_snap,
+                None,
+            )
+            .is_none(),
+            "hydrated cold segment in hot_segments with empty tenant_ids MUST fail closed to None"
+        );
     }
 }
 

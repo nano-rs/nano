@@ -321,6 +321,66 @@ pub fn known(path: &str) -> Option<OcsfPathInfo> {
     }
 }
 
+/// Fast, zero-allocation membership check equivalent to `known(path).is_some()`
+/// without allocating `OcsfPathInfo` or computing did-you-mean suggestions
+/// (`Fable R2 P2-2`).
+pub fn is_known(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let reg = registry();
+    for v in reg.versions.iter().rev() {
+        if walk_exists(v, path) {
+            return true;
+        }
+    }
+    false
+}
+
+fn walk_exists(v: &Version, path: &str) -> bool {
+    let mut level = &v.top;
+    let mut depth = 0usize;
+    let mut iter = path.split('.').peekable();
+    while let Some(seg) = iter.next() {
+        depth += 1;
+        if seg.is_empty() || depth > MAX_PATH_DEPTH {
+            return false;
+        }
+        let Some(attr) = level.get(seg) else {
+            return false;
+        };
+        let ty = leaf_type(&attr.type_name);
+        let last = iter.peek().is_none();
+        match ty {
+            OcsfLeafType::Object => {
+                let Some(obj) = attr
+                    .object_type
+                    .as_deref()
+                    .and_then(|o| v.objects.get(o))
+                else {
+                    return false;
+                };
+                if last {
+                    return true;
+                }
+                level = obj;
+            }
+            OcsfLeafType::Json => {
+                for rem in iter {
+                    depth += 1;
+                    if rem.is_empty() || depth > MAX_PATH_DEPTH {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            _ if last => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Every path that an nPL `path` must also consult: the path itself plus any
 /// superseded spelling that was renamed TO it (and, symmetrically, the new
 /// spelling when an old name is queried). Order: the queried path first.

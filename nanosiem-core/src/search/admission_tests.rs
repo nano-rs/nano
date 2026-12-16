@@ -80,6 +80,24 @@ fn admit_delay_only_applies_to_analytics() {
 }
 
 #[test]
+fn admit_delay_for_backend_drops_analytics_sleep_on_nanostore_and_preserves_clickhouse() {
+    // ClickHouse preserves exact legacy 250ms delay on Analytics.
+    assert_eq!(QueryPriority::Detection.admit_delay_for_backend(false), None);
+    assert_eq!(QueryPriority::NearRealtime.admit_delay_for_backend(false), None);
+    assert_eq!(QueryPriority::Interactive.admit_delay_for_backend(false), None);
+    assert_eq!(
+        QueryPriority::Analytics.admit_delay_for_backend(false),
+        Some(std::time::Duration::from_millis(250))
+    );
+
+    // nano/spool skips the ClickHouse-era 250ms unconditional Analytics sleep.
+    assert_eq!(QueryPriority::Detection.admit_delay_for_backend(true), None);
+    assert_eq!(QueryPriority::NearRealtime.admit_delay_for_backend(true), None);
+    assert_eq!(QueryPriority::Interactive.admit_delay_for_backend(true), None);
+    assert_eq!(QueryPriority::Analytics.admit_delay_for_backend(true), None);
+}
+
+#[test]
 fn test_default_config() {
     let config = AdmissionConfig::default();
     assert_eq!(config.global_adhoc_limit, 30);

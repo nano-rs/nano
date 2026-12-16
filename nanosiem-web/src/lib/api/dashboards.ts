@@ -9,6 +9,8 @@ import type {
   DashboardShareResult,
   PanelQueryRequest,
   PanelQueryResponse,
+  BatchPanelQueryRequest,
+  BatchPanelQueryResponse,
   DashboardExport,
   ImportDashboardRequest,
   ValidateCronRequest,
@@ -134,6 +136,15 @@ export class DashboardsApi {
   async panelQuery(request: PanelQueryRequest): Promise<PanelQueryResponse> {
     return retryOn429(() =>
       this.request<PanelQueryResponse>('/api/dashboards/panel/query', {
+        method: 'POST',
+        body: JSON.stringify(request),
+      })
+    );
+  }
+
+  async batchPanelQuery(request: BatchPanelQueryRequest): Promise<BatchPanelQueryResponse> {
+    return retryOn429(() =>
+      this.request<BatchPanelQueryResponse>('/api/dashboards/panels/batch-query', {
         method: 'POST',
         body: JSON.stringify(request),
       })

@@ -22,12 +22,13 @@
 //! Also unifies Tier-1 scheduled / 72h late-arrival back-check alerts (`NanoDetectionAlert`)
 //! through the same risk scoring, suppression, PostgreSQL persistence, and OCSF `2004` emission.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
+use futures::{stream, StreamExt};
 pub use nano_spool::detection::{classify_npl_tier, DetectionTier};
 use nano_spool::detection::{
     is_tier0_throttle_warning_signal, RuleLoadReport, Tier0IngestClient, Tier0RuleSpec,
@@ -49,7 +50,9 @@ use nanosiem_core::models::{
 };
 use nanosiem_core::schema::entities::alert_primary_entity;
 use nanosiem_core::schema::OcsfProfile;
-use nanosiem_core::webhooks::WebhookService;
+use nanosiem_core::webhooks::models::alert_kind_to_event_type;
+use nanosiem_core::webhooks::service::passes_severity_filter;
+use nanosiem_core::webhooks::{Webhook, WebhookService};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -88,6 +91,27 @@ const TIER0_STATUS_POLL_INTERVAL_MS: i64 = 5_000;
 pub const DEFAULT_FINDINGS_RETRY_ATTEMPTS: usize = 3;
 /// Default initial backoff (ms) between retries when posting OCSF `2004` Detection Findings (`A4.3`).
 pub const DEFAULT_FINDINGS_RETRY_BASE_BACKOFF_MS: u64 = 50;
+
+/// Maximum concurrent post-alert case grouping / webhook hook lanes (`buffer_unordered`).
+/// Scaled down automatically on smaller PG pools (`(pool_max_connections / 4).clamp(1, 8)`) so
+/// case grouping and `BatchHookCache` preloads stay comfortably within the jobs PG pool budget
+/// (`Fable R1 P1-5`).
+const MAX_ALERT_HOOK_CONCURRENCY: usize = 8;
+
+/// Max rows per multi-row `INSERT INTO alerts` statement (100 * 7 = 700 bind params, well below PG's 65,535 limit).
+const ALERT_BATCH_CHUNK_SIZE: usize = 100;
+
+/// Max rows per multi-row `INSERT INTO detection_matches` statement.
+const REVIEW_ROW_BATCH_CHUNK_SIZE: usize = 100;
+
+/// Max Tier-0 durable alerts combined into one atomic PostgreSQL transaction.
+const TIER0_TX_ALERT_BATCH_SIZE: usize = 50;
+
+/// Max Tier-0 durable `LiveMatchReady` / `WindowDeduped` signals combined into one PostgreSQL transaction.
+const TIER0_TX_NON_ALERT_BATCH_SIZE: usize = 64;
+
+/// Max rows per batched `INSERT INTO nanostore_findings_outbox` `UNNEST` statement.
+const OUTBOX_STORE_BATCH_CHUNK_SIZE: usize = 200;
 /// Default bounded in-memory retry buffer capacity for unsent OCSF `2004` Detection Findings (`A4.3`).
 pub const DEFAULT_PENDING_FINDINGS_RETRY_CAP: usize = 4_096;
 /// Default cumulative estimated byte cap (`16 MiB`) for the in-memory findings retry buffer so an
@@ -1436,6 +1460,563 @@ struct ApplyPlanDeliveryOptions<'a> {
     gdpr_tenant_and_expected_gen: Option<(&'a str, i64)>,
 }
 
+/// Coalesces per-alert/per-signal rule execution and daily stats updates across a batch so
+/// `2N` serial PostgreSQL updates become at most 2 sorted `UNNEST` statements (`nano/spool` Wave 2 #2).
+#[derive(Debug, Default)]
+struct CoalescedRuleStats {
+    /// `rule_id -> (total_matches, live_matches)`
+    match_stats: BTreeMap<Uuid, (i64, i64)>,
+    /// `(rule_id, utc_date) -> (match_count, alert_count)`
+    daily_stats: BTreeMap<(Uuid, NaiveDate), (i64, i64)>,
+}
+
+impl CoalescedRuleStats {
+    fn record_alerting(&mut self, rule_id: Uuid, date: NaiveDate, matches: i64, alerts: i64) {
+        let m = matches.max(0);
+        let a = alerts.max(0);
+        if m > 0 {
+            let entry = self.match_stats.entry(rule_id).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(m);
+        }
+        if m > 0 || a > 0 {
+            let daily = self.daily_stats.entry((rule_id, date)).or_insert((0, 0));
+            daily.0 = daily.0.saturating_add(m);
+            daily.1 = daily.1.saturating_add(a);
+        }
+    }
+
+    fn record_live(&mut self, rule_id: Uuid, date: NaiveDate, matches: i64) {
+        let m = matches.max(0);
+        if m > 0 {
+            let entry = self.match_stats.entry(rule_id).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(m);
+            entry.1 = entry.1.saturating_add(m);
+            let daily = self.daily_stats.entry((rule_id, date)).or_insert((0, 0));
+            daily.0 = daily.0.saturating_add(m);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.match_stats.is_empty() && self.daily_stats.is_empty()
+    }
+
+    async fn flush(&mut self, rule_repo: &DetectionRuleRepository) {
+        if self.is_empty() {
+            return;
+        }
+        if !self.match_stats.is_empty() {
+            let deltas: Vec<(Uuid, i64, i64)> = std::mem::take(&mut self.match_stats)
+                .into_iter()
+                .map(|(id, (total, live))| (id, total, live))
+                .collect();
+            if let Err(err) = rule_repo.batch_update_match_stats(&deltas).await {
+                tracing::warn!(
+                    rules = deltas.len(),
+                    error = %err,
+                    "Failed to flush coalesced detection rule match stats"
+                );
+            }
+        }
+        if !self.daily_stats.is_empty() {
+            let deltas: Vec<(Uuid, NaiveDate, i64, i64)> = std::mem::take(&mut self.daily_stats)
+                .into_iter()
+                .map(|((id, date), (m, a))| (id, date, m, a))
+                .collect();
+            if let Err(err) = rule_repo.batch_record_daily_stats(&deltas).await {
+                tracing::warn!(
+                    entries = deltas.len(),
+                    error = %err,
+                    "Failed to flush coalesced detection daily stats"
+                );
+            }
+        }
+    }
+}
+
+/// Per-batch cache of enabled webhooks and non-public rule case groups (`nano/spool` Wave 2 #2).
+///
+/// Eliminates redundant `webhook_service.repo().list_enabled()` and `rule_repo.get_case_groups()`
+/// queries inside per-alert hook dispatch. Transient DB failures are NEVER cached (`Fable R1 P2-5`):
+/// `enabled_webhooks` stays `None` (uncached) on error so downstream dispatch falls back to live
+/// lookup and retries cleanly. All PG preloads acquire permits from `alert_hook_sem` (`Fable R1 P1-5`).
+#[derive(Debug, Default)]
+struct BatchHookCache {
+    enabled_webhooks: Option<Vec<Webhook>>,
+    case_groups_by_rule: HashMap<Uuid, Option<Vec<Uuid>>>,
+}
+
+impl BatchHookCache {
+    async fn preload<'a>(
+        webhook_service: Option<&WebhookService>,
+        rule_repo: &DetectionRuleRepository,
+        pool_max_connections: u32,
+        alert_hook_sem: &Arc<tokio::sync::Semaphore>,
+        rules: impl IntoIterator<Item = &'a DetectionRule>,
+    ) -> Self {
+        let enabled_webhooks = if let Some(ws) = webhook_service {
+            let _permit = alert_hook_sem.acquire().await.ok();
+            match ws.repo().list_enabled().await {
+                Ok(hooks) => Some(hooks),
+                Err(err) => {
+                    // Fable R1 P2-5: NEVER cache transient `list_enabled()` errors across the
+                    // entire batch; store `None` so downstream dispatch falls back to live lookup
+                    // and retries cleanly.
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to preload enabled webhooks for batch hook cache; will fall back to live lookup"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let non_public_ids: Vec<Uuid> = {
+            let mut seen = BTreeSet::new();
+            for r in rules {
+                if r.case_visibility != "public" {
+                    seen.insert(r.id);
+                }
+            }
+            seen.into_iter().collect()
+        };
+
+        let mut case_groups_by_rule = HashMap::with_capacity(non_public_ids.len());
+        if !non_public_ids.is_empty() {
+            let concurrency = resolve_alert_hook_concurrency(pool_max_connections);
+            let fetched: Vec<Option<(Uuid, Option<Vec<Uuid>>)>> = stream::iter(non_public_ids)
+                .map(|rid| async move {
+                    let _permit = alert_hook_sem.acquire().await.ok();
+                    match rule_repo.get_case_groups(rid).await {
+                        Ok(groups) => {
+                            let ids = if groups.is_empty() {
+                                None
+                            } else {
+                                Some(groups.into_iter().map(|g| g.id).collect())
+                            };
+                            Some((rid, ids))
+                        }
+                        Err(err) => {
+                            // P2 #12: Never cache transient DB failures as `None` (no groups)
+                            // for the whole tick; omit so hook dispatch falls back to live lookup.
+                            tracing::warn!(
+                                rule_id = %rid,
+                                error = %err,
+                                "Failed to preload rule case groups for batch hook cache; will fall back to live lookup"
+                            );
+                            None
+                        }
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .collect()
+                .await;
+            case_groups_by_rule.extend(fetched.into_iter().flatten());
+        }
+
+        Self {
+            enabled_webhooks,
+            case_groups_by_rule,
+        }
+    }
+
+    fn resolve_cached_case_permissions(
+        &self,
+        rule: &DetectionRule,
+    ) -> Option<Option<AlertCasePermissions>> {
+        let has_non_public_visibility = rule.case_visibility != "public";
+        let has_assigned_group = rule.case_assigned_group.is_some();
+        if !has_non_public_visibility && !has_assigned_group {
+            return Some(None);
+        }
+        let group_ids = if has_non_public_visibility {
+            match self.case_groups_by_rule.get(&rule.id) {
+                Some(cached) => cached.clone(),
+                None => return None,
+            }
+        } else {
+            None
+        };
+        Some(Some(AlertCasePermissions {
+            visibility: rule.case_visibility.clone(),
+            group_ids,
+            assigned_group: rule.case_assigned_group,
+            playbook_selector_mode: rule.playbook_selector_mode.clone(),
+            playbook_id: rule.playbook_id,
+        }))
+    }
+}
+
+/// Returns `true` when at least one cached enabled webhook matches this alert's stream category,
+/// rule filter, and severity filter (avoiding an unnecessary `WebhookService::fire_alert` PG
+/// round-trip when no enabled webhook subscribes to the alert).
+fn any_cached_webhook_matches_alert(
+    webhooks: &[Webhook],
+    alert_kind: &str,
+    rule_id: Uuid,
+    severity_str: &str,
+) -> bool {
+    if webhooks.is_empty() {
+        return false;
+    }
+    let category = alert_kind_to_event_type(alert_kind);
+    webhooks.iter().any(|w| {
+        w.subscribes_to(category)
+            && w.passes_rule_filter(Some(rule_id))
+            && passes_severity_filter(w, severity_str)
+    })
+}
+
+/// Per-tick GDPR generation & active-rule snapshot cache for Tier-0 signal draining
+/// (`nano/spool` Wave 2 #2, preserving `P0-09 Part C` linearizability).
+///
+/// Generations are loaded strictly BEFORE active GDPR rules so the cached rule set is always at
+/// least as fresh as the cached generation. Every durable PG commit still verifies
+/// `lock_and_verify_tenant_gdpr_generation_in_tx(&mut tx, tenant, expected_gen)` under `FOR SHARE`
+/// inside PostgreSQL, so any concurrent mid-batch erasure aborts the tx, invalidates this cache,
+/// and retries cleanly on the next tick.
+#[derive(Debug, Default)]
+struct GdprBatchCache {
+    snapshot_loaded: bool,
+    attempted_load: bool,
+    gens: HashMap<String, i64>,
+    rules_by_tenant: HashMap<String, Vec<nanosiem_core::gdpr::nanostore_jobs::GdprJobSubjectRule>>,
+}
+
+impl GdprBatchCache {
+    async fn ensure_snapshot_loaded(&mut self, pool: &PgPool) {
+        if self.attempted_load {
+            return;
+        }
+        self.attempted_load = true;
+        // Strict ordering: read generations FIRST, then load active rules SECOND so rules are
+        // guaranteed to include every erasure committed at or before the observed generation.
+        if let Ok(gens_map) =
+            nanosiem_core::gdpr::nanostore_jobs::load_all_tenant_gdpr_generations(pool).await
+        {
+            if let Ok(rules_vec) =
+                nanosiem_core::gdpr::nanostore_jobs::load_active_gdpr_job_rules(pool, None, 900)
+                    .await
+            {
+                self.gens = gens_map;
+                self.rules_by_tenant.clear();
+                for r in rules_vec {
+                    self.rules_by_tenant
+                        .entry(r.tenant_id.clone())
+                        .or_default()
+                        .push(r);
+                }
+                self.snapshot_loaded = true;
+            }
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.snapshot_loaded = false;
+        self.attempted_load = false;
+        self.gens.clear();
+        self.rules_by_tenant.clear();
+    }
+}
+
+/// Resolve bounded hook concurrency (`1..=8`) safely from PostgreSQL pool capacity so concurrent
+/// case grouping and `BatchHookCache` preloads stay within `(pool_max / 4).clamp(1, 8)`
+/// (`Fable R1 P1-5`).
+fn resolve_alert_hook_concurrency(pool_max_connections: u32) -> usize {
+    ((pool_max_connections / 4) as usize).clamp(1, MAX_ALERT_HOOK_CONCURRENCY)
+}
+
+/// RAII guard releasing in-flight Tier-1 suppression cooldown keys from
+/// [`NanoSignalProcessor::inflight_cooldown_keys`] on completion, cancellation,
+/// or panic, and waking any concurrent callers awaiting those keys (`Fable R1 P2-3`).
+struct InflightCooldownKeysGuard {
+    keys: Vec<String>,
+    set: Arc<Mutex<HashSet<String>>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for InflightCooldownKeysGuard {
+    fn drop(&mut self) {
+        if !self.keys.is_empty() {
+            let mut guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+            for key in &self.keys {
+                guard.remove(key);
+            }
+            drop(guard);
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+/// Extract ALL candidate case-grouping dimensions for an alert (`Wave 2 P0 #1`):
+/// `rule.id`, every resolved `host` / `user` / `ip` value across the active schema profile AND
+/// `nanosiem_core::schema::entities::resolve_all` (covering nested OCSF objects and flat UDM
+/// keys), plus the rule's configured `risk_entity_field`.
+///
+/// Paired with [`partition_into_connected_lanes`], any two alerts sharing *any* host, user, IP,
+/// risk entity, or `rule_id` (directly or transitively) serialize strictly in arrival order within
+/// the same lane, while completely disjoint alerts execute concurrently.
+fn alert_grouping_keys(rule: &DetectionRule, alert: &Alert) -> Vec<String> {
+    use nanosiem_core::schema::entities::{resolve_all, EntityKind};
+    use nanosiem_core::schema::{active_profile_from_env, EntityType, SchemaProfile, UdmProfile};
+
+    let mut keys: Vec<String> = Vec::with_capacity(8);
+    let mut seen: HashSet<String> = HashSet::with_capacity(8);
+    let mut push_key = |prefix: &str, raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("null") {
+            return;
+        }
+        let key = format!("{prefix}:{}", trimmed.to_ascii_lowercase());
+        if seen.insert(key.clone()) {
+            keys.push(key);
+        }
+    };
+
+    push_key("rule", &rule.id.to_string());
+
+    if let Some(entity) =
+        alert_primary_entity(rule.risk_entity_field.as_deref(), &alert.matched_events)
+    {
+        push_key("entity", &entity);
+    }
+
+    let profile: Arc<dyn SchemaProfile> =
+        active_profile_from_env().unwrap_or_else(|_| Arc::new(UdmProfile::new()));
+
+    let events: Vec<&serde_json::Map<String, Value>> = match &alert.matched_events {
+        Value::Array(arr) => arr.iter().filter_map(Value::as_object).collect(),
+        Value::Object(obj) => vec![obj],
+        _ => Vec::new(),
+    };
+
+    for row in events {
+        // 1. Nested OCSF + UDM entity resolution (`entities::resolve_all`) across both source and
+        //    destination hosts, users, and IPs.
+        for (kind, prefix) in [
+            (EntityKind::SrcHost, "host"),
+            (EntityKind::DestHost, "host"),
+            (EntityKind::User, "user"),
+            (EntityKind::DestUser, "user"),
+            (EntityKind::SrcIp, "ip"),
+            (EntityKind::DestIp, "ip"),
+        ] {
+            for val in resolve_all(row, kind) {
+                push_key(prefix, &val);
+            }
+        }
+        // 2. Active schema profile top-level string entity fields (matches
+        //    `cases::service::grouping::resolve_grouping_entity_value` byte-for-byte).
+        for field in profile.fields() {
+            let prefix = match field.entity_type {
+                Some(EntityType::Host) => "host",
+                Some(EntityType::User) => "user",
+                Some(EntityType::Ip) => "ip",
+                _ => continue,
+            };
+            if let Some(val) = row.get(field.name).and_then(Value::as_str) {
+                push_key(prefix, val);
+            }
+        }
+    }
+
+    keys
+}
+
+/// Partition items into connected-component sequential lanes via union-find across ALL keys
+/// returned by `keys_fn` (`Wave 2 P0 #1`).
+///
+/// Guarantees:
+/// - Any two items sharing *any* key (directly or transitively) are placed in the SAME lane.
+/// - Original arrival order is strictly preserved inside every lane.
+/// - Lanes themselves are ordered deterministically by earliest member index.
+fn partition_into_connected_lanes<T, F>(items: Vec<T>, mut keys_fn: F) -> Vec<Vec<T>>
+where
+    F: FnMut(&T) -> Vec<String>,
+{
+    let n = items.len();
+    if n <= 1 {
+        return if n == 0 { Vec::new() } else { vec![items] };
+    }
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            // Keep the smaller index as root for deterministic lane ordering.
+            if ra < rb {
+                parent[rb] = ra;
+            } else {
+                parent[ra] = rb;
+            }
+        }
+    }
+
+    let mut first_seen: HashMap<String, usize> = HashMap::with_capacity(n * 2);
+    for (idx, item) in items.iter().enumerate() {
+        for key in keys_fn(item) {
+            if let Some(&prev_idx) = first_seen.get(&key) {
+                union(&mut parent, prev_idx, idx);
+            } else {
+                first_seen.insert(key, idx);
+            }
+        }
+    }
+
+    let mut root_to_lane: HashMap<usize, usize> = HashMap::new();
+    let mut lanes: Vec<Vec<T>> = Vec::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        let root = find(&mut parent, idx);
+        if let Some(&lane_idx) = root_to_lane.get(&root) {
+            lanes[lane_idx].push(item);
+        } else {
+            let lane_idx = lanes.len();
+            root_to_lane.insert(root, lane_idx);
+            lanes.push(vec![item]);
+        }
+    }
+    lanes
+}
+
+fn is_pool_or_io_error(err: &sqlx::Error) -> bool {
+    matches!(
+        err,
+        sqlx::Error::PoolTimedOut
+            | sqlx::Error::PoolClosed
+            | sqlx::Error::Io(_)
+            | sqlx::Error::WorkerCrashed
+    )
+}
+
+fn is_anyhow_pool_or_io_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<sqlx::Error>().is_some_and(is_pool_or_io_error))
+}
+
+/// Staged Tier-0 signal ready for batched durable PG persistence + concurrent hook dispatch.
+struct StagedTier0WaveItem {
+    rule: DetectionRule,
+    plan: NanoSignalPlan,
+    pending_claim: Option<(String, i64)>,
+    signal_identity: String,
+    tenant_norm: String,
+    gdpr_gen: Option<i64>,
+}
+
+/// Pre-sanitized, provenance-preserving `alerts` row payload ready for single or batched INSERT.
+struct PreparedAlertRow {
+    rule_id: Uuid,
+    severity: Severity,
+    matched_events: Value,
+    event_hash: String,
+    source_id: String,
+    match_count_col: Option<i32>,
+    source_types: Vec<String>,
+}
+
+impl PreparedAlertRow {
+    fn from_plan(rule: &DetectionRule, plan: &NanoSignalPlan, match_count_i64: i64) -> Self {
+        let new_alert = build_bounded_new_alert(rule, plan, match_count_i64);
+        Self::from_new_alert(&new_alert)
+    }
+
+    fn from_new_alert(alert: &NewAlert) -> Self {
+        let mut matched_events = alert.matched_events.clone();
+        sanitize_json_for_pg(&mut matched_events);
+        let events_slice: Vec<Value> = match &matched_events {
+            Value::Array(arr) => arr.clone(),
+            other => vec![other.clone()],
+        };
+        let source_types: Vec<String> = distinct_source_types_of(&events_slice)
+            .into_iter()
+            .map(|s| pg_safe_str(&s).into_owned())
+            .collect();
+        let event_hash = alert
+            .event_hash
+            .clone()
+            .unwrap_or_else(|| compute_event_hash_of(&events_slice));
+        let match_count_col: Option<i32> = alert
+            .match_count
+            .map(|c| i32::try_from(c).unwrap_or(i32::MAX));
+        let source_id = alert.rule_id.to_string();
+        Self {
+            rule_id: alert.rule_id,
+            severity: alert.severity,
+            matched_events,
+            event_hash,
+            source_id,
+            match_count_col,
+            source_types,
+        }
+    }
+
+    fn dedup_key(&self) -> (Uuid, String) {
+        (self.rule_id, self.event_hash.clone())
+    }
+}
+
+fn build_bounded_new_alert(
+    rule: &DetectionRule,
+    plan: &NanoSignalPlan,
+    match_count_i64: i64,
+) -> NewAlert {
+    let mut bounded_alert_events = bound_match_events(&plan.matched_events);
+    if bounded_alert_events.dropped > 0 {
+        let overflow = &plan.matched_events[bounded_alert_events.events.len()..];
+        let extra = distinct_source_types_of(overflow);
+        if !extra.is_empty() {
+            let has_provenance = |e: &Value| {
+                e.get("_nano_source_types").is_some()
+                    || e.get("source_type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|st| !st.trim().is_empty())
+            };
+            let target = bounded_alert_events.events.iter().position(has_provenance);
+            if let Some(obj) = bounded_alert_events
+                .events
+                .get_mut(target.unwrap_or(0))
+                .and_then(Value::as_object_mut)
+            {
+                let mut merged: BTreeSet<String> = obj
+                    .get("_nano_source_types")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if target.is_none() {
+                    merged.insert(
+                        nanosiem_core::auth::scope::UNRESOLVED_SOURCE_SENTINEL.to_string(),
+                    );
+                }
+                merged.extend(extra);
+                obj.insert(
+                    "_nano_source_types".to_string(),
+                    Value::Array(merged.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
+    }
+    NewAlert {
+        rule_id: rule.id,
+        severity: rule.severity,
+        matched_events: Value::Array(bounded_alert_events.events),
+        event_hash: plan.dedup_hash.clone(),
+        match_count: Some(match_count_i64),
+    }
+}
+
 /// Per-endpoint Tier-0 drain & rule-sync state for Multi-VM ingest fleets (P1-9).
 struct Tier0EndpointState {
     endpoint_url: String,
@@ -1527,17 +2108,31 @@ pub struct NanoSignalProcessor {
     findings_retry_max_bytes: usize,
     findings_retry_dropped_total: AtomicU64,
     evaluator: Mutex<NanoSignalEvaluator>,
+    /// Shared across all concurrent `process_tier1_alerts` callers (log track, dataset track,
+    /// retro-hunts, backcheck) so two callers cannot simultaneously pass the in-memory cooldown
+    /// check and double-alert for the same suppression key (`Fable R1 P2-3`).
+    /// Lock ordering: ALWAYS acquire `evaluator` BEFORE `inflight_cooldown_keys`.
+    inflight_cooldown_keys: Arc<Mutex<HashSet<String>>>,
+    /// Wakes concurrent `process_tier1_alerts` callers waiting for an in-flight cooldown key
+    /// to commit or release.
+    inflight_cooldown_notify: Arc<tokio::sync::Notify>,
     /// Design 2A: per-rule `2004` finding rate cap for scheduled / back-check runs.
     finding_rate_breaker: super::finding_breaker::FindingRateBreaker,
     case_grouping: Arc<dyn CaseGroupingHook>,
     shadow_investigation: Arc<dyn ShadowInvestigationHook>,
     webhook_service: Option<WebhookService>,
+    /// Shared process-local semaphore bounding total concurrent post-alert hook lanes across
+    /// Tier-0, Tier-1, and pending hook drain so parallel callers cannot multiply PG pool demand
+    /// (`Wave 2 P1 #7`).
+    alert_hook_sem: Arc<tokio::sync::Semaphore>,
     last_published_pg_rules_fp: Mutex<Option<String>>,
 }
 
 impl NanoSignalProcessor {
     /// Create a new processor backed by PostgreSQL + configured `nanostore` HTTP ingest endpoint(s).
     pub fn new(pg_pool: PgPool, config: NanoSignalProcessorConfig) -> Self {
+        let alert_hook_permits =
+            resolve_alert_hook_concurrency(pg_pool.options().get_max_connections());
         let endpoints: Vec<Tier0EndpointState> = config
             .effective_ingest_urls()
             .into_iter()
@@ -1571,12 +2166,15 @@ impl NanoSignalProcessor {
             findings_retry_max_bytes: DEFAULT_PENDING_FINDINGS_RETRY_MAX_BYTES,
             findings_retry_dropped_total: AtomicU64::new(0),
             evaluator: Mutex::new(evaluator),
+            inflight_cooldown_keys: Arc::new(Mutex::new(HashSet::new())),
+            inflight_cooldown_notify: Arc::new(tokio::sync::Notify::new()),
             finding_rate_breaker: super::finding_breaker::FindingRateBreaker::new(
                 super::finding_breaker::FindingRateBreakerConfig::from_env(),
             ),
             case_grouping: Arc::new(NoopCaseGroupingHook),
             shadow_investigation: Arc::new(NoopShadowInvestigationHook),
             webhook_service: None,
+            alert_hook_sem: Arc::new(tokio::sync::Semaphore::new(alert_hook_permits)),
             last_published_pg_rules_fp: Mutex::new(None),
         }
     }
@@ -2437,6 +3035,758 @@ impl NanoSignalProcessor {
         }
     }
 
+    async fn ensure_hook_cache_for_rules<'a>(
+        &self,
+        hook_cache: &mut Option<BatchHookCache>,
+        rule_repo: &DetectionRuleRepository,
+        rules: impl IntoIterator<Item = &'a DetectionRule>,
+    ) {
+        let pool_max_conns = self.pg_pool.options().get_max_connections();
+        let rule_list: Vec<&DetectionRule> = rules.into_iter().collect();
+        if let Some(cache) = hook_cache.as_mut() {
+            let missing: Vec<Uuid> = {
+                let mut set = BTreeSet::new();
+                for r in &rule_list {
+                    if r.case_visibility != "public" && !cache.case_groups_by_rule.contains_key(&r.id)
+                    {
+                        set.insert(r.id);
+                    }
+                }
+                set.into_iter().collect()
+            };
+            if !missing.is_empty() {
+                let concurrency = resolve_alert_hook_concurrency(pool_max_conns);
+                let alert_hook_sem = &self.alert_hook_sem;
+                let fetched: Vec<Option<(Uuid, Option<Vec<Uuid>>)>> = stream::iter(missing)
+                    .map(|rid| async move {
+                        let _permit = alert_hook_sem.acquire().await.ok();
+                        match rule_repo.get_case_groups(rid).await {
+                            Ok(groups) => {
+                                let ids = if groups.is_empty() {
+                                    None
+                                } else {
+                                    Some(groups.into_iter().map(|g| g.id).collect())
+                                };
+                                Some((rid, ids))
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    rule_id = %rid,
+                                    error = %err,
+                                    "Failed to fetch rule case groups for batch hook cache; will fall back to live lookup"
+                                );
+                                None
+                            }
+                        }
+                    })
+                    .buffer_unordered(concurrency)
+                    .collect()
+                    .await;
+                cache.case_groups_by_rule.extend(fetched.into_iter().flatten());
+            }
+        } else {
+            *hook_cache = Some(
+                BatchHookCache::preload(
+                    self.webhook_service.as_ref(),
+                    rule_repo,
+                    pool_max_conns,
+                    &self.alert_hook_sem,
+                    rule_list,
+                )
+                .await,
+            );
+        }
+    }
+
+    /// Commit a suppression-collision-free wave of Tier-0 signals (`nano/spool` Wave 2 #2):
+    /// - Phase 1a: Batches fresh `AlertReady` items of the same `(tenant, expected_gen)` into ONE
+    ///   atomic PostgreSQL transaction (`TIER0_TX_ALERT_BATCH_SIZE`), falling back cleanly to
+    ///   per-signal `apply_plan_with_options` on `DuplicateAlert` recovery or non-GDPR/non-pool DB
+    ///   errors (100% preserving `P0-09`, `P1-05`, `NEW-P1-04`, and `NEW-P1-06`).
+    /// - Phase 1b: Batches `LiveMatchReady` + `WindowDeduped` items of the same
+    ///   `(tenant, expected_gen)` into ONE PostgreSQL transaction (`TIER0_TX_NON_ALERT_BATCH_SIZE`).
+    /// - Phase 2: Dispatches idempotent post-alert case grouping & webhook hooks concurrently across
+    ///   entity-ordered lanes (`buffer_unordered`, bounded `1..=16`) reusing `hook_cache`.
+    ///
+    /// Returns per-item `(ApplyPlanOutcome, Option<(String, i64)>)` aligned 1:1 with `wave` order.
+    #[allow(clippy::too_many_arguments)]
+    async fn flush_tier0_wave(
+        &self,
+        wave: Vec<StagedTier0WaveItem>,
+        rule_repo: &DetectionRuleRepository,
+        alert_repo: &AlertRepository,
+        pending_findings: &mut HashMap<Option<String>, Vec<Value>>,
+        review_rows: &mut Vec<(DetectionRule, Vec<Value>)>,
+        report: &mut NanoSignalDrainReport,
+        stats_batch: &mut CoalescedRuleStats,
+        gdpr_cache: &mut GdprBatchCache,
+        hook_cache: &mut Option<BatchHookCache>,
+    ) -> Vec<(ApplyPlanOutcome, Option<(String, i64)>)> {
+        if wave.is_empty() {
+            return Vec::new();
+        }
+        self.ensure_durable_delivery_tables().await;
+        let today = Utc::now().date_naive();
+        let n = wave.len();
+        let mut outcomes: Vec<Option<ApplyPlanOutcome>> = vec![None; n];
+        let mut claims: Vec<Option<(String, i64)>> = vec![None; n];
+
+        let mut alert_indices: Vec<usize> = Vec::new();
+        let mut non_alert_indices: Vec<usize> = Vec::new();
+        let mut items: Vec<Option<StagedTier0WaveItem>> = Vec::with_capacity(n);
+
+        for (idx, mut item) in wave.into_iter().enumerate() {
+            claims[idx] = item.pending_claim.take();
+            match item.plan.outcome {
+                NanoSignalOutcome::RuleMissing => {
+                    report.rule_missing += 1;
+                    outcomes[idx] = Some(ApplyPlanOutcome::Committed);
+                    items.push(None);
+                }
+                NanoSignalOutcome::ModeSkipped => {
+                    report.mode_skipped += 1;
+                    outcomes[idx] = Some(ApplyPlanOutcome::Committed);
+                    items.push(None);
+                }
+                NanoSignalOutcome::AlertReady => {
+                    alert_indices.push(idx);
+                    items.push(Some(item));
+                }
+                NanoSignalOutcome::LiveMatchReady | NanoSignalOutcome::WindowDeduped => {
+                    non_alert_indices.push(idx);
+                    items.push(Some(item));
+                }
+            }
+        }
+
+        // Phase 1a: Batch-commit `AlertReady` items grouped by `(tenant_norm, gdpr_gen)`.
+        // Pending post-commit hooks are collected for concurrent Phase 2 dispatch.
+        struct PendingTier0Hook {
+            idx: usize,
+            rule: DetectionRule,
+            alert: Alert,
+            is_fresh: bool,
+        }
+        let mut pending_hooks: Vec<PendingTier0Hook> = Vec::new();
+        let mut fallback_alert_indices: Vec<usize> = Vec::new();
+        let mut pool_io_aborted = false;
+
+        if !alert_indices.is_empty() {
+            let mut by_gdpr_group: BTreeMap<(String, Option<i64>), Vec<usize>> = BTreeMap::new();
+            for idx in alert_indices {
+                if let Some(ref it) = items[idx] {
+                    by_gdpr_group
+                        .entry((it.tenant_norm.clone(), it.gdpr_gen))
+                        .or_default()
+                        .push(idx);
+                }
+            }
+
+            'alert_groups: for ((tenant_norm, expected_gen_opt), group_indices) in by_gdpr_group {
+                for chunk_indices in group_indices.chunks(TIER0_TX_ALERT_BATCH_SIZE) {
+                    // Split out intra-chunk duplicate `(rule_id, event_hash)` so the multi-row
+                    // INSERT has distinct dedup keys; duplicates run the exact crash-recovery path.
+                    let mut seen_dedup: HashSet<(Uuid, String)> =
+                        HashSet::with_capacity(chunk_indices.len());
+                    let mut tx_indices: Vec<usize> = Vec::with_capacity(chunk_indices.len());
+                    let mut prepared_rows: Vec<PreparedAlertRow> =
+                        Vec::with_capacity(chunk_indices.len());
+                    for &idx in chunk_indices {
+                        let it = items[idx].as_ref().unwrap();
+                        let match_count_i64 =
+                            i64::try_from(it.plan.match_count.max(1)).unwrap_or(i64::MAX);
+                        let prep = PreparedAlertRow::from_plan(&it.rule, &it.plan, match_count_i64);
+                        if seen_dedup.insert(prep.dedup_key()) {
+                            tx_indices.push(idx);
+                            prepared_rows.push(prep);
+                        } else {
+                            fallback_alert_indices.push(idx);
+                        }
+                    }
+                    if tx_indices.is_empty() {
+                        continue;
+                    }
+
+                    let mut tx = match self.pg_pool.begin().await {
+                        Ok(tx) => tx,
+                        Err(err) => {
+                            tracing::warn!(
+                                count = tx_indices.len(),
+                                error = %err,
+                                "Transient PG error starting Tier-0 batch alert tx; holding signals"
+                            );
+                            for idx in tx_indices {
+                                outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                            }
+                            if is_pool_or_io_error(&err) {
+                                pool_io_aborted = true;
+                                break 'alert_groups;
+                            }
+                            continue;
+                        }
+                    };
+
+                    if let Some(expected_gen) = expected_gen_opt {
+                        match nanosiem_core::gdpr::nanostore_jobs::lock_and_verify_tenant_gdpr_generation_in_tx(
+                            &mut tx,
+                            &tenant_norm,
+                            expected_gen,
+                        )
+                        .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                tracing::info!(
+                                    tenant = %tenant_norm,
+                                    expected_gen,
+                                    count = tx_indices.len(),
+                                    "Tenant GDPR erasure generation advanced before Tier-0 batch alert commit; invalidating cache and retrying"
+                                );
+                                gdpr_cache.invalidate();
+                                for idx in tx_indices {
+                                    outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                                }
+                                continue;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    tenant = %tenant_norm,
+                                    error = %err,
+                                    "Failed locking tenant GDPR generation in Tier-0 batch alert tx; holding signals"
+                                );
+                                for idx in tx_indices {
+                                    outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                                }
+                                if is_pool_or_io_error(&err) {
+                                    pool_io_aborted = true;
+                                    break 'alert_groups;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    let created_rows = match batch_insert_alerts_in_tx(&mut tx, &prepared_rows).await
+                    {
+                        Ok(rows) => rows,
+                        Err(err) if is_pool_or_io_error(&err) => {
+                            tracing::warn!(
+                                count = tx_indices.len(),
+                                error = %err,
+                                "Transient PG error batch-inserting Tier-0 alerts; holding signals"
+                            );
+                            for idx in tx_indices {
+                                outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                            }
+                            pool_io_aborted = true;
+                            break 'alert_groups;
+                        }
+                        Err(_) => {
+                            let _ = tx.rollback().await;
+                            fallback_alert_indices.extend(tx_indices);
+                            continue;
+                        }
+                    };
+
+                    let mut by_key: HashMap<(Uuid, String), Alert> =
+                        HashMap::with_capacity(created_rows.len());
+                    for created in created_rows {
+                        if let (Some(rid), Some(eh)) = (created.rule_id, created.event_hash.clone())
+                        {
+                            by_key.insert((rid, eh), created);
+                        }
+                    }
+
+                    let mut fresh_entries: Vec<(usize, Alert)> = Vec::with_capacity(by_key.len());
+                    let mut dup_indices: Vec<usize> = Vec::new();
+                    for (&idx, prep) in tx_indices.iter().zip(prepared_rows.iter()) {
+                        if let Some(created) = by_key.remove(&prep.dedup_key()) {
+                            fresh_entries.push((idx, created));
+                        } else {
+                            dup_indices.push(idx);
+                        }
+                    }
+
+                    if fresh_entries.is_empty() {
+                        let _ = tx.rollback().await;
+                        fallback_alert_indices.extend(dup_indices);
+                        continue;
+                    }
+
+                    // Persist review rows, finding outbox rows, and hook obligations for all fresh
+                    // alerts in ONE transaction.
+                    let review_inputs: Vec<(&DetectionRule, &[Value])> = fresh_entries
+                        .iter()
+                        .map(|(idx, _)| {
+                            let it = items[*idx].as_ref().unwrap();
+                            (&it.rule, it.plan.matched_events.as_slice())
+                        })
+                        .collect();
+                    if let Err(err) = batch_persist_review_rows_in_tx(&mut tx, &review_inputs).await
+                    {
+                        let _ = tx.rollback().await;
+                        if is_anyhow_pool_or_io_error(&err) {
+                            tracing::warn!(
+                                count = fresh_entries.len(),
+                                error = %err,
+                                "Transient PG pool/IO error on Tier-0 batch review-row persistence; fast-failing wave"
+                            );
+                            for idx in tx_indices {
+                                outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                            }
+                            pool_io_aborted = true;
+                            break 'alert_groups;
+                        }
+                        tracing::warn!(
+                            count = fresh_entries.len(),
+                            error = %err,
+                            "Tier-0 batch review-row persistence failed; falling back to per-signal path"
+                        );
+                        fallback_alert_indices.extend(tx_indices);
+                        continue;
+                    }
+
+                    let mut outbox_items: Vec<(Option<String>, Value, String, Option<Uuid>)> =
+                        Vec::with_capacity(fresh_entries.len());
+                    let mut hook_pairs: Vec<(Uuid, Uuid)> = Vec::with_capacity(fresh_entries.len());
+                    for (idx, created) in &fresh_entries {
+                        let it = items[*idx].as_ref().unwrap();
+                        hook_pairs.push((created.id, it.rule.id));
+                        if let Some(mut finding) = it.plan.finding_2004.clone() {
+                            stamp_alert_uid_on_finding(&mut finding, created.id);
+                            let dedup_key = format!("alert:{}", created.id);
+                            outbox_items.push((
+                                it.plan.tenant_id.clone(),
+                                finding,
+                                dedup_key,
+                                Some(created.id),
+                            ));
+                        }
+                    }
+
+                    let finding_inserted =
+                        match batch_persist_findings_outbox_in_tx(&mut tx, &outbox_items).await {
+                            Ok(inserted) => inserted,
+                            Err(err) => {
+                                let _ = tx.rollback().await;
+                                if is_anyhow_pool_or_io_error(&err) {
+                                    tracing::warn!(
+                                        count = fresh_entries.len(),
+                                        error = %err,
+                                        "Transient PG pool/IO error on Tier-0 batch finding-outbox persistence; fast-failing wave"
+                                    );
+                                    for idx in tx_indices {
+                                        outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                                    }
+                                    pool_io_aborted = true;
+                                    break 'alert_groups;
+                                }
+                                tracing::warn!(
+                                    count = fresh_entries.len(),
+                                    error = %err,
+                                    "Tier-0 batch finding-outbox persistence failed; falling back to per-signal path"
+                                );
+                                fallback_alert_indices.extend(tx_indices);
+                                continue;
+                            }
+                        };
+
+                    if let Err(err) =
+                        batch_record_alert_hook_obligations_in_tx(&mut tx, &hook_pairs).await
+                    {
+                        let _ = tx.rollback().await;
+                        if is_anyhow_pool_or_io_error(&err) {
+                            tracing::warn!(
+                                count = fresh_entries.len(),
+                                error = %err,
+                                "Transient PG pool/IO error on Tier-0 batch alert-hook outbox persistence; fast-failing wave"
+                            );
+                            for idx in tx_indices {
+                                outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                            }
+                            pool_io_aborted = true;
+                            break 'alert_groups;
+                        }
+                        tracing::warn!(
+                            count = fresh_entries.len(),
+                            error = %err,
+                            "Tier-0 batch alert-hook outbox persistence failed; falling back to per-signal path"
+                        );
+                        fallback_alert_indices.extend(tx_indices);
+                        continue;
+                    }
+
+                    if let Err(err) = tx.commit().await {
+                        tracing::warn!(
+                            count = fresh_entries.len(),
+                            error = %err,
+                            "Transient PG error committing Tier-0 batch alert tx; holding signals"
+                        );
+                        for idx in tx_indices {
+                            outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                        }
+                        if is_pool_or_io_error(&err) {
+                            pool_io_aborted = true;
+                            break 'alert_groups;
+                        }
+                        continue;
+                    }
+
+                    if finding_inserted {
+                        self.findings_outbox_maybe_rows
+                            .store(true, Ordering::Release);
+                    }
+                    for (idx, created) in fresh_entries {
+                        let it = items[idx].take().unwrap();
+                        let match_count_i64 =
+                            i64::try_from(it.plan.match_count.max(1)).unwrap_or(i64::MAX);
+                        report.alerts_created += 1;
+                        stats_batch.record_alerting(it.rule.id, today, match_count_i64, 1);
+                        pending_hooks.push(PendingTier0Hook {
+                            idx,
+                            rule: it.rule,
+                            alert: created,
+                            is_fresh: true,
+                        });
+                    }
+                    // Duplicate alerts (ON CONFLICT DO NOTHING) run exact crash-recovery path.
+                    fallback_alert_indices.extend(dup_indices);
+                }
+            }
+        }
+
+        // Phase 1b: Batch-commit `LiveMatchReady` + `WindowDeduped` items grouped by `(tenant, gen)`.
+        let mut fallback_non_alert_indices: Vec<usize> = Vec::new();
+        if !pool_io_aborted && !non_alert_indices.is_empty() {
+            let mut by_gdpr_group: BTreeMap<(String, Option<i64>), Vec<usize>> = BTreeMap::new();
+            for idx in non_alert_indices {
+                if let Some(ref it) = items[idx] {
+                    by_gdpr_group
+                        .entry((it.tenant_norm.clone(), it.gdpr_gen))
+                        .or_default()
+                        .push(idx);
+                }
+            }
+
+            'non_alert_groups: for ((tenant_norm, expected_gen_opt), group_indices) in by_gdpr_group
+            {
+                for chunk_indices in group_indices.chunks(TIER0_TX_NON_ALERT_BATCH_SIZE) {
+                    let mut tx = match self.pg_pool.begin().await {
+                        Ok(tx) => tx,
+                        Err(err) => {
+                            tracing::warn!(
+                                count = chunk_indices.len(),
+                                error = %err,
+                                "Transient PG error starting Tier-0 batch live/dedup tx; holding signals"
+                            );
+                            for &idx in chunk_indices {
+                                outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                            }
+                            if is_pool_or_io_error(&err) {
+                                pool_io_aborted = true;
+                                break 'non_alert_groups;
+                            }
+                            continue;
+                        }
+                    };
+
+                    if let Some(expected_gen) = expected_gen_opt {
+                        match nanosiem_core::gdpr::nanostore_jobs::lock_and_verify_tenant_gdpr_generation_in_tx(
+                            &mut tx,
+                            &tenant_norm,
+                            expected_gen,
+                        )
+                        .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                tracing::info!(
+                                    tenant = %tenant_norm,
+                                    expected_gen,
+                                    count = chunk_indices.len(),
+                                    "Tenant GDPR erasure generation advanced before Tier-0 batch live/dedup commit; invalidating cache and retrying"
+                                );
+                                gdpr_cache.invalidate();
+                                for &idx in chunk_indices {
+                                    outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                                }
+                                continue;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    tenant = %tenant_norm,
+                                    error = %err,
+                                    "Failed locking tenant GDPR generation in Tier-0 batch live/dedup tx; holding signals"
+                                );
+                                for &idx in chunk_indices {
+                                    outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                                }
+                                if is_pool_or_io_error(&err) {
+                                    pool_io_aborted = true;
+                                    break 'non_alert_groups;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    let review_inputs: Vec<(&DetectionRule, &[Value])> = chunk_indices
+                        .iter()
+                        .map(|&idx| {
+                            let it = items[idx].as_ref().unwrap();
+                            (&it.rule, it.plan.matched_events.as_slice())
+                        })
+                        .collect();
+                    if let Err(err) = batch_persist_review_rows_in_tx(&mut tx, &review_inputs).await
+                    {
+                        let _ = tx.rollback().await;
+                        if is_anyhow_pool_or_io_error(&err) {
+                            tracing::warn!(
+                                count = chunk_indices.len(),
+                                error = %err,
+                                "Transient PG pool/IO error on Tier-0 batch live/dedup review-row persistence; fast-failing wave"
+                            );
+                            for &idx in chunk_indices {
+                                outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                            }
+                            pool_io_aborted = true;
+                            break 'non_alert_groups;
+                        }
+                        tracing::warn!(
+                            count = chunk_indices.len(),
+                            error = %err,
+                            "Tier-0 batch live/dedup review-row persistence failed; falling back to per-signal path"
+                        );
+                        fallback_non_alert_indices.extend_from_slice(chunk_indices);
+                        continue;
+                    }
+
+                    let mut outbox_items: Vec<(Option<String>, Value, String, Option<Uuid>)> =
+                        Vec::new();
+                    for &idx in chunk_indices {
+                        let it = items[idx].as_ref().unwrap();
+                        if matches!(it.plan.outcome, NanoSignalOutcome::LiveMatchReady) {
+                            if let Some(mut finding) = it.plan.finding_2004.clone() {
+                                let dedup_key = live_finding_dedup_key(
+                                    Some(it.signal_identity.as_str()),
+                                    it.rule.id,
+                                    it.plan.dedup_hash.as_deref(),
+                                );
+                                stamp_finding_uid_str(&mut finding, &dedup_key);
+                                outbox_items.push((
+                                    it.plan.tenant_id.clone(),
+                                    finding,
+                                    dedup_key,
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+
+                    let finding_inserted =
+                        match batch_persist_findings_outbox_in_tx(&mut tx, &outbox_items).await {
+                            Ok(inserted) => inserted,
+                            Err(err) => {
+                                let _ = tx.rollback().await;
+                                if is_anyhow_pool_or_io_error(&err) {
+                                    tracing::warn!(
+                                        count = chunk_indices.len(),
+                                        error = %err,
+                                        "Transient PG pool/IO error on Tier-0 batch live finding-outbox persistence; fast-failing wave"
+                                    );
+                                    for &idx in chunk_indices {
+                                        outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                                    }
+                                    pool_io_aborted = true;
+                                    break 'non_alert_groups;
+                                }
+                                tracing::warn!(
+                                    count = chunk_indices.len(),
+                                    error = %err,
+                                    "Tier-0 batch live finding-outbox persistence failed; falling back to per-signal path"
+                                );
+                                fallback_non_alert_indices.extend_from_slice(chunk_indices);
+                                continue;
+                            }
+                        };
+
+                    if let Err(err) = tx.commit().await {
+                        tracing::warn!(
+                            count = chunk_indices.len(),
+                            error = %err,
+                            "Transient PG error committing Tier-0 batch live/dedup tx; holding signals"
+                        );
+                        for &idx in chunk_indices {
+                            outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                        }
+                        if is_pool_or_io_error(&err) {
+                            pool_io_aborted = true;
+                            break 'non_alert_groups;
+                        }
+                        continue;
+                    }
+
+                    if finding_inserted {
+                        self.findings_outbox_maybe_rows
+                            .store(true, Ordering::Release);
+                    }
+                    for &idx in chunk_indices {
+                        let it = items[idx].take().unwrap();
+                        let match_count_i64 =
+                            i64::try_from(it.plan.match_count.max(1)).unwrap_or(i64::MAX);
+                        match it.plan.outcome {
+                            NanoSignalOutcome::LiveMatchReady => {
+                                report.live_matches_recorded += 1;
+                                stats_batch.record_live(it.rule.id, today, match_count_i64);
+                            }
+                            NanoSignalOutcome::WindowDeduped => {
+                                report.window_deduped += 1;
+                                match it.rule.mode {
+                                    RuleMode::Alerting => {
+                                        stats_batch.record_alerting(
+                                            it.rule.id,
+                                            today,
+                                            match_count_i64,
+                                            0,
+                                        );
+                                    }
+                                    RuleMode::Live => {
+                                        stats_batch.record_live(
+                                            it.rule.id,
+                                            today,
+                                            match_count_i64,
+                                        );
+                                    }
+                                    RuleMode::Staging | RuleMode::Paused => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                        outcomes[idx] = Some(ApplyPlanOutcome::Committed);
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Concurrently dispatch idempotent post-alert hooks for freshly committed alerts
+        // across connected-component entity lanes using the shared PG-pool semaphore & cache!
+        if !pool_io_aborted && !pending_hooks.is_empty() {
+            self.ensure_hook_cache_for_rules(
+                hook_cache,
+                rule_repo,
+                pending_hooks.iter().map(|h| &h.rule),
+            )
+            .await;
+            let cache_ref = hook_cache.as_ref();
+            let concurrency =
+                resolve_alert_hook_concurrency(self.pg_pool.options().get_max_connections());
+            let lanes = partition_into_connected_lanes(pending_hooks, |h| {
+                alert_grouping_keys(&h.rule, &h.alert)
+            });
+            let lane_results: Vec<Vec<(usize, ApplyPlanOutcome)>> = stream::iter(lanes)
+                .map(|lane| async move {
+                    let _permit = self.alert_hook_sem.acquire().await.ok();
+                    let mut out = Vec::with_capacity(lane.len());
+                    for h in lane {
+                        let outcome = match self
+                            .dispatch_pending_alert_hooks_idempotent_with_cache(
+                                &h.rule,
+                                rule_repo,
+                                &h.alert,
+                                h.is_fresh,
+                                cache_ref,
+                            )
+                            .await
+                        {
+                            Ok(()) => ApplyPlanOutcome::Committed,
+                            Err(err) => {
+                                tracing::warn!(
+                                    rule_id = %h.rule.id,
+                                    alert_id = %h.alert.id,
+                                    error = %err,
+                                    "Transient error dispatching Tier-0 alert hooks after batch commit; holding signal for idempotent DuplicateAlert hook recovery"
+                                );
+                                ApplyPlanOutcome::TransientPgError
+                            }
+                        };
+                        out.push((h.idx, outcome));
+                    }
+                    out
+                })
+                .buffer_unordered(concurrency)
+                .collect()
+                .await;
+
+            for lane_out in lane_results {
+                for (idx, outcome) in lane_out {
+                    outcomes[idx] = Some(outcome);
+                }
+            }
+        }
+
+        // Fallback items (`DuplicateAlert` crash-recovery or single-row DB error isolation):
+        // preserve original index order, reuse `stats_batch` & `hook_cache`, and abort remaining
+        // fallback items immediately on PG pool/IO outage (`Wave 2 P1 #9`).
+        let mut fallback_all = fallback_alert_indices;
+        fallback_all.extend(fallback_non_alert_indices);
+        fallback_all.sort_unstable();
+        if !pool_io_aborted && !fallback_all.is_empty() {
+            let fallback_rules: Vec<&DetectionRule> = fallback_all
+                .iter()
+                .filter_map(|&idx| items[idx].as_ref().map(|it| &it.rule))
+                .collect();
+            self.ensure_hook_cache_for_rules(hook_cache, rule_repo, fallback_rules)
+                .await;
+            let cache_ref = hook_cache.as_ref();
+            for idx in fallback_all {
+                if pool_io_aborted {
+                    outcomes[idx] = Some(ApplyPlanOutcome::TransientPgError);
+                    continue;
+                }
+                let Some(it) = items[idx].take() else {
+                    continue;
+                };
+                let outcome = self
+                    .apply_plan_with_options(
+                        &it.rule,
+                        it.plan,
+                        rule_repo,
+                        alert_repo,
+                        pending_findings,
+                        review_rows,
+                        &mut report.alerts_created,
+                        &mut report.live_matches_recorded,
+                        &mut report.window_deduped,
+                        &mut report.pg_deduped,
+                        &mut report.mode_skipped,
+                        &mut report.rule_missing,
+                        ApplyPlanDeliveryOptions {
+                            durable_outbox_before_commit: true,
+                            strict_durable_live_outbox: true,
+                            signal_identity: Some(it.signal_identity.as_str()),
+                            gdpr_tenant_and_expected_gen: it
+                                .gdpr_gen
+                                .map(|g| (it.tenant_norm.as_str(), g)),
+                        },
+                        Some(stats_batch),
+                        cache_ref,
+                        &mut pool_io_aborted,
+                    )
+                    .await;
+                if matches!(outcome, ApplyPlanOutcome::TransientPgError) {
+                    gdpr_cache.invalidate();
+                }
+                outcomes[idx] = Some(outcome);
+            }
+        }
+
+        outcomes
+            .into_iter()
+            .zip(claims)
+            .map(|(o, c)| (o.unwrap_or(ApplyPlanOutcome::TransientPgError), c))
+            .collect()
+    }
+
     /// Drain all pending real-time Tier-0 signals across EVERY configured `nanostore` ingest
     /// endpoint until caught up (`signals.len() < drain_batch_size`, P1-9), persist PostgreSQL
     /// alerts & matches, commit suppression + advance per-endpoint watermarks ONLY AFTER durable
@@ -2454,6 +3804,9 @@ impl NanoSignalProcessor {
         let mut pending_findings: HashMap<Option<String>, Vec<Value>> = HashMap::new();
         let mut review_rows: Vec<(DetectionRule, Vec<Value>)> = Vec::new();
         let mut on_demand_rules: HashMap<String, Option<DetectionRule>> = HashMap::new();
+        let mut stats_batch = CoalescedRuleStats::default();
+        let mut gdpr_cache = GdprBatchCache::default();
+        let mut hook_cache: Option<BatchHookCache> = None;
         let rule_repo = DetectionRuleRepository::new(self.pg_pool.clone());
         let alert_repo = AlertRepository::new(self.pg_pool.clone());
 
@@ -2461,35 +3814,6 @@ impl NanoSignalProcessor {
         let mut last_endpoint_err: Option<anyhow::Error> = None;
         let now_ms = now.timestamp_millis();
         let mut throttled_rules_set: BTreeSet<String> = BTreeSet::new();
-
-        // P0-09 Part C: Load per-tenant GDPR erasure generations + active/recent GDPR job rules
-        // so in-flight Tier-0 signals from PG queue or HTTP ring buffers are fenced and scrubbed
-        // BEFORE materializing alert evidence, review rows, or class 2004 findings!
-        // NEVER cache generations with an empty rule set if initial rule loading fails — leave
-        // `gdpr_gens` unset so `scrub_or_fence_tier0_signal` reloads rules and fails closed!
-        let mut gdpr_gens: HashMap<String, i64> = HashMap::new();
-        let mut gdpr_rules_by_tenant: HashMap<
-            String,
-            Vec<nanosiem_core::gdpr::nanostore_jobs::GdprJobSubjectRule>,
-        > = HashMap::new();
-        if let (Ok(gens_map), Ok(rules_vec)) = (
-            nanosiem_core::gdpr::nanostore_jobs::load_all_tenant_gdpr_generations(&self.pg_pool)
-                .await,
-            nanosiem_core::gdpr::nanostore_jobs::load_active_gdpr_job_rules(
-                &self.pg_pool,
-                None,
-                900,
-            )
-            .await,
-        ) {
-            gdpr_gens = gens_map;
-            for r in rules_vec {
-                gdpr_rules_by_tenant
-                    .entry(r.tenant_id.clone())
-                    .or_default()
-                    .push(r);
-            }
-        }
 
         // Step 1 (Multi-VM HPA): Drain durable PostgreSQL `nanostore_tier0_signals` queue using
         // lease-based claiming (`FOR UPDATE SKIP LOCKED`) so autoscaled pods never drop alerts on
@@ -2539,6 +3863,86 @@ impl NanoSignalProcessor {
             let mut release_untouched_ids: Vec<i64> = Vec::new();
             let mut aborted_pg = false;
 
+            // Batch-preload any rules referenced by this page that are absent from `rules_by_id`
+            // or `on_demand_rules` in ONE PG query instead of N serial `find_by_id` round-trips.
+            let missing_pg_rule_uuids: Vec<Uuid> = {
+                let mut set = BTreeSet::new();
+                for item in &claimed {
+                    if item.is_gap_marker {
+                        continue;
+                    }
+                    if let Some(uid_str) = item.payload_json.get("rule_uid").and_then(Value::as_str)
+                    {
+                        if !rules_by_id.contains_key(uid_str)
+                            && !on_demand_rules.contains_key(uid_str)
+                        {
+                            if let Ok(uid) = Uuid::parse_str(uid_str) {
+                                set.insert(uid);
+                            }
+                        }
+                    }
+                }
+                set.into_iter().collect()
+            };
+            if !missing_pg_rule_uuids.is_empty() {
+                if let Ok(loaded) = batch_preload_rules(&self.pg_pool, &missing_pg_rule_uuids).await
+                {
+                    for uid in missing_pg_rule_uuids {
+                        on_demand_rules.insert(uid.to_string(), loaded.get(&uid).cloned());
+                    }
+                }
+            }
+
+            let mut pg_wave_row_ids: Vec<i64> = Vec::new();
+            let mut pg_wave_items: Vec<StagedTier0WaveItem> = Vec::new();
+            let mut pg_wave_cooldown_keys: HashSet<String> = HashSet::new();
+
+            macro_rules! flush_pg_wave {
+                () => {
+                    if !pg_wave_items.is_empty() {
+                        let wave_rows = std::mem::take(&mut pg_wave_row_ids);
+                        let wave_batch = std::mem::take(&mut pg_wave_items);
+                        pg_wave_cooldown_keys.clear();
+                        let results = self
+                            .flush_tier0_wave(
+                                wave_batch,
+                                &rule_repo,
+                                &alert_repo,
+                                &mut pending_findings,
+                                &mut review_rows,
+                                &mut report,
+                                &mut stats_batch,
+                                &mut gdpr_cache,
+                                &mut hook_cache,
+                            )
+                            .await;
+                        let mut claims_to_commit: Vec<(String, i64)> = Vec::new();
+                        for (rid, (outcome, claim)) in wave_rows.into_iter().zip(results) {
+                            match outcome {
+                                ApplyPlanOutcome::Committed => {
+                                    if let Some(c) = claim {
+                                        claims_to_commit.push(c);
+                                    }
+                                    acked_ids.push(rid);
+                                }
+                                ApplyPlanOutcome::TransientPgError => {
+                                    report.pg_transient_errors += 1;
+                                    aborted_pg = true;
+                                    release_failed_ids.push(rid);
+                                }
+                            }
+                        }
+                        if !claims_to_commit.is_empty() {
+                            let mut eval =
+                                self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
+                            for c in claims_to_commit {
+                                eval.commit_suppression(c);
+                            }
+                        }
+                    }
+                };
+            }
+
             for item in claimed {
                 let row_id = item.id;
                 let node_id = item.node_id;
@@ -2547,6 +3951,11 @@ impl NanoSignalProcessor {
                     continue;
                 }
                 if item.is_gap_marker {
+                    flush_pg_wave!();
+                    if aborted_pg {
+                        release_untouched_ids.push(row_id);
+                        continue;
+                    }
                     let reason = item
                         .payload_json
                         .get("reason")
@@ -2604,6 +4013,11 @@ impl NanoSignalProcessor {
                 if item.attempts
                     > nanosiem_core::nanostore_control_plane::MAX_PG_TIER0_SIGNAL_ATTEMPTS
                 {
+                    flush_pg_wave!();
+                    if aborted_pg {
+                        release_untouched_ids.push(row_id);
+                        continue;
+                    }
                     tracing::error!(
                         row_id,
                         node_id = %node_id,
@@ -2644,6 +4058,11 @@ impl NanoSignalProcessor {
                 let mut sig: Tier0Signal = match serde_json::from_value(item.payload_json) {
                     Ok(s) => s,
                     Err(err) => {
+                        flush_pg_wave!();
+                        if aborted_pg {
+                            release_untouched_ids.push(row_id);
+                            continue;
+                        }
                         tracing::error!(
                             row_id,
                             node_id = %node_id,
@@ -2686,6 +4105,11 @@ impl NanoSignalProcessor {
                 };
                 report.signals_drained += 1;
                 if is_tier0_throttle_warning_signal(&sig) {
+                    flush_pg_wave!();
+                    if aborted_pg {
+                        release_untouched_ids.push(row_id);
+                        continue;
+                    }
                     if let Some(tr) = sig
                         .matched_event
                         .get("throttled_rule_id")
@@ -2733,14 +4157,9 @@ impl NanoSignalProcessor {
                     continue;
                 }
                 // P0-09 Part C: Fence against concurrent tenant GDPR erasures before rule
-                // evaluation / alert materialization.
+                // evaluation / alert materialization using the batch-cached GDPR snapshot.
                 let sig_gdpr_gen = match self
-                    .scrub_or_fence_tier0_signal(
-                        &mut sig,
-                        &mut gdpr_gens,
-                        &mut gdpr_rules_by_tenant,
-                        true,
-                    )
+                    .scrub_or_fence_tier0_signal_cached(&mut sig, &mut gdpr_cache, true)
                     .await
                 {
                     Ok(Some(gen)) => Some(gen),
@@ -2820,6 +4239,11 @@ impl NanoSignalProcessor {
                     || matches!(rule.mode, RuleMode::Staging | RuleMode::Paused | RuleMode::Live))
                     && signal_tenant_in_rule_scope(rule, &sig.tenant_id)
                 {
+                    flush_pg_wave!();
+                    if aborted_pg {
+                        release_untouched_ids.push(row_id);
+                        continue;
+                    }
                     let recovery_plan = {
                         let mut eval = self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
                         eval.evaluate_tier0_signal_for_existing_alert_recovery(
@@ -2839,6 +4263,12 @@ impl NanoSignalProcessor {
                                         &sig.matched_event,
                                     ) =>
                             {
+                                self.ensure_hook_cache_for_rules(
+                                    &mut hook_cache,
+                                    &rule_repo,
+                                    std::iter::once(rule),
+                                )
+                                .await;
                                 match self
                                     .recover_existing_alert_obligations(
                                         rule,
@@ -2847,6 +4277,7 @@ impl NanoSignalProcessor {
                                         &rule_repo,
                                         &mut report.pg_deduped,
                                         sig_gdpr_gen.map(|g| (sig_tenant_norm.as_str(), g)),
+                                        hook_cache.as_ref(),
                                     )
                                     .await
                                 {
@@ -2855,6 +4286,7 @@ impl NanoSignalProcessor {
                                         continue;
                                     }
                                     ApplyPlanOutcome::TransientPgError => {
+                                        gdpr_cache.invalidate();
                                         report.pg_transient_errors += 1;
                                         aborted_pg = true;
                                         release_failed_ids.push(row_id);
@@ -2883,46 +4315,41 @@ impl NanoSignalProcessor {
                     let mut eval = self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
                     eval.evaluate_tier0_signal_uncommitted(rule, &sig, global_weight, now)
                 };
-                let pending_claim = plan.pending_suppression_claim.take();
-                let outcome = self
-                    .apply_plan_with_options(
-                        rule,
-                        plan,
-                        &rule_repo,
-                        &alert_repo,
-                        &mut pending_findings,
-                        &mut review_rows,
-                        &mut report.alerts_created,
-                        &mut report.live_matches_recorded,
-                        &mut report.window_deduped,
-                        &mut report.pg_deduped,
-                        &mut report.mode_skipped,
-                        &mut report.rule_missing,
-                        ApplyPlanDeliveryOptions {
-                            durable_outbox_before_commit: true,
-                            strict_durable_live_outbox: true,
-                            signal_identity: Some(&pg_signal_identity),
-                            gdpr_tenant_and_expected_gen: sig_gdpr_gen
-                                .map(|g| (sig_tenant_norm.as_str(), g)),
-                        },
-                    )
-                    .await;
-                match outcome {
-                    ApplyPlanOutcome::Committed => {
-                        if let Some(claim) = pending_claim {
-                            let mut eval =
-                                self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
-                            eval.commit_suppression(claim);
+                // If this signal collides on an in-flight suppression key in the current wave,
+                // flush the wave FIRST so suppression commits before we re-evaluate this signal!
+                if let Some((ref key, _)) = plan.pending_suppression_claim {
+                    if pg_wave_cooldown_keys.contains(key) {
+                        flush_pg_wave!();
+                        if aborted_pg {
+                            release_untouched_ids.push(row_id);
+                            continue;
                         }
-                        acked_ids.push(row_id);
-                    }
-                    ApplyPlanOutcome::TransientPgError => {
-                        report.pg_transient_errors += 1;
-                        aborted_pg = true;
-                        release_failed_ids.push(row_id);
+                        plan = {
+                            let mut eval = self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
+                            eval.evaluate_tier0_signal_uncommitted(rule, &sig, global_weight, now)
+                        };
                     }
                 }
+                let pending_claim = plan.pending_suppression_claim.take();
+                if matches!(
+                    plan.outcome,
+                    NanoSignalOutcome::AlertReady | NanoSignalOutcome::LiveMatchReady
+                ) {
+                    if let Some((ref key, _)) = pending_claim {
+                        pg_wave_cooldown_keys.insert(key.clone());
+                    }
+                }
+                pg_wave_row_ids.push(row_id);
+                pg_wave_items.push(StagedTier0WaveItem {
+                    rule: rule.clone(),
+                    plan,
+                    pending_claim,
+                    signal_identity: pg_signal_identity,
+                    tenant_norm: sig_tenant_norm,
+                    gdpr_gen: sig_gdpr_gen,
+                });
             }
+            flush_pg_wave!();
 
             if !acked_ids.is_empty() {
                 if let Err(err) =
@@ -3159,12 +4586,107 @@ impl NanoSignalProcessor {
                 let mut durable_seq = since_seq;
                 let mut aborted_on_pg_err = false;
 
+                // Batch-preload any rules referenced by this HTTP ring page not already cached.
+                let missing_ep_rule_uuids: Vec<Uuid> = {
+                    let mut set = BTreeSet::new();
+                    for sig in &page.signals {
+                        if is_tier0_throttle_warning_signal(sig) {
+                            continue;
+                        }
+                        if !rules_by_id.contains_key(&sig.rule_uid)
+                            && !on_demand_rules.contains_key(&sig.rule_uid)
+                        {
+                            if let Ok(uid) = Uuid::parse_str(&sig.rule_uid) {
+                                set.insert(uid);
+                            }
+                        }
+                    }
+                    set.into_iter().collect()
+                };
+                if !missing_ep_rule_uuids.is_empty() {
+                    if let Ok(loaded) =
+                        batch_preload_rules(&self.pg_pool, &missing_ep_rule_uuids).await
+                    {
+                        for uid in missing_ep_rule_uuids {
+                            on_demand_rules.insert(uid.to_string(), loaded.get(&uid).cloned());
+                        }
+                    }
+                }
+
                 let ep_boot_id = page.boot_id.clone();
+                let mut ep_wave_meta: Vec<(u64, i64)> = Vec::new();
+                let mut ep_wave_items: Vec<StagedTier0WaveItem> = Vec::new();
+                let mut ep_wave_cooldown_keys: HashSet<String> = HashSet::new();
+
+                macro_rules! flush_ep_wave {
+                    () => {
+                        if !ep_wave_items.is_empty() {
+                            let wave_meta = std::mem::take(&mut ep_wave_meta);
+                            let wave_batch = std::mem::take(&mut ep_wave_items);
+                            ep_wave_cooldown_keys.clear();
+                            let results = self
+                                .flush_tier0_wave(
+                                    wave_batch,
+                                    &rule_repo,
+                                    &alert_repo,
+                                    &mut pending_findings,
+                                    &mut review_rows,
+                                    &mut report,
+                                    &mut stats_batch,
+                                    &mut gdpr_cache,
+                                    &mut hook_cache,
+                                )
+                                .await;
+                            // Strict monotonic contiguous-prefix cursor advance: stop advancing
+                            // `durable_seq`/`durable_through_ms` at the first failed signal so
+                            // watermark NEVER skips an uncommitted row, while still committing
+                            // suppression claims for any already-committed suffix items (`P2 #11`).
+                            let mut claims_to_commit: Vec<(String, i64)> = Vec::new();
+                            let mut prefix_ok = true;
+                            for ((seq, ingest_ts), (outcome, claim)) in
+                                wave_meta.into_iter().zip(results)
+                            {
+                                match outcome {
+                                    ApplyPlanOutcome::Committed => {
+                                        if let Some(c) = claim {
+                                            claims_to_commit.push(c);
+                                        }
+                                        if prefix_ok {
+                                            durable_seq = seq.max(durable_seq);
+                                            let _ = ep
+                                                .durable_through_ms
+                                                .fetch_max(ingest_ts, Ordering::AcqRel);
+                                        }
+                                    }
+                                    ApplyPlanOutcome::TransientPgError => {
+                                        if prefix_ok {
+                                            prefix_ok = false;
+                                        }
+                                        report.pg_transient_errors += 1;
+                                        aborted_on_pg_err = true;
+                                    }
+                                }
+                            }
+                            if !claims_to_commit.is_empty() {
+                                let mut eval =
+                                    self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
+                                for c in claims_to_commit {
+                                    eval.commit_suppression(c);
+                                }
+                            }
+                        }
+                    };
+                }
+
                 for sig in &mut page.signals {
                     // A4.6 + P1-06: Recognize synthetic Tier-0 flood breaker meta warning signals
                     // rather than misclassifying them as `rule_missing`, and durably persist the
                     // reconciliation gap BEFORE advancing `durable_seq` / HTTP cursor!
                     if is_tier0_throttle_warning_signal(sig) {
+                        flush_ep_wave!();
+                        if aborted_on_pg_err {
+                            break;
+                        }
                         ep_throttled = true;
                         page_throttled = true;
                         if let Some(tr) = sig
@@ -3221,22 +4743,25 @@ impl NanoSignalProcessor {
                         continue;
                     }
                     // P0-09 Part C: Scrub/fence HTTP ring signals fail-closed against tenant GDPR
-                    // erasure rules; never silently advance the watermark past an unchecked signal!
+                    // erasure rules using the batch-cached GDPR snapshot.
                     let sig_gdpr_gen = match self
-                        .scrub_or_fence_tier0_signal(
-                            sig,
-                            &mut gdpr_gens,
-                            &mut gdpr_rules_by_tenant,
-                            true,
-                        )
+                        .scrub_or_fence_tier0_signal_cached(sig, &mut gdpr_cache, true)
                         .await
                     {
                         Ok(Some(gen)) => Some(gen),
                         Ok(None) => {
+                            flush_ep_wave!();
+                            if aborted_on_pg_err {
+                                break;
+                            }
                             durable_seq = sig.seq.max(durable_seq);
                             continue;
                         }
                         Err(err) => {
+                            flush_ep_wave!();
+                            if aborted_on_pg_err {
+                                break;
+                            }
                             tracing::warn!(
                                 endpoint = %ep.endpoint_url,
                                 seq = sig.seq,
@@ -3261,6 +4786,10 @@ impl NanoSignalProcessor {
                                         Ok(r) => Some(r),
                                         Err(DetectionRuleRepositoryError::NotFound(_)) => None,
                                         Err(err) => {
+                                            flush_ep_wave!();
+                                            if aborted_on_pg_err {
+                                                break;
+                                            }
                                             tracing::warn!(
                                                 rule_uid = %sig.rule_uid,
                                                 error = %err,
@@ -3278,6 +4807,10 @@ impl NanoSignalProcessor {
                             match on_demand_rules.get(&sig.rule_uid).and_then(|o| o.as_ref()) {
                                 Some(fresh) => fresh,
                                 None => {
+                                    flush_ep_wave!();
+                                    if aborted_on_pg_err {
+                                        break;
+                                    }
                                     report.rule_missing += 1;
                                     durable_seq = sig.seq.max(durable_seq);
                                     continue;
@@ -3301,6 +4834,10 @@ impl NanoSignalProcessor {
                         ))
                         && signal_tenant_in_rule_scope(rule, &sig.tenant_id)
                     {
+                        flush_ep_wave!();
+                        if aborted_on_pg_err {
+                            break;
+                        }
                         let recovery_plan = {
                             let mut eval =
                                 self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
@@ -3321,6 +4858,12 @@ impl NanoSignalProcessor {
                                             &sig.matched_event,
                                         ) =>
                                 {
+                                    self.ensure_hook_cache_for_rules(
+                                        &mut hook_cache,
+                                        &rule_repo,
+                                        std::iter::once(rule),
+                                    )
+                                    .await;
                                     match self
                                         .recover_existing_alert_obligations(
                                             rule,
@@ -3329,6 +4872,7 @@ impl NanoSignalProcessor {
                                             &rule_repo,
                                             &mut report.pg_deduped,
                                             sig_gdpr_gen.map(|g| (sig_tenant_norm.as_str(), g)),
+                                            hook_cache.as_ref(),
                                         )
                                         .await
                                     {
@@ -3340,6 +4884,7 @@ impl NanoSignalProcessor {
                                             continue;
                                         }
                                         ApplyPlanOutcome::TransientPgError => {
+                                            gdpr_cache.invalidate();
                                             report.pg_transient_errors += 1;
                                             aborted_on_pg_err = true;
                                             break;
@@ -3366,53 +4911,44 @@ impl NanoSignalProcessor {
                         let mut eval = self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
                         eval.evaluate_tier0_signal_uncommitted(rule, sig, global_weight, now)
                     };
-                    let pending_claim = plan.pending_suppression_claim.take();
-
-                    let outcome = self
-                        .apply_plan_with_options(
-                            rule,
-                            plan,
-                            &rule_repo,
-                            &alert_repo,
-                            &mut pending_findings,
-                            &mut review_rows,
-                            &mut report.alerts_created,
-                            &mut report.live_matches_recorded,
-                            &mut report.window_deduped,
-                            &mut report.pg_deduped,
-                            &mut report.mode_skipped,
-                            &mut report.rule_missing,
-                            ApplyPlanDeliveryOptions {
-                                durable_outbox_before_commit: true,
-                                strict_durable_live_outbox: true,
-                                signal_identity: Some(&ep_signal_identity),
-                                gdpr_tenant_and_expected_gen: sig_gdpr_gen
-                                    .map(|g| (sig_tenant_norm.as_str(), g)),
-                            },
-                        )
-                        .await;
-
-                    match outcome {
-                        ApplyPlanOutcome::Committed => {
-                            // P1-9: Commit suppression cache AND advance watermark ONLY AFTER
-                            // durable PostgreSQL persistence succeeds!
-                            if let Some(claim) = pending_claim {
+                    if let Some((ref key, _)) = plan.pending_suppression_claim {
+                        if ep_wave_cooldown_keys.contains(key) {
+                            flush_ep_wave!();
+                            if aborted_on_pg_err {
+                                break;
+                            }
+                            plan = {
                                 let mut eval =
                                     self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
-                                eval.commit_suppression(claim);
-                            }
-                            durable_seq = sig.seq.max(durable_seq);
-                            let _ = ep
-                                .durable_through_ms
-                                .fetch_max(sig.ingest_time_ms, Ordering::AcqRel);
-                        }
-                        ApplyPlanOutcome::TransientPgError => {
-                            report.pg_transient_errors += 1;
-                            aborted_on_pg_err = true;
-                            break;
+                                eval.evaluate_tier0_signal_uncommitted(
+                                    rule,
+                                    sig,
+                                    global_weight,
+                                    now,
+                                )
+                            };
                         }
                     }
+                    let pending_claim = plan.pending_suppression_claim.take();
+                    if matches!(
+                        plan.outcome,
+                        NanoSignalOutcome::AlertReady | NanoSignalOutcome::LiveMatchReady
+                    ) {
+                        if let Some((ref key, _)) = pending_claim {
+                            ep_wave_cooldown_keys.insert(key.clone());
+                        }
+                    }
+                    ep_wave_meta.push((sig.seq, sig.ingest_time_ms));
+                    ep_wave_items.push(StagedTier0WaveItem {
+                        rule: rule.clone(),
+                        plan,
+                        pending_claim,
+                        signal_identity: ep_signal_identity,
+                        tenant_norm: sig_tenant_norm,
+                        gdpr_gen: sig_gdpr_gen,
+                    });
                 }
+                flush_ep_wave!();
 
                 // P1-06: If this HTTP drain page signalled flood-breaker throttling (via
                 // `page.signals_throttled` or `signals_suppressed_total`), durably persist the
@@ -3555,7 +5091,10 @@ impl NanoSignalProcessor {
         }
         report.throttled_rules = throttled_rules_set.into_iter().collect();
 
-        // Persist buffered `detection_matches` review rows (best-effort).
+        // Flush coalesced rule match/daily stats across the entire drain tick (at most 2 UNNEST writes).
+        stats_batch.flush(&rule_repo).await;
+
+        // Persist buffered `detection_matches` review rows (best-effort, multi-row batched).
         flush_review_rows(&self.pg_pool, review_rows).await;
 
         // NEW-P1-06: Independently sweep & atomically claim any stranded pending alert hook
@@ -3576,6 +5115,14 @@ impl NanoSignalProcessor {
 
     /// Process Tier-1 scheduled / 72h back-check / manual-trigger matches through the unified
     /// scoring, PG alert persistence, case grouping, webhook, and OCSF `2004` emission pipeline.
+    ///
+    /// `nano/spool` Wave 2 #2 batched pipeline:
+    /// - Coalesces rule execution & daily stats updates across the batch (at most 2 `UNNEST` writes).
+    /// - Batches PostgreSQL `alerts` inserts in multi-row chunks (`ALERT_BATCH_CHUNK_SIZE`) with
+    ///   per-alert error-isolation fallback and suppression-key collision waves.
+    /// - Caches enabled webhooks and non-public rule case groups once per batch.
+    /// - Dispatches post-alert case grouping & webhook hooks concurrently across entity-ordered
+    ///   lanes (`buffer_unordered`, bounded `1..=16` by PG pool capacity).
     pub async fn process_tier1_alerts(
         &self,
         rules_by_id: &HashMap<String, &DetectionRule>,
@@ -3594,56 +5141,441 @@ impl NanoSignalProcessor {
 
         let global_weight = load_global_risk_weight(&self.pg_pool).await;
         let now = Utc::now();
+        let today = now.date_naive();
         let rule_repo = DetectionRuleRepository::new(self.pg_pool.clone());
         let alert_repo = AlertRepository::new(self.pg_pool.clone());
 
         let mut pending_findings: HashMap<Option<String>, Vec<Value>> = HashMap::new();
         let mut review_rows: Vec<(DetectionRule, Vec<Value>)> = Vec::new();
+        let mut stats_batch = CoalescedRuleStats::default();
+        let mut created_alerts_for_hooks: Vec<(DetectionRule, Alert)> = Vec::new();
         let mut mode_skipped = 0usize;
         let mut rule_missing = 0usize;
 
-        for alert in alerts {
-            let Some(rule) = rules_by_id.get(&alert.rule_id).copied() else {
-                rule_missing += 1;
-                continue;
-            };
-            let mut plan = {
-                let mut eval = self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
-                eval.evaluate_tier1_alert_uncommitted(rule, alert, global_weight, now)
-            };
-            let pending_claim = plan.pending_suppression_claim.take();
-            let outcome = self
-                .apply_plan(
-                    rule,
-                    plan,
-                    &rule_repo,
-                    &alert_repo,
-                    &mut pending_findings,
-                    &mut review_rows,
-                    &mut report.alerts_created,
-                    &mut report.live_matches_recorded,
-                    &mut report.window_deduped,
-                    &mut report.pg_deduped,
-                    &mut mode_skipped,
-                    &mut rule_missing,
-                )
-                .await;
-            match outcome {
-                ApplyPlanOutcome::Committed => {
-                    if let Some(claim) = pending_claim {
-                        let mut eval = self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
-                        eval.commit_suppression(claim);
-                    }
-                }
-                ApplyPlanOutcome::TransientPgError => {
-                    report.transient_errors += 1;
-                    report.failed_alerts += 1;
-                    report.failed_rule_ids.insert(alert.rule_id.clone());
-                }
-            }
+        struct StagedAlertItem<'a> {
+            rule: &'a DetectionRule,
+            rule_id_str: String,
+            plan: NanoSignalPlan,
+            pending_claim: Option<(String, i64)>,
+            match_count_i64: i64,
+            prepared: PreparedAlertRow,
         }
 
+        // Process in suppression-collision-free waves across ALL concurrent callers
+        // (`Fable R1 P2-3`): 99.9% of batches complete in 1 wave; if an alert shares an
+        // in-memory suppression cooldown key with another alert in this batch OR in a
+        // concurrent `process_tier1_alerts` call (log/dataset/retro/backcheck), it waits
+        // until the holder commits suppression (or fails/drops) so suppression semantics
+        // remain 100% identical to serial evaluation with zero double-alerting.
+        let mut remaining_indices: Vec<usize> = (0..alerts.len()).collect();
+        while !remaining_indices.is_empty() {
+            let mut deferred_indices: Vec<usize> = Vec::new();
+            let mut wave_cooldown_guard = InflightCooldownKeysGuard {
+                keys: Vec::new(),
+                set: Arc::clone(&self.inflight_cooldown_keys),
+                notify: Arc::clone(&self.inflight_cooldown_notify),
+            };
+            let mut staged_alerts: Vec<StagedAlertItem<'_>> = Vec::new();
+            let mut ready_claims_to_commit: Vec<(String, i64)> = Vec::new();
+
+            // Register wakeup BEFORE checking `self.inflight_cooldown_keys` so a concurrent
+            // holder dropping its guard right after we inspect the set can never lose a wake.
+            let cooldown_released = self.inflight_cooldown_notify.notified();
+            tokio::pin!(cooldown_released);
+            cooldown_released.as_mut().enable();
+
+            {
+                let mut eval = self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inflight_keys = self
+                    .inflight_cooldown_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for idx in remaining_indices {
+                    let alert = &alerts[idx];
+                    let Some(rule) = rules_by_id.get(&alert.rule_id).copied() else {
+                        rule_missing += 1;
+                        continue;
+                    };
+                    let mut plan =
+                        eval.evaluate_tier1_alert_uncommitted(rule, alert, global_weight, now);
+                    let pending_claim = plan.pending_suppression_claim.take();
+                    if let Some((ref key, _)) = pending_claim {
+                        if inflight_keys.contains(key) {
+                            deferred_indices.push(idx);
+                            continue;
+                        }
+                    }
+
+                    let match_count_i64 = i64::try_from(plan.match_count.max(1)).unwrap_or(i64::MAX);
+                    match plan.outcome {
+                        NanoSignalOutcome::RuleMissing => {
+                            rule_missing += 1;
+                            if let Some(claim) = pending_claim {
+                                eval.commit_suppression(claim);
+                            }
+                        }
+                        NanoSignalOutcome::ModeSkipped => {
+                            mode_skipped += 1;
+                            if let Some(claim) = pending_claim {
+                                eval.commit_suppression(claim);
+                            }
+                        }
+                        NanoSignalOutcome::WindowDeduped => {
+                            buffer_review_events(&mut review_rows, rule, &plan.matched_events);
+                            report.window_deduped += 1;
+                            match rule.mode {
+                                RuleMode::Alerting => {
+                                    stats_batch.record_alerting(rule.id, today, match_count_i64, 0);
+                                }
+                                RuleMode::Live => {
+                                    stats_batch.record_live(rule.id, today, match_count_i64);
+                                }
+                                RuleMode::Staging | RuleMode::Paused => {}
+                            }
+                            if let Some(claim) = pending_claim {
+                                eval.commit_suppression(claim);
+                            }
+                        }
+                        NanoSignalOutcome::LiveMatchReady => {
+                            buffer_review_events(&mut review_rows, rule, &plan.matched_events);
+                            if let Some(finding) = plan.finding_2004.take() {
+                                pending_findings
+                                    .entry(plan.tenant_id.clone())
+                                    .or_default()
+                                    .push(finding);
+                            }
+                            report.live_matches_recorded += 1;
+                            stats_batch.record_live(rule.id, today, match_count_i64);
+                            if let Some(claim) = pending_claim {
+                                eval.commit_suppression(claim);
+                            }
+                        }
+                        NanoSignalOutcome::AlertReady => {
+                            if let Some((ref key, _)) = pending_claim {
+                                if inflight_keys.insert(key.clone()) {
+                                    wave_cooldown_guard.keys.push(key.clone());
+                                }
+                            }
+                            let prepared = PreparedAlertRow::from_plan(rule, &plan, match_count_i64);
+                            staged_alerts.push(StagedAlertItem {
+                                rule,
+                                rule_id_str: alert.rule_id.clone(),
+                                plan,
+                                pending_claim,
+                                match_count_i64,
+                                prepared,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // If every remaining alert in this wave was deferred because ANOTHER concurrent
+            // caller holds its cooldown key, sleep until that caller commits/releases its key.
+            // Deadlock-free: `staged_alerts.is_empty()` guarantees `wave_cooldown_guard.keys`
+            // is empty, so we hold ZERO keys while awaiting `cooldown_released`.
+            if staged_alerts.is_empty() && !deferred_indices.is_empty() {
+                drop(wave_cooldown_guard);
+                cooldown_released.await;
+                remaining_indices = deferred_indices;
+                continue;
+            }
+
+            // Deduplicate intra-wave `(rule_id, event_hash)` before multi-row INSERT so Postgres
+            // returns an unambiguous row for the winner while intra-wave duplicates follow the
+            // exact PG-dedup path.
+            let mut seen_dedup_keys: HashSet<(Uuid, String)> =
+                HashSet::with_capacity(staged_alerts.len());
+            let mut insert_candidates: Vec<StagedAlertItem<'_>> =
+                Vec::with_capacity(staged_alerts.len());
+            let mut intra_wave_dups: Vec<StagedAlertItem<'_>> = Vec::new();
+            for item in staged_alerts {
+                if seen_dedup_keys.insert(item.prepared.dedup_key()) {
+                    insert_candidates.push(item);
+                } else {
+                    intra_wave_dups.push(item);
+                }
+            }
+
+            // Persist `insert_candidates` in multi-row chunks with full per-alert error isolation
+            // and complete fast-fail on PG pool/IO outage (`Wave 2 P1 #9` + `P3 #13`).
+            let mut failed_dedup_keys: HashSet<(Uuid, String)> = HashSet::new();
+            let mut pool_aborted = false;
+            let mut iter = insert_candidates.into_iter().peekable();
+            while iter.peek().is_some() {
+                let chunk: Vec<StagedAlertItem<'_>> =
+                    iter.by_ref().take(ALERT_BATCH_CHUNK_SIZE).collect();
+                let prepared_refs: Vec<&PreparedAlertRow> =
+                    chunk.iter().map(|c| &c.prepared).collect();
+
+                match batch_insert_alerts_on_pool(&self.pg_pool, &prepared_refs).await {
+                    Ok(created_rows) => {
+                        let mut by_key: HashMap<(Uuid, String), Alert> =
+                            HashMap::with_capacity(created_rows.len());
+                        for created in created_rows {
+                            if let (Some(rid), Some(eh)) =
+                                (created.rule_id, created.event_hash.clone())
+                            {
+                                by_key.insert((rid, eh), created);
+                            }
+                        }
+                        for mut item in chunk {
+                            let key = item.prepared.dedup_key();
+                            if let Some(created_alert) = by_key.remove(&key) {
+                                report.alerts_created += 1;
+                                buffer_review_events(
+                                    &mut review_rows,
+                                    item.rule,
+                                    &item.plan.matched_events,
+                                );
+                                if let Some(mut finding) = item.plan.finding_2004.take() {
+                                    stamp_alert_uid_on_finding(&mut finding, created_alert.id);
+                                    pending_findings
+                                        .entry(item.plan.tenant_id.clone())
+                                        .or_default()
+                                        .push(finding);
+                                }
+                                stats_batch.record_alerting(
+                                    item.rule.id,
+                                    today,
+                                    item.match_count_i64,
+                                    1,
+                                );
+                                created_alerts_for_hooks.push((item.rule.clone(), created_alert));
+                                if let Some(claim) = item.pending_claim {
+                                    ready_claims_to_commit.push(claim);
+                                }
+                            } else {
+                                buffer_review_events(
+                                    &mut review_rows,
+                                    item.rule,
+                                    &item.plan.matched_events,
+                                );
+                                report.pg_deduped += 1;
+                                if matches!(item.rule.alert_mode, AlertMode::Grouped) {
+                                    stats_batch.record_alerting(
+                                        item.rule.id,
+                                        today,
+                                        item.match_count_i64,
+                                        0,
+                                    );
+                                }
+                                if let Some(claim) = item.pending_claim {
+                                    ready_claims_to_commit.push(claim);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) if is_pool_or_io_error(&err) => {
+                        tracing::warn!(
+                            count = chunk.len(),
+                            error = %err,
+                            "Transient PostgreSQL pool/IO error batch-persisting nanostore alerts; fast-failing remaining waves and holding watermarks for retry"
+                        );
+                        for item in chunk {
+                            failed_dedup_keys.insert(item.prepared.dedup_key());
+                            report.transient_errors += 1;
+                            report.failed_alerts += 1;
+                            report.failed_rule_ids.insert(item.rule_id_str);
+                        }
+                        for item in iter.by_ref() {
+                            failed_dedup_keys.insert(item.prepared.dedup_key());
+                            report.transient_errors += 1;
+                            report.failed_alerts += 1;
+                            report.failed_rule_ids.insert(item.rule_id_str);
+                        }
+                        pool_aborted = true;
+                        break;
+                    }
+                    Err(_) => {
+                        // Database/row error on batch: isolate per alert so one bad rule/alert
+                        // never drops or aborts sibling alerts in the batch.
+                        let mut chunk_iter = chunk.into_iter();
+                        while let Some(mut item) = chunk_iter.next() {
+                            let new_alert = build_bounded_new_alert(
+                                item.rule,
+                                &item.plan,
+                                item.match_count_i64,
+                            );
+                            match alert_repo.create(&new_alert).await {
+                                Ok(created_alert) => {
+                                    report.alerts_created += 1;
+                                    buffer_review_events(
+                                        &mut review_rows,
+                                        item.rule,
+                                        &item.plan.matched_events,
+                                    );
+                                    if let Some(mut finding) = item.plan.finding_2004.take() {
+                                        stamp_alert_uid_on_finding(&mut finding, created_alert.id);
+                                        pending_findings
+                                            .entry(item.plan.tenant_id.clone())
+                                            .or_default()
+                                            .push(finding);
+                                    }
+                                    stats_batch.record_alerting(
+                                        item.rule.id,
+                                        today,
+                                        item.match_count_i64,
+                                        1,
+                                    );
+                                    created_alerts_for_hooks
+                                        .push((item.rule.clone(), created_alert));
+                                    if let Some(claim) = item.pending_claim {
+                                        ready_claims_to_commit.push(claim);
+                                    }
+                                }
+                                Err(AlertRepositoryError::DuplicateAlert(_, _)) => {
+                                    buffer_review_events(
+                                        &mut review_rows,
+                                        item.rule,
+                                        &item.plan.matched_events,
+                                    );
+                                    report.pg_deduped += 1;
+                                    if matches!(item.rule.alert_mode, AlertMode::Grouped) {
+                                        stats_batch.record_alerting(
+                                            item.rule.id,
+                                            today,
+                                            item.match_count_i64,
+                                            0,
+                                        );
+                                    }
+                                    if let Some(claim) = item.pending_claim {
+                                        ready_claims_to_commit.push(claim);
+                                    }
+                                }
+                                Err(row_err) => {
+                                    let is_pool_outage = matches!(
+                                        &row_err,
+                                        AlertRepositoryError::DatabaseError(db_err)
+                                            if is_pool_or_io_error(db_err)
+                                    );
+                                    tracing::warn!(
+                                        rule_id = %item.rule.id,
+                                        rule_name = %item.rule.name,
+                                        error = %row_err,
+                                        "Transient PostgreSQL error persisting nanostore alert; holding watermark & suppression for retry"
+                                    );
+                                    failed_dedup_keys.insert(item.prepared.dedup_key());
+                                    report.transient_errors += 1;
+                                    report.failed_alerts += 1;
+                                    report.failed_rule_ids.insert(item.rule_id_str);
+                                    if is_pool_outage {
+                                        for rem in chunk_iter.by_ref() {
+                                            failed_dedup_keys.insert(rem.prepared.dedup_key());
+                                            report.transient_errors += 1;
+                                            report.failed_alerts += 1;
+                                            report.failed_rule_ids.insert(rem.rule_id_str);
+                                        }
+                                        for rem in iter.by_ref() {
+                                            failed_dedup_keys.insert(rem.prepared.dedup_key());
+                                            report.transient_errors += 1;
+                                            report.failed_alerts += 1;
+                                            report.failed_rule_ids.insert(rem.rule_id_str);
+                                        }
+                                        pool_aborted = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if pool_aborted {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Record intra-wave exact duplicates only if their exact `(rule_id, event_hash)` winner
+            // did not fail transiently (`P3 #13`) and we did not abort on PG pool outage (`P1 #9`).
+            for item in intra_wave_dups {
+                if pool_aborted || failed_dedup_keys.contains(&item.prepared.dedup_key()) {
+                    report.transient_errors += 1;
+                    report.failed_alerts += 1;
+                    report.failed_rule_ids.insert(item.rule_id_str);
+                    continue;
+                }
+                buffer_review_events(&mut review_rows, item.rule, &item.plan.matched_events);
+                report.pg_deduped += 1;
+                if matches!(item.rule.alert_mode, AlertMode::Grouped) {
+                    stats_batch.record_alerting(item.rule.id, today, item.match_count_i64, 0);
+                }
+                if let Some(claim) = item.pending_claim {
+                    ready_claims_to_commit.push(claim);
+                }
+            }
+
+            if !ready_claims_to_commit.is_empty() {
+                let mut eval = self.evaluator.lock().unwrap_or_else(|e| e.into_inner());
+                for claim in ready_claims_to_commit {
+                    eval.commit_suppression(claim);
+                }
+            }
+
+            // Release acquired cooldown keys ONLY AFTER committing suppression timestamps
+            // into `self.evaluator` so woken concurrent callers observe the committed cooldown.
+            drop(wave_cooldown_guard);
+
+            if pool_aborted {
+                // Fail-fast all remaining deferred-wave alerts without re-hitting the dead pool.
+                for idx in deferred_indices {
+                    let deferred_alert = &alerts[idx];
+                    report.transient_errors += 1;
+                    report.failed_alerts += 1;
+                    report.failed_rule_ids.insert(deferred_alert.rule_id.clone());
+                }
+                break;
+            }
+
+            remaining_indices = deferred_indices;
+        }
+        let _ = (mode_skipped, rule_missing);
+
+        // Flush coalesced rule match/daily stats (at most 2 UNNEST writes for the entire batch).
+        stats_batch.flush(&rule_repo).await;
+
+        // Flush buffered `detection_matches` review rows in multi-row chunks.
         flush_review_rows(&self.pg_pool, review_rows).await;
+
+        // Dispatch case grouping, shadow investigation, and webhooks concurrently across
+        // connected-component entity lanes using the shared PG-pool semaphore & cache.
+        if !created_alerts_for_hooks.is_empty() {
+            let pool_max_conns = self.pg_pool.options().get_max_connections();
+            let hook_cache = BatchHookCache::preload(
+                self.webhook_service.as_ref(),
+                &rule_repo,
+                pool_max_conns,
+                &self.alert_hook_sem,
+                created_alerts_for_hooks.iter().map(|(r, _)| r),
+            )
+            .await;
+            let concurrency = resolve_alert_hook_concurrency(pool_max_conns);
+            let lanes = partition_into_connected_lanes(created_alerts_for_hooks, |(rule, alert)| {
+                alert_grouping_keys(rule, alert)
+            });
+            stream::iter(lanes)
+                .map(|lane| {
+                    let rule_repo = &rule_repo;
+                    let hook_cache = &hook_cache;
+                    async move {
+                        let _permit = self.alert_hook_sem.acquire().await.ok();
+                        for (rule, alert) in lane {
+                            let _ = self
+                                .dispatch_alert_hooks_with_cache(
+                                    &rule,
+                                    rule_repo,
+                                    &alert,
+                                    false,
+                                    Some(hook_cache),
+                                )
+                                .await;
+                        }
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .for_each(|()| async {})
+                .await;
+        }
+
         // Design 2A: Tier-0 is already capped at ingest (600/min/rule); scheduled and
         // back-check runs cap each rule's `2004` findings here, emitting one summary finding.
         let capped =
@@ -3746,6 +5678,52 @@ impl NanoSignalProcessor {
         Ok(Some(latest_gen))
     }
 
+    /// Batch-cached wrapper around [`Self::scrub_or_fence_tier0_signal`] (`nano/spool` Wave 2 #2):
+    /// loads all tenant GDPR generations and active rules ONCE per drain tick (generations strictly
+    /// before rules) and evaluates subsequent signals in memory with zero per-signal PG round-trips,
+    /// while every durable PG commit still verifies `lock_and_verify_tenant_gdpr_generation_in_tx`
+    /// under `FOR SHARE` (`P0-09 Part C`). Falls back fail-closed to per-signal PG lookup if the
+    /// snapshot could not be loaded or was invalidated by a concurrent erasure!
+    async fn scrub_or_fence_tier0_signal_cached(
+        &self,
+        sig: &mut Tier0Signal,
+        cache: &mut GdprBatchCache,
+        fail_closed_on_pg_err: bool,
+    ) -> Result<Option<i64>> {
+        use nanosiem_core::gdpr::nanostore_jobs::{
+            apply_gdpr_rules_to_evidence_json, normalize_gdpr_tenant, GdprJsonScrubOutcome,
+        };
+
+        cache.ensure_snapshot_loaded(&self.pg_pool).await;
+        if !cache.snapshot_loaded {
+            return self
+                .scrub_or_fence_tier0_signal(
+                    sig,
+                    &mut cache.gens,
+                    &mut cache.rules_by_tenant,
+                    fail_closed_on_pg_err,
+                )
+                .await;
+        }
+
+        let tenant = normalize_gdpr_tenant(&sig.tenant_id);
+        let cached_gen = cache.gens.get(&tenant).copied().unwrap_or(0);
+        if let Some(rules) = cache.rules_by_tenant.get(&tenant) {
+            if !rules.is_empty() {
+                let sig_ts_ms = if sig.ingest_time_ms > 0 {
+                    sig.ingest_time_ms
+                } else {
+                    sig.event_time_ms
+                };
+                match apply_gdpr_rules_to_evidence_json(&mut sig.matched_event, sig_ts_ms, rules) {
+                    GdprJsonScrubOutcome::DropRow => return Ok(None),
+                    GdprJsonScrubOutcome::Redacted | GdprJsonScrubOutcome::Unchanged => {}
+                }
+            }
+        }
+        Ok(Some(cached_gen))
+    }
+
     async fn ensure_durable_delivery_tables(&self) {
         if self.findings_outbox_ready.load(Ordering::Acquire)
             && self.findings_delivery_receipts_ready.load(Ordering::Acquire)
@@ -3772,6 +5750,7 @@ impl NanoSignalProcessor {
         rule_repo: &DetectionRuleRepository,
         pg_deduped: &mut usize,
         gdpr_tenant_and_expected_gen: Option<(&str, i64)>,
+        hook_cache: Option<&BatchHookCache>,
     ) -> ApplyPlanOutcome {
         self.ensure_durable_delivery_tables().await;
         let mut tx = match self.pg_pool.begin().await {
@@ -3889,7 +5868,13 @@ impl NanoSignalProcessor {
 
         if within_hook_window {
             if let Err(err) = self
-                .dispatch_pending_alert_hooks_idempotent(rule, rule_repo, existing_alert, false)
+                .dispatch_pending_alert_hooks_idempotent_with_cache(
+                    rule,
+                    rule_repo,
+                    existing_alert,
+                    false,
+                    hook_cache,
+                )
                 .await
             {
                 tracing::warn!(
@@ -3904,40 +5889,6 @@ impl NanoSignalProcessor {
 
         *pg_deduped += 1;
         ApplyPlanOutcome::Committed
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn apply_plan(
-        &self,
-        rule: &DetectionRule,
-        plan: NanoSignalPlan,
-        rule_repo: &DetectionRuleRepository,
-        alert_repo: &AlertRepository,
-        pending_findings: &mut HashMap<Option<String>, Vec<Value>>,
-        review_rows: &mut Vec<(DetectionRule, Vec<Value>)>,
-        alerts_created: &mut usize,
-        live_matches_recorded: &mut usize,
-        window_deduped: &mut usize,
-        pg_deduped: &mut usize,
-        mode_skipped: &mut usize,
-        rule_missing: &mut usize,
-    ) -> ApplyPlanOutcome {
-        self.apply_plan_with_options(
-            rule,
-            plan,
-            rule_repo,
-            alert_repo,
-            pending_findings,
-            review_rows,
-            alerts_created,
-            live_matches_recorded,
-            window_deduped,
-            pg_deduped,
-            mode_skipped,
-            rule_missing,
-            ApplyPlanDeliveryOptions::default(),
-        )
-        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3956,6 +5907,9 @@ impl NanoSignalProcessor {
         mode_skipped: &mut usize,
         rule_missing: &mut usize,
         opts: ApplyPlanDeliveryOptions<'_>,
+        mut stats_batch: Option<&mut CoalescedRuleStats>,
+        hook_cache: Option<&BatchHookCache>,
+        pool_io_outage: &mut bool,
     ) -> ApplyPlanOutcome {
         let today = Utc::now().date_naive();
         let match_count_i64 = i64::try_from(plan.match_count.max(1)).unwrap_or(i64::MAX);
@@ -4026,6 +5980,9 @@ impl NanoSignalProcessor {
                     let mut tx = match self.pg_pool.begin().await {
                         Ok(tx) => tx,
                         Err(err) => {
+                            if is_pool_or_io_error(&err) {
+                                *pool_io_outage = true;
+                            }
                             tracing::warn!(
                                 rule_id = %rule.id,
                                 error = %err,
@@ -4087,20 +6044,28 @@ impl NanoSignalProcessor {
                 *window_deduped += 1;
                 match rule.mode {
                     RuleMode::Alerting => {
-                        let _ = rule_repo
-                            .update_execution_stats(rule.id, match_count_i64)
-                            .await;
-                        let _ = rule_repo
-                            .record_daily_stats(rule.id, today, match_count_i64, 0)
-                            .await;
+                        if let Some(batch) = stats_batch.as_deref_mut() {
+                            batch.record_alerting(rule.id, today, match_count_i64, 0);
+                        } else {
+                            let _ = rule_repo
+                                .update_execution_stats(rule.id, match_count_i64)
+                                .await;
+                            let _ = rule_repo
+                                .record_daily_stats(rule.id, today, match_count_i64, 0)
+                                .await;
+                        }
                     }
                     RuleMode::Live => {
-                        let _ = rule_repo
-                            .update_live_match_count(rule.id, match_count_i64)
-                            .await;
-                        let _ = rule_repo
-                            .record_daily_stats(rule.id, today, match_count_i64, 0)
-                            .await;
+                        if let Some(batch) = stats_batch.as_deref_mut() {
+                            batch.record_live(rule.id, today, match_count_i64);
+                        } else {
+                            let _ = rule_repo
+                                .update_live_match_count(rule.id, match_count_i64)
+                                .await;
+                            let _ = rule_repo
+                                .record_daily_stats(rule.id, today, match_count_i64, 0)
+                                .await;
+                        }
                     }
                     RuleMode::Staging | RuleMode::Paused => {}
                 }
@@ -4111,6 +6076,9 @@ impl NanoSignalProcessor {
                     let mut tx = match self.pg_pool.begin().await {
                         Ok(tx) => tx,
                         Err(err) => {
+                            if is_pool_or_io_error(&err) {
+                                *pool_io_outage = true;
+                            }
                             if opts.strict_durable_live_outbox {
                                 tracing::warn!(
                                     rule_id = %rule.id,
@@ -4210,6 +6178,9 @@ impl NanoSignalProcessor {
                         }
                     }
                     if let Err(err) = tx.commit().await {
+                        if is_pool_or_io_error(&err) {
+                            *pool_io_outage = true;
+                        }
                         if opts.strict_durable_live_outbox {
                             tracing::warn!(
                                 rule_id = %rule.id,
@@ -4233,17 +6204,21 @@ impl NanoSignalProcessor {
                     }
                 }
                 *live_matches_recorded += 1;
-                if let Err(err) = rule_repo
-                    .update_live_match_count(rule.id, match_count_i64)
-                    .await
-                {
-                    tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update live match stats");
-                }
-                if let Err(err) = rule_repo
-                    .record_daily_stats(rule.id, today, match_count_i64, 0)
-                    .await
-                {
-                    tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update live daily stats");
+                if let Some(batch) = stats_batch.as_deref_mut() {
+                    batch.record_live(rule.id, today, match_count_i64);
+                } else {
+                    if let Err(err) = rule_repo
+                        .update_live_match_count(rule.id, match_count_i64)
+                        .await
+                    {
+                        tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update live match stats");
+                    }
+                    if let Err(err) = rule_repo
+                        .record_daily_stats(rule.id, today, match_count_i64, 0)
+                        .await
+                    {
+                        tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update live daily stats");
+                    }
                 }
                 return ApplyPlanOutcome::Committed;
             }
@@ -4251,52 +6226,7 @@ impl NanoSignalProcessor {
         }
 
         // Alerting path: build bounded alert payload with RBAC provenance preserved.
-        let mut bounded_alert_events = bound_match_events(&plan.matched_events);
-        if bounded_alert_events.dropped > 0 {
-            let overflow = &plan.matched_events[bounded_alert_events.events.len()..];
-            let extra = distinct_source_types_of(overflow);
-            if !extra.is_empty() {
-                let has_provenance = |e: &Value| {
-                    e.get("_nano_source_types").is_some()
-                        || e.get("source_type")
-                            .and_then(Value::as_str)
-                            .is_some_and(|st| !st.trim().is_empty())
-                };
-                let target = bounded_alert_events.events.iter().position(has_provenance);
-                if let Some(obj) = bounded_alert_events
-                    .events
-                    .get_mut(target.unwrap_or(0))
-                    .and_then(Value::as_object_mut)
-                {
-                    let mut merged: BTreeSet<String> = obj
-                        .get("_nano_source_types")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if target.is_none() {
-                        merged.insert(
-                            nanosiem_core::auth::scope::UNRESOLVED_SOURCE_SENTINEL.to_string(),
-                        );
-                    }
-                    merged.extend(extra);
-                    obj.insert(
-                        "_nano_source_types".to_string(),
-                        Value::Array(merged.into_iter().map(Value::String).collect()),
-                    );
-                }
-            }
-        }
-        let new_alert = NewAlert {
-            rule_id: rule.id,
-            severity: rule.severity,
-            matched_events: Value::Array(bounded_alert_events.events),
-            event_hash: plan.dedup_hash.clone(),
-            match_count: Some(match_count_i64),
-        };
+        let new_alert = build_bounded_new_alert(rule, &plan, match_count_i64);
 
         if opts.durable_outbox_before_commit {
             // P0-09 + P1-05 + NEW-P1-06: Serialize alert + review + finding outbox + hook
@@ -4306,6 +6236,9 @@ impl NanoSignalProcessor {
             let mut tx = match self.pg_pool.begin().await {
                 Ok(tx) => tx,
                 Err(err) => {
+                    if is_pool_or_io_error(&err) {
+                        *pool_io_outage = true;
+                    }
                     tracing::warn!(
                         rule_id = %rule.id,
                         rule_name = %rule.name,
@@ -4410,25 +6343,30 @@ impl NanoSignalProcessor {
                         self.findings_outbox_maybe_rows
                             .store(true, Ordering::Release);
                     }
-                    if let Err(err) = rule_repo
-                        .update_execution_stats(rule.id, match_count_i64)
-                        .await
-                    {
-                        tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update execution stats");
-                    }
-                    if let Err(err) = rule_repo
-                        .record_daily_stats(rule.id, today, match_count_i64, 1)
-                        .await
-                    {
-                        tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update daily stats");
+                    if let Some(batch) = stats_batch.as_deref_mut() {
+                        batch.record_alerting(rule.id, today, match_count_i64, 1);
+                    } else {
+                        if let Err(err) = rule_repo
+                            .update_execution_stats(rule.id, match_count_i64)
+                            .await
+                        {
+                            tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update execution stats");
+                        }
+                        if let Err(err) = rule_repo
+                            .record_daily_stats(rule.id, today, match_count_i64, 1)
+                            .await
+                        {
+                            tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update daily stats");
+                        }
                     }
 
                     if let Err(err) = self
-                        .dispatch_pending_alert_hooks_idempotent(
+                        .dispatch_pending_alert_hooks_idempotent_with_cache(
                             rule,
                             rule_repo,
                             &created_alert,
                             true,
+                            hook_cache,
                         )
                         .await
                     {
@@ -4533,11 +6471,12 @@ impl NanoSignalProcessor {
                     if let Some(ref existing) = existing_alert {
                         if within_hook_window {
                             if let Err(err) = self
-                                .dispatch_pending_alert_hooks_idempotent(
+                                .dispatch_pending_alert_hooks_idempotent_with_cache(
                                     rule,
                                     rule_repo,
                                     existing,
                                     false,
+                                    hook_cache,
                                 )
                                 .await
                             {
@@ -4553,16 +6492,23 @@ impl NanoSignalProcessor {
                     }
                     *pg_deduped += 1;
                     if matches!(rule.alert_mode, AlertMode::Grouped) {
-                        let _ = rule_repo
-                            .update_execution_stats(rule.id, match_count_i64)
-                            .await;
-                        let _ = rule_repo
-                            .record_daily_stats(rule.id, today, match_count_i64, 0)
-                            .await;
+                        if let Some(batch) = stats_batch.as_deref_mut() {
+                            batch.record_alerting(rule.id, today, match_count_i64, 0);
+                        } else {
+                            let _ = rule_repo
+                                .update_execution_stats(rule.id, match_count_i64)
+                                .await;
+                            let _ = rule_repo
+                                .record_daily_stats(rule.id, today, match_count_i64, 0)
+                                .await;
+                        }
                     }
                     return ApplyPlanOutcome::Committed;
                 }
                 Err(err) => {
+                    if is_anyhow_pool_or_io_error(&err) {
+                        *pool_io_outage = true;
+                    }
                     tracing::warn!(
                         rule_id = %rule.id,
                         rule_name = %rule.name,
@@ -4584,16 +6530,24 @@ impl NanoSignalProcessor {
                 buffer_review_events(review_rows, rule, &plan.matched_events);
                 *pg_deduped += 1;
                 if matches!(rule.alert_mode, AlertMode::Grouped) {
-                    let _ = rule_repo
-                        .update_execution_stats(rule.id, match_count_i64)
-                        .await;
-                    let _ = rule_repo
-                        .record_daily_stats(rule.id, today, match_count_i64, 0)
-                        .await;
+                    if let Some(batch) = stats_batch.as_deref_mut() {
+                        batch.record_alerting(rule.id, today, match_count_i64, 0);
+                    } else {
+                        let _ = rule_repo
+                            .update_execution_stats(rule.id, match_count_i64)
+                            .await;
+                        let _ = rule_repo
+                            .record_daily_stats(rule.id, today, match_count_i64, 0)
+                            .await;
+                    }
                 }
                 return ApplyPlanOutcome::Committed;
             }
             Err(err) => {
+                if matches!(&err, AlertRepositoryError::DatabaseError(db_err) if is_pool_or_io_error(db_err))
+                {
+                    *pool_io_outage = true;
+                }
                 tracing::warn!(
                     rule_id = %rule.id,
                     rule_name = %rule.name,
@@ -4614,22 +6568,26 @@ impl NanoSignalProcessor {
                 .push(finding);
         }
 
-        if let Err(err) = rule_repo
-            .update_execution_stats(rule.id, match_count_i64)
-            .await
-        {
-            tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update execution stats");
-        }
-        if let Err(err) = rule_repo
-            .record_daily_stats(rule.id, today, match_count_i64, 1)
-            .await
-        {
-            tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update daily stats");
+        if let Some(batch) = stats_batch.as_deref_mut() {
+            batch.record_alerting(rule.id, today, match_count_i64, 1);
+        } else {
+            if let Err(err) = rule_repo
+                .update_execution_stats(rule.id, match_count_i64)
+                .await
+            {
+                tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update execution stats");
+            }
+            if let Err(err) = rule_repo
+                .record_daily_stats(rule.id, today, match_count_i64, 1)
+                .await
+            {
+                tracing::warn!(rule_id = %rule.id, error = %err, "Failed to update daily stats");
+            }
         }
 
         // Fire case grouping, shadow investigation (new cases only), and webhooks.
         let _ = self
-            .dispatch_alert_hooks(rule, rule_repo, &created_alert, false)
+            .dispatch_alert_hooks_with_cache(rule, rule_repo, &created_alert, false, hook_cache)
             .await;
         ApplyPlanOutcome::Committed
     }
@@ -4646,12 +6604,31 @@ impl NanoSignalProcessor {
     ///   without double-sending OR prematurely acking before hooks finish.
     /// - If case grouping or webhook preflight fails transiently, releases `claimed_at = NULL`,
     ///   leaves `dispatched_at = NULL`, and propagates `Err` cleanly!
+    #[cfg(test)]
     async fn dispatch_pending_alert_hooks_idempotent(
         &self,
         rule: &DetectionRule,
         rule_repo: &DetectionRuleRepository,
         alert: &Alert,
         is_fresh_alert: bool,
+    ) -> Result<()> {
+        self.dispatch_pending_alert_hooks_idempotent_with_cache(
+            rule,
+            rule_repo,
+            alert,
+            is_fresh_alert,
+            None,
+        )
+        .await
+    }
+
+    async fn dispatch_pending_alert_hooks_idempotent_with_cache(
+        &self,
+        rule: &DetectionRule,
+        rule_repo: &DetectionRuleRepository,
+        alert: &Alert,
+        is_fresh_alert: bool,
+        hook_cache: Option<&BatchHookCache>,
     ) -> Result<()> {
         let claim_res = sqlx::query_scalar::<_, Uuid>(
             "UPDATE nanostore_alert_hook_outbox \
@@ -4667,7 +6644,10 @@ impl NanoSignalProcessor {
 
         match claim_res {
             Ok(Some(_claimed_id)) => {
-                match self.dispatch_alert_hooks(rule, rule_repo, alert, true).await {
+                match self
+                    .dispatch_alert_hooks_with_cache(rule, rule_repo, alert, true, hook_cache)
+                    .await
+                {
                     Ok(()) => {
                         if let Err(err) = sqlx::query(
                             "UPDATE nanostore_alert_hook_outbox \
@@ -4720,7 +6700,15 @@ impl NanoSignalProcessor {
                     )),
                     None => {
                         if is_fresh_alert {
-                            let _ = self.dispatch_alert_hooks(rule, rule_repo, alert, false).await;
+                            let _ = self
+                                .dispatch_alert_hooks_with_cache(
+                                    rule,
+                                    rule_repo,
+                                    alert,
+                                    false,
+                                    hook_cache,
+                                )
+                                .await;
                         }
                         Ok(())
                     }
@@ -4752,7 +6740,14 @@ impl NanoSignalProcessor {
                         Ok(())
                     }
                     Some((None,)) => {
-                        self.dispatch_alert_hooks(rule, rule_repo, alert, true).await?;
+                        self.dispatch_alert_hooks_with_cache(
+                            rule,
+                            rule_repo,
+                            alert,
+                            true,
+                            hook_cache,
+                        )
+                        .await?;
                         sqlx::query(
                             "UPDATE nanostore_alert_hook_outbox \
                              SET dispatched_at = NOW() \
@@ -4790,7 +6785,13 @@ impl NanoSignalProcessor {
                             None => {
                                 if is_fresh_alert {
                                     let _ = self
-                                        .dispatch_alert_hooks(rule, rule_repo, alert, false)
+                                        .dispatch_alert_hooks_with_cache(
+                                            rule,
+                                            rule_repo,
+                                            alert,
+                                            false,
+                                            hook_cache,
+                                        )
                                         .await;
                                 }
                                 Ok(())
@@ -4804,7 +6805,9 @@ impl NanoSignalProcessor {
             {
                 // N-1 pre-migration-427 schema: run hooks on fresh insert only.
                 if is_fresh_alert {
-                    let _ = self.dispatch_alert_hooks(rule, rule_repo, alert, false).await;
+                    let _ = self
+                        .dispatch_alert_hooks_with_cache(rule, rule_repo, alert, false, hook_cache)
+                        .await;
                 }
                 Ok(())
             }
@@ -4860,157 +6863,227 @@ impl NanoSignalProcessor {
             }
         };
 
-        for (alert_id, rule_id, claimed_at) in claimed_rows {
-            // NEW-P1-06: Re-verify and renew lease ownership right before dispatching each row so
-            // a stall on an earlier item in this batch can NEVER double-dispatch a row already
-            // reclaimed by another worker after the 120s lease window!
-            let renewed = match sqlx::query_scalar::<_, DateTime<Utc>>(
-                "UPDATE nanostore_alert_hook_outbox \
-                 SET claimed_at = NOW() \
-                 WHERE alert_id = $1 AND dispatched_at IS NULL AND claimed_at = $2 \
-                 RETURNING claimed_at",
-            )
-            .bind(alert_id)
-            .bind(claimed_at)
-            .fetch_optional(&self.pg_pool)
-            .await
-            {
-                Ok(Some(ts)) => ts,
-                Ok(None) => continue,
-                Err(_) => continue,
-            };
-            let _ = renewed;
-            let alert_opt = match sqlx::query_as::<_, Alert>("SELECT * FROM alerts WHERE id = $1")
-                .bind(alert_id)
-                .fetch_optional(&self.pg_pool)
-                .await
-            {
-                Ok(a) => a,
-                Err(err) => {
-                    tracing::warn!(
-                        alert_id = %alert_id,
-                        error = %err,
-                        "Transient PG error loading alert for pending hook outbox drain; releasing claim"
-                    );
-                    let _ = sqlx::query(
-                        "UPDATE nanostore_alert_hook_outbox SET claimed_at = NULL \
-                         WHERE alert_id = $1 AND dispatched_at IS NULL",
-                    )
-                    .bind(alert_id)
-                    .execute(&self.pg_pool)
-                    .await;
-                    continue;
-                }
-            };
-            let Some(alert) = alert_opt else {
-                // Alert was permanently removed (e.g. GDPR/retention); retire hook obligation.
+        if claimed_rows.is_empty() {
+            return;
+        }
+
+        // Batch-load all claimed alerts in ONE query instead of N serial lookups.
+        let claimed_alert_ids: Vec<Uuid> = claimed_rows.iter().map(|(a, _, _)| *a).collect();
+        let alerts_by_id: HashMap<Uuid, Alert> = match sqlx::query_as::<_, Alert>(
+            "SELECT * FROM alerts WHERE id = ANY($1)",
+        )
+        .bind(&claimed_alert_ids)
+        .fetch_all(&self.pg_pool)
+        .await
+        {
+            Ok(rows) => rows.into_iter().map(|a| (a.id, a)).collect(),
+            Err(err) => {
+                tracing::warn!(
+                    count = claimed_alert_ids.len(),
+                    error = %err,
+                    "Transient PG error batch-loading alerts for pending hook outbox drain; releasing claims"
+                );
                 let _ = sqlx::query(
-                    "UPDATE nanostore_alert_hook_outbox SET dispatched_at = NOW(), claimed_at = NULL \
-                     WHERE alert_id = $1 AND dispatched_at IS NULL",
+                    "UPDATE nanostore_alert_hook_outbox SET claimed_at = NULL \
+                     WHERE alert_id = ANY($1) AND dispatched_at IS NULL",
                 )
-                .bind(alert_id)
+                .bind(&claimed_alert_ids)
                 .execute(&self.pg_pool)
                 .await;
-                continue;
-            };
+                return;
+            }
+        };
 
-            let fetched_rule: Option<DetectionRule>;
-            let rule_ref: Option<&DetectionRule> =
-                if let Some(cached) = rules_by_id.get(&rule_id.to_string()).copied() {
-                    Some(cached)
-                } else {
-                    match rule_repo.find_by_id(rule_id).await {
-                        Ok(r) => {
-                            fetched_rule = Some(r);
-                            fetched_rule.as_ref()
-                        }
-                        Err(DetectionRuleRepositoryError::NotFound(_)) => None,
-                        Err(err) => {
-                            tracing::warn!(
-                                alert_id = %alert_id,
-                                rule_id = %rule_id,
-                                error = %err,
-                                "Transient PG error loading rule for pending hook outbox drain; releasing claim"
-                            );
-                            let _ = sqlx::query(
-                                "UPDATE nanostore_alert_hook_outbox SET claimed_at = NULL \
-                                 WHERE alert_id = $1 AND dispatched_at IS NULL",
-                            )
-                            .bind(alert_id)
-                            .execute(&self.pg_pool)
-                            .await;
-                            continue;
-                        }
-                    }
-                };
-            let Some(rule) = rule_ref else {
-                let _ = sqlx::query(
-                    "UPDATE nanostore_alert_hook_outbox SET dispatched_at = NOW(), claimed_at = NULL \
-                     WHERE alert_id = $1 AND dispatched_at IS NULL",
-                )
-                .bind(alert_id)
-                .execute(&self.pg_pool)
-                .await;
-                continue;
-            };
-
-            match self.dispatch_alert_hooks(rule, rule_repo, &alert, true).await {
-                Ok(()) => {
-                    let _ = sqlx::query(
-                        "UPDATE nanostore_alert_hook_outbox SET dispatched_at = NOW(), claimed_at = NULL \
-                         WHERE alert_id = $1 AND dispatched_at IS NULL",
-                    )
-                    .bind(alert_id)
-                    .execute(&self.pg_pool)
-                    .await;
+        // Batch-load any rules not present in `rules_by_id` in ONE query.
+        let missing_rule_ids: Vec<Uuid> = {
+            let mut set = BTreeSet::new();
+            for &(_, rule_id, _) in &claimed_rows {
+                if !rules_by_id.contains_key(&rule_id.to_string()) {
+                    set.insert(rule_id);
                 }
+            }
+            set.into_iter().collect()
+        };
+        let mut fetched_rules: HashMap<Uuid, DetectionRule> = HashMap::new();
+        let mut missing_rule_lookup_failed = false;
+        if !missing_rule_ids.is_empty() {
+            match batch_preload_rules(&self.pg_pool, &missing_rule_ids).await {
+                Ok(map) => fetched_rules = map,
                 Err(err) => {
                     tracing::warn!(
-                        alert_id = %alert_id,
-                        rule_id = %rule_id,
+                        count = missing_rule_ids.len(),
                         error = %err,
-                        "Pending alert hook outbox dispatch failed; releasing claim for retry"
+                        "Transient PG error batch-loading rules for pending hook outbox drain; releasing claims for missing rules"
                     );
-                    let _ = sqlx::query(
-                        "UPDATE nanostore_alert_hook_outbox SET claimed_at = NULL \
-                         WHERE alert_id = $1 AND dispatched_at IS NULL",
-                    )
-                    .bind(alert_id)
-                    .execute(&self.pg_pool)
-                    .await;
+                    missing_rule_lookup_failed = true;
                 }
             }
         }
+
+        let mut retire_ids: Vec<Uuid> = Vec::new();
+        let mut release_ids: Vec<Uuid> = Vec::new();
+        let mut dispatchable: Vec<(Uuid, Uuid, DateTime<Utc>, DetectionRule, Alert)> = Vec::new();
+
+        for (alert_id, rule_id, claimed_at) in claimed_rows {
+            let Some(alert) = alerts_by_id.get(&alert_id).cloned() else {
+                retire_ids.push(alert_id);
+                continue;
+            };
+            let rule_opt: Option<&DetectionRule> = rules_by_id
+                .get(&rule_id.to_string())
+                .copied()
+                .or_else(|| fetched_rules.get(&rule_id));
+            match rule_opt {
+                Some(rule) => {
+                    dispatchable.push((alert_id, rule_id, claimed_at, rule.clone(), alert))
+                }
+                None if missing_rule_lookup_failed => release_ids.push(alert_id),
+                None => retire_ids.push(alert_id),
+            }
+        }
+
+        if !retire_ids.is_empty() {
+            let _ = sqlx::query(
+                "UPDATE nanostore_alert_hook_outbox SET dispatched_at = NOW(), claimed_at = NULL \
+                 WHERE alert_id = ANY($1) AND dispatched_at IS NULL",
+            )
+            .bind(&retire_ids)
+            .execute(&self.pg_pool)
+            .await;
+        }
+        if !release_ids.is_empty() {
+            let _ = sqlx::query(
+                "UPDATE nanostore_alert_hook_outbox SET claimed_at = NULL \
+                 WHERE alert_id = ANY($1) AND dispatched_at IS NULL",
+            )
+            .bind(&release_ids)
+            .execute(&self.pg_pool)
+            .await;
+        }
+
+        if dispatchable.is_empty() {
+            return;
+        }
+
+        let pool_max_conns = self.pg_pool.options().get_max_connections();
+        let hook_cache = BatchHookCache::preload(
+            self.webhook_service.as_ref(),
+            rule_repo,
+            pool_max_conns,
+            &self.alert_hook_sem,
+            dispatchable.iter().map(|(_, _, _, r, _)| r),
+        )
+        .await;
+        let concurrency = resolve_alert_hook_concurrency(pool_max_conns);
+        let lanes = partition_into_connected_lanes(dispatchable, |(_, _, _, rule, alert)| {
+            alert_grouping_keys(rule, alert)
+        });
+
+        stream::iter(lanes)
+            .map(|lane| {
+                let rule_repo = &rule_repo;
+                let hook_cache = &hook_cache;
+                async move {
+                    let _permit = self.alert_hook_sem.acquire().await.ok();
+                    for (alert_id, rule_id, claimed_at, rule, alert) in lane {
+                        // NEW-P1-06: Re-verify and renew lease ownership right before dispatching
+                        // each row so a stall on an earlier item can NEVER double-dispatch a row
+                        // already reclaimed by another worker after the 120s lease window!
+                        let renewed = match sqlx::query_scalar::<_, DateTime<Utc>>(
+                            "UPDATE nanostore_alert_hook_outbox \
+                             SET claimed_at = NOW() \
+                             WHERE alert_id = $1 AND dispatched_at IS NULL AND claimed_at = $2 \
+                             RETURNING claimed_at",
+                        )
+                        .bind(alert_id)
+                        .bind(claimed_at)
+                        .fetch_optional(&self.pg_pool)
+                        .await
+                        {
+                            Ok(Some(ts)) => ts,
+                            Ok(None) | Err(_) => continue,
+                        };
+                        let _ = renewed;
+
+                        match self
+                            .dispatch_alert_hooks_with_cache(
+                                &rule,
+                                rule_repo,
+                                &alert,
+                                true,
+                                Some(hook_cache),
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                let _ = sqlx::query(
+                                    "UPDATE nanostore_alert_hook_outbox SET dispatched_at = NOW(), claimed_at = NULL \
+                                     WHERE alert_id = $1 AND dispatched_at IS NULL",
+                                )
+                                .bind(alert_id)
+                                .execute(&self.pg_pool)
+                                .await;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    alert_id = %alert_id,
+                                    rule_id = %rule_id,
+                                    error = %err,
+                                    "Pending alert hook outbox dispatch failed; releasing claim for retry"
+                                );
+                                let _ = sqlx::query(
+                                    "UPDATE nanostore_alert_hook_outbox SET claimed_at = NULL \
+                                     WHERE alert_id = $1 AND dispatched_at IS NULL",
+                                )
+                                .bind(alert_id)
+                                .execute(&self.pg_pool)
+                                .await;
+                            }
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(concurrency)
+            .for_each(|()| async {})
+            .await;
     }
 
-    async fn dispatch_alert_hooks(
+    async fn dispatch_alert_hooks_with_cache(
         &self,
         rule: &DetectionRule,
         rule_repo: &DetectionRuleRepository,
         alert: &Alert,
         defer_webhook_on_case_err: bool,
+        hook_cache: Option<&BatchHookCache>,
     ) -> Result<()> {
-        let has_non_public_visibility = rule.case_visibility != "public";
-        let has_assigned_group = rule.case_assigned_group.is_some();
-        let case_permissions = if has_non_public_visibility || has_assigned_group {
-            let case_groups = if has_non_public_visibility {
-                rule_repo.get_case_groups(rule.id).await.unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            Some(AlertCasePermissions {
-                visibility: rule.case_visibility.clone(),
-                group_ids: if case_groups.is_empty() {
-                    None
+        let case_permissions = match hook_cache
+            .and_then(|cache| cache.resolve_cached_case_permissions(rule))
+        {
+            Some(perms) => perms,
+            None => {
+                let has_non_public_visibility = rule.case_visibility != "public";
+                let has_assigned_group = rule.case_assigned_group.is_some();
+                if has_non_public_visibility || has_assigned_group {
+                    let case_groups = if has_non_public_visibility {
+                        rule_repo.get_case_groups(rule.id).await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    Some(AlertCasePermissions {
+                        visibility: rule.case_visibility.clone(),
+                        group_ids: if case_groups.is_empty() {
+                            None
+                        } else {
+                            Some(case_groups.iter().map(|g| g.id).collect())
+                        },
+                        assigned_group: rule.case_assigned_group,
+                        playbook_selector_mode: rule.playbook_selector_mode.clone(),
+                        playbook_id: rule.playbook_id,
+                    })
                 } else {
-                    Some(case_groups.iter().map(|g| g.id).collect())
-                },
-                assigned_group: rule.case_assigned_group,
-                playbook_selector_mode: rule.playbook_selector_mode.clone(),
-                playbook_id: rule.playbook_id,
-            })
-        } else {
-            None
+                    None
+                }
+            }
         };
 
         let case_res = self
@@ -5055,20 +7128,38 @@ impl NanoSignalProcessor {
         }
 
         if let Some(ref webhook_service) = self.webhook_service {
-            // NEW-P1-06: `WebhookService::fire_alert` returns `()` and swallows `repo.list_enabled`
-            // errors internally. Preflight enabled webhooks explicitly so transient DB/repository
-            // failures are logged AND propagated instead of falsely marking `dispatched_at = NOW()`!
-            let enabled_webhooks = webhook_service.repo().list_enabled().await.map_err(|err| {
-                tracing::warn!(
-                    alert_id = %alert.id,
-                    rule_id = %rule.id,
-                    error = %err,
-                    "Failed loading enabled webhooks before alert hook dispatch; propagating error for retry"
-                );
-                anyhow!("load enabled webhooks for alert {}: {err}", alert.id)
-            })?;
-            if !enabled_webhooks.is_empty() {
-                let severity_str = severity_label(rule.severity);
+            let severity_str = severity_label(rule.severity);
+            let should_fire = match hook_cache.and_then(|c| c.enabled_webhooks.as_deref()) {
+                Some(cached_webhooks) => any_cached_webhook_matches_alert(
+                    cached_webhooks,
+                    &alert.kind,
+                    rule.id,
+                    severity_str,
+                ),
+                None => {
+                    // NEW-P1-06 + Fable R1 P2-5: either no batch cache was provided or preload
+                    // failed transiently (`enabled_webhooks: None`). Preflight live so a transient
+                    // preload failure retries cleanly instead of silently dropping webhooks for the
+                    // entire batch, while still propagating any live DB failure.
+                    let enabled_webhooks =
+                        webhook_service.repo().list_enabled().await.map_err(|err| {
+                            tracing::warn!(
+                                alert_id = %alert.id,
+                                rule_id = %rule.id,
+                                error = %err,
+                                "Failed loading enabled webhooks before alert hook dispatch; propagating error for retry"
+                            );
+                            anyhow!("load enabled webhooks for alert {}: {err}", alert.id)
+                        })?;
+                    any_cached_webhook_matches_alert(
+                        &enabled_webhooks,
+                        &alert.kind,
+                        rule.id,
+                        severity_str,
+                    )
+                }
+            };
+            if should_fire {
                 let entity =
                     alert_primary_entity(rule.risk_entity_field.as_deref(), &alert.matched_events);
                 webhook_service
@@ -6024,13 +8115,17 @@ impl NanoSignalProcessor {
         let receipts_ready = self.ensure_findings_delivery_receipts_on(conn).await;
         if receipts_ready {
             if let Ok(mut tx) = sqlx::Connection::begin(&mut *conn).await {
-                // Serialize against concurrent `persist_finding_outbox_idempotent_in_tx` replays
-                // under PostgreSQL READ COMMITTED by locking each `dedup_key` in sorted order!
+                // Serialize against concurrent `persist_finding_outbox_idempotent_in_tx` /
+                // `batch_persist_findings_outbox_in_tx` replays under PostgreSQL READ COMMITTED by
+                // materializing and sorting by the exact `bigint` advisory lock key (`Wave 2 P1 #5`).
                 let lock_res = sqlx::query(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(dedup_key, 1312902735)) \
-                     FROM nanostore_findings_outbox \
-                     WHERE id = ANY($1) AND dedup_key IS NOT NULL \
-                     ORDER BY dedup_key",
+                    "WITH ordered AS MATERIALIZED ( \
+                         SELECT DISTINCT hashtextextended(dedup_key, 1312902735) AS lock_key \
+                         FROM nanostore_findings_outbox \
+                         WHERE id = ANY($1) AND dedup_key IS NOT NULL \
+                         ORDER BY lock_key \
+                     ) \
+                     SELECT pg_advisory_xact_lock(lock_key) FROM ordered",
                 )
                 .bind(ids)
                 .execute(&mut *tx)
@@ -6158,16 +8253,43 @@ impl NanoSignalProcessor {
             return items;
         }
         let mut left = Vec::new();
-        for (tenant_hdr, finding) in items {
-            let res = sqlx::query(
-                "INSERT INTO nanostore_findings_outbox (tenant_hdr, finding) VALUES ($1, $2)",
+        let mut iter = items.into_iter().peekable();
+        while iter.peek().is_some() {
+            let chunk: Vec<(Option<String>, Value)> =
+                iter.by_ref().take(OUTBOX_STORE_BATCH_CHUNK_SIZE).collect();
+            let tenants: Vec<Option<&str>> =
+                chunk.iter().map(|(t, _)| t.as_deref()).collect();
+            let findings: Vec<&Value> = chunk.iter().map(|(_, f)| f).collect();
+            let batch_res = sqlx::query(
+                "INSERT INTO nanostore_findings_outbox (tenant_hdr, finding) \
+                 SELECT v.tenant_hdr, v.finding \
+                 FROM UNNEST($1::text[], $2::jsonb[]) AS v(tenant_hdr, finding)",
             )
-            .bind(tenant_hdr.as_deref())
-            .bind(&finding)
+            .bind(&tenants)
+            .bind(&findings)
             .execute(&mut *conn)
             .await;
-            if res.is_err() {
-                left.push((tenant_hdr, finding));
+            match batch_res {
+                Ok(_) => {}
+                Err(err) if is_pool_or_io_error(&err) => {
+                    left.extend(chunk);
+                    left.extend(iter);
+                    break;
+                }
+                Err(_) => {
+                    for (tenant_hdr, finding) in chunk {
+                        let res = sqlx::query(
+                            "INSERT INTO nanostore_findings_outbox (tenant_hdr, finding) VALUES ($1, $2)",
+                        )
+                        .bind(tenant_hdr.as_deref())
+                        .bind(&finding)
+                        .execute(&mut *conn)
+                        .await;
+                        if res.is_err() {
+                            left.push((tenant_hdr, finding));
+                        }
+                    }
+                }
             }
         }
         left
@@ -6445,14 +8567,127 @@ fn buffer_review_events(
     }
 }
 
+struct PreparedReviewRow {
+    rule_id: Uuid,
+    rule_name: String,
+    severity_str: &'static str,
+    matched_events: Value,
+    event_count: i32,
+    event_hash: String,
+    source_types: Vec<String>,
+}
+
+fn prepare_review_row(rule: &DetectionRule, events: &[Value]) -> Option<PreparedReviewRow> {
+    if events.is_empty() {
+        return None;
+    }
+    let event_count = i32::try_from(events.len()).unwrap_or(i32::MAX);
+    let severity_str = severity_label(rule.severity);
+    let bounded = bound_match_events(events);
+    let mut matched_events = Value::Array(bounded.events);
+    sanitize_json_for_pg(&mut matched_events);
+    let source_types: Vec<String> = distinct_source_types_of(events)
+        .into_iter()
+        .map(|st| pg_safe_str(&st).into_owned())
+        .collect();
+    let event_hash = compute_event_hash_of(events);
+    Some(PreparedReviewRow {
+        rule_id: rule.id,
+        rule_name: rule.name.clone(),
+        severity_str,
+        matched_events,
+        event_count,
+        event_hash,
+        source_types,
+    })
+}
+
+fn build_batch_review_rows_insert(
+    rows: &[PreparedReviewRow],
+) -> sqlx::QueryBuilder<sqlx::Postgres> {
+    let mut qb = sqlx::QueryBuilder::new(
+        "INSERT INTO detection_matches \
+         (rule_id, rule_name, severity, matched_events, event_count, event_hash, source_types) ",
+    );
+    qb.push_values(rows, |mut b, row| {
+        b.push_bind(row.rule_id)
+            .push_bind(&row.rule_name)
+            .push_bind(row.severity_str)
+            .push_bind(&row.matched_events)
+            .push_bind(row.event_count)
+            .push_bind(&row.event_hash)
+            .push_bind(&row.source_types);
+    });
+    qb.push(" ON CONFLICT (rule_id, event_hash) DO NOTHING");
+    qb
+}
+
 async fn flush_review_rows(pool: &PgPool, rows: Vec<(DetectionRule, Vec<Value>)>) {
-    for (rule, events) in rows {
-        if let Err(err) = store_nano_detection_match(pool, &rule, &events).await {
-            tracing::warn!(
-                rule_id = %rule.id,
-                error = %err,
-                "Failed to persist nanostore detection_matches review row"
-            );
+    if rows.is_empty() {
+        return;
+    }
+    let mut prepared: Vec<PreparedReviewRow> = Vec::with_capacity(rows.len());
+    let mut seen: HashSet<(Uuid, String)> = HashSet::with_capacity(rows.len());
+    for (rule, events) in &rows {
+        if let Some(item) = prepare_review_row(rule, events) {
+            if seen.insert((item.rule_id, item.event_hash.clone())) {
+                prepared.push(item);
+            }
+        }
+    }
+    if prepared.is_empty() {
+        return;
+    }
+
+    for chunk in prepared.chunks(REVIEW_ROW_BATCH_CHUNK_SIZE) {
+        let mut qb = build_batch_review_rows_insert(chunk);
+        match qb.build().execute(pool).await {
+            Ok(_) => {}
+            Err(err)
+                if nanosiem_core::nanostore_control_plane::is_undefined_table_error(&err) =>
+            {
+                tracing::debug!(
+                    "detection_matches table absent (42P01); skipping review row batch persistence"
+                );
+                return;
+            }
+            Err(err) if is_pool_or_io_error(&err) => {
+                tracing::warn!(
+                    count = chunk.len(),
+                    error = %err,
+                    "Transient PostgreSQL error flushing detection_matches review batch"
+                );
+                return;
+            }
+            Err(_) => {
+                // Fall back to per-row insert so one bad row never drops sibling review rows.
+                for item in chunk {
+                    if let Err(err) = sqlx::query(
+                        r#"
+                        INSERT INTO detection_matches
+                            (rule_id, rule_name, severity, matched_events, event_count, event_hash, source_types)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7)
+                        ON CONFLICT (rule_id, event_hash) DO NOTHING
+                        "#,
+                    )
+                    .bind(item.rule_id)
+                    .bind(&item.rule_name)
+                    .bind(item.severity_str)
+                    .bind(&item.matched_events)
+                    .bind(item.event_count)
+                    .bind(&item.event_hash)
+                    .bind(&item.source_types)
+                    .execute(pool)
+                    .await
+                    {
+                        tracing::warn!(
+                            rule_id = %item.rule_id,
+                            error = %err,
+                            "Failed to persist nanostore detection_matches review row"
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -6583,6 +8818,304 @@ async fn upsert_tier0_gap_in_tx(
     }
 }
 
+fn build_batch_alerts_insert(
+    rows: &[&PreparedAlertRow],
+) -> sqlx::QueryBuilder<sqlx::Postgres> {
+    let mut qb = sqlx::QueryBuilder::new(
+        "INSERT INTO alerts \
+         (rule_id, severity, matched_events, event_hash, kind, source_id, matched_event_count, source_types) ",
+    );
+    qb.push_values(rows, |mut b, row| {
+        b.push_bind(row.rule_id)
+            .push_bind(row.severity)
+            .push_bind(&row.matched_events)
+            .push_bind(&row.event_hash)
+            .push_bind("detection")
+            .push_bind(&row.source_id)
+            .push_bind(row.match_count_col)
+            .push_bind(&row.source_types);
+    });
+    qb.push(
+        " ON CONFLICT (rule_id, event_hash) WHERE event_hash IS NOT NULL DO NOTHING RETURNING *",
+    );
+    qb
+}
+
+async fn batch_insert_alerts_on_pool(
+    pool: &PgPool,
+    rows: &[&PreparedAlertRow],
+) -> std::result::Result<Vec<Alert>, sqlx::Error> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut qb = build_batch_alerts_insert(rows);
+    qb.build_query_as::<Alert>().fetch_all(pool).await
+}
+
+async fn batch_insert_alerts_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    rows: &[PreparedAlertRow],
+) -> std::result::Result<Vec<Alert>, sqlx::Error> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let refs: Vec<&PreparedAlertRow> = rows.iter().collect();
+    let mut qb = build_batch_alerts_insert(&refs);
+    qb.build_query_as::<Alert>().fetch_all(&mut **tx).await
+}
+
+/// Batch-persist `detection_matches` review rows inside an active transaction (tolerating `42P01`
+/// via SAVEPOINT just like [`persist_review_row_durable_in_tx`]).
+async fn batch_persist_review_rows_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    items: &[(&DetectionRule, &[Value])],
+) -> Result<()> {
+    let mut prepared: Vec<PreparedReviewRow> = Vec::new();
+    let mut seen: HashSet<(Uuid, String)> = HashSet::new();
+    for &(rule, events) in items {
+        if events.is_empty() {
+            continue;
+        }
+        match rule.alert_mode {
+            AlertMode::Grouped => {
+                if let Some(row) = prepare_review_row(rule, events) {
+                    if seen.insert((row.rule_id, row.event_hash.clone())) {
+                        prepared.push(row);
+                    }
+                }
+            }
+            AlertMode::PerEvent => {
+                for ev in events {
+                    if let Some(row) = prepare_review_row(rule, std::slice::from_ref(ev)) {
+                        if seen.insert((row.rule_id, row.event_hash.clone())) {
+                            prepared.push(row);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if prepared.is_empty() {
+        return Ok(());
+    }
+
+    for chunk in prepared.chunks(REVIEW_ROW_BATCH_CHUNK_SIZE) {
+        sqlx::query("SAVEPOINT sp_review_rows_batch")
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| anyhow::Error::new(e).context("savepoint for review rows batch"))?;
+        let mut qb = build_batch_review_rows_insert(chunk);
+        match qb.build().execute(&mut **tx).await {
+            Ok(_) => {
+                let _ = sqlx::query("RELEASE SAVEPOINT sp_review_rows_batch")
+                    .execute(&mut **tx)
+                    .await;
+            }
+            Err(err)
+                if nanosiem_core::nanostore_control_plane::is_undefined_table_error(&err) =>
+            {
+                let _ = sqlx::query("ROLLBACK TO SAVEPOINT sp_review_rows_batch")
+                    .execute(&mut **tx)
+                    .await;
+                return Ok(());
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK TO SAVEPOINT sp_review_rows_batch")
+                    .execute(&mut **tx)
+                    .await;
+                return Err(
+                    anyhow::Error::new(err).context("batch_persist_review_rows_in_tx failed")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Batch-persist uniquely-keyed class 2004 findings into `nanostore_findings_outbox` inside an
+/// active transaction (`NEW-P1-04`, `P1-05`), acquiring sorted `pg_advisory_xact_lock`s in ONE
+/// query and checking `nanostore_findings_delivery_receipts` in ONE `UNNEST` insert (falling back
+/// to per-item `persist_finding_outbox_idempotent_in_tx` on N-1 pre-migration-427 schemas).
+async fn batch_persist_findings_outbox_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    items: &[(Option<String>, Value, String, Option<Uuid>)],
+) -> Result<bool> {
+    if items.is_empty() {
+        return Ok(false);
+    }
+
+    let mut deduped: BTreeMap<String, (Option<String>, Value, Option<Uuid>)> = BTreeMap::new();
+    for (tenant_hdr, finding, dedup_key, alert_id) in items {
+        deduped.entry(dedup_key.clone()).or_insert_with(|| {
+            let mut safe = finding.clone();
+            sanitize_json_for_pg(&mut safe);
+            (tenant_hdr.clone(), safe, *alert_id)
+        });
+    }
+
+    let mut keys: Vec<String> = Vec::with_capacity(deduped.len());
+    let mut tenants: Vec<Option<String>> = Vec::with_capacity(deduped.len());
+    let mut findings: Vec<Value> = Vec::with_capacity(deduped.len());
+    let mut alert_ids: Vec<Option<Uuid>> = Vec::with_capacity(deduped.len());
+    for (k, (t, f, a)) in deduped {
+        keys.push(k);
+        tenants.push(t);
+        findings.push(f);
+        alert_ids.push(a);
+    }
+
+    // Materialize and sort by the exact `bigint` advisory lock key (matching
+    // `delete_findings_outbox_on` lock order) so PostgreSQL evaluates `ORDER BY` strictly BEFORE
+    // acquiring `pg_advisory_xact_lock` (`Wave 2 P1 #5`).
+    sqlx::query(
+        "WITH ordered AS MATERIALIZED ( \
+             SELECT DISTINCT hashtextextended(k, 1312902735) AS lock_key \
+             FROM UNNEST($1::text[]) AS k \
+             ORDER BY lock_key \
+         ) \
+         SELECT pg_advisory_xact_lock(lock_key) FROM ordered",
+    )
+    .bind(&keys)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| anyhow::Error::new(e).context("batch lock dedup_keys for finding outbox insert"))?;
+
+    sqlx::query("SAVEPOINT sp_finding_outbox_batch")
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| anyhow::Error::new(e).context("savepoint for finding outbox batch"))?;
+
+    let res = sqlx::query(
+        r#"
+        INSERT INTO nanostore_findings_outbox (tenant_hdr, finding, dedup_key, alert_id)
+        SELECT v.tenant_hdr, v.finding, v.dedup_key, v.alert_id
+        FROM UNNEST($1::text[], $2::jsonb[], $3::text[], $4::uuid[])
+             AS v(tenant_hdr, finding, dedup_key, alert_id)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM nanostore_findings_delivery_receipts r
+            WHERE r.dedup_key = v.dedup_key
+        )
+        ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
+        "#,
+    )
+    .bind(&tenants)
+    .bind(&findings)
+    .bind(&keys)
+    .bind(&alert_ids)
+    .execute(&mut **tx)
+    .await;
+
+    match res {
+        Ok(done) => {
+            let _ = sqlx::query("RELEASE SAVEPOINT sp_finding_outbox_batch")
+                .execute(&mut **tx)
+                .await;
+            Ok(done.rows_affected() > 0)
+        }
+        Err(err)
+            if nanosiem_core::nanostore_control_plane::is_undefined_table_error(&err)
+                || nanosiem_core::nanostore_control_plane::is_undefined_column_error(&err) =>
+        {
+            sqlx::query("ROLLBACK TO SAVEPOINT sp_finding_outbox_batch")
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| {
+                    anyhow::Error::new(e).context("rollback savepoint sp_finding_outbox_batch")
+                })?;
+            let mut any_inserted = false;
+            for (((t, f), k), a) in tenants
+                .iter()
+                .zip(findings.iter())
+                .zip(keys.iter())
+                .zip(alert_ids.iter())
+            {
+                if persist_finding_outbox_idempotent_in_tx(tx, t.as_deref(), f, k, *a).await? {
+                    any_inserted = true;
+                }
+            }
+            Ok(any_inserted)
+        }
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK TO SAVEPOINT sp_finding_outbox_batch")
+                .execute(&mut **tx)
+                .await;
+            Err(anyhow::Error::new(err).context("batch_persist_findings_outbox_in_tx failed"))
+        }
+    }
+}
+
+/// Batch-record durable post-alert hook obligations inside an active transaction (`NEW-P1-06`),
+/// tolerating missing `nanostore_alert_hook_outbox` (`42P01`) via SAVEPOINT.
+async fn batch_record_alert_hook_obligations_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pairs: &[(Uuid, Uuid)],
+) -> Result<()> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let alert_ids: Vec<Uuid> = pairs.iter().map(|(a, _)| *a).collect();
+    let rule_ids: Vec<Uuid> = pairs.iter().map(|(_, r)| *r).collect();
+
+    sqlx::query("SAVEPOINT sp_alert_hook_outbox_batch")
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| anyhow::Error::new(e).context("savepoint for alert hook outbox batch"))?;
+    let res = sqlx::query(
+        r#"
+        INSERT INTO nanostore_alert_hook_outbox (alert_id, rule_id)
+        SELECT v.alert_id, v.rule_id
+        FROM UNNEST($1::uuid[], $2::uuid[]) AS v(alert_id, rule_id)
+        ON CONFLICT (alert_id) DO NOTHING
+        "#,
+    )
+    .bind(&alert_ids)
+    .bind(&rule_ids)
+    .execute(&mut **tx)
+    .await;
+    match res {
+        Ok(_) => {
+            let _ = sqlx::query("RELEASE SAVEPOINT sp_alert_hook_outbox_batch")
+                .execute(&mut **tx)
+                .await;
+            Ok(())
+        }
+        Err(err)
+            if nanosiem_core::nanostore_control_plane::is_undefined_table_error(&err) =>
+        {
+            let _ = sqlx::query("ROLLBACK TO SAVEPOINT sp_alert_hook_outbox_batch")
+                .execute(&mut **tx)
+                .await;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK TO SAVEPOINT sp_alert_hook_outbox_batch")
+                .execute(&mut **tx)
+                .await;
+            Err(
+                anyhow::Error::new(err)
+                    .context("batch_record_alert_hook_obligations_in_tx failed"),
+            )
+        }
+    }
+}
+
+/// Batch-load detection rules by UUIDs in a single query (`WHERE id = ANY($1)`).
+async fn batch_preload_rules(
+    pool: &PgPool,
+    missing_uuids: &[Uuid],
+) -> std::result::Result<HashMap<Uuid, DetectionRule>, sqlx::Error> {
+    if missing_uuids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, DetectionRule>(
+        "SELECT * FROM detection_rules WHERE id = ANY($1)",
+    )
+    .bind(missing_uuids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
 /// Insert a detection alert atomically inside an active PostgreSQL transaction (`P0-09`, `P1-05`).
 /// Returns `Ok(Ok(alert))` on fresh insert, `Ok(Err((rule_id, event_hash)))` on dedup conflict,
 /// or `Err` on DB error.
@@ -6626,7 +9159,7 @@ async fn insert_alert_in_tx(
     .bind(&source_types)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(|e| anyhow!("insert_alert_in_tx failed: {e}"))?;
+    .map_err(|e| anyhow::Error::new(e).context("insert_alert_in_tx failed"))?;
 
     match res {
         Some(created) => Ok(Ok(created)),
@@ -10957,5 +13490,496 @@ mod tests {
 
         ring_srv.shutdown().await;
         r203_srv.abort();
+    }
+
+    #[test]
+    fn wave2_coalesced_rule_stats_aggregates_alerting_and_live_deltas_per_rule_and_date() {
+        let mut stats = CoalescedRuleStats::default();
+        assert!(stats.is_empty());
+
+        let r1 = Uuid::new_v4();
+        let r2 = Uuid::new_v4();
+        let d1 = chrono::NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
+        let d2 = chrono::NaiveDate::from_ymd_opt(2026, 4, 2).unwrap();
+
+        // Alerting updates total_matches and daily (match_count, alert_count), NOT live_matches.
+        stats.record_alerting(r1, d1, 3, 1);
+        stats.record_alerting(r1, d1, 5, 2);
+        stats.record_alerting(r1, d2, 2, 1);
+        // Live updates total_matches, live_matches, and daily match_count (alert_count = 0).
+        stats.record_live(r1, d1, 4);
+        stats.record_live(r2, d1, 7);
+        // Zero / negative inputs are ignored cleanly.
+        stats.record_alerting(r2, d2, 0, 0);
+        stats.record_live(r2, d2, -5);
+
+        assert!(!stats.is_empty());
+        assert_eq!(stats.match_stats.get(&r1), Some(&(14, 4)));
+        assert_eq!(stats.match_stats.get(&r2), Some(&(7, 7)));
+        assert_eq!(stats.daily_stats.get(&(r1, d1)), Some(&(12, 3)));
+        assert_eq!(stats.daily_stats.get(&(r1, d2)), Some(&(2, 1)));
+        assert_eq!(stats.daily_stats.get(&(r2, d1)), Some(&(7, 0)));
+        assert!(!stats.daily_stats.contains_key(&(r2, d2)));
+    }
+
+    #[test]
+    fn wave2_webhook_cache_filter_skips_unmatched_and_matches_subscribed_alerts() {
+        let now = Utc::now();
+        let target_rule = Uuid::new_v4();
+        let other_rule = Uuid::new_v4();
+
+        let mk_hook = |event_types: Vec<&str>,
+                       rule_filter: Option<Vec<Uuid>>,
+                       severity_filter: Option<Vec<&str>>| {
+            Webhook {
+                id: Uuid::new_v4(),
+                name: "test-hook".to_string(),
+                url: "https://hooks.example.test/webhook".to_string(),
+                url_encrypted: None,
+                url_host: Some("hooks.example.test".to_string()),
+                headers_encrypted: None,
+                secret_encrypted: None,
+                severity_filter: severity_filter
+                    .map(|v| v.into_iter().map(str::to_string).collect()),
+                event_types: event_types.into_iter().map(str::to_string).collect(),
+                channel_type: "generic".to_string(),
+                channel_config: json!({}),
+                rule_filter,
+                health_category_filter: None,
+                health_resource_filter: None,
+                enabled: true,
+                created_at: now,
+                updated_at: now,
+            }
+        };
+
+        assert!(!any_cached_webhook_matches_alert(
+            &[],
+            "detection",
+            target_rule,
+            "high"
+        ));
+
+        let obs_only = mk_hook(vec!["obs_alert"], None, None);
+        let wrong_rule = mk_hook(vec!["siem_alert"], Some(vec![other_rule]), None);
+        let critical_only = mk_hook(vec!["siem_alert"], None, Some(vec!["critical"]));
+
+        // None of the 3 hooks match a high-severity detection alert for `target_rule`.
+        assert!(!any_cached_webhook_matches_alert(
+            &[obs_only.clone(), wrong_rule.clone(), critical_only.clone()],
+            "detection",
+            target_rule,
+            "high"
+        ));
+
+        // Critical severity matches `critical_only`.
+        assert!(any_cached_webhook_matches_alert(
+            &[obs_only.clone(), wrong_rule.clone(), critical_only.clone()],
+            "detection",
+            target_rule,
+            "critical"
+        ));
+
+        // Explicit rule match succeeds.
+        let matching_rule = mk_hook(
+            vec!["siem_alert"],
+            Some(vec![target_rule]),
+            Some(vec!["high", "critical"]),
+        );
+        assert!(any_cached_webhook_matches_alert(
+            &[obs_only, wrong_rule, matching_rule],
+            "detection",
+            target_rule,
+            "high"
+        ));
+    }
+
+    #[test]
+    fn wave2_entity_lane_partitioning_and_hook_concurrency_bounds() {
+        assert_eq!(resolve_alert_hook_concurrency(1), 1);
+        assert_eq!(resolve_alert_hook_concurrency(2), 1);
+        assert_eq!(resolve_alert_hook_concurrency(4), 1);
+        assert_eq!(resolve_alert_hook_concurrency(8), 2);
+        assert_eq!(resolve_alert_hook_concurrency(16), 4);
+        assert_eq!(resolve_alert_hook_concurrency(20), 5);
+        assert_eq!(resolve_alert_hook_concurrency(25), 6);
+        assert_eq!(resolve_alert_hook_concurrency(32), 8);
+        assert_eq!(resolve_alert_hook_concurrency(100), 8);
+
+        let mut r1 = sample_rule(RuleMode::Alerting, AlertMode::Grouped, DetectionMode::Scheduled);
+        r1.id = Uuid::new_v4();
+        let mut r2 = sample_rule(RuleMode::Alerting, AlertMode::Grouped, DetectionMode::Scheduled);
+        r2.id = Uuid::new_v4();
+        let mut r3 = sample_rule(RuleMode::Alerting, AlertMode::Grouped, DetectionMode::Scheduled);
+        r3.id = Uuid::new_v4();
+        let mut r4 = sample_rule(RuleMode::Alerting, AlertMode::Grouped, DetectionMode::Scheduled);
+        r4.id = Uuid::new_v4();
+
+        let mk_alert = |rule: &DetectionRule, matched_events: Value| Alert {
+            id: Uuid::new_v4(),
+            rule_id: Some(rule.id),
+            rule_name: Some(rule.name.clone()),
+            rule_query: Some(rule.query.clone()),
+            severity: Severity::High,
+            status: nanosiem_core::models::AlertStatus::New,
+            disposition: None,
+            matched_events,
+            matched_event_count: Some(1),
+            event_hash: None,
+            assigned_to: None,
+            assigned_by: None,
+            assigned_at: None,
+            assignee_name: None,
+            acknowledged_by: None,
+            acknowledged_at: None,
+            closed_by: None,
+            closed_at: None,
+            created_at: Utc::now(),
+            triage_verdict: None,
+            triage_confidence: None,
+            triage_verdict_details: None,
+            case_id: None,
+            kind: "detection".to_string(),
+            source_id: Some(rule.id.to_string()),
+            source_types: vec![],
+        };
+
+        // Two alerts from DIFFERENT rules with DIFFERENT `src_endpoint.ip` that share the SAME
+        // `device.hostname` MUST land in the same connected lane (prevents host-grouping races)!
+        let a1 = mk_alert(
+            &r1,
+            json!([{ "src_endpoint": { "ip": "10.0.0.1" }, "device": { "hostname": "WKSTN-01" } }]),
+        );
+        let a2 = mk_alert(
+            &r2,
+            json!([{ "src_endpoint": { "ip": "10.0.0.2" }, "device": { "hostname": "wkstn-01" } }]),
+        );
+        // Transitive link: shares `10.0.0.2` with a2 and adds user `alice`.
+        let a3 = mk_alert(
+            &r3,
+            json!([{ "src_endpoint": { "ip": "10.0.0.2" }, "actor": { "user": { "name": "alice" } } }]),
+        );
+        // Completely disjoint alert (distinct rule, IP, host, user) -> runs in parallel lane!
+        let a4 = mk_alert(
+            &r4,
+            json!([{ "src_endpoint": { "ip": "192.168.9.9" }, "device": { "hostname": "srv-99" }, "actor": { "user": { "name": "bob" } } }]),
+        );
+
+        let keys_a1 = alert_grouping_keys(&r1, &a1);
+        assert!(keys_a1.contains(&"host:wkstn-01".to_string()), "got {keys_a1:?}");
+        assert!(keys_a1.contains(&"ip:10.0.0.1".to_string()), "got {keys_a1:?}");
+        assert!(keys_a1.contains(&format!("rule:{}", r1.id)), "got {keys_a1:?}");
+
+        let items = vec![
+            (1usize, alert_grouping_keys(&r1, &a1)),
+            (4usize, alert_grouping_keys(&r4, &a4)),
+            (2usize, alert_grouping_keys(&r2, &a2)),
+            (3usize, alert_grouping_keys(&r3, &a3)),
+        ];
+        let lanes = partition_into_connected_lanes(items, |(_, keys)| keys.clone());
+        assert_eq!(lanes.len(), 2, "connected component {{1,2,3}} + disjoint {{4}} -> 2 lanes");
+        // Arrival order is strictly preserved inside every lane.
+        assert_eq!(
+            lanes[0].iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "alerts sharing host/IP transitively must serialize in original order"
+        );
+        assert_eq!(
+            lanes[1].iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            vec![4],
+            "disjoint entity/rule alert must split into an independent parallel lane"
+        );
+    }
+
+    #[test]
+    fn wave2_tier0_live_mode_wave_cooldown_suppresses_within_window() {
+        let mut live_rule = sample_rule(RuleMode::Live, AlertMode::Grouped, DetectionMode::RealTime);
+        live_rule.alert_cooldown_minutes = Some(5);
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+
+        let s1 = sample_signal(1, now_ms, "10.0.0.42", live_rule.id);
+        let s2 = sample_signal(2, now_ms + 1_000, "10.0.0.42", live_rule.id);
+
+        let mut eval = NanoSignalEvaluator::new(300, 1024);
+        let mut plan1 = eval.evaluate_tier0_signal_uncommitted(&live_rule, &s1, 1.0, now);
+        assert_eq!(plan1.outcome, NanoSignalOutcome::LiveMatchReady);
+        let claim1 = plan1
+            .pending_suppression_claim
+            .take()
+            .expect("LiveMatchReady must produce a suppression claim for wave cooldown tracking");
+
+        // Simulating Wave 2 P1 #3: wave cooldown tracking registers `LiveMatchReady` key, forcing
+        // flush + suppression commit BEFORE evaluating the second colliding live signal.
+        let mut wave_cooldown_keys: HashSet<String> = HashSet::new();
+        if matches!(
+            plan1.outcome,
+            NanoSignalOutcome::AlertReady | NanoSignalOutcome::LiveMatchReady
+        ) {
+            wave_cooldown_keys.insert(claim1.0.clone());
+        }
+
+        let probe_plan2 = eval.evaluate_tier0_signal_uncommitted(&live_rule, &s2, 1.0, now);
+        assert!(
+            probe_plan2
+                .pending_suppression_claim
+                .as_ref()
+                .is_some_and(|(k, _)| wave_cooldown_keys.contains(k)),
+            "second colliding Live signal must detect in-flight wave cooldown key"
+        );
+
+        // Once the first wave commits suppression, re-evaluation suppresses s2 cleanly.
+        eval.commit_suppression(claim1);
+        let plan2 = eval.evaluate_tier0_signal_uncommitted(&live_rule, &s2, 1.0, now);
+        assert_eq!(plan2.outcome, NanoSignalOutcome::WindowDeduped);
+    }
+
+    #[tokio::test]
+    async fn wave2_gdpr_batch_cache_reuses_snapshot_without_pg_and_invalidates_cleanly() {
+        let dead_pg = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(80))
+            .connect_lazy("postgres://unused@127.0.0.1:1/nanosiem")
+            .unwrap();
+        let proc = NanoSignalProcessor::new(dead_pg, NanoSignalProcessorConfig::default());
+
+        let now_ms = Utc::now().timestamp_millis();
+        let rule_id = Uuid::new_v4();
+        let subject = "victim@example.com";
+        let subject_sha = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(subject.as_bytes());
+            hex::encode(h.finalize())
+        };
+        let mut cache = GdprBatchCache {
+            snapshot_loaded: true,
+            attempted_load: true,
+            gens: HashMap::from([("default".to_string(), 7i64)]),
+            rules_by_tenant: HashMap::from([(
+                "default".to_string(),
+                vec![nanosiem_core::gdpr::nanostore_jobs::GdprJobSubjectRule {
+                    job_id: Uuid::new_v4(),
+                    request_id: Uuid::new_v4(),
+                    tenant_id: "default".to_string(),
+                    subject_sha256: subject_sha,
+                    subject_len: subject.len(),
+                    plaintext_subject: Some(subject.to_string()),
+                    mode: "drop_matching_rows".to_string(),
+                    created_at_ms: now_ms + 60_000,
+                }],
+            )]),
+        };
+
+        // Benign signal returns cached generation 7 without touching PG.
+        let mut benign = sample_signal(1, now_ms, "10.0.0.5", rule_id);
+        let gen = proc
+            .scrub_or_fence_tier0_signal_cached(&mut benign, &mut cache, true)
+            .await
+            .expect("cached GDPR snapshot should not hit PG");
+        assert_eq!(gen, Some(7));
+
+        // Signal matching erased subject is dropped in memory without hitting PG.
+        let mut erased = sample_signal(2, now_ms, "10.0.0.6", rule_id);
+        erased.matched_event["actor"] = json!({ "user": { "email_addr": "victim@example.com" } });
+        let dropped = proc
+            .scrub_or_fence_tier0_signal_cached(&mut erased, &mut cache, true)
+            .await
+            .expect("cached GDPR scrub should succeed in memory");
+        assert_eq!(dropped, None, "matching drop_row subject must be dropped");
+
+        // After invalidation, fail-closed mode must hit PG and return Err on dead pool.
+        cache.invalidate();
+        assert!(!cache.snapshot_loaded);
+        let mut after_inv = sample_signal(3, now_ms, "10.0.0.7", rule_id);
+        let res = proc
+            .scrub_or_fence_tier0_signal_cached(&mut after_inv, &mut cache, true)
+            .await;
+        assert!(
+            res.is_err(),
+            "invalidated GDPR cache must fail closed when PG is unreachable"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave2_tier1_batch_error_isolation_fast_fails_pool_error() {
+        let dead_pg = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(80))
+            .connect_lazy("postgres://unused@127.0.0.1:1/nanosiem")
+            .unwrap();
+        let proc = NanoSignalProcessor::new(dead_pg, NanoSignalProcessorConfig::default());
+
+        let mut r1 = sample_rule(RuleMode::Alerting, AlertMode::Grouped, DetectionMode::Scheduled);
+        r1.id = Uuid::new_v4();
+        let mut r2 = sample_rule(RuleMode::Alerting, AlertMode::Grouped, DetectionMode::Scheduled);
+        r2.id = Uuid::new_v4();
+
+        let mut rules_by_id: HashMap<String, &DetectionRule> = HashMap::new();
+        rules_by_id.insert(r1.id.to_string(), &r1);
+        rules_by_id.insert(r2.id.to_string(), &r2);
+
+        let now_ms = Utc::now().timestamp_millis();
+        let mk_t1 = |rule: &DetectionRule, entity: &str, hash: &str| NanoDetectionAlert {
+            rule_id: rule.id.to_string(),
+            rule_name: rule.name.clone(),
+            tenant_id: None,
+            severity: "high".to_string(),
+            entity_key: entity.to_string(),
+            match_count: 1,
+            window_start_ms: now_ms - 60_000,
+            window_end_ms: now_ms,
+            window_bucket_start_ms: now_ms - 60_000,
+            dedup_hash: hash.to_string(),
+            is_late_arrival_backcheck: false,
+            matched_rows: vec![json!({ "src_endpoint": { "ip": entity } })],
+            scan_truncated: false,
+        };
+        // Include a 4th alert colliding on `(r1, 10.1.0.1)` so it is deferred into wave 2, plus
+        // an exact intra-wave duplicate of `(r2, h3)` — on PG pool/IO outage (`P1 #9`), wave 1
+        // must fast-fail ALL waves & intra-wave dups immediately without re-hitting the dead pool.
+        let alerts = vec![
+            mk_t1(&r1, "10.1.0.1", "h1"),
+            mk_t1(&r1, "10.1.0.2", "h2"),
+            mk_t1(&r2, "10.1.0.3", "h3"),
+            mk_t1(&r2, "10.1.0.3", "h3"),
+            mk_t1(&r1, "10.1.0.1", "h4-deferred-wave"),
+        ];
+
+        let report = proc.process_tier1_alerts(&rules_by_id, &alerts).await;
+        assert_eq!(report.alerts_created, 0);
+        assert_eq!(report.failed_alerts, 5);
+        assert!(report.transient_errors >= 5);
+        assert!(report.failed_rule_ids.contains(&r1.id.to_string()));
+        assert!(report.failed_rule_ids.contains(&r2.id.to_string()));
+    }
+
+    #[tokio::test]
+    async fn fable_r1_p2_5_batch_hook_cache_preload_does_not_cache_transient_webhook_err() {
+        let dead_pg = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(80))
+            .connect_lazy("postgres://unused@127.0.0.1:1/nanosiem")
+            .unwrap();
+        let enc = nanosiem_core::crypto::EncryptionService::new(b"0123456789abcdef0123456789abcdef");
+        let ws = WebhookService::new(nanosiem_core::webhooks::WebhookRepository::with_encryption(
+            dead_pg.clone(),
+            enc,
+        ));
+        let rule_repo = DetectionRuleRepository::new(dead_pg.clone());
+        let sem = Arc::new(tokio::sync::Semaphore::new(resolve_alert_hook_concurrency(20)));
+        let mut r_group =
+            sample_rule(RuleMode::Alerting, AlertMode::Grouped, DetectionMode::Scheduled);
+        r_group.id = Uuid::new_v4();
+        r_group.case_visibility = "group".to_string();
+
+        // Preload against an unreachable pool must store `None` (uncached), NEVER a sticky Err,
+        // so downstream per-alert dispatch retries live lookup cleanly, and must release every
+        // `alert_hook_sem` permit cleanly on completion.
+        let cache = BatchHookCache::preload(Some(&ws), &rule_repo, 20, &sem, [&r_group]).await;
+        assert!(
+            cache.enabled_webhooks.is_none(),
+            "transient list_enabled error must NOT be cached across the batch"
+        );
+        #[cfg(feature = "enterprise")]
+        assert!(
+            cache.case_groups_by_rule.is_empty(),
+            "transient get_case_groups error must NOT be cached as empty groups"
+        );
+        assert_eq!(
+            sem.available_permits(),
+            resolve_alert_hook_concurrency(20),
+            "all alert_hook_sem permits must be released after preload"
+        );
+    }
+
+    #[tokio::test]
+    async fn fable_r1_p2_3_cross_call_inflight_cooldown_keys_prevent_concurrent_double_alert() {
+        let dead_pg = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(80))
+            .connect_lazy("postgres://unused@127.0.0.1:1/nanosiem")
+            .unwrap();
+        let proc = Arc::new(NanoSignalProcessor::new(
+            dead_pg,
+            NanoSignalProcessorConfig::default(),
+        ));
+
+        let mut rule =
+            sample_rule(RuleMode::Alerting, AlertMode::Grouped, DetectionMode::Scheduled);
+        rule.id = Uuid::new_v4();
+        rule.alert_cooldown_minutes = Some(5);
+
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let alert = NanoDetectionAlert {
+            rule_id: rule.id.to_string(),
+            rule_name: rule.name.clone(),
+            tenant_id: None,
+            severity: "high".to_string(),
+            entity_key: "10.9.8.7".to_string(),
+            match_count: 1,
+            window_start_ms: now_ms - 60_000,
+            window_end_ms: now_ms,
+            window_bucket_start_ms: now_ms - 60_000,
+            dedup_hash: "h-cross-call".to_string(),
+            is_late_arrival_backcheck: false,
+            matched_rows: vec![json!({ "src_endpoint": { "ip": "10.9.8.7" } })],
+            scan_truncated: false,
+        };
+
+        // Compute the exact suppression key that `process_tier1_alerts` will generate for this alert.
+        let (key, claim_ts) = {
+            let mut eval = proc.evaluator.lock().unwrap();
+            let plan = eval.evaluate_tier1_alert_uncommitted(&rule, &alert, 1.0, now);
+            plan.pending_suppression_claim
+                .expect("alert_cooldown_minutes=5 must produce a suppression claim")
+        };
+
+        // Simulate Caller 1 holding the cooldown key in-flight while persisting to Postgres.
+        let holder_guard = InflightCooldownKeysGuard {
+            keys: vec![key.clone()],
+            set: Arc::clone(&proc.inflight_cooldown_keys),
+            notify: Arc::clone(&proc.inflight_cooldown_notify),
+        };
+        proc.inflight_cooldown_keys
+            .lock()
+            .unwrap()
+            .insert(key.clone());
+
+        // Spawn Caller 2 concurrently with the exact same rule/entity. Because Caller 1 holds
+        // `key`, Caller 2 MUST wait instead of racing past the in-memory cooldown and hitting PG.
+        let proc_c = Arc::clone(&proc);
+        let rule_c = rule.clone();
+        let alert_c = alert.clone();
+        let caller2 = tokio::spawn(async move {
+            let mut rules_by_id: HashMap<String, &DetectionRule> = HashMap::new();
+            rules_by_id.insert(rule_c.id.to_string(), &rule_c);
+            proc_c.process_tier1_alerts(&rules_by_id, &[alert_c]).await
+        });
+
+        // Give Caller 2 time to inspect `inflight_cooldown_keys` and park on `Notify`.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !caller2.is_finished(),
+            "concurrent caller 2 must block while caller 1 holds the cooldown key in-flight"
+        );
+
+        // Caller 1 finishes PG persistence, commits suppression, and drops its RAII guard.
+        {
+            let mut eval = proc.evaluator.lock().unwrap();
+            eval.commit_suppression((key.clone(), claim_ts));
+        }
+        drop(holder_guard);
+
+        // Caller 2 wakes up immediately, observes the committed cooldown (`WindowDeduped`),
+        // and NEVER touches PG (zero failed_alerts even on a dead pool!).
+        let report2 = tokio::time::timeout(std::time::Duration::from_secs(2), caller2)
+            .await
+            .expect("caller 2 must wake promptly when holder guard drops")
+            .expect("caller 2 task must not panic");
+        assert_eq!(report2.window_deduped, 1);
+        assert_eq!(report2.alerts_created, 0);
+        assert_eq!(report2.failed_alerts, 0);
+        assert!(
+            proc.inflight_cooldown_keys.lock().unwrap().is_empty(),
+            "inflight_cooldown_keys must be empty after guard drop"
+        );
     }
 }

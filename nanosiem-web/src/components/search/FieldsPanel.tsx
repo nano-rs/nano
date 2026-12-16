@@ -30,6 +30,8 @@ import {
   type OnDemandBucket,
 } from './field-buckets';
 import { Term } from '@/components/ui/term';
+import { FieldName } from '@/components/ui/field-label';
+import { formatVendorField, isInternalBookkeepingField } from '@/lib/vendor-fields';
 
 interface FieldValueInfo {
   value: string;
@@ -383,6 +385,13 @@ export function FieldsPanel({
   const hasFieldIndex = (showBaseFields ? baseFieldStats : fieldStats).length > 0;
   const onDemandEnabled = !!onFetchFieldValues && !!timeRange && isExpanded && hasFieldIndex;
   const isOcsf = schemaFields?.schema === 'ocsf';
+  const knownSchemaFields = useMemo(
+    () =>
+      schemaFields && schemaFields.schema !== 'udm'
+        ? new Set(schemaFields.fields.map((f) => f.name))
+        : undefined,
+    [schemaFields],
+  );
   // NAN-5485: the inventories carry their completeness; a partial list is
   // labelled in its section, never shown as if it were every field.
   const inventoryRequest = (bucket: 'spill' | 'extended') => ({
@@ -428,20 +437,31 @@ export function FieldsPanel({
   // `buildOnDemandFields` adds the `ext.` / `unmapped.` namespace exactly once,
   // so the sidebar name matches the inspector's and is the query form.
   const mergedStats = useMemo<FieldStat[]>(() => {
+    const visibleBase = baseStats.filter((s) => !isInternalBookkeepingField(s.field));
     // Wait for the profile: before it resolves, an OCSF spill key would be
     // namespaced as UDM `ext.` and filed under the wrong section.
-    if (baseStats.length === 0 || !schemaFields) return baseStats;
-    const present = new Set(baseStats.map(s => s.field));
+    if (visibleBase.length === 0 || !schemaFields) return visibleBase;
+    const present = new Set(visibleBase.map(s => s.field));
     const onDemand: FieldStat[] = buildOnDemandFields(extFieldNames, extendedFieldNames, isOcsf, present)
+      .filter(({ field }) => !isInternalBookkeepingField(field))
       .map(({ field, bucket }) => ({ field, count: 0, uniqueCount: 0, topValues: [], onDemand: true, bucket }));
-    return onDemand.length > 0 ? [...baseStats, ...onDemand] : baseStats;
+    return onDemand.length > 0 ? [...visibleBase, ...onDemand] : visibleBase;
   }, [baseStats, extFieldNames, extendedFieldNames, isOcsf, schemaFields]);
 
   const displayStats = searchTerm
-    ? mergedStats.filter(stat =>
-        stat.field.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        stat.topValues.some(v => v.value.toLowerCase().includes(searchTerm.toLowerCase()))
-      )
+    ? mergedStats.filter(stat => {
+        const needle = searchTerm.toLowerCase();
+        const info = formatVendorField(stat.field, {
+          knownSchemaFields,
+          isOcsf,
+          isVendorHint: stat.bucket === 'unmapped',
+        });
+        return (
+          stat.field.toLowerCase().includes(needle) ||
+          info.displayName.toLowerCase().includes(needle) ||
+          stat.topValues.some(v => v.value.toLowerCase().includes(needle))
+        );
+      })
     : mergedStats;
 
   // NAN-1503: filtering for a field that isn't in the reduced column set used to
@@ -599,6 +619,12 @@ export function FieldsPanel({
                 ];
             const renderRow = (stat: FieldStat, labelOverride?: string) => {
               const isOpen = expandedFields.has(stat.field);
+              const vendorInfo = formatVendorField(stat.field, {
+                knownSchemaFields,
+                isOcsf,
+                isVendorHint: stat.bucket === 'unmapped',
+              });
+              const queryField = vendorInfo.queryName;
               // Expanding a field fetches its values on-demand over the FULL
               // window (exact, unbounded). Once loaded, derive cardinality/events
               // from them: this both populates on-demand ext fields (which carry
@@ -634,6 +660,7 @@ export function FieldsPanel({
                 <div
                   data-testid="field-row"
                   data-field={stat.field}
+                  data-query-field={queryField}
                   className={cn(
                     'flex items-center py-1.5 px-1 font-mono text-[12px] gap-2 cursor-pointer rounded-sm transition-colors',
                     isOpen ? 'bg-primary/8 text-primary' : 'text-foreground hover:bg-foreground/[0.03]'
@@ -644,9 +671,15 @@ export function FieldsPanel({
                     'text-[14px] leading-none w-3 inline-block text-center transition-transform shrink-0',
                     isOpen ? 'text-primary rotate-90' : 'text-muted-foreground/70'
                   )}>›</span>
-                  <span className="flex-1 whitespace-nowrap overflow-hidden text-ellipsis" title={stat.field}>
-                    {labelOverride ?? stat.field}
-                  </span>
+                  <FieldName
+                    name={stat.field}
+                    displayOverride={labelOverride}
+                    knownSchemaFields={knownSchemaFields}
+                    isOcsf={isOcsf}
+                    isVendorHint={stat.bucket === 'unmapped'}
+                    truncate
+                    className="flex-1 min-w-0"
+                  />
                   <span
                     className={cn('text-[10.5px]', isOpen ? 'text-primary' : 'text-muted-foreground')}
                     title={
@@ -691,10 +724,10 @@ export function FieldsPanel({
                       {onGroupBy && (
                         <button
                           type="button"
-                          onClick={(e) => { e.stopPropagation(); onGroupBy(stat.field); }}
+                          onClick={(e) => { e.stopPropagation(); onGroupBy(queryField); }}
                           className="ml-auto flex items-center gap-1 text-muted-foreground/70 cursor-pointer px-0.5 hover:text-primary"
-                          title={`Group results by ${stat.field}`}
-                          aria-label={`Group by ${stat.field}`}
+                          title={`Group results by ${vendorInfo.displayName}`}
+                          aria-label={`Group by ${vendorInfo.displayName}`}
                         >
                           <GroupIcon className="w-3 h-3" />
                           <span>group by</span>
@@ -787,7 +820,7 @@ export function FieldsPanel({
                                 </DropdownMenuTrigger>
                                 <DropdownMenuContent align="start" className="min-w-[180px] max-w-[340px] p-1">
                                   <DropdownMenuLabel className="px-2 py-1 text-[11px] tracking-normal normal-case text-muted-foreground font-normal">
-                                    {stat.field} ={' '}
+                                    {vendorInfo.displayName} ={' '}
                                     <span
                                       className={cn(
                                         'text-primary font-medium break-all',
@@ -814,7 +847,7 @@ export function FieldsPanel({
                                   </DropdownMenuLabel>
                                   <DropdownMenuSeparator className="-mx-1 my-1 h-px bg-border" />
                                   <DropdownMenuItem
-                                    onClick={() => onAddToQuery(stat.field, valueInfo.value, false)}
+                                    onClick={() => onAddToQuery(queryField, valueInfo.value, false)}
                                     className="cursor-pointer gap-1.5 px-2 py-1 text-[12px]"
                                   >
                                     <Plus className="w-[13px] h-[13px]" />
@@ -822,7 +855,7 @@ export function FieldsPanel({
                                     <DropdownMenuShortcut className="text-[10.5px]">⏎</DropdownMenuShortcut>
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
-                                    onClick={() => onAddToQuery(stat.field, valueInfo.value, true)}
+                                    onClick={() => onAddToQuery(queryField, valueInfo.value, true)}
                                     className="cursor-pointer gap-1.5 px-2 py-1 text-[12px]"
                                   >
                                     <Minus className="w-[13px] h-[13px]" />

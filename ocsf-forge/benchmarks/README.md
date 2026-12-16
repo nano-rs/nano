@@ -3,7 +3,7 @@
 A reproducible, zero-PII benchmark harness stress-testing **`ocsf-forge`** (OCSF `1.10.0` → VRL `0.38`) across:
 
 1. **Core 40 Torture Suite (`01_*..40_*`, default `FORGE_BENCH_SUITE=core40`):** 40 hand-crafted authentic and hostile enterprise telemetry feeds spanning 5 categories plus a paired `v1 → v2` schema-drift auto-repair benchmark.
-2. **Expanded 120-Feed Committed Suite (`01_*..120_*`, `--all` / `FORGE_BENCH_SUITE=all`):** Core 40 feeds **plus 80 curated real vendor feeds** imported and deterministically sanitized from 4 commit-pinned, license-verified **MIT / Apache-2.0** upstream repositories (`crowdsecurity/hub`, `panther-labs/panther-analysis`, `tenzir/library`, `splunk/attack_data`) — compact at **~872 KiB** total (`<= 4 MiB` budget).
+2. **Expanded 120-Feed Committed Suite (`01_*..120_*`, `--all` / `FORGE_BENCH_SUITE=all`):** Core 40 feeds **plus 80 curated real vendor feeds** imported and deterministically sanitized from 4 commit-pinned, license-verified **MIT / Apache-2.0** upstream repositories (`crowdsecurity/hub`, `panther-labs/panther-analysis`, `tenzir/library`, `splunk/attack_data`), compact at **~872 KiB** total (`<= 4 MiB` budget).
 3. **Enterprise Hardware / On-Prem / XDR / OT / CWPP / Google SecOps Parity Suite (`enterprise_corpus/001_*..1190_*`, `--enterprise` / `FORGE_BENCH_SUITE=enterprise`):** 1,190 unique zero-PII authentic raw-wire enterprise security feeds covering hardware NGFWs/appliances (Palo Alto, F5, Citrix, Zscaler, Check Point, Fortinet, Juniper, Cisco, MikroTik RouterOS, NetApp, ESXi, mainframes), EDR/XDR/SASE/OT/ICS, eBPF/CWPP/CSPM, hostile wire-format edge cases, and **99.8% parity (`1,036 / 1,038`) with Google SecOps's default parser catalog** (excluding only `MICROSOFT_SENTINEL` and `OCSF`, ~3.9 MiB). Use `--complete` / `FORGE_BENCH_SUITE=complete` to run all **1,310 committed feeds** (`corpus/` + `enterprise_corpus/`).
 4. **Full On-Demand External Suite (`--full-external`, 508 Feeds):** Reproducibly materializes **468 external real vendor feeds** (`>= 3` sanitized samples each) + Core 40 (**508 total feeds**, ~1.8 MiB) into `/tmp/forge-full-corpus` directly from the pinned upstream commit SHAs in one command.
 
@@ -17,7 +17,7 @@ See [`EXTERNAL_SOURCES.md`](EXTERNAL_SOURCES.md) for the complete license ledger
 
 For every feed in `corpus/*.json`, [`../tests/torture_benchmark.rs`](../tests/torture_benchmark.rs):
 
-1. **Profiles & Synthesizes** the unlabeled raw samples (`ForgeEngine::forge(samples, None)` — zero vendor hints!) using either `$0` `DeterministicBackend` or any configured live `SynthesizerBackend` (`OpenAiCompatBackend`, `AnthropicBackend`, `GeminiBackend`, or `EscalatingBackend`).
+1. **Profiles & Synthesizes** the unlabeled raw samples (`ForgeEngine::forge(samples, None)`, zero vendor hints) using either `$0` `DeterministicBackend` or any configured live `SynthesizerBackend` (`OpenAiCompatBackend`, `AnthropicBackend`, `GeminiBackend`, or `EscalatingBackend`).
 2. **Evaluates All 5 CEGIS Gates:**
    - **G1 (`gate1_vrl`):** Strict VRL `0.38` compile under `safe_vrl_functions()` (blocks `get_env_var`, `http_request`, `dns_lookup`, etc.).
    - **G2 (`gate2_schema`):** Official embedded OCSF `1.10.0` schema contract validation (`VerificationReport::gate3_contract_ok`).
@@ -36,7 +36,7 @@ For every feed in `corpus/*.json`, [`../tests/torture_benchmark.rs`](../tests/to
 
 ## Corpus Breakdown (120 Committed Feeds + 508 On-Demand Full External)
 
-All committed fixtures live in [`corpus/`](corpus/) (**120 feeds, ~872 KiB total**) and use **strictly synthetic or deterministically sanitized data** (RFC 5737 / RFC 1918 / RFC 3849 IPs, RFC 2606 domains, synthetic tokens/hashes/usernames — zero customer PII or real secrets).
+All committed fixtures live in [`corpus/`](corpus/) (**120 feeds, ~872 KiB total**) and use **strictly synthetic or deterministically sanitized data** (RFC 5737 / RFC 1918 / RFC 3849 IPs, RFC 2606 domains, synthetic tokens/hashes/usernames, with zero customer PII or real secrets).
 
 | Category | Core 40 | Curated Imported (`41..120`) | Committed Total | Full-External (`--full-external`) | Coverage Focus |
 |---|---:|---:|---:|---:|---|
@@ -103,7 +103,7 @@ FORGE_BENCH_CORPUS_DIR=/tmp/forge-full-corpus ./scripts/capped-run.sh \
 
 ### 4. Live Provider/Model-Agnostic LLM Mode (Works on Core 40, 120-Feed `--all`, and 508-Feed `--full-external`)
 
-The live runner has **zero hardcoded LLM model names** — all provider, endpoint, model, and key choices are supplied via CLI flags or environment variables (`FORGE_BENCH_PROVIDER`, `FORGE_BENCH_MODEL`, `FORGE_BENCH_BASE_URL`, `FORGE_BENCH_API_KEY`, `FORGE_BENCH_FILTER`, `FORGE_BENCH_MAX_ROUNDS`, `FORGE_BENCH_SUITE`, `FORGE_BENCH_CORPUS_DIR`). Results are written to `results/live_<model>_scorecard.json` and compared side-by-side against `results/deterministic_scorecard.json`.
+The live runner has **zero hardcoded LLM model names**: all provider, endpoint, model, and key choices are supplied via CLI flags or environment variables (`FORGE_BENCH_PROVIDER`, `FORGE_BENCH_MODEL`, `FORGE_BENCH_BASE_URL`, `FORGE_BENCH_API_KEY`, `FORGE_BENCH_FILTER`, `FORGE_BENCH_MAX_ROUNDS`, `FORGE_BENCH_SUITE`, `FORGE_BENCH_CORPUS_DIR`). Results are written to `results/live_<model>_scorecard.json` and compared side-by-side against `results/deterministic_scorecard.json`.
 
 ```bash
 # Local Ollama / vLLM / llama.cpp OpenAI-compatible server (120 committed feeds)
@@ -140,7 +140,7 @@ FORGE_BENCH_FALLBACK_MODEL="<your-fallback-model>" \
 Generated directly from [`results/deterministic_scorecard.json`](results/deterministic_scorecard.json):
 
 - **Gate 1 (Safe VRL 0.38 Compile):** `40 / 40` (**100.0%**)
-- **Raw 5-Gate Verifier Pass:** `12 / 40` (**30.0%**) — includes **4 Base-Event (`class_uid=[0]`) vacuum passes** (see [`FINDINGS.md#bp-1`](FINDINGS.md))
+- **Raw 5-Gate Verifier Pass:** `12 / 40` (**30.0%**), including **4 Base-Event (`class_uid=[0]`) vacuum passes** (see [`FINDINGS.md#bp-1`](FINDINGS.md))
 - **True Non-Base-Event 5-Gate Pass:** `8 / 40` (**20.0%**) | **5-Gate + Exact Class Match:** `6 / 40` (**15.0%**)
 - **Gate Breakdown:** `G1_VRL=40/40` | `G2_Schema=25/40` | `G3_Semantic=35/40` | `G4_Golden=38/40` | `G5_Coverage=20/40`
 - **Format Detection Match:** `38 / 40` (**95.0%**) | **Exact Multi-Class Match:** `17 / 40` (**42.5%**) | **Class Overlap:** `25 / 40` (**62.5%**)
@@ -209,7 +209,7 @@ Generated directly from [`results/deterministic_scorecard.json`](results/determi
 | `v1` Baseline | **PASS** (5/5 gates, `95.2%` coverage, `100.0%` required fields) |
 | `v2` Repaired (`repair_on_drift_with_prior_ir`) | **FAIL** (`64.3%` coverage, `75.0%` v2 required fields, `18,915.3 ms`) |
 | Historical Golden Gate | `0 / 1` passed (`expected class_uid=4002, got Some(0)`) |
-| `v1` Mapped-Field Retention Gate (`>= 90%`) | **`20.0%` (3/15 retained, 12 dropped) — FAIL** |
+| `v1` Mapped-Field Retention Gate (`>= 90%`) | **`20.0%` (3/15 retained, 12 dropped): FAIL** |
 | Promotion Gate (`promotion_allowed`) | **`false`** *(hard regression gate correctly blocked promotion; see [`FINDINGS.md#bp-3`](FINDINGS.md))* |
 
 ---

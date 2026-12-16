@@ -3499,6 +3499,10 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/dashboards", get(handlers::list_dashboards))
         .route("/api/dashboards", post(handlers::create_dashboard))
         .route("/api/dashboards/panel/query", post(handlers::panel_query))
+        .route(
+            "/api/dashboards/panels/batch-query",
+            post(handlers::batch_panel_query),
+        )
         .route("/api/dashboards/import", post(handlers::import_dashboard))
         .route(
             "/api/dashboards/export/{id}",

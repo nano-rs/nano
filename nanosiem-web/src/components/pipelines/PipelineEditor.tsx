@@ -445,20 +445,33 @@ export function PipelineEditor(props: PipelineEditorProps) {
               <Check className="h-3.5 w-3.5" strokeWidth={1.5} />
               {busy === 'validate' ? 'Validating…' : 'Validate'}
             </Button>
-            <Button
-              disabled={!canReview || dirty || !!busy || !!conflict}
-              onClick={onReview}
-              title={
-                conflict
-                  ? 'Resolve the server change before reviewing a release'
-                  : dirty
-                    ? 'Save the draft before reviewing a release'
-                    : undefined
-              }
-            >
-              <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
-              Review release
-            </Button>
+            {(() => {
+              const upToDate =
+                pipeline.deployed && pipeline.activeRevision !== null && !pipeline.hasDraft && !dirty;
+              return (
+                <span
+                  className="inline-flex"
+                  title={
+                    conflict
+                      ? 'Resolve the server change before reviewing a release'
+                      : dirty
+                        ? 'Save the draft before reviewing a release'
+                        : upToDate
+                          ? `Already live (v${pipeline.activeRevision}). No unpublished changes to release.`
+                          : undefined
+                  }
+                >
+                  <Button
+                    variant={upToDate ? 'outline' : 'default'}
+                    disabled={!canReview || dirty || !!busy || !!conflict || upToDate}
+                    onClick={onReview}
+                  >
+                    <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    {upToDate ? 'Up to date' : 'Review release'}
+                  </Button>
+                </span>
+              );
+            })()}
           </>
         }
       />

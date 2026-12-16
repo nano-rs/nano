@@ -173,8 +173,9 @@ impl std::fmt::Display for QueryLane {
 
 /// Pure RAM- and CPU-bounded default Priority 0 admission concurrency (`2..=16`).
 ///
-/// Prevents a small 2–4 GiB container running on a 60-vCPU host from admitting 16 concurrent
-/// scans while allowing large multi-CPU detection nodes to scale cleanly up to 16.
+/// Keeps `<= 5_120 MiB` (2–4 GiB) containers at `2` busy Priority 0 slots so scheduled
+/// detections preserve their busy-vs-idle step-down (`2` busy -> `4` heavy / `8` fast idle
+/// burst) without overcommitting RAM alongside 4 Interactive + 2 Background lanes on 4 GiB pods.
 pub fn default_priority0_admission_for(mem_mib: u64, cpus: usize) -> usize {
     if mem_mib <= 5_120 {
         return 2;
@@ -190,9 +191,16 @@ pub fn default_priority0_admission_for(mem_mib: u64, cpus: usize) -> usize {
 }
 
 /// Pure RAM- and CPU-bounded default Interactive admission concurrency (`2..=32`).
+///
+/// Keeps tiny `<= 2 GiB` pods at `2` and smooths `4 GiB` pods to `4` Rust Gear-1 slots so
+/// interactive search pages do not self-queue behind a 2-slot cliff while DuckDB Gear-2
+/// stays memory-capped by `max_concurrent_duckdb()`.
 pub fn default_interactive_admission_for(mem_mib: u64, cpus: usize) -> usize {
-    if mem_mib <= 5_120 {
+    if mem_mib <= 2_560 {
         return 2;
+    }
+    if mem_mib <= 5_120 {
+        return 4;
     }
     let ram_cap = if mem_mib <= 10_240 {
         8
@@ -208,9 +216,15 @@ pub fn default_interactive_admission_for(mem_mib: u64, cpus: usize) -> usize {
 }
 
 /// Pure RAM- and CPU-bounded default Background admission concurrency (`1..=16`).
+///
+/// Keeps tiny `<= 2 GiB` pods at `1` and allows `2` concurrent Rust Gear-1 background
+/// workers on `4 GiB` pods (matching `default_bg_workers_for`).
 pub fn default_background_admission_for(mem_mib: u64, cpus: usize) -> usize {
-    if mem_mib <= 5_120 {
+    if mem_mib <= 2_560 {
         return 1;
+    }
+    if mem_mib <= 5_120 {
+        return 2;
     }
     let ram_cap = if mem_mib <= 10_240 {
         4
@@ -1261,6 +1275,28 @@ impl QueryLaneController {
         self.slot(lane).snapshot()
     }
 
+    /// Current interactive query load across all three user-facing lanes (`Interactive`,
+    /// `InteractiveFastWave`, and `InteractiveTierA`), counting both in-flight and queued
+    /// callers. Pure lock-free atomic reads (zero allocations).
+    pub fn interactive_in_flight(&self) -> usize {
+        let count_slot = |slot: &LaneSlot| -> usize {
+            slot.inflight_atomic
+                .load(Ordering::Acquire)
+                .saturating_add(slot.waiting_atomic.load(Ordering::Acquire))
+        };
+        count_slot(&self.interactive)
+            .saturating_add(count_slot(&self.interactive_fast_wave))
+            .saturating_add(count_slot(&self.interactive_tier_a))
+    }
+
+    /// Returns `true` when zero user-facing interactive queries are running or waiting.
+    /// Used by `Priority0` detection scheduling to burst safely on idle nodes and yield
+    /// immediately the instant human search traffic arrives.
+    #[inline]
+    pub fn is_interactive_idle(&self) -> bool {
+        self.interactive_in_flight() == 0
+    }
+
     /// Record an untrusted attempt to self-elevate into `Priority0` that was clamped to
     /// `Interactive`.
     pub fn record_elevation_denied(&self) {
@@ -1561,10 +1597,16 @@ mod tests {
         );
         assert_eq!(clamped.wait_timeout, Duration::from_millis(50));
 
-        // 4 GiB container on a 60-vCPU host MUST stay tightly RAM-capped (2 / 2 / 1)!
+        // Tiny 2 GiB container stays tightly RAM-capped (2 / 2 / 1) even on 60 vCPUs.
+        assert_eq!(default_priority0_admission_for(2 * 1024, 60), 2);
+        assert_eq!(default_interactive_admission_for(2 * 1024, 60), 2);
+        assert_eq!(default_background_admission_for(2 * 1024, 60), 1);
+
+        // 4 GiB container smooths Interactive/BG Rust Gear-1 lanes to 4 / 2 while keeping
+        // busy Priority 0 at 2 (preserving busy-vs-idle step-down and avoiding 4 GiB OOMs).
         assert_eq!(default_priority0_admission_for(4 * 1024, 60), 2);
-        assert_eq!(default_interactive_admission_for(4 * 1024, 60), 2);
-        assert_eq!(default_background_admission_for(4 * 1024, 60), 1);
+        assert_eq!(default_interactive_admission_for(4 * 1024, 60), 4);
+        assert_eq!(default_background_admission_for(4 * 1024, 60), 2);
 
         // 8 GiB container stays at classic 8 / 4 defaults even on 60 vCPUs.
         assert_eq!(default_priority0_admission_for(8 * 1024, 60), 8);
@@ -1668,21 +1710,40 @@ mod tests {
 
     #[test]
     fn priority0_duckdb_gate_exempts_per_tenant_subdivision_on_small_nodes() {
-        // On a 2-slot host, a normal gate halves per_tenant_cap to 1 (blocking a 2nd concurrent
-        // scheduled detection for the same tenant). The Priority 0 gate disables per-tenant
-        // subdivision so all 2 slots remain usable for scheduled detections of the same tenant.
-        let normal = Arc::new(DuckDbConcurrencyGate::new(2));
-        assert_eq!(normal.per_tenant_cap(), 1);
-        let _n1 = normal.try_acquire_for(Some("tenant-a")).unwrap();
-        assert!(normal.try_acquire_for(Some("tenant-a")).is_none());
-
-        let p0 = Arc::new(DuckDbConcurrencyGate::new(2).without_per_tenant_cap());
-        assert_eq!(p0.per_tenant_cap(), 2);
-        let _p1 = p0.try_acquire_for(Some("tenant-a")).unwrap();
-        let _p2 = p0
+        // On a multi-slot normal gate, work-conserving `per_tenant_cap` lets a lone tenant
+        // burst to `max_concurrent`, while immediately enforcing `per_tenant_cap` whenever a
+        // sibling tenant is active. The Priority 0 gate disables per-tenant subdivision
+        // completely so scheduled detections for one tenant can use all slots even alongside
+        // sibling tenants.
+        let normal = Arc::new(DuckDbConcurrencyGate::new(8));
+        assert_eq!(normal.per_tenant_cap(), 6);
+        let _a_held: Vec<_> = (0..6)
+            .map(|_| normal.try_acquire_for(Some("tenant-a")).unwrap())
+            .collect();
+        let _b1 = normal.try_acquire_for(Some("tenant-b")).unwrap();
+        assert!(
+            normal.try_acquire_for(Some("tenant-a")).is_none(),
+            "normal gate must enforce per_tenant_cap when a sibling tenant is active"
+        );
+        drop(_b1);
+        let _a7 = normal
             .try_acquire_for(Some("tenant-a"))
-            .expect("Priority 0 gate must allow all max_concurrent slots for the same tenant");
-        assert_eq!(p0.active_count(), 2);
+            .expect("lone tenant must be allowed to burst above per_tenant_cap");
+        let _a8 = normal
+            .try_acquire_for(Some("tenant-a"))
+            .expect("lone tenant must be allowed to burst to max_concurrent");
+        assert_eq!(normal.active_count(), 8);
+
+        let p0 = Arc::new(DuckDbConcurrencyGate::new(8).without_per_tenant_cap());
+        assert_eq!(p0.per_tenant_cap(), 8);
+        let _p_held: Vec<_> = (0..6)
+            .map(|_| p0.try_acquire_for(Some("tenant-a")).unwrap())
+            .collect();
+        let _pb = p0.try_acquire_for(Some("tenant-b")).unwrap();
+        let _p7 = p0
+            .try_acquire_for(Some("tenant-a"))
+            .expect("Priority 0 gate must allow all slots for one tenant even with sibling active");
+        assert_eq!(p0.active_count(), 8);
         assert_eq!(
             priority0_duckdb_concurrency_gate().per_tenant_cap(),
             priority0_duckdb_concurrency_gate().max_concurrent()
@@ -2569,5 +2630,37 @@ mod tests {
                 .inflight,
             0
         );
+    }
+
+    #[test]
+    fn interactive_idle_tracks_user_lanes_without_priority0_interference() {
+        let ctrl = QueryLaneController::new(QueryLaneConfig {
+            priority0_max_concurrent: 2,
+            interactive_max_concurrent: 4,
+            background_max_concurrent: 2,
+            wait_timeout: Duration::from_secs(1),
+        });
+        assert!(ctrl.is_interactive_idle());
+        assert_eq!(ctrl.interactive_in_flight(), 0);
+
+        // Priority0 & Background traffic must not make the controller look interactively busy.
+        let p0 = ctrl.try_acquire(QueryLane::Priority0).unwrap();
+        let bg = ctrl.try_acquire(QueryLane::Background).unwrap();
+        assert!(ctrl.is_interactive_idle());
+        assert_eq!(ctrl.interactive_in_flight(), 0);
+
+        // Any interactive lane (standard, fast-wave, or Tier-A) immediately flips idle -> false.
+        let interactive = ctrl.try_acquire(QueryLane::Interactive).unwrap();
+        assert!(!ctrl.is_interactive_idle());
+        assert_eq!(ctrl.interactive_in_flight(), 1);
+
+        let fw = ctrl.try_acquire(QueryLane::InteractiveFastWave).unwrap();
+        let ta = ctrl.try_acquire(QueryLane::InteractiveTierA).unwrap();
+        assert_eq!(ctrl.interactive_in_flight(), 3);
+
+        drop((interactive, fw, ta));
+        assert!(ctrl.is_interactive_idle());
+        assert_eq!(ctrl.interactive_in_flight(), 0);
+        drop((p0, bg));
     }
 }

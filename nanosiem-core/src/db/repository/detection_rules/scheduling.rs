@@ -2,6 +2,7 @@
 
 //! Distributed scheduler claim/release operations for detection rules
 
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::models::DetectionRule;
@@ -38,6 +39,23 @@ pub struct ClaimRelease<'a> {
     pub error: Option<&'a str>,
     /// A window recorded as not evaluated; inserted in the same statement.
     pub coverage_gap: Option<&'a DetectionCoverageGap>,
+}
+
+/// Owned per-rule payload for [`DetectionRuleRepository::release_claims_batch`].
+///
+/// Mirrors [`ClaimRelease`] without a `coverage_gap` so a batch of healthy or
+/// failed scheduled rules without coverage gaps can be released in a single
+/// PostgreSQL `UNNEST` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchClaimReleaseItem {
+    pub rule_id: Uuid,
+    pub next_run_at: chrono::DateTime<chrono::Utc>,
+    pub advance_last_run_to: Option<chrono::DateTime<chrono::Utc>>,
+    pub catchup_size_failures: i16,
+    pub consecutive_failures: i16,
+    pub failing_since: Option<chrono::DateTime<chrono::Utc>>,
+    pub failure_class: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Consecutive-failure counters the scheduler reads before an attempt.
@@ -210,6 +228,31 @@ impl DetectionRuleRepository {
         Ok(results)
     }
 
+    /// Refresh `claimed_at = NOW()` for a long-running claimed rule still owned
+    /// by `node_id` (`Fable R1 P1-3`).
+    ///
+    /// Returns `true` when this node still owns the claim and `claimed_at` was
+    /// refreshed; `false` if the claim was already released or stolen.
+    pub async fn refresh_claim(
+        &self,
+        rule_id: Uuid,
+        node_id: &str,
+    ) -> Result<bool, DetectionRuleRepositoryError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE detection_rules
+            SET claimed_at = NOW()
+            WHERE id = $1 AND claimed_by = $2
+            "#,
+        )
+        .bind(rule_id)
+        .bind(node_id)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Release a claimed rule after execution, updating last_run_at and next_run_at.
     ///
     /// Safety: only releases if still claimed by the same node_id.
@@ -294,6 +337,115 @@ impl DetectionRuleRepository {
         .await?;
 
         Ok(())
+    }
+
+    /// Batch-release claims without coverage gaps in a single PostgreSQL
+    /// `UNNEST` statement (strictly additive helper for high-throughput
+    /// `nano/spool` Tier-1 claim release).
+    ///
+    /// Sorts by `rule_id` to guarantee deadlock-free lock ordering and preserves
+    /// exact [`Self::release_claim`] column semantics (`claimed_by = $9` guard,
+    /// `COALESCE(advance_last_run_to, last_run_at)`, `inflight_claims = 0`,
+    /// `crash_streak = 0`, `crash_suspect = false`, `isolated_claim = false`).
+    pub async fn release_claims_batch(
+        &self,
+        node_id: &str,
+        items: &[BatchClaimReleaseItem],
+    ) -> Result<u64, DetectionRuleRepositoryError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+
+        // Deduplicate by `rule_id` (keeping the last entry) and sort deterministically by `rule_id`
+        // so `WITH locked AS MATERIALIZED (... ORDER BY id FOR UPDATE)` acquires row locks in
+        // deadlock-free canonical order even under Seq Scan / Hash Join plans.
+        let mut deduped: std::collections::BTreeMap<Uuid, &BatchClaimReleaseItem> =
+            std::collections::BTreeMap::new();
+        for item in items {
+            deduped.insert(item.rule_id, item);
+        }
+
+        let mut ids: Vec<Uuid> = Vec::with_capacity(deduped.len());
+        let mut next_runs: Vec<chrono::DateTime<chrono::Utc>> = Vec::with_capacity(deduped.len());
+        let mut advance_to: Vec<Option<chrono::DateTime<chrono::Utc>>> =
+            Vec::with_capacity(deduped.len());
+        let mut catchup_failures: Vec<i16> = Vec::with_capacity(deduped.len());
+        let mut consecutive_failures: Vec<i16> = Vec::with_capacity(deduped.len());
+        let mut failing_since: Vec<Option<chrono::DateTime<chrono::Utc>>> =
+            Vec::with_capacity(deduped.len());
+        let mut failure_class: Vec<Option<String>> = Vec::with_capacity(deduped.len());
+        let mut errors: Vec<Option<String>> = Vec::with_capacity(deduped.len());
+
+        for (_, item) in deduped {
+            ids.push(item.rule_id);
+            next_runs.push(item.next_run_at);
+            advance_to.push(item.advance_last_run_to);
+            catchup_failures.push(item.catchup_size_failures);
+            consecutive_failures.push(item.consecutive_failures);
+            failing_since.push(item.failing_since);
+            failure_class.push(item.failure_class.clone());
+            errors.push(item.error.as_deref().map(rule_error_text));
+        }
+
+        let result = sqlx::query(
+            r#"
+            WITH locked AS MATERIALIZED (
+                SELECT id FROM detection_rules
+                WHERE id = ANY($1::uuid[])
+                ORDER BY id
+                FOR UPDATE
+            )
+            UPDATE detection_rules AS r
+            SET claimed_by = NULL,
+                claimed_at = NULL,
+                last_run_at = COALESCE(v.advance_last_run_to, r.last_run_at),
+                next_run_at = v.next_run_at,
+                catchup_size_failures = v.catchup_size_failures,
+                consecutive_failures = v.consecutive_failures,
+                failing_since = v.failing_since,
+                failure_class = v.failure_class,
+                inflight_claims = 0,
+                crash_streak = 0,
+                crash_suspect = false,
+                isolated_claim = false,
+                last_error = COALESCE(v.last_error, r.last_error),
+                last_error_at = CASE WHEN v.last_error IS NULL THEN r.last_error_at ELSE NOW() END
+            FROM locked,
+                 UNNEST(
+                $1::uuid[],
+                $2::timestamptz[],
+                $3::timestamptz[],
+                $4::smallint[],
+                $5::smallint[],
+                $6::timestamptz[],
+                $7::text[],
+                $8::text[]
+            ) AS v(
+                id,
+                next_run_at,
+                advance_last_run_to,
+                catchup_size_failures,
+                consecutive_failures,
+                failing_since,
+                failure_class,
+                last_error
+            )
+            WHERE r.id = locked.id AND r.id = v.id AND r.claimed_by = $9
+            "#,
+        )
+        .bind(&ids)
+        .bind(&next_runs)
+        .bind(&advance_to)
+        .bind(&catchup_failures)
+        .bind(&consecutive_failures)
+        .bind(&failing_since)
+        .bind(&failure_class)
+        .bind(&errors)
+        .bind(node_id)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected())
     }
 
     /// Record a claim's crashed predecessor and RELEASE the claim without
@@ -555,6 +707,25 @@ impl DetectionRuleRepository {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.and_then(|(cron,)| cron))
+    }
+
+    /// Batch-fetch current `schedule_cron` values for a slice of rule IDs in one
+    /// PostgreSQL query (`WHERE id = ANY($1)`), preserving D26 mid-execution
+    /// cron-edit semantics without `N` serial round-trips.
+    pub async fn get_schedule_crons(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Option<String>>, DetectionRuleRepositoryError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT id, schedule_cron FROM detection_rules WHERE id = ANY($1)",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Give back a claim this node took but never started to run (NAN-5957):

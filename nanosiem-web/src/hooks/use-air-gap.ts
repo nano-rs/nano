@@ -11,6 +11,8 @@ export interface DeploymentFlagsState {
   managed: boolean | undefined;
   /** NAN-6108: whether the managed AI gateway is configured. */
   aiGateway: boolean | undefined;
+  /** Active storage engine ("nanostore" | "clickhouse"), or undefined while loading/older API. */
+  storageEngine: string | undefined;
 }
 
 /**
@@ -29,7 +31,12 @@ export function useDeploymentFlags(): DeploymentFlagsState {
     gcTime: Infinity,
     retry: 2,
   });
-  return { airGap: data?.air_gap, managed: data?.managed, aiGateway: data?.ai_gateway };
+  return {
+    airGap: data?.air_gap,
+    managed: data?.managed,
+    aiGateway: data?.ai_gateway,
+    storageEngine: data?.storage_engine,
+  };
 }
 
 /**

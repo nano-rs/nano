@@ -1298,15 +1298,32 @@ function SourceConfigHeader({
           </Button>
         )}
         {canDeploy && (
-          <Button
-            size="sm"
-            className="h-[28px] px-3 text-[11.5px]"
-            onClick={onDeploy}
-            disabled={!hasPendingChanges && config.deployed}
-          >
-            <Rocket className="h-3 w-3" />
-            {config.deployed ? 'Deploy changes' : 'Deploy'}
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="inline-flex" tabIndex={!hasPendingChanges && config.deployed ? 0 : undefined}>
+                <Button
+                  variant={config.deployed && !hasPendingChanges ? 'outline' : 'default'}
+                  size="sm"
+                  className={cn(
+                    'h-[28px] px-3 text-[11.5px]',
+                    config.deployed && !hasPendingChanges && 'text-muted-foreground',
+                  )}
+                  onClick={onDeploy}
+                  disabled={!hasPendingChanges && config.deployed}
+                >
+                  <Rocket className="h-3 w-3" />
+                  {config.deployed ? (hasPendingChanges ? 'Deploy changes' : 'Up to date') : 'Deploy'}
+                </Button>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" align="end" className="max-w-[300px] text-[11px] leading-snug">
+              {config.deployed
+                ? hasPendingChanges
+                  ? 'Push pending configuration and routing changes to the live ingest pipeline.'
+                  : 'Already live and saved. No pending changes to deploy.'
+                : 'Deploy this source configuration to start ingesting events.'}
+            </TooltipContent>
+          </Tooltip>
         )}
       </div>
     </div>

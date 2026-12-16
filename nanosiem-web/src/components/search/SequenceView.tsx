@@ -8,8 +8,11 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useSchemaEntityMap } from '@/hooks/useSchemaEntityMap';
+import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
 import { SEMANTIC_FIELDS, isSchemaField } from '@/lib/schema-fields';
 import { buildSecondaryPrefs, SEQUENCE_SECONDARY_BASE } from '@/lib/secondary-identity-prefs';
+import { formatVendorField, type FormatVendorFieldOptions } from '@/lib/vendor-fields';
+import { FieldName } from '@/components/ui/field-label';
 import { Term } from '@/components/ui/term';
 
 // ─────────────────────────── types ───────────────────────────
@@ -52,7 +55,7 @@ function parseSequenceCmd(query: string | undefined): ParsedSeqCmd {
   if (!m) return empty;
   const body = m[1];
 
-  const byM = body.match(/\bby\s+([a-zA-Z_][\w,\s]*?)(?=\s*(?:maxspan\s*=|maxgap\s*=|fields\s*\(|\[|$))/i);
+  const byM = body.match(/\bby\s+([a-zA-Z_](?:[\w.,\s]|~[01]|[-/])*?)(?=\s*(?:maxspan\s*=|maxgap\s*=|fields\s*\(|\[|$))/i);
   const byFields = byM
     ? byM[1]
       .split(/[\s,]+/)
@@ -152,6 +155,7 @@ function adaptResult(
   byFields: string[],
   idx: number,
   secondaryPrefs: readonly string[],
+  vendorOpts?: FormatVendorFieldOptions,
 ): Entity | null {
   const f = r.fields ?? {};
   const group: Record<string, string> = {};
@@ -217,7 +221,11 @@ function adaptResult(
     }
     if (!details) {
       const remaining = Object.entries(captured).filter(([k]) => k !== procKey && k !== spawnedKey && k !== destKey);
-      if (remaining.length) details = remaining.map(([k, v]) => `${k}=${v}`).join(' · ');
+      if (remaining.length) {
+        details = remaining
+          .map(([k, v]) => `${formatVendorField(k, vendorOpts).displayName}=${v}`)
+          .join(' · ');
+      }
     }
 
     return {
@@ -390,9 +398,20 @@ interface MatrixProps {
   selected: { ri: number; si: number } | null;
   setSelected: (v: { ri: number; si: number } | null) => void;
   maxDuration: number;
+  isOcsf: boolean;
+  knownSchemaFields?: ReadonlySet<string>;
 }
 
-function SequenceMatrix({ entities, conditions, byKey, selected, setSelected, maxDuration }: MatrixProps) {
+function SequenceMatrix({
+  entities,
+  conditions,
+  byKey,
+  selected,
+  setSelected,
+  maxDuration,
+  isOcsf,
+  knownSchemaFields,
+}: MatrixProps) {
   const gridCols = `220px repeat(${Math.max(1, conditions.length)}, 1fr) 120px`;
   return (
     <div className="flex-1 min-h-0 overflow-auto">
@@ -403,7 +422,11 @@ function SequenceMatrix({ entities, conditions, byKey, selected, setSelected, ma
           style={{ gridTemplateColumns: gridCols }}
         >
           <div className="py-2 px-3 font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold border-r border-border/60">
-            {byKey}
+            <FieldName
+              name={byKey}
+              isOcsf={isOcsf}
+              knownSchemaFields={knownSchemaFields}
+            />
           </div>
           {conditions.map((c, i) => {
             const sc = shortCondition(c);
@@ -611,8 +634,13 @@ export function SequenceView({
   fieldsCount,
   onExpandFields,
 }: SequenceViewProps) {
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
+  const formatField = (field: string) =>
+    formatVendorField(field, { knownSchemaFields, isOcsf }).displayName;
   const parsed = useMemo(() => parseSequenceCmd(query), [query]);
   const byKey = parsed.byFields[0] ?? 'entity';
+  const byKeyLabel = formatField(byKey);
 
   // Secondary identity line follows the active schema (NAN-1241): UDM base list,
   // unioned with OCSF host/user/ip promoted columns when OCSF is active.
@@ -625,9 +653,9 @@ export function SequenceView({
   const entitiesRaw: Entity[] = useMemo(
     () =>
       results
-        .map((r, i) => adaptResult(r, parsed.byFields, i, secondaryPrefs))
+        .map((r, i) => adaptResult(r, parsed.byFields, i, secondaryPrefs, { knownSchemaFields, isOcsf }))
         .filter((e): e is Entity => e !== null),
-    [results, parsed.byFields, secondaryPrefs],
+    [results, parsed.byFields, secondaryPrefs, knownSchemaFields, isOcsf],
   );
 
   const [filter, setFilter] = useState('');
@@ -667,8 +695,8 @@ export function SequenceView({
   void maxSpanMs;
 
   const headerRight = entitiesRaw.length
-    ? `${entities.length}/${entitiesRaw.length} ${byKey}s matched`
-    : `0 ${byKey}s matched`;
+    ? `${entities.length}/${entitiesRaw.length} ${byKeyLabel}s matched`
+    : `0 ${byKeyLabel}s matched`;
 
   return (
     <div className="flex flex-col min-h-0 min-w-0 overflow-hidden">
@@ -679,7 +707,7 @@ export function SequenceView({
           <Term id="sequence">Sequence</Term>
           <span className="text-muted-foreground/60">·</span>
           <span className="normal-case tracking-normal text-foreground">
-            by {parsed.byFields.join(', ') || '(fields)'}
+            by {parsed.byFields.map(formatField).join(', ') || '(fields)'}
           </span>
         </span>
         {parsed.maxspan && (
@@ -707,7 +735,7 @@ export function SequenceView({
           <input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder={`Filter by ${byKey}`}
+            placeholder={`Filter by ${byKeyLabel}`}
             className="bg-transparent outline-none text-[11px] pl-7 pr-2 py-1 rounded border border-border focus:border-primary/60 placeholder:text-muted-foreground w-[220px]"
           />
         </div>
@@ -719,7 +747,7 @@ export function SequenceView({
           [
             ['fastest', 'Fastest'],
             ['recent', 'Recent'],
-            ['entity', byKey],
+            ['entity', byKeyLabel],
           ] as Array<[SortKey, string]>
         ).map(([k, lbl]) => (
           <button
@@ -746,9 +774,11 @@ export function SequenceView({
           selected={selected}
           setSelected={setSelected}
           maxDuration={maxDuration}
+          isOcsf={isOcsf}
+          knownSchemaFields={knownSchemaFields}
         />
       ) : (
-        <SequenceEmptyState conditions={parsed.conditions} byKey={byKey} />
+        <SequenceEmptyState conditions={parsed.conditions} byKey={byKeyLabel} />
       )}
     </div>
   );

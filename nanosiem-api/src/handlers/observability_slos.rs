@@ -296,6 +296,52 @@ fn from_persisted(def: SloDefinition, record: EvaluationRecord) -> Slo {
     }
 }
 
+/// Merge persisted SLO records and concurrently evaluate missing SLOs against `nanostore`
+/// (`buffer_unordered(8)`), preserving exact input `defs` ordering in the returned list.
+pub(crate) async fn resolve_slos_nano_ocsf_batch(
+    nano: &std::sync::Arc<nanosiem_search::NanoOcsfBackend>,
+    tenant_id: Option<&str>,
+    defs: Vec<SloDefinition>,
+    mut persisted: std::collections::HashMap<uuid::Uuid, EvaluationRecord>,
+    scope: &nanosiem_core::auth::ScopeSet,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<Slo>, ApiError> {
+    use futures::stream::{self, StreamExt};
+
+    let mut slots: Vec<Option<Slo>> = (0..defs.len()).map(|_| None).collect();
+    let mut live_needed: Vec<(usize, SloDefinition)> = Vec::new();
+    for (idx, def) in defs.into_iter().enumerate() {
+        match persisted.remove(&def.id) {
+            Some(record) => slots[idx] = Some(from_persisted(def, record)),
+            None => live_needed.push((idx, def)),
+        }
+    }
+
+    if !live_needed.is_empty() {
+        let scoped_nano = nano.for_tenant(tenant_id.map(str::to_string));
+        let results: Vec<Result<(usize, Slo), ApiError>> = stream::iter(live_needed)
+            .map(|(idx, def)| {
+                let scoped_nano = &scoped_nano;
+                async move {
+                    let slo =
+                        enrich_nano_ocsf_for_tenant(scoped_nano, tenant_id, def, scope, now)
+                            .await?;
+                    Ok((idx, slo))
+                }
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+
+        for res in results {
+            let (idx, slo) = res?;
+            slots[idx] = Some(slo);
+        }
+    }
+
+    Ok(slots.into_iter().flatten().collect())
+}
+
 /// List all SLOs with live attainment.
 #[utoipa::path(
     get,
@@ -339,17 +385,30 @@ pub async fn list_slos(
             }
         };
 
-    let mut slos = Vec::with_capacity(defs.len());
-    for def in defs {
-        match persisted.remove(&def.id) {
-            Some(record) => slos.push(from_persisted(def, record)),
-            None => {
-                slos.push(
-                    enrich(&state, def, &viewer_scope, explicit_tenant.as_deref()).await?,
-                )
+    let slos = if let Some(ref nano) = state.nano_ocsf {
+        resolve_slos_nano_ocsf_batch(
+            nano,
+            explicit_tenant.as_deref(),
+            defs,
+            persisted,
+            &viewer_scope,
+            chrono::Utc::now(),
+        )
+        .await?
+    } else {
+        let mut slos = Vec::with_capacity(defs.len());
+        for def in defs {
+            match persisted.remove(&def.id) {
+                Some(record) => slos.push(from_persisted(def, record)),
+                None => {
+                    slos.push(
+                        enrich(&state, def, &viewer_scope, explicit_tenant.as_deref()).await?,
+                    )
+                }
             }
         }
-    }
+        slos
+    };
 
     Ok(Json(ListSlosResponse { slos }))
 }
@@ -606,6 +665,58 @@ mod tests {
                 .unwrap();
         assert_eq!(partial_slo.status, "partial");
         assert!(partial_slo.current.is_none());
+
+        // Concurrent batch resolution (`buffer_unordered(8)`) preserves exact `defs` order across
+        // mixed persisted + live (`ok`, `partial`, `no_data`) SLOs.
+        let mut defs = Vec::new();
+        let mut persisted = std::collections::HashMap::new();
+        for i in 0..12usize {
+            let svc = match i % 3 {
+                0 => "payments",
+                1 => "missing-svc",
+                _ => "payments",
+            };
+            let window_days = if i % 3 == 2 { 7 } else { 1 };
+            let def = mk_def(svc, window_days);
+            if i == 2 || i == 7 {
+                persisted.insert(
+                    def.id,
+                    EvaluationRecord {
+                        slo_id: def.id,
+                        current: Some(0.995),
+                        total: 1000,
+                        no_data: false,
+                        budget_remaining_pct: Some(50.0),
+                        burn_fast: Some(0.5),
+                        burn_slow: Some(0.4),
+                        status: "ok".to_string(),
+                        evaluated_at: now,
+                    },
+                );
+            }
+            defs.push(def);
+        }
+        let expected_ids: Vec<Uuid> = defs.iter().map(|d| d.id).collect();
+        let resolved = resolve_slos_nano_ocsf_batch(
+            &nano,
+            None,
+            defs,
+            persisted,
+            &ScopeSet::unrestricted(),
+            now,
+        )
+        .await
+        .unwrap();
+        let actual_ids: Vec<Uuid> = resolved.iter().map(|s| s.definition.id).collect();
+        assert_eq!(
+            actual_ids, expected_ids,
+            "concurrent SLO batch evaluation must preserve exact input definition order"
+        );
+        assert_eq!(resolved[0].status, "ok");
+        assert_eq!(resolved[1].status, "no_data");
+        assert_eq!(resolved[2].evaluated_at, Some(now));
+        assert_eq!(resolved[5].status, "partial");
+        assert_eq!(resolved[7].evaluated_at, Some(now));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

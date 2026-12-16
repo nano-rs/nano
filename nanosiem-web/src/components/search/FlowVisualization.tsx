@@ -4,6 +4,8 @@ import React from 'react';
 import { Percent, TrendingDown } from 'lucide-react';
 import { CHART_SERIES } from '@/lib/chart-colors';
 import { formatUTCShort, parseUTCTimestamp } from '@/lib/date-utils';
+import { FieldName } from '@/components/ui/field-label';
+import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
 
 interface SearchResult {
   id: string;
@@ -285,6 +287,8 @@ function formatStepTime(time: string): string {
 }
 
 function SequenceVisualization({ results, onDrilldown }: { results: SearchResult[]; onDrilldown?: FlowVisualizationProps['onDrilldown'] }) {
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
   const [expandedRows, setExpandedRows] = React.useState<Set<number>>(new Set());
 
   // Parse sequence results into rich structure
@@ -353,7 +357,13 @@ function SequenceVisualization({ results, onDrilldown }: { results: SearchResult
                   <div className="flex items-center gap-3 flex-wrap">
                     {Object.entries(seq.groupFields).map(([key, value]) => (
                       <span key={key} className="inline-flex items-center gap-1">
-                        <span className="text-xs text-muted-foreground">{key}:</span>
+                        <FieldName
+                          name={key}
+                          suffix=":"
+                          knownSchemaFields={knownSchemaFields}
+                          isOcsf={isOcsf}
+                          className="text-xs text-muted-foreground"
+                        />
                         <span className="font-mono text-sm font-medium truncate max-w-[200px]" title={value}>
                           {value}
                         </span>
@@ -424,7 +434,13 @@ function SequenceVisualization({ results, onDrilldown }: { results: SearchResult
                         <div className="space-y-1">
                           {Object.entries(step.capturedFields).map(([key, value]) => (
                             <div key={key} className="flex items-start gap-1">
-                              <span className="text-xs text-muted-foreground shrink-0">{key}:</span>
+                              <FieldName
+                                name={key}
+                                suffix=":"
+                                knownSchemaFields={knownSchemaFields}
+                                isOcsf={isOcsf}
+                                className="text-xs text-muted-foreground shrink-0"
+                              />
                               <span
                                 className="font-mono text-xs break-all"
                                 title={value}

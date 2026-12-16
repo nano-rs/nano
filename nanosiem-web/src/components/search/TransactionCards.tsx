@@ -12,6 +12,8 @@ import {
 import { cn } from '@/lib/utils';
 import { TruncatedText } from '@/components/ui/truncated-text';
 import { useSchemaEntityMap } from '@/hooks/useSchemaEntityMap';
+import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
+import { formatVendorField } from '@/lib/vendor-fields';
 import { buildSecondaryPrefs, TRANSACTION_SECONDARY_BASE } from '@/lib/secondary-identity-prefs';
 import { Term } from '@/components/ui/term';
 
@@ -531,6 +533,12 @@ export function TransactionCards({
   // Secondary identity column prefs follow the active schema (NAN-1241): UDM base
   // list, unioned with OCSF host/user/ip promoted columns when OCSF is active.
   const { schemaFields } = useSchemaEntityMap();
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
+  const displayGroupFields = React.useMemo(
+    () => parsed.fields.map((f) => formatVendorField(f, { knownSchemaFields, isOcsf }).displayName),
+    [parsed.fields, knownSchemaFields, isOcsf],
+  );
   const secondaryPrefs = React.useMemo(
     () => buildSecondaryPrefs(TRANSACTION_SECONDARY_BASE, schemaFields),
     [schemaFields],
@@ -608,7 +616,7 @@ export function TransactionCards({
           </Term>
           <span className="text-muted-foreground/60 shrink-0">·</span>
           <TruncatedText
-            text={`by ${parsed.fields.join(', ') || '(fields)'}`}
+            text={`by ${displayGroupFields.join(', ') || '(fields)'}`}
             className="normal-case tracking-normal text-foreground"
           />
         </span>

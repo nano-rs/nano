@@ -8,6 +8,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
+import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
 import { dashboardHasVariables } from '@/lib/dashboard-first-run-hint';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
@@ -42,7 +43,16 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { useToast } from '@/hooks/use-toast';
-import { useDashboard, usePanelQuery, useExportDashboard, useUpdateDashboard, toApiTimeRange, type TimeRangeValue } from '@/hooks/use-api';
+import { useDeploymentFlags } from '@/hooks/use-air-gap';
+import { useDashboard, usePanelQuery, useBatchPanelQuery, useExportDashboard, useUpdateDashboard, toApiTimeRange, type TimeRangeValue } from '@/hooks/use-api';
+import {
+  dashboardConcurrencyLimit,
+  isBatchEndpointUnsupported,
+  isBatchPanelRateLimited,
+  partitionFastKpiBatch,
+  prioritizePanelsForLoad,
+  runSlidingWindowPool,
+} from '@/components/dashboard/panel-loader';
 import {
   DEFAULT_DASHBOARD_TIME_RANGE,
   hydrateDashboardTimeRange,
@@ -148,6 +158,12 @@ export function DashboardView() {
   
   const { data: dashboard, loading, error, refetch } = useDashboard(id);
   const { mutate: executePanelQuery } = usePanelQuery();
+  const { mutate: executeBatchPanelQuery } = useBatchPanelQuery();
+  const { storageEngine } = useDeploymentFlags();
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
+  const storageEngineRef = useRef(storageEngine);
+  storageEngineRef.current = storageEngine;
   const { mutate: exportDashboard } = useExportDashboard();
   const { mutate: updateDashboard, loading: updatingSettings } = useUpdateDashboard();
   const { addRecentDashboard } = useRecentlyViewedDashboards();
@@ -193,9 +209,19 @@ export function DashboardView() {
   const [scrollRoot, setScrollRoot] = useState<HTMLElement | null>(null);
   const visiblePanelIds = useRef<Set<string>>(new Set());       // panels currently in view
   const inFlightPanels = useRef<Set<string>>(new Set());        // dedup guard
-  const pendingReload = useRef<Set<string>>(new Set());         // DSH5: reload once the in-flight fetch settles
+  const pendingReload = useRef<Map<string, boolean>>(new Map()); // DSH5: reload once in-flight fetch settles (value = bypassCache)
   const loadedEpoch = useRef<Map<string, number>>(new Map());   // params-epoch each panel last loaded at
-  const paramsEpoch = useRef(0);                                // bumped on refresh / time-range / variable change
+  const paramsEpoch = useRef(0);                                // monotonically bumped on refresh / switch / params change
+  const bypassCacheEpochRef = useRef<number | null>(null);      // P3 #5: preserve bypass_cache for off-screen panels scrolled in after manual Refresh
+  const unmountedRef = useRef(false);
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+  const dashboardIdRef = useRef(dashboard?.id);
+  dashboardIdRef.current = dashboard?.id;
   const panelDataRef = useRef(panelData);                       // mirror, for the observer-failure safety net
   useEffect(() => {
     panelDataRef.current = panelData;
@@ -511,7 +537,8 @@ export function DashboardView() {
   // fetch settles — so a time-range/variable change is never silently swallowed.
   const loadPanel = useCallback(async (panel: PanelConfig, bypassCache = false) => {
     if (inFlightPanels.current.has(panel.id)) {
-      pendingReload.current.add(panel.id);
+      const prevBypass = pendingReload.current.get(panel.id) ?? false;
+      pendingReload.current.set(panel.id, prevBypass || bypassCache);
       return;
     }
     inFlightPanels.current.add(panel.id);
@@ -523,36 +550,251 @@ export function DashboardView() {
       loadedEpoch.current.set(panel.id, epoch);
       // Re-run if params advanced during the fetch, or a reload was requested
       // while this one was in flight (DSH5). Only while still on-screen.
-      const superseded = pendingReload.current.delete(panel.id) || epoch !== paramsEpoch.current;
+      const queuedBypass = pendingReload.current.get(panel.id);
+      const hadQueued = pendingReload.current.delete(panel.id);
+      const superseded = hadQueued || epoch !== paramsEpoch.current;
       if (superseded && visiblePanelIds.current.has(panel.id)) {
-        void loadPanel(panel, bypassCache);
+        void loadPanel(panel, queuedBypass ?? bypassCache);
       }
     }
   }, [fetchPanelData]);
 
-  // Refresh panels with batched loading (limits concurrency under the backend
-  // per-user admission cap). NAN-1183: lazy — only (re)loads panels currently in
-  // view; off-screen panels load on demand when scrolled to. Bumps the epoch so
+  // Execute co-windowed piped KPI cards in a single batch-query round-trip on
+  // `nano/spool` (with automatic fallback to individual panelQuery calls if an
+  // older API pod returns 404/405/501 during a rolling upgrade, or per-panel
+  // single-panel retry if individual panels inside HTTP 200 were rate-limited).
+  const loadFastKpiBatch = useCallback(async (
+    panels: PanelConfig[],
+    concurrency: number,
+    startedEpoch: number,
+    bypassCache = false,
+    requireVisible = true,
+  ) => {
+    const eligible: PanelConfig[] = [];
+    for (const panel of panels) {
+      if (inFlightPanels.current.has(panel.id)) {
+        const prevBypass = pendingReload.current.get(panel.id) ?? false;
+        pendingReload.current.set(panel.id, prevBypass || bypassCache);
+      } else {
+        eligible.push(panel);
+      }
+    }
+    if (eligible.length === 0) return;
+    const isStale = () => unmountedRef.current || paramsEpoch.current !== startedEpoch;
+    if (eligible.length < 2) {
+      await runSlidingWindowPool(
+        eligible,
+        concurrency,
+        panel => loadPanel(panel, bypassCache),
+        isStale,
+      );
+      return;
+    }
+
+    const startedDashboardId = dashboardIdRef.current;
+    const effectiveTimeRange = toApiTimeRange(timeRangeRef.current);
+    const resolvedQueries = new Map<string, string>();
+    for (const panel of eligible) {
+      inFlightPanels.current.add(panel.id);
+      resolvedQueries.set(panel.id, substituteVariablesRef.current(panel.query));
+    }
+
+    setPanelData(prev => {
+      const newMap = new Map(prev);
+      for (const panel of eligible) {
+        newMap.set(panel.id, { status: 'loading' });
+      }
+      return newMap;
+    });
+
+    let fallbackToSingle = false;
+    const rateLimitedPanels: PanelConfig[] = [];
+    const rateLimitedIds = new Set<string>();
+    const retryBypass = new Map<string, boolean>();
+    try {
+      const batchResp = await executeBatchPanelQuery({
+        panels: eligible.map(panel => ({
+          panel_id: panel.id,
+          query: resolvedQueries.get(panel.id) ?? panel.query,
+          query_mode: panel.queryMode,
+          time_range: effectiveTimeRange,
+          bypass_cache: bypassCache,
+        })),
+      });
+      if (!isStale()) {
+        const byId = new Map(batchResp.results.map(item => [item.panel_id, item]));
+        for (const panel of eligible) {
+          const entry = byId.get(panel.id);
+          if (!entry?.response && isBatchPanelRateLimited(entry?.error)) {
+            rateLimitedPanels.push(panel);
+            rateLimitedIds.add(panel.id);
+          }
+        }
+        setPanelData(prev => {
+          const newMap = new Map(prev);
+          for (const panel of eligible) {
+            if (rateLimitedIds.has(panel.id)) {
+              // Keep card in 'loading' while single-panel retry (`retryOn429`) runs below.
+              continue;
+            }
+            const entry = byId.get(panel.id);
+            if (entry?.response) {
+              const response = entry.response;
+              newMap.set(panel.id, {
+                status: response.results.length > 0 ? 'success' : 'empty',
+                data: response.results,
+                lastRefresh: response.cached ? undefined : new Date(),
+                cached: response.cached,
+                cacheAgeSecs: response.cache_age_secs,
+                truncated: response.truncated,
+                totalCount: response.total_count,
+                resolvedQuery: resolvedQueries.get(panel.id),
+                effectiveTimeRange,
+                columnOrder: response.column_order,
+              });
+            } else {
+              const err = entry?.error;
+              newMap.set(panel.id, {
+                status: 'error',
+                error: err?.message ?? 'Failed to fetch data',
+                errorCode: err?.code,
+                errorDetails: err?.details,
+                lastRefresh: new Date(),
+              });
+            }
+          }
+          return newMap;
+        });
+      }
+    } catch (err) {
+      if (isBatchEndpointUnsupported(err)) {
+        fallbackToSingle = true;
+      } else if (!isStale()) {
+        const errorCode =
+          err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
+            ? err.code
+            : undefined;
+        const errorDetails =
+          err && typeof err === 'object' && 'details' in err
+            ? (err as { details?: unknown }).details
+            : undefined;
+        const message = err instanceof Error ? err.message : 'Failed to fetch data';
+        setPanelData(prev => {
+          const newMap = new Map(prev);
+          for (const panel of eligible) {
+            newMap.set(panel.id, {
+              status: 'error',
+              error: message,
+              errorCode,
+              errorDetails,
+              lastRefresh: new Date(),
+            });
+          }
+          return newMap;
+        });
+      }
+    } finally {
+      for (const panel of eligible) {
+        inFlightPanels.current.delete(panel.id);
+        if (fallbackToSingle || rateLimitedIds.has(panel.id)) {
+          // Capture any queued `bypassCache: true` before clearing so the single-panel
+          // fallback / 429 retry below does not drop a manual Refresh triggered mid-flight.
+          if (pendingReload.current.get(panel.id)) {
+            retryBypass.set(panel.id, true);
+          }
+          pendingReload.current.delete(panel.id);
+        } else {
+          loadedEpoch.current.set(panel.id, startedEpoch);
+          const queuedBypass = pendingReload.current.get(panel.id);
+          const hadQueued = pendingReload.current.delete(panel.id);
+          const superseded = hadQueued || startedEpoch !== paramsEpoch.current;
+          if (
+            superseded &&
+            !unmountedRef.current &&
+            dashboardIdRef.current === startedDashboardId &&
+            visiblePanelIds.current.has(panel.id)
+          ) {
+            void loadPanel(panel, queuedBypass ?? bypassCache);
+          }
+        }
+      }
+    }
+
+    // P1 #5 + P2-15: on 404/405/501 rolling-upgrade fallback OR per-panel 429 inside
+    // HTTP 200 batch response, route affected panels through individual `loadPanel`
+    // (`panelQuery`, which wraps `retryOn429`), gating only on unmount / dashboard
+    // switch so KPI panels are never stranded in `'loading'` or prematurely errored.
+    const singleRetryPanels = fallbackToSingle ? eligible : rateLimitedPanels;
+    if (
+      singleRetryPanels.length > 0 &&
+      !unmountedRef.current &&
+      dashboardIdRef.current === startedDashboardId
+    ) {
+      const retryTargets = requireVisible
+        ? singleRetryPanels.filter(panel => visiblePanelIds.current.has(panel.id))
+        : singleRetryPanels;
+      await runSlidingWindowPool(
+        retryTargets,
+        concurrency,
+        panel => loadPanel(panel, (retryBypass.get(panel.id) ?? false) || bypassCache),
+        () => unmountedRef.current || dashboardIdRef.current !== startedDashboardId,
+      );
+    }
+  }, [executeBatchPanelQuery, loadPanel]);
+
+  const loadPanelsWithStrategy = useCallback(async (
+    targets: PanelConfig[],
+    layoutItems: LayoutItem[] | undefined,
+    startedEpoch: number,
+    bypassCache = false,
+    requireVisible = true,
+  ) => {
+    const engine = storageEngineRef.current;
+    const concurrency = dashboardConcurrencyLimit(engine);
+    const prioritized = prioritizePanelsForLoad(targets, layoutItems);
+    const { batchPanels, streamPanels } = partitionFastKpiBatch(prioritized, engine);
+    const isSuperseded = () => unmountedRef.current || paramsEpoch.current !== startedEpoch;
+    await Promise.all([
+      batchPanels.length > 0
+        ? loadFastKpiBatch(batchPanels, concurrency, startedEpoch, bypassCache, requireVisible)
+        : Promise.resolve(),
+      runSlidingWindowPool(
+        streamPanels,
+        concurrency,
+        panel => loadPanel(panel, bypassCache),
+        isSuperseded,
+      ),
+    ]);
+  }, [loadFastKpiBatch, loadPanel]);
+
+  // Refresh visible panels with KPI-first prioritization and a sliding-window
+  // concurrency pool (10 on `nano/spool`, 4 preserved on ClickHouse; zero wave
+  // barriers). NAN-1183: lazy — only (re)loads panels currently in view;
+  // off-screen panels load on demand when scrolled to. Bumps the epoch so
   // off-screen panels re-fetch with current params next time they become visible.
-  const refreshAllPanels = useCallback(async () => {
+  // P2-16: manual toolbar Refresh passes `bypassCache = true` so analysts can
+  // force a live refresh past settled 3600s cache entries.
+  const refreshAllPanels = useCallback(async (bypassCache = false) => {
     if (!dashboard?.panels || dashboard.panels.length === 0) return;
 
-    const CONCURRENCY_LIMIT = 4;
-
-    const targets = sortPanelsByLayout(dashboard.panels, dashboard.layout.items)
-      .filter(panel => visiblePanelIds.current.has(panel.id));
+    const targets = dashboard.panels.filter(panel => visiblePanelIds.current.has(panel.id));
     if (targets.length === 0) return; // nothing visible yet — observers drive the initial load
 
     // Bump the epoch only once we know we're reloading something, so off-screen
     // panels aren't marked stale by a refresh that loaded nothing.
     paramsEpoch.current += 1;
+    const refreshEpoch = paramsEpoch.current;
+    bypassCacheEpochRef.current = bypassCache ? refreshEpoch : null;
     setIsRefreshing(true);
-    for (let i = 0; i < targets.length; i += CONCURRENCY_LIMIT) {
-      // Wrap so Array.map's index arg isn't passed as loadPanel's bypassCache.
-      await Promise.all(targets.slice(i, i + CONCURRENCY_LIMIT).map(panel => loadPanel(panel)));
+    try {
+      await loadPanelsWithStrategy(targets, dashboard.layout.items, refreshEpoch, bypassCache);
+    } finally {
+      // P2 #10: only clear the spinner if no newer refresh superseded this one.
+      if (!unmountedRef.current && paramsEpoch.current === refreshEpoch) {
+        setIsRefreshing(false);
+      }
     }
-    setIsRefreshing(false);
-  }, [dashboard?.panels, dashboard?.layout.items, loadPanel]);
+  }, [dashboard?.panels, dashboard?.layout.items, loadPanelsWithStrategy]);
 
   // NAN-711: only opt into the initial auto-fetch when the dashboard's layout
   // explicitly sets autoRun=true. Otherwise the user has to click Run, which
@@ -585,7 +827,11 @@ export function DashboardView() {
     inFlightPanels.current.clear();
     pendingReload.current.clear();
     loadedEpoch.current.clear();
-    paramsEpoch.current = 0;
+    // P2 #10: advance monotonically instead of resetting to 0 so in-flight
+    // responses from the previous dashboard can never match the new epoch.
+    paramsEpoch.current += 1;
+    bypassCacheEpochRef.current = null;
+    setIsRefreshing(false);
     const shouldAutoRun = dashboard?.layout?.autoRun === true;
     setHasRunOnce(shouldAutoRun);
     if (shouldAutoRun) {
@@ -655,7 +901,9 @@ export function DashboardView() {
     if (!hasRunOnceRef.current) return;
     if (loadedEpoch.current.get(panelId) === paramsEpoch.current) return;
     const panel = dashboard?.panels.find(p => p.id === panelId);
-    if (panel) void loadPanel(panel);
+    if (panel) {
+      void loadPanel(panel, bypassCacheEpochRef.current === paramsEpoch.current);
+    }
   }, [dashboard?.panels, loadPanel]);
 
   // NAN-1183 safety net: if the IntersectionObserver never reports any panel
@@ -667,12 +915,13 @@ export function DashboardView() {
       // Only fall back if nothing is loaded or in flight — i.e. the observer
       // genuinely never fired. Off-screen panels staying lazy is intended.
       if (panelDataRef.current.size > 0 || inFlightPanels.current.size > 0) return;
-      const sorted = sortPanelsByLayout(dashboard.panels, dashboard.layout.items);
-      void (async () => {
-        for (let i = 0; i < sorted.length; i += 4) {
-          await Promise.all(sorted.slice(i, i + 4).map(panel => loadPanel(panel)));
-        }
-      })();
+      void loadPanelsWithStrategy(
+        dashboard.panels,
+        dashboard.layout.items,
+        paramsEpoch.current,
+        false,
+        false,
+      );
     }, 1500);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -740,9 +989,11 @@ export function DashboardView() {
       startTime,
       endTime,
       template: panel.drilldownTemplate,
+      isOcsf,
+      knownSchemaFields,
     });
     navigate(searchUrl);
-  }, [navigate, timeRange, substituteVariables]);
+  }, [navigate, timeRange, substituteVariables, isOcsf, knownSchemaFields]);
 
   // NAN-5595: pivt knows this dashboard and what its panels show now (query
   // output: fenced server-side), can set the window / variables, and can add
@@ -969,8 +1220,14 @@ export function DashboardView() {
           size="sm"
           className="h-[28px] gap-1.5"
           onClick={() => {
-            setHasRunOnce(true);
-            refreshAllPanels();
+            if (!hasRunOnce) {
+              // Transitioning `hasRunOnce` false -> true triggers the effect above
+              // to run the initial cached `refreshAllPanels(false)` exactly once.
+              setHasRunOnce(true);
+            } else {
+              // Manual toolbar Refresh bypasses settled/live caches (P2-16).
+              void refreshAllPanels(true);
+            }
           }}
           disabled={isRefreshing}
         >
@@ -1228,22 +1485,6 @@ export function DashboardView() {
       )}
     </div>
   );
-}
-
-// Sort panels top-to-bottom (then left-to-right) by grid layout position, so
-// "above the fold" panels load first. DSH16: tolerate a malformed imported
-// layout whose `items` isn't an array instead of throwing on `.find`.
-function sortPanelsByLayout(panels: PanelConfig[], layoutItems: LayoutItem[]): PanelConfig[] {
-  const items = Array.isArray(layoutItems) ? layoutItems : [];
-  const list = Array.isArray(panels) ? panels : [];
-  return [...list].sort((a, b) => {
-    const aLayout = items.find(l => l.i === a.id);
-    const bLayout = items.find(l => l.i === b.id);
-    const aY = aLayout?.y ?? Infinity;
-    const bY = bLayout?.y ?? Infinity;
-    if (aY === bY) return (aLayout?.x ?? 0) - (bLayout?.x ?? 0);
-    return aY - bY;
-  });
 }
 
 interface DashboardGridProps {

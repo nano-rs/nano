@@ -227,6 +227,72 @@ pub struct PanelQueryResponse {
     pub cache_age_secs: Option<u64>,
 }
 
+/// Single panel entry inside [`BatchPanelQueryRequest`].
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BatchPanelQueryItem {
+    /// Caller-assigned panel identifier echoed verbatim in [`BatchPanelQueryResult`].
+    pub panel_id: String,
+    /// The query string
+    pub query: String,
+    /// Query mode: "piped" or "sql"
+    pub query_mode: String,
+    /// Time range for the query
+    pub time_range: TimeRangeInput,
+    /// Optional variables for substitution
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variables: Option<HashMap<String, String>>,
+    /// Skip the result cache and recompute live when true.
+    #[serde(default)]
+    pub bypass_cache: Option<bool>,
+    /// Optional dataset selector (`logs`, `signals`, `risk`, `spans`, `metrics`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<String>,
+}
+
+/// Request for executing multiple dashboard panels in one batch (`POST /api/dashboards/panels/batch-query`).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BatchPanelQueryRequest {
+    /// Panels to execute (1..=50).
+    pub panels: Vec<BatchPanelQueryItem>,
+}
+
+/// Structured per-panel error returned inside [`BatchPanelQueryResult`] so one
+/// failing panel never aborts the rest of the batch.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BatchPanelQueryError {
+    /// HTTP-equivalent status code (e.g. 400, 403, 408, 429, 503).
+    pub status: u16,
+    /// Machine-readable error code (e.g. `UNSCOPED_PREVALENCE`, `FORBIDDEN`, `TOO_MANY_REQUESTS`).
+    pub code: String,
+    /// Analyst-legible error message.
+    pub message: String,
+    /// Optional structured error details (e.g. wildcard fields for `UNSCOPED_PREVALENCE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+}
+
+/// Outcome for one panel in [`BatchPanelQueryResponse`].
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BatchPanelQueryResult {
+    /// Caller-assigned panel identifier from [`BatchPanelQueryItem`].
+    pub panel_id: String,
+    /// Successful panel query response (`None` when `error` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<PanelQueryResponse>,
+    /// Structured per-panel error (`None` when `response` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<BatchPanelQueryError>,
+}
+
+/// Response from `POST /api/dashboards/panels/batch-query`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BatchPanelQueryResponse {
+    /// Per-panel outcomes in the same order as the input request.
+    pub results: Vec<BatchPanelQueryResult>,
+    /// Total server wall time in milliseconds for the batch.
+    pub execution_time_ms: u64,
+}
+
 /// Dashboard export format.
 ///
 /// DSH44: `deny_unknown_fields` so a newer export carrying extra top-level keys

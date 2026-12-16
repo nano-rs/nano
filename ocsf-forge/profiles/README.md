@@ -10,6 +10,6 @@ Declarative YAML profiles that extend `ocsf-forge`'s wire-format unwrapping, OCS
 3. **Local drop-in directory (`NANO_FORGE_PROFILES_DIR`)**: Drop any `*.yaml` file and trigger `POST /api/parsers/forge/profiles/sync` with `{ "local_only": true }` for instant atomic hot-reload.
 
 ## Security Model
-- Profiles are **strictly declarative data** — zero executable VRL or arbitrary code.
+- Profiles are **strictly declarative data**, with zero executable VRL or arbitrary code.
 - Every regex is compiled with a `256 KiB` DFA/AST size cap to prevent ReDoS.
 - Every generated parser still passes all **5 OCSF 1.10.0 verification gates** before promotion.

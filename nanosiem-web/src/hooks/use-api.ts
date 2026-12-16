@@ -1141,6 +1141,10 @@ export function usePanelQuery() {
   return useMutation(api.panelQuery.bind(api));
 }
 
+export function useBatchPanelQuery() {
+  return useMutation(api.batchPanelQuery.bind(api));
+}
+
 export function useExportDashboard() {
   return useMutation((id: string) => api.exportDashboard(id));
 }

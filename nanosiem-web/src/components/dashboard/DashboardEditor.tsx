@@ -38,7 +38,16 @@ import { ObsMetricWidget, metricSeriesToRows } from './ObsMetricWidget';
 import { PanelEditor } from './PanelEditor';
 import { VariableEditor } from './VariableEditor';
 import { DashboardShareDialog } from './DashboardShareDialog';
-import { useUpdateDashboard, useCreateDashboard, usePanelQuery, toApiTimeRange, type TimeRangeValue } from '@/hooks/use-api';
+import {
+  dashboardConcurrencyLimit,
+  isBatchEndpointUnsupported,
+  isBatchPanelRateLimited,
+  partitionFastKpiBatch,
+  prioritizePanelsForLoad,
+  runSlidingWindowPool,
+} from './panel-loader';
+import { useDeploymentFlags } from '@/hooks/use-air-gap';
+import { useUpdateDashboard, useCreateDashboard, usePanelQuery, useBatchPanelQuery, toApiTimeRange, type TimeRangeValue } from '@/hooks/use-api';
 import type { Dashboard, PanelConfig, LayoutItem, DashboardLayout, DashboardVariable, CreateDashboardRequest, UpdateDashboardRequest, DashboardVisibility, DashboardShareResult, TimeRange, SerializedTimeRange } from '@/lib/api';
 import { api } from '@/lib/api';
 import { isDashboardConflictError } from '@/lib/api/dashboards';
@@ -196,6 +205,29 @@ export function DashboardEditor({
   const { mutate: updateDashboard, loading: updating } = useUpdateDashboard();
   const { mutate: createDashboard, loading: creating } = useCreateDashboard();
   const { mutate: executePanelQuery } = usePanelQuery();
+  const { mutate: executeBatchPanelQuery } = useBatchPanelQuery();
+  const { storageEngine } = useDeploymentFlags();
+  const storageEngineRef = useRef(storageEngine);
+  storageEngineRef.current = storageEngine;
+  // P1 #6: per-panel monotonic sequence numbers + unmount guard so slower
+  // responses from superseded time-range/variable/panel edits never overwrite
+  // fresher panel data.
+  const panelRequestSeqRef = useRef<Map<string, number>>(new Map());
+  const unmountedRef = useRef(false);
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+  const claimPanelRequestSeq = useCallback((panelId: string): number => {
+    const next = (panelRequestSeqRef.current.get(panelId) ?? 0) + 1;
+    panelRequestSeqRef.current.set(panelId, next);
+    return next;
+  }, []);
+  const isLatestPanelRequestSeq = useCallback((panelId: string, seq: number): boolean => {
+    return !unmountedRef.current && panelRequestSeqRef.current.get(panelId) === seq;
+  }, []);
   const { hasPermission } = useAuth();
   const isAdmin = hasPermission('settings:system');
   // Who the server lets save: a new dashboard needs dashboards:create; an
@@ -315,6 +347,7 @@ export function DashboardEditor({
 
   // Fetch panel data
   const fetchPanelData = useCallback(async (panel: PanelConfig, bypassCache = false) => {
+    const reqSeq = claimPanelRequestSeq(panel.id);
     setPanelData(prev => {
       const newMap = new Map(prev);
       newMap.set(panel.id, { status: 'loading' });
@@ -339,6 +372,7 @@ export function DashboardEditor({
           group_by: mc.group_by,
           filters: mc.filters,
         });
+        if (!isLatestPanelRequestSeq(panel.id, reqSeq)) return;
         const rows = metricSeriesToRows(resp.series ?? []);
         const hasPoints = rows.some(
           r => Array.isArray(r.points) && (r.points as unknown[]).length > 0
@@ -365,6 +399,7 @@ export function DashboardEditor({
         time_range: effectiveTimeRange,
         bypass_cache: bypassCache,
       });
+      if (!isLatestPanelRequestSeq(panel.id, reqSeq)) return;
 
       const meta = response as typeof response & {
         cached?: boolean;
@@ -390,6 +425,7 @@ export function DashboardEditor({
         return newMap;
       });
     } catch (err) {
+      if (!isLatestPanelRequestSeq(panel.id, reqSeq)) return;
       const errorCode =
         err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
           ? err.code
@@ -408,41 +444,167 @@ export function DashboardEditor({
         return newMap;
       });
     }
-  }, [executePanelQuery, timeRange, substituteVariables]);
+  }, [executePanelQuery, timeRange, substituteVariables, claimPanelRequestSeq, isLatestPanelRequestSeq]);
 
   // Fetch ALL panels on mount and whenever the time range or variable values
   // change — both affect every panel. DSH45: we intentionally do NOT key this on
   // the `panels` array, so renaming/adding one panel no longer refetches all N;
-  // per-panel edits/adds fetch just that panel in handleSavePanel. Cap concurrent
-  // queries at CONCURRENCY_LIMIT to stay under the backend per-user admission
-  // limit (per_user_limit=5). Mirrors DashboardView.refreshAllPanels. (NAN-1182)
+  // per-panel edits/adds fetch just that panel in handleSavePanel. Uses KPI-first
+  // prioritization and a sliding-window concurrency pool (10 on `nano/spool`, 4
+  // preserved on ClickHouse; zero wave barriers). Mirrors DashboardView. (NAN-1182)
   useEffect(() => {
     let cancelled = false;
-    const CONCURRENCY_LIMIT = 4;
-    // Above-the-fold panels (lowest Y, then X) load first.
-    const sortedPanels = [...panels].sort((a, b) => {
-      const aLayout = layout.items.find(l => l.i === a.id);
-      const bLayout = layout.items.find(l => l.i === b.id);
-      const aY = aLayout?.y ?? Infinity;
-      const bY = bLayout?.y ?? Infinity;
-      if (aY === bY) {
-        return (aLayout?.x ?? 0) - (bLayout?.x ?? 0);
+    const engine = storageEngineRef.current;
+    const concurrency = dashboardConcurrencyLimit(engine);
+    const prioritizedPanels = prioritizePanelsForLoad(panels, layout.items);
+    const { batchPanels, streamPanels } = partitionFastKpiBatch(prioritizedPanels, engine);
+
+    const runBatchKpis = async () => {
+      if (batchPanels.length < 2 || cancelled || unmountedRef.current) return;
+      const effectiveTimeRange = toApiTimeRange(timeRange);
+      const resolvedQueries = new Map<string, string>();
+      const batchSeqs = new Map<string, number>();
+      for (const panel of batchPanels) {
+        resolvedQueries.set(panel.id, substituteVariables(panel.query));
+        batchSeqs.set(panel.id, claimPanelRequestSeq(panel.id));
       }
-      return aY - bY;
-    });
-    (async () => {
-      for (let i = 0; i < sortedPanels.length; i += CONCURRENCY_LIMIT) {
-        if (cancelled) return;
-        const batch = sortedPanels.slice(i, i + CONCURRENCY_LIMIT);
-        await Promise.all(batch.map(panel => fetchPanelData(panel)));
+      setPanelData(prev => {
+        const newMap = new Map(prev);
+        for (const panel of batchPanels) {
+          newMap.set(panel.id, { status: 'loading' });
+        }
+        return newMap;
+      });
+      try {
+        const batchResp = await executeBatchPanelQuery({
+          panels: batchPanels.map(panel => ({
+            panel_id: panel.id,
+            query: resolvedQueries.get(panel.id) ?? panel.query,
+            query_mode: panel.queryMode,
+            time_range: effectiveTimeRange,
+            bypass_cache: false,
+          })),
+        });
+        if (cancelled || unmountedRef.current) return;
+        const byId = new Map(batchResp.results.map(item => [item.panel_id, item]));
+        const rateLimitedPanels: PanelConfig[] = [];
+        const rateLimitedIds = new Set<string>();
+        for (const panel of batchPanels) {
+          const seq = batchSeqs.get(panel.id);
+          if (seq === undefined || !isLatestPanelRequestSeq(panel.id, seq)) continue;
+          const entry = byId.get(panel.id);
+          if (!entry?.response && isBatchPanelRateLimited(entry?.error)) {
+            rateLimitedPanels.push(panel);
+            rateLimitedIds.add(panel.id);
+          }
+        }
+        setPanelData(prev => {
+          const newMap = new Map(prev);
+          for (const panel of batchPanels) {
+            const seq = batchSeqs.get(panel.id);
+            if (seq === undefined || !isLatestPanelRequestSeq(panel.id, seq)) continue;
+            if (rateLimitedIds.has(panel.id)) {
+              // Keep card in 'loading' while single-panel retry (`retryOn429`) runs below.
+              continue;
+            }
+            const entry = byId.get(panel.id);
+            if (entry?.response) {
+              const response = entry.response;
+              newMap.set(panel.id, {
+                status: response.results.length > 0 ? 'success' : 'empty',
+                data: response.results,
+                lastRefresh: response.cached ? undefined : new Date(),
+                cached: response.cached,
+                cacheAgeSecs: response.cache_age_secs,
+                truncated: response.truncated,
+                totalCount: response.total_count,
+                resolvedQuery: resolvedQueries.get(panel.id),
+                effectiveTimeRange,
+                columnOrder: response.column_order,
+              });
+            } else {
+              const err = entry?.error;
+              newMap.set(panel.id, {
+                status: 'error',
+                error: err?.message ?? 'Failed to fetch data',
+                errorCode: err?.code,
+                errorDetails: err?.details,
+                lastRefresh: new Date(),
+              });
+            }
+          }
+          return newMap;
+        });
+        if (rateLimitedPanels.length > 0) {
+          await runSlidingWindowPool(
+            rateLimitedPanels,
+            concurrency,
+            async (panel) => {
+              const seq = batchSeqs.get(panel.id);
+              if (seq === undefined || !isLatestPanelRequestSeq(panel.id, seq)) return;
+              await fetchPanelData(panel);
+            },
+            () => cancelled || unmountedRef.current,
+          );
+        }
+      } catch (err) {
+        if (cancelled || unmountedRef.current) return;
+        const stillCurrent = batchPanels.filter(panel => {
+          const seq = batchSeqs.get(panel.id);
+          return seq !== undefined && isLatestPanelRequestSeq(panel.id, seq);
+        });
+        if (stillCurrent.length === 0) return;
+        if (isBatchEndpointUnsupported(err)) {
+          await runSlidingWindowPool(
+            stillCurrent,
+            concurrency,
+            async (panel) => {
+              const seq = batchSeqs.get(panel.id);
+              if (seq === undefined || !isLatestPanelRequestSeq(panel.id, seq)) return;
+              await fetchPanelData(panel);
+            },
+            () => cancelled || unmountedRef.current,
+          );
+          return;
+        }
+        const errorCode =
+          err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
+            ? err.code
+            : undefined;
+        const errorDetails =
+          err && typeof err === 'object' && 'details' in err ? err.details : undefined;
+        const message = err instanceof Error ? err.message : 'Failed to fetch data';
+        setPanelData(prev => {
+          const newMap = new Map(prev);
+          for (const panel of stillCurrent) {
+            newMap.set(panel.id, {
+              status: 'error',
+              error: message,
+              errorCode,
+              errorDetails,
+              lastRefresh: new Date(),
+            });
+          }
+          return newMap;
+        });
       }
-    })();
+    };
+
+    void Promise.all([
+      runBatchKpis(),
+      runSlidingWindowPool(
+        streamPanels,
+        concurrency,
+        panel => fetchPanelData(panel),
+        () => cancelled || unmountedRef.current,
+      ),
+    ]);
     return () => {
       cancelled = true;
     };
-    // `panels`/`layout.items` are read but intentionally omitted so panel
-    // renames/adds don't trigger a full N-panel refetch (DSH45); `timeRange` is
-    // included so range changes refresh (which the old deps missed).
+    // `panels`/`layout.items`/`storageEngine` are read but intentionally omitted so
+    // panel renames/adds or deployment-flag hydration don't trigger a full N-panel
+    // refetch (DSH45); `timeRange` is included so range changes refresh.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeRange, substituteVariables]);
 
@@ -838,23 +1000,28 @@ export function DashboardEditor({
               onClick={handleCancel}
             >
               <X className="w-[12px] h-[12px]" />
-              Cancel
+              {dashboard?.id && !isDirty ? 'Done' : 'Cancel'}
             </Button>
 
-            <Button
-              size="sm"
-              data-testid="editor-save"
-              className="h-[28px] gap-1.5"
-              onClick={handleSave}
-              disabled={isSaving || !name.trim()}
+            <span
+              className="inline-flex"
+              title={dashboard?.id && !isDirty ? 'All changes saved' : undefined}
             >
-              {isSaving ? (
-                <LoadingIcon className="w-[12px] h-[12px]" />
-              ) : (
-                <Save className="w-[12px] h-[12px]" />
-              )}
-              Save
-            </Button>
+              <Button
+                size="sm"
+                data-testid="editor-save"
+                className="h-[28px] gap-1.5"
+                onClick={handleSave}
+                disabled={isSaving || !name.trim() || (Boolean(dashboard?.id) && !isDirty)}
+              >
+                {isSaving ? (
+                  <LoadingIcon className="w-[12px] h-[12px]" />
+                ) : (
+                  <Save className="w-[12px] h-[12px]" />
+                )}
+                {isSaving ? 'Saving…' : dashboard?.id && !isDirty ? 'Saved' : 'Save'}
+              </Button>
+            </span>
           </>
         )}
       </div>

@@ -455,7 +455,7 @@ impl SearchService {
         // requests a deterministic head start so cheap panels render first.
         // Detection/NRT priorities bypass admission entirely and never reach
         // here.
-        if let Some(delay) = priority.admit_delay() {
+        if let Some(delay) = priority.admit_delay_for_backend(self.has_external_executor()) {
             tokio::time::sleep(delay).await;
         }
 

@@ -15,6 +15,7 @@ import {
 } from '@/lib/field-suggestion-ranking';
 import type { SearchDataset } from '@/lib/api/types';
 import { schemaField } from '@/lib/schema-fields';
+import { formatVendorField, isInternalBookkeepingField } from '@/lib/vendor-fields';
 
 const OCSF_LOG_SOURCE_FIELD = schemaField('ocsf', 'logSource');
 
@@ -106,11 +107,18 @@ const defaultDataSource: AutocompleteDataSource = {
  */
 function displayCategory(category: string | undefined): string | undefined {
   if (!category) return category;
+  if (category === 'raw') return 'raw';
   return category.charAt(0).toUpperCase() + category.slice(1);
 }
 
-/** Namespaced `unmapped.<key>` entries for the OCSF spill (bare keys from the API). */
-async function fetchUnmappedFields(): Promise<UdmFieldInfo[]> {
+/**
+ * Vendor spill entries for OCSF autocomplete:
+ * - Suggests bare `queryName` (detail: `raw`) for non-colliding spill keys so
+ *   analysts can type `gcp_resource_type` directly without `unmapped.`.
+ * - Keeps explicit `unmapped.<bare>` for colliding keys AND preserves
+ *   `unmapped.<bare>` completions whenever the user explicitly types `unmapped.`.
+ */
+async function fetchUnmappedFields(knownSchemaFields?: ReadonlySet<string>): Promise<UdmFieldInfo[]> {
   if (!dataSource.getSpillFieldNames) return [];
   let names: string[] = [];
   try {
@@ -120,12 +128,22 @@ async function fetchUnmappedFields(): Promise<UdmFieldInfo[]> {
   }
   const seen = new Set<string>();
   const out: UdmFieldInfo[] = [];
+  const push = (name: string, description: string) => {
+    if (!name || seen.has(name)) return;
+    seen.add(name);
+    out.push({ name, column_name: name, data_type: 'String', category: 'raw', description });
+  };
   for (const raw of names) {
     if (typeof raw !== 'string' || !raw) continue;
-    const name = raw.startsWith('unmapped.') ? raw : `unmapped.${raw}`;
-    if (seen.has(name)) continue;
-    seen.add(name);
-    out.push({ name, column_name: name, data_type: 'String', category: 'Unmapped', description: '' });
+    if (isInternalBookkeepingField(raw)) continue;
+    const prefixed = raw.startsWith('unmapped.') ? raw : `unmapped.${raw}`;
+    const info = formatVendorField(prefixed, { knownSchemaFields, isOcsf: true });
+    push(info.queryName, info.tooltip ?? '');
+    // Also register the canonical `unmapped.<bare>` spelling so explicit
+    // `unmapped.` typing completes every spill field cleanly.
+    if (info.canonicalPath !== info.queryName) {
+      push(info.canonicalPath, info.tooltip ?? '');
+    }
   }
   return out;
 }
@@ -147,6 +165,7 @@ export function setAutocompleteDataSource(source: AutocompleteDataSource) {
   sourceTypesFetchPromise = null;
   udmFieldsCache = null;
   udmFieldsFetchPromise = null;
+  currentSchemaIsOcsf = true;
   invalidateFieldUsageCache();
 }
 
@@ -253,6 +272,7 @@ let sourceTypesFetchPromise: Promise<string[]> | null = null;
 // Cache for UDM fields to avoid repeated API calls
 let udmFieldsCache: UdmFieldInfo[] | null = null;
 let udmFieldsFetchPromise: Promise<UdmFieldInfo[]> | null = null;
+let currentSchemaIsOcsf = true;
 
 // Current time range for source type queries (set by caller)
 let _currentTimeRange: { start: string; end: string } | undefined;
@@ -294,6 +314,9 @@ async function fetchUdmFields(): Promise<UdmFieldInfo[]> {
   udmFieldsFetchPromise = dataSource
     .getSchemaFields()
     .then(async (resp) => {
+      if (resp) {
+        currentSchemaIsOcsf = resp.schema !== 'udm';
+      }
       if (!resp || resp.schema === 'udm' || !resp.fields?.length) {
         return [...DEFAULT_OCSF_FIELD_INFOS];
       }
@@ -316,8 +339,9 @@ async function fetchUdmFields(): Promise<UdmFieldInfo[]> {
           description: 'Log source (routing key)',
         });
       }
-      // Merge `unmapped.*` spill keys asynchronously without blocking suggestions.
-      void fetchUnmappedFields().then((extra) => {
+      // Merge vendor spill keys asynchronously without blocking suggestions.
+      const knownSchema = new Set(fields.map((f) => f.name));
+      void fetchUnmappedFields(knownSchema).then((extra) => {
         const known = new Set(fields.map((f) => f.name));
         for (const f of extra) {
           if (!known.has(f.name) && !isLegacyIocColumn(f.name)) fields.push(f);
@@ -370,8 +394,25 @@ async function rankedFieldOptions(
     });
   }
 
+  const wantsExplicitUnmapped = partial.toLowerCase().startsWith('unmapped.');
+  const knownBareSpill = new Set<string>();
+  for (const f of udmFields) {
+    if (f.category === 'raw' && !f.name.startsWith('unmapped.')) {
+      knownBareSpill.add(f.name);
+    }
+  }
   for (const f of udmFields) {
     if (isLegacyIocColumn(f.name)) continue;
+    // Hide duplicate `unmapped.<bare>` entries unless the analyst explicitly
+    // starts typing `unmapped.` — colliding keys stay visible always because
+    // they are not in `knownBareSpill`.
+    if (
+      !wantsExplicitUnmapped &&
+      f.name.startsWith('unmapped.') &&
+      knownBareSpill.has(f.name.slice('unmapped.'.length))
+    ) {
+      continue;
+    }
     universe.set(f.name, {
       value: f.name,
       description: f.description || undefined,
@@ -380,7 +421,19 @@ async function rankedFieldOptions(
     });
   }
   for (const name of availableFields) {
-    if (!isLegacyIocColumn(name) && !universe.has(name)) {
+    if (isLegacyIocColumn(name) || isInternalBookkeepingField(name)) continue;
+    const info = formatVendorField(name, { isOcsf: currentSchemaIsOcsf });
+    if (info.isVendorField) {
+      const target = wantsExplicitUnmapped ? info.canonicalPath : info.queryName;
+      if (!universe.has(target)) {
+        universe.set(target, {
+          value: target,
+          description: info.tooltip ?? undefined,
+          category: 'raw',
+          dataType: 'String',
+        });
+      }
+    } else if (!universe.has(name)) {
       universe.set(name, { value: name });
     }
   }

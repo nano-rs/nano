@@ -3,6 +3,7 @@
 //! Execution stats and daily statistics for detection rules
 
 use chrono::NaiveDate;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use super::types::{DailyStat, DetectionRuleRepository, DetectionRuleRepositoryError};
@@ -104,6 +105,125 @@ impl DetectionRuleRepository {
         .bind(date)
         .bind(match_count)
         .bind(alert_count)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Batch-update `match_count`, `live_match_count`, and `last_match_at` for
+    /// multiple detection rules in ONE `UNNEST` statement.
+    ///
+    /// Each entry is `(rule_id, total_matches, live_matches)`. Entries for the
+    /// same `rule_id` are coalesced and sorted by `rule_id` to guarantee
+    /// deadlock-free lock ordering. Does **not** touch `last_run_at`.
+    pub async fn batch_update_match_stats(
+        &self,
+        deltas: &[(Uuid, i64, i64)],
+    ) -> Result<(), DetectionRuleRepositoryError> {
+        let mut coalesced: BTreeMap<Uuid, (i64, i64)> = BTreeMap::new();
+        for &(rule_id, total_matches, live_matches) in deltas {
+            let total_matches = total_matches.max(0);
+            let live_matches = live_matches.max(0);
+            if total_matches <= 0 && live_matches <= 0 {
+                continue;
+            }
+            let entry = coalesced.entry(rule_id).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(total_matches);
+            entry.1 = entry.1.saturating_add(live_matches);
+        }
+        if coalesced.is_empty() {
+            return Ok(());
+        }
+
+        let mut ids = Vec::with_capacity(coalesced.len());
+        let mut total_vec = Vec::with_capacity(coalesced.len());
+        let mut live_vec = Vec::with_capacity(coalesced.len());
+        for (id, (total, live)) in coalesced {
+            ids.push(id);
+            total_vec.push(total);
+            live_vec.push(live);
+        }
+
+        sqlx::query(
+            r#"
+            WITH locked AS MATERIALIZED (
+                SELECT id FROM detection_rules
+                WHERE id = ANY($1::uuid[])
+                ORDER BY id
+                FOR UPDATE
+            )
+            UPDATE detection_rules AS r
+            SET last_match_at = NOW(),
+                match_count = r.match_count + v.total_matches,
+                live_match_count = r.live_match_count + v.live_matches
+            FROM locked,
+                 UNNEST($1::uuid[], $2::bigint[], $3::bigint[])
+                 AS v(id, total_matches, live_matches)
+            WHERE r.id = locked.id AND r.id = v.id
+            "#,
+        )
+        .bind(&ids)
+        .bind(&total_vec)
+        .bind(&live_vec)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Batch-upsert `detection_daily_stats` rows in ONE `UNNEST` statement.
+    ///
+    /// Coalesces and sorts by `(rule_id, date)` so PostgreSQL `ON CONFLICT DO
+    /// UPDATE` never sees duplicate keys within one statement and lock ordering
+    /// is deterministic.
+    pub async fn batch_record_daily_stats(
+        &self,
+        deltas: &[(Uuid, NaiveDate, i64, i64)],
+    ) -> Result<(), DetectionRuleRepositoryError> {
+        let mut coalesced: BTreeMap<(Uuid, NaiveDate), (i64, i64)> = BTreeMap::new();
+        for &(rule_id, date, match_count, alert_count) in deltas {
+            let match_count = match_count.max(0);
+            let alert_count = alert_count.max(0);
+            if match_count <= 0 && alert_count <= 0 {
+                continue;
+            }
+            let entry = coalesced.entry((rule_id, date)).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(match_count);
+            entry.1 = entry.1.saturating_add(alert_count);
+        }
+        if coalesced.is_empty() {
+            return Ok(());
+        }
+
+        let mut rule_ids = Vec::with_capacity(coalesced.len());
+        let mut dates = Vec::with_capacity(coalesced.len());
+        let mut matches = Vec::with_capacity(coalesced.len());
+        let mut alerts = Vec::with_capacity(coalesced.len());
+        for ((rule_id, date), (m, a)) in coalesced {
+            rule_ids.push(rule_id);
+            dates.push(date);
+            matches.push(m);
+            alerts.push(a);
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO detection_daily_stats (rule_id, date, match_count, alert_count)
+            SELECT rule_id, date, match_count, alert_count
+            FROM UNNEST($1::uuid[], $2::date[], $3::bigint[], $4::bigint[])
+                 AS v(rule_id, date, match_count, alert_count)
+            ON CONFLICT (rule_id, date)
+            DO UPDATE SET
+                match_count = detection_daily_stats.match_count + EXCLUDED.match_count,
+                alert_count = detection_daily_stats.alert_count + EXCLUDED.alert_count,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(&rule_ids)
+        .bind(&dates)
+        .bind(&matches)
+        .bind(&alerts)
         .execute(&self.pool)
         .await?;
 

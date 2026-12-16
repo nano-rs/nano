@@ -314,6 +314,295 @@ impl CompatAdapter {
         false
     }
 
+    /// Returns `true` when `logical_path` is a bare vendor/unmapped field name that does NOT
+    /// collide with any standard OCSF 1.9/1.10/2.0 attribute or object root, system/bookkeeping
+    /// column, legacy UDM alias, RBA spill field, retired bare legacy name, virtual enrichment,
+    /// prevalence/identity provenance column, or reserved namespace prefix (`unmapped.`, `ext.`,
+    /// `event.`, `metadata.`, `metadata_`).
+    ///
+    /// Eligible bare names (e.g. `gcp_resource_type`, `jsonPayload.backendTargetProjectNumber`)
+    /// resolve to `[logical_path, "unmapped." + logical_path]` so queries written without the
+    /// `unmapped.` prefix match both shredded `unmapped.*` columns and sparse `unmapped_tail` JSON
+    /// while leaving every standard OCSF field on its zero-overhead single-column fast path.
+    pub fn is_bare_unmapped_fallback_eligible(logical_path: &str) -> bool {
+        let path = logical_path.trim();
+        if path.is_empty()
+            || path.starts_with('_')
+            || path.starts_with('.')
+            || path.ends_with('.')
+            || path.contains("..")
+            || path.contains('[')
+            || path.contains(']')
+        {
+            return false;
+        }
+        let first = path.as_bytes()[0];
+        if !first.is_ascii_alphabetic() {
+            return false;
+        }
+        if !path
+            .bytes()
+            .skip(1)
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'~')
+        {
+            return false;
+        }
+
+        let lower = path.to_ascii_lowercase();
+        let root_lower = lower.split('.').next().unwrap_or(lower.as_str());
+
+        if matches!(root_lower, "unmapped" | "ext" | "event" | "metadata")
+            || lower.starts_with("metadata_")
+        {
+            return false;
+        }
+
+        if matches!(
+            lower.as_str(),
+            "timestamp"
+                | "time"
+                | "time_dt"
+                | "id"
+                | "source_type"
+                | "source_type_id"
+                | "sourcetype"
+                | "class_uid"
+                | "event_time_ms"
+                | "ingest_time_ms"
+                | "ocsf_version"
+                | "time_bucket"
+                | "detection_path"
+                | "count"
+                | "percent"
+                | "first_seen"
+                | "last_seen"
+                | "risk_score"
+                | "raw_risk_score"
+                | "risk_entity"
+                | "risk_level"
+                | "risk_factors"
+                | "vendor_risk_score"
+                | "vendor_risk_level"
+                | "host"
+                | "hostname"
+                | "src"
+                | "dest"
+                | "dest_domain"
+                | "app"
+                | "signature"
+                | "source_ip"
+                | "activity"
+                | "trace_id"
+                | "span_id"
+                | "identity_source"
+                | "identity_confidence"
+                | "reassignment_suspected"
+                | "identity_gap_secs"
+                | "identity_candidates"
+        ) || lower.starts_with("prevalence_")
+            || lower.starts_with("src_identity_")
+            || lower.starts_with("dest_identity_")
+            || lower.starts_with("user_identity_")
+            || lower.starts_with("host_identity_")
+        {
+            return false;
+        }
+
+        // OCSF 2.0 roots, CompatAdapter prefix pairs, and virtual enrichment fields.
+        if matches!(
+            root_lower,
+            "src_endpoint"
+                | "dst_endpoint"
+                | "device"
+                | "network"
+                | "endpoint"
+                | "auth_factor"
+                | "kerberos"
+        ) || Self::is_virtual_enrichment_field(&lower)
+            || DIRECT_RENAMES_1X_TO_20
+                .iter()
+                .any(|&(v1, v2)| lower == v1 || lower == v2)
+        {
+            return false;
+        }
+
+        // Legacy UDM aliases mapped by Tier-0 / nano-ocsf search / ClickHouse OcsfProfile.
+        if crate::detection::legacy_alias_to_ocsf(&lower).is_some()
+            || crate::detection::legacy_alias_candidates(&lower, None).is_some()
+            || matches!(
+                lower.as_str(),
+                "action"
+                    | "answer"
+                    | "auth_result"
+                    | "auth_type"
+                    | "bytes_in"
+                    | "bytes_out"
+                    | "category"
+                    | "change_type"
+                    | "cloud_account_id"
+                    | "cloud_account_name"
+                    | "cloud_provider"
+                    | "cloud_region"
+                    | "cloud_service"
+                    | "command_line"
+                    | "cve"
+                    | "dest_host"
+                    | "dest_hostname"
+                    | "dest_ip"
+                    | "dest_mac"
+                    | "dest_port"
+                    | "dest_user"
+                    | "dest_address"
+                    | "destination"
+                    | "destination_ip"
+                    | "destination_mac"
+                    | "destination_port"
+                    | "dns_answer"
+                    | "dns_query"
+                    | "dns_response"
+                    | "domain"
+                    | "duration"
+                    | "enriched_dest_as_name"
+                    | "enriched_dest_asn"
+                    | "enriched_dest_continent"
+                    | "enriched_dest_country"
+                    | "enriched_dest_country_code"
+                    | "enriched_dest_country_name"
+                    | "enriched_dst_as_name"
+                    | "enriched_dst_asn"
+                    | "enriched_dst_country"
+                    | "enriched_dst_country_name"
+                    | "enriched_src_as_name"
+                    | "enriched_src_asn"
+                    | "enriched_src_continent"
+                    | "enriched_src_country"
+                    | "enriched_src_country_code"
+                    | "enriched_src_country_name"
+                    | "event_code"
+                    | "event_id"
+                    | "event_type"
+                    | "eventid"
+                    | "file_action"
+                    | "file_hash"
+                    | "file_name"
+                    | "file_path"
+                    | "filename"
+                    | "filepath"
+                    | "http_host"
+                    | "http_method"
+                    | "http_referrer"
+                    | "http_response_code"
+                    | "http_status"
+                    | "http_status_code"
+                    | "http_user_agent"
+                    | "ioc_confidence"
+                    | "ioc_dest_ip_confidence"
+                    | "ioc_dest_ip_malware"
+                    | "ioc_dest_ip_threat_type"
+                    | "ioc_domain_confidence"
+                    | "ioc_domain_malware"
+                    | "ioc_domain_threat_type"
+                    | "ioc_hash_confidence"
+                    | "ioc_hash_malware"
+                    | "ioc_hash_threat_type"
+                    | "ioc_source"
+                    | "ioc_src_ip_confidence"
+                    | "ioc_src_ip_malware"
+                    | "ioc_src_ip_threat_type"
+                    | "ioc_tags"
+                    | "ioc_url_confidence"
+                    | "ioc_url_malware"
+                    | "ioc_url_threat_type"
+                    | "custom_dest_ip_tags"
+                    | "custom_ioc_dest_ip_confidence"
+                    | "custom_ioc_dest_ip_malware"
+                    | "custom_ioc_dest_ip_threat_type"
+                    | "custom_ioc_domain_confidence"
+                    | "custom_ioc_domain_malware"
+                    | "custom_ioc_domain_threat_type"
+                    | "custom_ioc_hash_confidence"
+                    | "custom_ioc_hash_malware"
+                    | "custom_ioc_hash_threat_type"
+                    | "custom_ioc_src_ip_confidence"
+                    | "custom_ioc_src_ip_malware"
+                    | "custom_ioc_src_ip_threat_type"
+                    | "custom_ioc_url_confidence"
+                    | "custom_ioc_url_malware"
+                    | "custom_ioc_url_threat_type"
+                    | "custom_src_ip_tags"
+                    | "message_id"
+                    | "method"
+                    | "mfa_used"
+                    | "outcome"
+                    | "packets_in"
+                    | "packets_out"
+                    | "parent_command_line"
+                    | "parent_process"
+                    | "parent_process_guid"
+                    | "parent_process_name"
+                    | "parent_process_path"
+                    | "process"
+                    | "process_guid"
+                    | "process_hash"
+                    | "process_id"
+                    | "process_name"
+                    | "process_path"
+                    | "protocol"
+                    | "recipient"
+                    | "referer"
+                    | "referrer"
+                    | "registry_key_name"
+                    | "registry_path"
+                    | "registry_value_data"
+                    | "registry_value_name"
+                    | "request_method"
+                    | "resource_id"
+                    | "resource_name"
+                    | "resource_type"
+                    | "resp_code"
+                    | "response_code"
+                    | "sender"
+                    | "service_name"
+                    | "session_id"
+                    | "severity"
+                    | "source_mac"
+                    | "source_port"
+                    | "src_address"
+                    | "src_host"
+                    | "src_hostname"
+                    | "src_ip"
+                    | "src_mac"
+                    | "src_port"
+                    | "src_user"
+                    | "status"
+                    | "status_code"
+                    | "subject"
+                    | "uri"
+                    | "url_domain"
+                    | "url_path"
+                    | "user_agent"
+                    | "user_domain"
+                    | "user_id"
+                    | "user_type"
+                    | "useragent"
+                    | "vendor"
+                    | "vendor_product"
+                    | "api_operation"
+            )
+        {
+            return false;
+        }
+
+        // Standard OCSF 1.9 / 1.10 top-level attribute or object root (O(1) HashSet lookup).
+        if ocsf_forge::OcsfContract::v1_10_0().has_top_level_attribute(root_lower)
+            || ocsf_forge::OcsfContract::v1_9_0().has_top_level_attribute(root_lower)
+        {
+            return false;
+        }
+
+        true
+    }
+
     /// Resolve a logical nPL field path against `(segment.ocsf_version, segment.class_uid, source_type)`.
     pub fn resolve_field(
         logical_path: &str,
@@ -717,6 +1006,24 @@ impl CompatAdapter {
                             }
                         } else {
                             push_cand(&mut candidates, logical_path, ValueTransform::Identity, None);
+                            if Self::is_bare_unmapped_fallback_eligible(logical_path) {
+                                let unmapped_path = format!("unmapped.{logical_path}");
+                                push_cand(
+                                    &mut candidates,
+                                    &unmapped_path,
+                                    ValueTransform::Identity,
+                                    None,
+                                );
+                            } else if let Some(bare) = logical_path.strip_prefix("unmapped.") {
+                                if Self::is_bare_unmapped_fallback_eligible(bare) {
+                                    // Preserve parity with segments storing non-OCSF custom JSON
+                                    // objects at the top level (e.g. `custom_nested.alpha.beta`)
+                                    // after `map_udm_to_ocsf_field` normalizes bare vendor keys to
+                                    // `unmapped.<bare>`. Colliding OCSF/UDM keys stay strictly
+                                    // scoped to `unmapped.*`.
+                                    push_cand(&mut candidates, bare, ValueTransform::Identity, None);
+                                }
+                            }
                         }
                     }
                 }
@@ -2029,12 +2336,12 @@ mod tests {
         assert!(combined.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
 
         // Normal small segment (< 512 promoted columns) MUST NOT force `unmapped_tail` for
-        // absent non-`unmapped` columns (preserves 0-I/O header-level segment pruning!).
+        // absent non-`unmapped` OCSF columns (preserves 0-I/O header-level segment pruning!).
         let mut small_avail = HashSet::new();
         small_avail.insert("device.hostname".to_string());
         small_avail.insert(UNMAPPED_TAIL_COLUMN.to_string());
         let (small_cols, small_tail) = CompatAdapter::physical_columns_for_segment(
-            &["custom_field_530".to_string()],
+            &["process.file.company_name".to_string()],
             OcsfVersion::V1_9,
             1007,
             None,
@@ -2042,6 +2349,30 @@ mod tests {
         );
         assert!(small_cols.is_empty());
         assert!(!small_tail, "small segment (<512 cols) must stay prunable at header level");
+
+        // Bare vendor fields (`gcp_resource_type`) DO read `unmapped_tail` when absent from
+        // shredded `unmapped.*` columns, and stay 0-tail when shredded as `unmapped.gcp_resource_type`!
+        let (bare_cols, bare_tail) = CompatAdapter::physical_columns_for_segment(
+            &["gcp_resource_type".to_string()],
+            OcsfVersion::V1_9,
+            1007,
+            None,
+            Some(&small_avail),
+        );
+        assert!(bare_cols.is_empty());
+        assert!(bare_tail, "bare vendor field absent as shredded col must check unmapped_tail");
+
+        let mut shredded_avail = small_avail.clone();
+        shredded_avail.insert("unmapped.gcp_resource_type".to_string());
+        let (shredded_cols, shredded_tail) = CompatAdapter::physical_columns_for_segment(
+            &["gcp_resource_type".to_string()],
+            OcsfVersion::V1_9,
+            1007,
+            None,
+            Some(&shredded_avail),
+        );
+        assert_eq!(shredded_cols, vec!["unmapped.gcp_resource_type".to_string()]);
+        assert!(!shredded_tail, "shredded unmapped.<bare> avoids unmapped_tail scan");
 
         // Wide spilled segment (>= 512 promoted columns) MUST keep `unmapped_tail` so
         // non-`unmapped` root columns spilled into `__spilled_root__` are never pruned!
@@ -2051,7 +2382,7 @@ mod tests {
         }
         wide_avail.insert(UNMAPPED_TAIL_COLUMN.to_string());
         let (cols, needs_tail) = CompatAdapter::physical_columns_for_segment(
-            &["zcol_0530".to_string()],
+            &["process.file.company_name".to_string()],
             OcsfVersion::V1_9,
             1007,
             None,
@@ -2063,7 +2394,7 @@ mod tests {
 
     #[test]
     fn fable_p2_spilled_root_threshold_unified_480_across_segment_stripe_and_slice() {
-        let query = vec!["zcol_0530".to_string()];
+        let query = vec!["process.file.company_name".to_string()];
 
         // 485 promoted non-unmapped columns + `unmapped_tail` (>= 480 floor, < 512):
         // ALL THREE entrypoints MUST agree that `needs_unmapped_tail == true`!

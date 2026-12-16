@@ -763,13 +763,12 @@ impl DualPool {
 
         // NAN-4933: declare this process's credential write key on every
         // session (the write-fence trigger refuses secrets stored under a
-        // retired key). A process without a key ring (search) declares none.
-        if let Ok(cipher) = crate::crypto::EncryptionService::process_ring() {
-            pg_options = crate::crypto::rotation::declare_write_key(
-                pg_options,
-                cipher.active_key_id().to_owned(),
-            );
-        }
+        // retired key) and disable PG LLVM JIT on OLTP connections. A process
+        // without a key ring (search) declares no write key.
+        let write_key_id = crate::crypto::EncryptionService::process_ring()
+            .ok()
+            .map(|cipher| cipher.active_key_id().to_owned());
+        pg_options = super::pool::apply_oltp_session_hooks(pg_options, write_key_id);
 
         let pg_connect_options =
             super::slow_query::pg_connect_options_from_url(&config.postgres_url).map_err(|e| {
@@ -1128,12 +1127,10 @@ impl DualPool {
             pg_options = pg_options.max_lifetime(Duration::from_secs(config.pg_max_lifetime_secs));
         }
 
-        if let Ok(cipher) = crate::crypto::EncryptionService::process_ring() {
-            pg_options = crate::crypto::rotation::declare_write_key(
-                pg_options,
-                cipher.active_key_id().to_owned(),
-            );
-        }
+        let write_key_id = crate::crypto::EncryptionService::process_ring()
+            .ok()
+            .map(|cipher| cipher.active_key_id().to_owned());
+        pg_options = super::pool::apply_oltp_session_hooks(pg_options, write_key_id);
 
         let pg_connect_options =
             super::slow_query::pg_connect_options_from_url(&config.postgres_url).map_err(|e| {

@@ -637,6 +637,19 @@ export function CloudPullSetup({
     }
   };
 
+  const hasEditChanges = useMemo(() => {
+    if (!editingConfig || !editingConfig.deployed) return true;
+    if (effectiveName !== editingConfig.name) return true;
+    const editingBaseline = buildInitialConn(provider, editingConfig);
+    if (JSON.stringify(effectiveConn) !== JSON.stringify(editingBaseline)) return true;
+    const credMatchesEditing =
+      (Boolean(editingConfig.credential_id) &&
+        credMode === 'saved' &&
+        selectedCredId === editingConfig.credential_id) ||
+      (!editingConfig.credential_id && credMode === 'ambient');
+    return !credMatchesEditing;
+  }, [editingConfig, effectiveName, provider, effectiveConn, credMode, selectedCredId]);
+
   const handleSaveAndStart = async () => {
     if (validationError) {
       setSaveError(validationError);
@@ -1826,23 +1839,37 @@ export function CloudPullSetup({
           )}
         </div>
 
-        <Button
-          type="button"
-          size="sm"
-          className="h-8 gap-1.5 text-[11.5px]"
-          disabled={saving || testing || Boolean(validationError) || (isEditMode && !canEditSource)}
-          onClick={() => void handleSaveAndStart()}
-          data-testid="save-pull-button"
+        <span
+          className="inline-flex"
+          title={
+            isEditMode && editingConfig?.deployed && !hasEditChanges
+              ? 'Already live and pulling. No changes to apply.'
+              : undefined
+          }
         >
-          {saving ? <LoadingIcon className="w-3.5 h-3.5" /> : <Rocket className="w-3.5 h-3.5" />}
-          {isEditMode
-            ? saving
-              ? 'Saving…'
-              : 'Save & apply'
-            : saving
-              ? 'Saving & starting…'
-              : 'Save & start pulling'}
-        </Button>
+          <Button
+            type="button"
+            size="sm"
+            className="h-8 gap-1.5 text-[11.5px]"
+            disabled={
+              saving ||
+              testing ||
+              Boolean(validationError) ||
+              (isEditMode && (!canEditSource || !hasEditChanges))
+            }
+            onClick={() => void handleSaveAndStart()}
+            data-testid="save-pull-button"
+          >
+            {saving ? <LoadingIcon className="w-3.5 h-3.5" /> : <Rocket className="w-3.5 h-3.5" />}
+            {isEditMode
+              ? saving
+                ? 'Saving…'
+                : 'Save & apply'
+              : saving
+                ? 'Saving & starting…'
+                : 'Save & start pulling'}
+          </Button>
+        </span>
       </div>
     </div>
   );

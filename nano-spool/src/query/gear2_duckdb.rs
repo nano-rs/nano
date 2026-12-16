@@ -2015,11 +2015,16 @@ pub struct DuckDbConcurrencyGate {
 }
 
 /// Slots in use, in total and per tenant (R3-a5-11), plus fair FIFO per-waiter async
-/// notifications (`Opus M1`: wakes ONLY the first eligible waiter instead of a thundering herd!).
+/// notifications (`Opus M1`: wakes ONLY the first eligible waiter instead of a thundering herd!)
+/// and active sync/async waiter tracking for work-conserving `per_tenant_cap` fairness.
 #[derive(Default)]
 struct GateState {
     active: usize,
     per_tenant: HashMap<String, usize>,
+    /// Counts of currently waiting sync + async callers per tenant (including woken async
+    /// waiters that have not yet re-acquired the mutex to call `take_slot`). Drives
+    /// work-conserving `per_tenant_cap` fairness without any barging race.
+    waiting_tenants: HashMap<Option<String>, usize>,
     next_waiter_id: u64,
     async_waiters: VecDeque<(u64, Option<String>, Arc<tokio::sync::Notify>)>,
 }
@@ -2027,6 +2032,34 @@ struct GateState {
 impl GateState {
     fn tenant_held(&self, tenant: Option<&str>) -> usize {
         tenant.and_then(|t| self.per_tenant.get(t).copied()).unwrap_or(0)
+    }
+
+    fn register_waiter(&mut self, tenant: Option<&str>) {
+        *self
+            .waiting_tenants
+            .entry(tenant.map(str::to_string))
+            .or_insert(0) += 1;
+    }
+
+    fn unregister_waiter(&mut self, tenant: Option<&str>) {
+        let key = tenant.map(str::to_string);
+        if let Some(n) = self.waiting_tenants.get_mut(&key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.waiting_tenants.remove(&key);
+            }
+        }
+    }
+
+    /// Returns `true` iff any sibling tenant (or unscoped caller) holds an active slot OR is
+    /// currently waiting for a slot.
+    fn has_sibling_activity(&self, tenant: &str) -> bool {
+        if self.active > self.tenant_held(Some(tenant)) {
+            return true;
+        }
+        self.waiting_tenants
+            .iter()
+            .any(|(wt, &count)| count > 0 && wt.as_deref() != Some(tenant))
     }
 }
 
@@ -2064,11 +2097,40 @@ impl Drop for DuckDbExecutionPermit {
     }
 }
 
+/// Cancellation/timeout-safe RAII cleanup for a synchronous waiter parked on
+/// [`DuckDbConcurrencyGate`]. MUST be declared BEFORE locking `gate.active` so the mutex
+/// guard drops first.
+struct SyncWaiterGuard<'a> {
+    gate: &'a Arc<DuckDbConcurrencyGate>,
+    tenant: Option<String>,
+    registered: bool,
+}
+
+impl Drop for SyncWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if !self.registered {
+            return;
+        }
+        let next_async = {
+            let mut st = self.gate.active.lock().unwrap_or_else(|e| e.into_inner());
+            st.unregister_waiter(self.tenant.as_deref());
+            // Removing a sibling waiter can immediately unblock a lone tenant under
+            // work-conserving `per_tenant_cap`.
+            self.gate.cvar.notify_all();
+            self.gate.pop_next_eligible_async_waiter(&mut st)
+        };
+        if let Some(notify) = next_async {
+            notify.notify_one();
+        }
+    }
+}
+
 /// Cancellation-safe RAII cleanup for an async waiter queued on [`DuckDbConcurrencyGate`].
 /// If the async future is cancelled/dropped after its queue entry was already popped & handed a
 /// wakeup by a `Permit::drop`, forwards the wakeup to the next eligible waiter so no slot stalls!
 struct AsyncWaiterGuard<'a> {
     gate: &'a Arc<DuckDbConcurrencyGate>,
+    tenant: Option<String>,
     waiter_id: u64,
     queued: bool,
     acquired: bool,
@@ -2081,18 +2143,18 @@ impl Drop for AsyncWaiterGuard<'_> {
         }
         let next_async = {
             let mut st = self.gate.active.lock().unwrap_or_else(|e| e.into_inner());
+            st.unregister_waiter(self.tenant.as_deref());
             if let Some(pos) = st
                 .async_waiters
                 .iter()
                 .position(|(id, _, _)| *id == self.waiter_id)
             {
                 st.async_waiters.remove(pos);
-                None
-            } else {
-                // Our entry was already popped by a permit release; forward the wakeup!
-                self.gate.cvar.notify_all();
-                self.gate.pop_next_eligible_async_waiter(&mut st)
             }
+            // Forward wakeup whether popped already OR removed while queued (removing a sibling
+            // waiter can immediately unblock another waiting tenant under work-conserving cap).
+            self.gate.cvar.notify_all();
+            self.gate.pop_next_eligible_async_waiter(&mut st)
         };
         if let Some(notify) = next_async {
             notify.notify_one();
@@ -2152,6 +2214,20 @@ impl DuckDbConcurrencyGate {
         st.async_waiters.remove(pos).map(|(_, _, n)| n)
     }
 
+    /// Chain-wake the next eligible waiter after a slot acquisition whenever `st.active < max_concurrent`.
+    /// Prevents lost wakeups when releasing a sibling tenant simultaneously unlocks >= 2 burst slots
+    /// under work-conserving `per_tenant_cap()`.
+    fn chain_next_waiter(&self, st: &mut GateState) -> Option<Arc<tokio::sync::Notify>> {
+        if st.active >= self.max_concurrent {
+            return None;
+        }
+        let total_waiters: usize = st.waiting_tenants.values().sum();
+        if total_waiters > st.async_waiters.len() {
+            self.cvar.notify_all();
+        }
+        self.pop_next_eligible_async_waiter(st)
+    }
+
     pub fn max_concurrent(&self) -> usize {
         self.max_concurrent
     }
@@ -2160,8 +2236,14 @@ impl DuckDbConcurrencyGate {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).active
     }
 
-    /// Most slots one tenant may hold (R3-a5-11): all but a quarter (at least one) of the gate,
-    /// the same share as ingest permits, so one tenant's heavy queries cannot take every slot.
+    /// Most slots one tenant may hold while competing with sibling tenants (R3-a5-11): all but
+    /// a quarter (at least one) of the gate, so one tenant's heavy queries cannot starve peers.
+    ///
+    /// Work-conserving: when NO sibling tenant is active or waiting, a lone tenant may burst up
+    /// to `max_concurrent` (eliminating idle DuckDB slots on 2–4 slot single-tenant pods). As
+    /// soon as any sibling tenant becomes active or queues as a waiter, `per_tenant_cap()`
+    /// engages immediately.
+    ///
     /// Returns `max_concurrent` when per-tenant subdivision is disabled (`without_per_tenant_cap`).
     pub fn per_tenant_cap(&self) -> usize {
         if !self.enforce_per_tenant_cap {
@@ -2175,10 +2257,19 @@ impl DuckDbConcurrencyGate {
     }
 
     fn blocked(&self, st: &GateState, tenant: Option<&str>) -> bool {
-        st.active >= self.max_concurrent
-            || (self.enforce_per_tenant_cap
-                && tenant.is_some()
-                && st.tenant_held(tenant) >= self.per_tenant_cap())
+        if st.active >= self.max_concurrent {
+            return true;
+        }
+        if self.enforce_per_tenant_cap {
+            if let Some(t) = tenant {
+                if st.tenant_held(Some(t)) >= self.per_tenant_cap()
+                    && st.has_sibling_activity(t)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn take_slot(self: &Arc<Self>, st: &mut GateState, tenant: Option<&str>) -> DuckDbExecutionPermit {
@@ -2193,7 +2284,8 @@ impl DuckDbConcurrencyGate {
         }
     }
 
-    /// [`Self::try_acquire`] charged to `tenant` (refused at the tenant's share).
+    /// [`Self::try_acquire`] charged to `tenant` (work-conserving: bursts when lone tenant,
+    /// refused at the tenant's share whenever any sibling tenant is active or waiting).
     pub fn try_acquire_for(self: &Arc<Self>, tenant: Option<&str>) -> Option<DuckDbExecutionPermit> {
         let mut st = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if self.blocked(&st, tenant) {
@@ -2217,6 +2309,11 @@ impl DuckDbConcurrencyGate {
 
     /// Block on the gate's condvar until an active DuckDB execution slot is available.
     pub fn acquire(self: &Arc<Self>) -> DuckDbExecutionPermit {
+        let mut sync_guard = SyncWaiterGuard {
+            gate: self,
+            tenant: None,
+            registered: false,
+        };
         let mut st = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut counted_wait = false;
         while self.blocked(&st, None) {
@@ -2224,9 +2321,23 @@ impl DuckDbConcurrencyGate {
                 self.total_waits.fetch_add(1, Ordering::Relaxed);
                 counted_wait = true;
             }
+            if !sync_guard.registered {
+                st.register_waiter(None);
+                sync_guard.registered = true;
+            }
             st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        self.take_slot(&mut st, None)
+        if sync_guard.registered {
+            st.unregister_waiter(None);
+            sync_guard.registered = false;
+        }
+        let permit = self.take_slot(&mut st, None);
+        let chain = self.chain_next_waiter(&mut st);
+        drop(st);
+        if let Some(notify) = chain {
+            notify.notify_one();
+        }
+        permit
     }
 
     /// Bounded, cancellation-aware acquisition of a DuckDB execution slot (A3.1).
@@ -2242,8 +2353,9 @@ impl DuckDbConcurrencyGate {
         self.acquire_timeout_for(None, timeout, cancel)
     }
 
-    /// [`Self::acquire_timeout`] charged to `tenant`: also waits while the tenant holds its
-    /// share of the gate (R3-a5-11).
+    /// [`Self::acquire_timeout`] charged to `tenant`: work-conserving when lone tenant, and
+    /// immediately enforces `per_tenant_cap()` whenever a sibling tenant is active or waiting
+    /// (R3-a5-11).
     pub fn acquire_timeout_for(
         self: &Arc<Self>,
         tenant: Option<&str>,
@@ -2255,6 +2367,12 @@ impl DuckDbConcurrencyGate {
         }
         // L3: Use checked_add so very large timeouts (e.g. Duration::MAX) never panic.
         let deadline = Instant::now().checked_add(timeout);
+        // MUST be declared BEFORE locking `self.active` so `active` drops first on early return.
+        let mut sync_guard = SyncWaiterGuard {
+            gate: self,
+            tenant: None,
+            registered: false,
+        };
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let mut counted_wait = false;
         while self.blocked(&active, tenant) {
@@ -2273,6 +2391,11 @@ impl DuckDbConcurrencyGate {
                 self.total_waits.fetch_add(1, Ordering::Relaxed);
                 counted_wait = true;
             }
+            if !sync_guard.registered {
+                active.register_waiter(tenant);
+                sync_guard.tenant = tenant.map(str::to_string);
+                sync_guard.registered = true;
+            }
             let wait_step = match (cancel.is_some(), remaining) {
                 (true, Some(r)) => r.min(Duration::from_millis(25)),
                 (true, None) => Duration::from_millis(25),
@@ -2288,7 +2411,17 @@ impl DuckDbConcurrencyGate {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             bail!("query cancelled while waiting for DuckDB execution slot");
         }
-        Ok(self.take_slot(&mut active, tenant))
+        if sync_guard.registered {
+            active.unregister_waiter(tenant);
+            sync_guard.registered = false;
+        }
+        let permit = self.take_slot(&mut active, tenant);
+        let chain = self.chain_next_waiter(&mut active);
+        drop(active);
+        if let Some(notify) = chain {
+            notify.notify_one();
+        }
+        Ok(permit)
     }
 
     /// Non-blocking async acquisition of a DuckDB execution slot (`FP-11`).
@@ -2300,7 +2433,7 @@ impl DuckDbConcurrencyGate {
         self.acquire_for_async(None).await
     }
 
-    /// Async [`Self::acquire_async`] charged to `tenant` (honoring `per_tenant_cap()`).
+    /// Async [`Self::acquire_async`] charged to `tenant` (work-conserving `per_tenant_cap()`).
     pub async fn acquire_for_async(
         self: &Arc<Self>,
         tenant: Option<&str>,
@@ -2315,6 +2448,7 @@ impl DuckDbConcurrencyGate {
         let notify = Arc::new(tokio::sync::Notify::new());
         let mut guard = AsyncWaiterGuard {
             gate: self,
+            tenant: tenant.map(str::to_string),
             waiter_id: 0,
             queued: false,
             acquired: false,
@@ -2325,6 +2459,7 @@ impl DuckDbConcurrencyGate {
                 let mut st = self.active.lock().unwrap_or_else(|e| e.into_inner());
                 if !self.blocked(&st, tenant) {
                     if guard.queued {
+                        st.unregister_waiter(tenant);
                         if let Some(pos) = st
                             .async_waiters
                             .iter()
@@ -2334,7 +2469,13 @@ impl DuckDbConcurrencyGate {
                         }
                     }
                     guard.acquired = true;
-                    return self.take_slot(&mut st, tenant);
+                    let permit = self.take_slot(&mut st, tenant);
+                    let chain = self.chain_next_waiter(&mut st);
+                    drop(st);
+                    if let Some(next_notify) = chain {
+                        next_notify.notify_one();
+                    }
+                    return permit;
                 }
                 if !counted_wait {
                     self.total_waits.fetch_add(1, Ordering::Relaxed);
@@ -2344,6 +2485,7 @@ impl DuckDbConcurrencyGate {
                     st.next_waiter_id = st.next_waiter_id.wrapping_add(1).max(1);
                     guard.waiter_id = st.next_waiter_id;
                     guard.queued = true;
+                    st.register_waiter(tenant);
                     st.async_waiters.push_back((
                         guard.waiter_id,
                         tenant.map(str::to_string),
@@ -2400,6 +2542,7 @@ impl DuckDbConcurrencyGate {
         let notify = Arc::new(tokio::sync::Notify::new());
         let mut guard = AsyncWaiterGuard {
             gate: self,
+            tenant: tenant.map(str::to_string),
             waiter_id: 0,
             queued: false,
             acquired: false,
@@ -2417,6 +2560,7 @@ impl DuckDbConcurrencyGate {
                 }
                 if !self.blocked(&st, tenant) {
                     if guard.queued {
+                        st.unregister_waiter(tenant);
                         if let Some(pos) = st
                             .async_waiters
                             .iter()
@@ -2426,7 +2570,13 @@ impl DuckDbConcurrencyGate {
                         }
                     }
                     guard.acquired = true;
-                    return Ok(self.take_slot(&mut st, tenant));
+                    let permit = self.take_slot(&mut st, tenant);
+                    let chain = self.chain_next_waiter(&mut st);
+                    drop(st);
+                    if let Some(next_notify) = chain {
+                        next_notify.notify_one();
+                    }
+                    return Ok(permit);
                 }
                 if remaining.is_some_and(|r| r.is_zero()) {
                     bail!(
@@ -2443,6 +2593,7 @@ impl DuckDbConcurrencyGate {
                     st.next_waiter_id = st.next_waiter_id.wrapping_add(1).max(1);
                     guard.waiter_id = st.next_waiter_id;
                     guard.queued = true;
+                    st.register_waiter(tenant);
                     st.async_waiters.push_back((
                         guard.waiter_id,
                         tenant.map(str::to_string),
@@ -17115,20 +17266,51 @@ mod tests {
 
     #[test]
     fn r3_duckdb_gate_keeps_a_share_for_other_tenants() {
+        // 1. Work-conserving: a lone tenant can burst above `per_tenant_cap()` to fill idle slots.
         let gate = Arc::new(DuckDbConcurrencyGate::new(6));
         assert_eq!(gate.per_tenant_cap(), 5);
-        let held: Vec<_> = (0..5).map(|_| gate.try_acquire_for(Some("a")).expect("a")).collect();
-        assert!(gate.try_acquire_for(Some("a")).is_none(), "a is at its share");
-        let b = gate.try_acquire_for(Some("b")).expect("b still gets a slot");
-        assert!(gate.try_acquire_for(Some("c")).is_none(), "gate full");
-        let err = gate
-            .acquire_timeout_for(Some("a"), Duration::from_millis(30), None)
-            .err()
-            .expect("a waits at its share");
-        assert!(err.to_string().contains("timed out"));
-        drop(b);
+        let mut held: Vec<_> = (0..5)
+            .map(|_| gate.try_acquire_for(Some("a")).expect("a"))
+            .collect();
+        let burst = gate
+            .try_acquire_for(Some("a"))
+            .expect("lone tenant bursts into idle 6th slot");
+        assert!(gate.try_acquire_for(Some("a")).is_none(), "gate full at 6");
+        drop(burst);
         drop(held);
         assert_eq!(gate.active_count(), 0);
+
+        // 2. Fairness engages immediately when a sibling tenant is active (`max=8, cap=6`):
+        //    `a` holds 6 and `b` holds 1 (7 active, 1 free) -> `a` is blocked at cap 6 while
+        //    `b` (or `c`) can take the remaining 8th slot.
+        let gate8 = Arc::new(DuckDbConcurrencyGate::new(8));
+        assert_eq!(gate8.per_tenant_cap(), 6);
+        held = (0..6)
+            .map(|_| gate8.try_acquire_for(Some("a")).expect("a"))
+            .collect();
+        let b = gate8.try_acquire_for(Some("b")).expect("b gets slot 7");
+        assert!(
+            gate8.try_acquire_for(Some("a")).is_none(),
+            "a is capped at 6 while sibling b is active"
+        );
+        let err = gate8
+            .acquire_timeout_for(Some("a"), Duration::from_millis(30), None)
+            .err()
+            .expect("a waits at its share while sibling b is active");
+        assert!(err.to_string().contains("timed out"));
+        let c = gate8
+            .try_acquire_for(Some("c"))
+            .expect("sibling c can still acquire the 8th slot");
+        assert!(gate8.try_acquire_for(Some("d")).is_none(), "gate full");
+        drop(c);
+        drop(b);
+        // Once all siblings leave, lone tenant `a` can burst immediately again.
+        let a_burst = gate8
+            .try_acquire_for(Some("a"))
+            .expect("lone tenant a bursts once siblings drop");
+        drop(a_burst);
+        drop(held);
+        assert_eq!(gate8.active_count(), 0);
     }
 
     #[test]
@@ -17495,18 +17677,90 @@ mod tests {
         drop(p_woken);
         assert_eq!(gate.active_count(), 0);
 
-        // 2. Per-tenant cap enforced identically across async callers (`max=2` => cap=1).
-        let p_t1 = gate.acquire_for_async(Some("tenant-a")).await;
-        let t_timeout = gate
-            .acquire_timeout_for_async(Some("tenant-a"), Duration::from_millis(40), None)
-            .await;
-        assert!(t_timeout.is_err(), "same tenant exceeding per_tenant_cap must time out");
-        let p_t2 = gate
-            .acquire_timeout_for_async(Some("tenant-b"), Duration::from_millis(100), None)
+        // 2. Work-conserving per-tenant cap across async callers (`max=2` => cap=1):
+        //    - Lone `tenant-a` bursts into BOTH slots so 4 GiB / 2-slot single-tenant nodes
+        //      never waste 50% of DuckDB capacity.
+        //    - The instant `tenant-b` queues behind `tenant-a` (even behind an earlier queued
+        //      `tenant-a` waiter!), releasing 1 slot hands it to `tenant-b` immediately and keeps
+        //      `tenant-a` capped at `per_tenant_cap() == 1`.
+        let p_a1 = gate.acquire_for_async(Some("tenant-a")).await;
+        let p_a2 = gate
+            .acquire_timeout_for_async(Some("tenant-a"), Duration::from_millis(100), None)
             .await
-            .expect("second tenant must acquire remaining slot immediately");
-        drop(p_t1);
-        drop(p_t2);
+            .expect("lone tenant-a must burst to max_concurrent=2");
+        assert_eq!(gate.active_count(), 2);
+
+        // Enqueue `tenant-a` FIRST, then `tenant-b` SECOND while saturated.
+        let g_a3 = Arc::clone(&gate);
+        let a_waiter = tokio::spawn(async move {
+            g_a3.acquire_timeout_for_async(Some("tenant-a"), Duration::from_millis(200), None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let g_b1 = Arc::clone(&gate);
+        let b_waiter = tokio::spawn(async move {
+            g_b1.acquire_timeout_for_async(Some("tenant-b"), Duration::from_millis(400), None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Dropping 1 `tenant-a` permit MUST wake `tenant-b` (fairness), NOT `a_waiter`!
+        drop(p_a2);
+        let p_b1 = tokio::time::timeout(Duration::from_secs(1), b_waiter)
+            .await
+            .expect("tenant-b must acquire freed slot promptly")
+            .unwrap()
+            .expect("tenant-b permit");
+        // While `tenant-a` holds 1 and `tenant-b` holds 1, `a_waiter` stays blocked and times out.
+        let a_timeout = a_waiter.await.unwrap();
+        assert!(
+            a_timeout.is_err(),
+            "tenant-a exceeding per_tenant_cap while sibling tenant-b is active/waiting must block"
+        );
+        drop(p_b1);
+        drop(p_a1);
+        assert_eq!(gate.active_count(), 0);
+
+        // 2b. Dropping a sibling tenant that unlocks >= 2 work-conserving burst slots
+        //     simultaneously MUST chain-wake ALL eligible waiters (no lost wakeup on A8!).
+        let gate8 = Arc::new(DuckDbConcurrencyGate::new(8));
+        let a_six: Vec<_> = (0..6)
+            .map(|_| gate8.try_acquire_for(Some("tenant-a")).unwrap())
+            .collect();
+        let b_one = gate8.try_acquire_for(Some("tenant-b")).unwrap();
+        let g8_a7 = Arc::clone(&gate8);
+        let a7_waiter = tokio::spawn(async move {
+            g8_a7
+                .acquire_timeout_for_async(Some("tenant-a"), Duration::from_secs(1), None)
+                .await
+        });
+        let g8_a8 = Arc::clone(&gate8);
+        let a8_waiter = tokio::spawn(async move {
+            g8_a8
+                .acquire_timeout_for_async(Some("tenant-a"), Duration::from_secs(1), None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(
+            !a7_waiter.is_finished() && !a8_waiter.is_finished(),
+            "tenant-a must wait at cap=6 while sibling tenant-b is active"
+        );
+        drop(b_one);
+        let p_a7 = tokio::time::timeout(Duration::from_secs(1), a7_waiter)
+            .await
+            .expect("tenant-a A7 must wake promptly once sibling tenant-b releases")
+            .unwrap()
+            .expect("tenant-a 7th permit");
+        let p_a8 = tokio::time::timeout(Duration::from_secs(1), a8_waiter)
+            .await
+            .expect("tenant-a A8 must chain-wake immediately without stalling on idle slot")
+            .unwrap()
+            .expect("tenant-a 8th permit");
+        assert_eq!(gate8.active_count(), 8);
+        drop(p_a8);
+        drop(p_a7);
+        drop(a_six);
+        assert_eq!(gate8.active_count(), 0);
 
         // 3. Cancellation wakes `acquire_timeout_async` promptly and leaks 0 slots.
         let p_hold1 = gate.acquire_async().await;

@@ -13,8 +13,8 @@
  * of running. A failed fetch keeps retrying in the background.
  */
 
-import { useCallback, useMemo } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useCallback, useContext, useMemo, useSyncExternalStore } from 'react';
+import { QueryClientContext, useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { toast } from '@/hooks/use-toast';
 import {
@@ -96,4 +96,79 @@ export function useSchemaFieldMap(): SchemaFieldMapState {
     }),
     [resolved, ready, error, unresolvedReason, retry, guard],
   );
+}
+
+/**
+ * Lightweight, provider-safe check for whether the active deployment schema is
+ * OCSF (`true`) vs UDM (`false`). Subscribes reactively to the shared
+ * `['schema-fields']` React Query cache when mounted inside a
+ * `<QueryClientProvider>`, and gracefully defaults to `true` in isolated unit
+ * tests rendered without one.
+ */
+export function useIsOcsfOptional(override?: boolean): boolean {
+  const queryClient = useContext(QueryClientContext);
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!queryClient || override !== undefined) return () => {};
+      return queryClient.getQueryCache().subscribe((event) => {
+        const key = event?.query?.queryKey;
+        if (Array.isArray(key) && key[0] === SCHEMA_FIELDS_QUERY_KEY[0]) {
+          onStoreChange();
+        }
+      });
+    },
+    [queryClient, override],
+  );
+  const getSnapshot = useCallback(() => {
+    if (override !== undefined) return override;
+    if (!queryClient) return true;
+    const cached = queryClient.getQueryData<{ schema?: string }>(SCHEMA_FIELDS_QUERY_KEY);
+    return cached?.schema !== 'udm';
+  }, [queryClient, override]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+type SchemaFieldsCachePayload = {
+  schema?: string;
+  fields?: ReadonlyArray<{ name: string }>;
+};
+
+const knownSchemaFieldsCache = new WeakMap<SchemaFieldsCachePayload, ReadonlySet<string>>();
+
+/**
+ * Lightweight, provider-safe reader for the active OCSF deployment's known
+ * schema field names from the shared `['schema-fields']` React Query cache.
+ * Memoizes one `ReadonlySet<string>` per cached response reference so table
+ * cells / `FieldValueMenu` never create duplicate query subscriptions or
+ * per-cell `Set` allocations.
+ */
+export function useKnownSchemaFieldsOptional(
+  override?: ReadonlySet<string>,
+): ReadonlySet<string> | undefined {
+  const queryClient = useContext(QueryClientContext);
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!queryClient || override !== undefined) return () => {};
+      return queryClient.getQueryCache().subscribe((event) => {
+        const key = event?.query?.queryKey;
+        if (Array.isArray(key) && key[0] === SCHEMA_FIELDS_QUERY_KEY[0]) {
+          onStoreChange();
+        }
+      });
+    },
+    [queryClient, override],
+  );
+  const getSnapshot = useCallback((): ReadonlySet<string> | undefined => {
+    if (override !== undefined) return override;
+    if (!queryClient) return undefined;
+    const cached = queryClient.getQueryData<SchemaFieldsCachePayload>(SCHEMA_FIELDS_QUERY_KEY);
+    if (!cached || cached.schema === 'udm' || !cached.fields?.length) return undefined;
+    let set = knownSchemaFieldsCache.get(cached);
+    if (!set) {
+      set = new Set(cached.fields.map((f) => f.name));
+      knownSchemaFieldsCache.set(cached, set);
+    }
+    return set;
+  }, [queryClient, override]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

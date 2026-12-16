@@ -25,6 +25,8 @@ import {
 import { cn } from '@/lib/utils';
 import { copyText } from '@/lib/clipboard';
 import { SEMANTIC_FIELDS } from '@/lib/schema-fields';
+import { formatVendorField } from '@/lib/vendor-fields';
+import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
 import { parseTimestampAsUTC } from '@/lib/parse-timestamp-utc';
 import { Term } from '@/components/ui/term';
 
@@ -948,6 +950,10 @@ export function TreeVisualization({
   onLoadChildren,
   emptyNote,
 }: TreeVisualizationProps) {
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
+  const formatField = (field: string) =>
+    formatVendorField(field, { knownSchemaFields, isOcsf }).displayName;
   const preset = useMemo(() => derivePreset(config), [config]);
   const presetLabel =
     preset === 'process' ? 'process ancestry' :
@@ -1121,10 +1127,10 @@ export function TreeVisualization({
           <span className="text-muted-foreground/60">·</span>
           <span className="normal-case tracking-normal text-foreground">{presetLabel}</span>
         </span>
-        <HeaderChip label="parent" value={config.parent_field || '—'} />
-        <HeaderChip label="child" value={config.child_field || '—'} />
+        <HeaderChip label="parent" value={config.parent_field ? formatField(config.parent_field) : '—'} />
+        <HeaderChip label="child" value={config.child_field ? formatField(config.child_field) : '—'} />
         {config.prevalence_field && (
-          <HeaderChip label="prevalence" value={config.prevalence_field} />
+          <HeaderChip label="prevalence" value={formatField(config.prevalence_field)} />
         )}
         {stats.flagged > 0 && (
           <span

@@ -6,6 +6,7 @@ import { isPrevalenceSentinelField } from '@/lib/prevalence-sentinels';
 import { isGeoEnrichmentField, isIocField } from '@/lib/enrichment-fields';
 import { isInternalHelperColumn, isOcsfInapplicableDefault, ocsfDisplayKey } from './event-row-line';
 import { FIELD_BUCKET_LABELS, FIELD_BUCKET_TOOLTIPS, extendedTooltip } from './field-buckets';
+import { isInternalBookkeepingField } from '@/lib/vendor-fields';
 
 // OCSF `event` JSON expansion (NAN-1241 follow-up).
 //
@@ -228,6 +229,7 @@ export function flattenUnmapped(
   const out: [string, unknown][] = [];
   for (const [k, v] of Object.entries(obj)) {
     const key = `${prefix}.${k}`;
+    if (isInternalBookkeepingField(key)) continue;
     if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
       out.push(...flattenUnmapped(v as Record<string, unknown>, key));
     } else if (
@@ -292,7 +294,7 @@ export function flattenEventFields(
     // NAN-1446: `*_unified` entity columns are an internal query accelerator and
     // `event_bytes` is a sizing metric — neither is an OCSF spec field. Keep them
     // out of the record view so an OCSF row renders as pure spec.
-    if (isInternalHelperColumn(key)) continue;
+    if (isInternalHelperColumn(key) || isInternalBookkeepingField(key)) continue;
     // NAN-5326: Bool defaults on fields that don't apply to the class
     // (`is_mfa false` on a process event) and the legacy `source_type` key —
     // same rules as the results row line so both surfaces agree.

@@ -707,12 +707,12 @@ fn all_scans_gated(query: &Query, deny_set: &BTreeSet<String>) -> bool {
 const SUBSEARCH_PROBE: &str = "__nano:subsearch_probe__";
 
 /// Does `expr` contain an `IN [ subsearch ]` at any depth? (NAN-5039)
-pub(crate) fn search_expr_has_subsearch(expr: &SearchExpr) -> bool {
+pub fn search_expr_has_subsearch(expr: &SearchExpr) -> bool {
     !expr_subsearches_gated(expr, &BTreeSet::from([SUBSEARCH_PROBE.to_string()]))
 }
 
 /// Does `command` carry a subsearch (its own or inside a condition)? (NAN-5039)
-pub(crate) fn command_has_subsearch(command: &Command) -> bool {
+pub fn command_has_subsearch(command: &Command) -> bool {
     !command_subsearches_gated(command, &BTreeSet::from([SUBSEARCH_PROBE.to_string()]))
 }
 

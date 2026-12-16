@@ -581,6 +581,8 @@ pub struct DeploymentFlags {
     /// (unless air-gapped), so the AI provider cards word the base-URL field
     /// from this (NAN-6108).
     pub ai_gateway: bool,
+    /// Active log storage engine (`"nanostore"` for `nano/spool`, `"clickhouse"` for ClickHouse).
+    pub storage_engine: &'static str,
 }
 
 /// Get the deployment's air-gap and managed flags.
@@ -605,10 +607,17 @@ pub async fn get_deployment_flags(
     State(state): State<AppState>,
     Extension(_auth): Extension<AuthContext>,
 ) -> Json<DeploymentFlags> {
+    let storage_engine =
+        if state.nano_ocsf.is_some() || state.search_service.has_external_executor() {
+            "nanostore"
+        } else {
+            "clickhouse"
+        };
     Json(DeploymentFlags {
         air_gap: state.config.airgap,
         managed: state.config.deployment_mode.is_managed(),
         ai_gateway: nanosiem_core::ai_provider::managed_gateway_url().is_some(),
+        storage_engine,
     })
 }
 

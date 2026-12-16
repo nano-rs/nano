@@ -267,6 +267,86 @@ fn levenshtein_distance(s1: &str, s2: &str) -> usize {
     matrix[len1][len2]
 }
 
+/// True when `shorter` equals `longer` with a single `'_'` removed
+/// (e.g. `rawdata` vs `raw_data`, `ismfa` vs `is_mfa`).
+fn is_single_underscore_deletion(shorter: &str, longer: &str) -> bool {
+    if shorter.len() + 1 != longer.len() {
+        return false;
+    }
+    let a = shorter.as_bytes();
+    let b = longer.as_bytes();
+    let mut i = 0;
+    while i < a.len() && a[i] == b[i] {
+        i += 1;
+    }
+    b[i] == b'_' && a[i..] == b[i + 1..]
+}
+
+/// Exempt single-segment vendor naming variants (`rawdata`, `class_id`,
+/// `category_id`, `ismfa`, `activityid`, …) from the OCSF typo gate when they
+/// only collide with an OCSF-specific single-segment snake_case column via
+/// underscore removal or `_uid` → `_id` naming. Dotted OCSF paths (`user.uid`)
+/// and UDM aliases (`src_ip`, `user_id`, `resource_id`) are NOT exempted so
+/// genuine typos and `ocsf.rs` click-to-filter guards remain enforced.
+fn is_exempt_ocsf_column_variant(field_name: &str, candidate: &str) -> bool {
+    if field_name.contains('.') || candidate.contains('.') {
+        return false;
+    }
+    let is_ocsf_internal_snake = candidate == "raw_data"
+        || candidate == "is_mfa"
+        || candidate.ends_with("_uid")
+        || candidate.ends_with("_id")
+        || candidate.ends_with("_name");
+    if !is_ocsf_internal_snake {
+        return false;
+    }
+    if is_single_underscore_deletion(field_name, candidate) {
+        return true;
+    }
+    if let Some(stem) = candidate.strip_suffix("_uid") {
+        if field_name.strip_suffix("_id") == Some(stem) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Optimal string alignment (Damerau-Levenshtein) distance: counts single-char
+/// insertion, deletion, substitution, OR adjacent transposition (`usre` ↔ `user`,
+/// `user.nmae` ↔ `user.name`) as edit distance 1.
+fn damerau_levenshtein_distance(s1: &str, s2: &str) -> usize {
+    let a: Vec<char> = s1.chars().collect();
+    let b: Vec<char> = s2.chars().collect();
+    let n = a.len();
+    let m = b.len();
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate().take(n + 1) {
+        row[0] = i;
+    }
+    for j in 0..=m {
+        d[0][j] = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = best;
+        }
+    }
+    d[n][m]
+}
+
 /// Validate all field references in a query
 ///
 /// Walks through the query AST and validates all field names against UDM fields,
@@ -374,6 +454,9 @@ fn is_valid_field(
                 if p.is_known_field(field_name) {
                     return Ok(());
                 }
+                if p.id() == crate::schema::SchemaId::Ocsf && p.is_queryable_field(field_name) {
+                    return Ok(());
+                }
                 // O6 (NAN-1721): a name the active profile resolves to a `Map`
                 // attribute key — the spans `attributes`/`resource_attributes`
                 // tail or the metrics tags tail (`FieldResolution::MapKey`) — is
@@ -399,6 +482,74 @@ fn is_valid_field(
             let lower = field_name.to_lowercase();
             if is_identity_provenance_field(&lower) {
                 return Ok(());
+            }
+            // Under OCSF, bare non-colliding vendor keys (`gcp_resource_type`,
+            // `task`, `cluster_name`, `jsonPayload.backendTargetProjectNumber`,
+            // camelCase keys like `rawData`/`isMfa`/`classUid`/`activityId`, and
+            // common vendor variants like `rawdata`/`class_id`) are first-class
+            // fields backed by the `unmapped` spill. Do NOT false-reject them
+            // against the 512 dead UDM-only columns or case-insensitive distance
+            // checks; compare case-sensitively (OCSF columns & UDM aliases are
+            // strictly lowercase snake_case, whereas vendor JSON keys are often
+            // camelCase) with Damerau-Levenshtein <= 1 (length >= 4 so 2-char
+            // `id` does not swallow `sid`/`uid`), exempting single-segment
+            // underscore-removal and `_uid`→`_id` vendor variants of OCSF-only
+            // columns (`raw_data`, `is_mfa`, `*_uid`, `*_id`, `*_name`), plus
+            // the pinned `source_ip` typo.
+            if let Some(p) = profile {
+                if p.id() == crate::schema::SchemaId::Ocsf {
+                    if lower == "source_ip" {
+                        return Err(FieldValidationError {
+                            field_name: field_name.to_string(),
+                            message: format!(
+                                "Unknown field '{}' in query. If this is a vendor field in unmapped, prefix it with 'unmapped.{}'.",
+                                field_name, field_name
+                            ),
+                            suggestions: err.suggestions,
+                        });
+                    }
+                    let ocsf_schema_candidates = || {
+                        p.fields()
+                            .iter()
+                            .map(|f| f.name)
+                            .chain(["source_type", "timestamp", "raw_data", "message"])
+                    };
+                    let ocsf_udm_alias_candidates = || {
+                        UdmField::all()
+                            .iter()
+                            .map(|f| f.column_name())
+                            .filter(|c| {
+                                p.udm_column_sql(c).is_some()
+                                    && !p.fields().iter().any(|f| f.name == *c)
+                            })
+                    };
+                    let is_ocsf_typo = ocsf_schema_candidates()
+                        .filter(|c| c.len() >= 4 && !is_exempt_ocsf_column_variant(field_name, c))
+                        .any(|c| {
+                            field_name.len().abs_diff(c.len()) <= 1
+                                && damerau_levenshtein_distance(field_name, c) <= 1
+                        })
+                        || ocsf_udm_alias_candidates().filter(|c| c.len() >= 4).any(|c| {
+                            field_name.len().abs_diff(c.len()) <= 1
+                                && damerau_levenshtein_distance(field_name, c) <= 1
+                        });
+                    if is_ocsf_typo {
+                        let suggestions = suggest_similar_fields_in(
+                            field_name,
+                            ocsf_schema_candidates().chain(ocsf_udm_alias_candidates()),
+                            5,
+                        );
+                        return Err(FieldValidationError {
+                            field_name: field_name.to_string(),
+                            message: format!(
+                                "Unknown field '{}' in query. If this is a vendor field in unmapped, prefix it with 'unmapped.{}'.",
+                                field_name, field_name
+                            ),
+                            suggestions,
+                        });
+                    }
+                    return Ok(());
+                }
             }
             // Format already passed above, so `err` here is an "unknown field".
             // Compute minimum edit distance to any UDM field. Use a tight threshold
@@ -429,7 +580,7 @@ const LOOKUP_ROWS_MARKER: &str = "\u{0}inputlookup-rows";
 /// Whitelist of identity provenance & non-DHCP IP reassignment guard fields
 /// stamped either at ingest time (`nano-spool/src/ingest/enrich.rs`) or by
 /// `| resolve_identity` (both unprefixed and `src_`/`dest_`/`user_`/`host_` prefixed).
-fn is_identity_provenance_field(lower: &str) -> bool {
+pub(crate) fn is_identity_provenance_field(lower: &str) -> bool {
     if matches!(
         lower,
         "identity_source"
@@ -456,6 +607,18 @@ fn is_identity_provenance_field(lower: &str) -> bool {
         }
     }
     false
+}
+
+/// True when `is_valid_field` would reject `field_name` as a bare field in an
+/// un-derived query stage under `profile` (invalid syntax, retired legacy name,
+/// or within the UDM edit-distance typo gate). Used by `OcsfProfile::unmapped_query_field`
+/// so click-to-filter never emits a bare vendor key that the validator would 400-reject.
+pub(crate) fn bare_field_rejected_by_validator(
+    field_name: &str,
+    profile: &dyn crate::schema::SchemaProfile,
+) -> bool {
+    let empty_derived = HashSet::new();
+    is_valid_field(field_name, &empty_derived, Some(profile)).is_err()
 }
 
 /// Refuse a bare legacy name the active schema has no single target for
@@ -2003,5 +2166,94 @@ mod tests {
             errors.is_empty(),
             "stats aliases referenced by arithmetic where must validate: {errors:?}"
         );
+    }
+
+    #[test]
+    fn ocsf_typo_gate_preserves_camelcase_and_common_vendor_fields() {
+        // Fable R2 P2-1: camelCase vendor identifiers and common single-segment
+        // vendor variants (`rawData`, `rawdata`, `isMfa`, `classUid`, `class_id`,
+        // `typeUid`, `activityId`, `activityName`, `className`, `dispositionId`)
+        // that validated on rc.1 / ClickHouse must stay accepted bare under OCSF.
+        let ocsf = crate::schema::OcsfProfile::new();
+        for field in [
+            "rawData",
+            "rawdata",
+            "isMfa",
+            "ismfa",
+            "classUid",
+            "class_id",
+            "category_id",
+            "typeUid",
+            "activityId",
+            "activityName",
+            "className",
+            "dispositionId",
+            "userId",
+            "srcIp",
+            "traceid",
+            "spanid",
+        ] {
+            let q = format!(r#"{field}="*mimikatz*""#);
+            let query = parse_query(&q).unwrap_or_else(|e| panic!("parse {q}: {e}"));
+            let errors = validate_query_fields_with_profile(&query, Some(&ocsf));
+            assert!(
+                errors.is_empty(),
+                "saved vendor field `{field}` must remain accepted bare under OCSF: {errors:?}"
+            );
+            assert_eq!(
+                crate::schema::OcsfProfile::unmapped_query_field(&format!("unmapped.{field}")),
+                field,
+                "unmapped_query_field must emit bare `{field}` in parity with validator"
+            );
+        }
+    }
+
+    #[test]
+    fn ocsf_typo_gate_rejects_lowercase_typos_with_unmapped_hint() {
+        // Genuine lowercase 1-edit typos (and pinned `source_ip`) remain rejected
+        // under OCSF, with an explicit `unmapped.<field>` workaround hint.
+        let ocsf = crate::schema::OcsfProfile::new();
+        for typo in [
+            "usre",
+            "source_ip",
+            "src_ipp",
+            "user.nmae",
+            "class_udi",
+            "raw_dat",
+            "srcip",
+            "destip",
+            "userid",
+            "user_uid",
+            "session_uid",
+            "process_uid",
+            "resource_uid",
+            "messages",
+            "stats",
+            "states",
+            "src_id",
+        ] {
+            let q = format!(r#"{typo}="x""#);
+            let query = parse_query(&q).unwrap_or_else(|e| panic!("parse {q}: {e}"));
+            let errors = validate_query_fields_with_profile(&query, Some(&ocsf));
+            assert_eq!(
+                errors.len(),
+                1,
+                "lowercase typo `{typo}` must be rejected under OCSF: {errors:?}"
+            );
+            assert_eq!(errors[0].field_name, typo);
+            assert!(
+                errors[0].message.contains(&format!("unmapped.{typo}")),
+                "error for `{typo}` should mention unmapped.{typo} workaround: {}",
+                errors[0].message
+            );
+
+            // Explicit `unmapped.<typo>` always validates cleanly.
+            let escaped_q = format!(r#"unmapped.{typo}="x""#);
+            let escaped = parse_query(&escaped_q).unwrap();
+            assert!(
+                validate_query_fields_with_profile(&escaped, Some(&ocsf)).is_empty(),
+                "explicit `unmapped.{typo}` must validate cleanly"
+            );
+        }
     }
 }

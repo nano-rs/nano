@@ -158,6 +158,8 @@ services:
       - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-768MB}
       - -c
       - work_mem=${POSTGRES_WORK_MEM:-3MB}
+      - -c
+      - jit=off
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-nanosiem}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}

@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   applyUpstreamUpdate: vi.fn(),
   dismissUpstreamUpdate: vi.fn(),
   deployLogSource: vi.fn(),
+  publishLogSource: vi.fn(),
   listSourceConfigs: vi.fn(),
   forgeStatus: vi.fn(),
   toast: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock('@/hooks/use-air-gap', () => ({ useAirGap: () => state.airGap }));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: mocks.toast }) }));
 vi.mock('@/hooks/use-api', () => ({
   useDeployLogSource: () => ({ mutate: mocks.deployLogSource, loading: false }),
+  usePublishLogSource: () => ({ mutate: mocks.publishLogSource, loading: false }),
 }));
 vi.mock('@/lib/api', () => ({
   api: {
@@ -180,5 +182,72 @@ describe('ParserRepositories & modals audit fixes', () => {
     expect(await screen.findByText(/Metadata \/ routing changed/i)).toBeTruthy();
     const applyBtn = screen.getByRole('button', { name: /Apply Update/i }) as HTMLButtonElement;
     expect(applyBtn.disabled).toBe(false);
+  });
+
+  it('publishes upstream updates via usePublishLogSource and handles HTTP 200 success=false safely', async () => {
+    mocks.getUpstreamDiff.mockResolvedValue({
+      log_source_id: 'lsrc_1',
+      log_source_name: 'Okta',
+      current_vrl: '.class_uid = 3002',
+      upstream_vrl: '.class_uid = 3002\n.severity_id = 2',
+      has_changes: true,
+      repository_name: 'nano-rs/parsers',
+      parser_path: 'okta.yaml',
+    });
+    mocks.applyUpstreamUpdate.mockResolvedValue({
+      needs_deploy: true,
+      message: 'Draft updated',
+    });
+    mocks.publishLogSource.mockResolvedValueOnce({
+      success: false,
+      message: 'VRL validation failed on line 2',
+    });
+
+    const onOpenChange = vi.fn();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <ParserUpstreamDiffModal
+            open
+            logSourceId="lsrc_1"
+            onOpenChange={onOpenChange}
+            diffAccess={{ allowed: true, missing: [], reason: null }}
+            dismissAccess={{ allowed: true, missing: [], reason: null }}
+            applyAccess={{ allowed: true, missing: [], reason: null }}
+            deployAccess={{ allowed: true, missing: [], reason: null }}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText(/VRL changed/i)).toBeTruthy();
+    const applyBtn = screen.getByRole('button', { name: /Apply Update/i });
+    fireEvent.click(applyBtn);
+
+    const publishBtn = await screen.findByRole('button', { name: /Publish Now/i });
+    fireEvent.click(publishBtn);
+
+    await waitFor(() => expect(mocks.publishLogSource).toHaveBeenCalledWith({ id: 'lsrc_1' }));
+    expect(mocks.deployLogSource).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+    expect(mocks.toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: 'Publish failed',
+        description: 'VRL validation failed on line 2',
+        variant: 'destructive',
+      }),
+    );
+
+    // Retry succeeds -> publishes, closes modal, and shows Published & deployed toast
+    mocks.publishLogSource.mockResolvedValueOnce({
+      success: true,
+      message: 'Published',
+    });
+    fireEvent.click(publishBtn);
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(mocks.toast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: 'Published & deployed' }),
+    );
   });
 });

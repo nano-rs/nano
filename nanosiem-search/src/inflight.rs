@@ -37,7 +37,7 @@ use tokio::sync::watch;
 
 /// How a request's result was produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Role {
+pub enum Role {
     /// This request ran the search.
     Leader,
     /// This request received an identical concurrent run's result.
@@ -52,7 +52,7 @@ type Runs<V, E, M> = Mutex<HashMap<String, (watch::Receiver<Published<V, E>>, M)
 /// Registry of runs in flight, keyed by search identity. Entries live only
 /// while their leader runs, so its size is bounded by concurrent requests;
 /// a follower holds one channel receiver, never a slot in a list.
-pub(crate) struct InFlight<V, E, M = ()> {
+pub struct InFlight<V, E, M = ()> {
     runs: Runs<V, E, M>,
 }
 
@@ -90,7 +90,7 @@ impl<V: Clone, E, M: Clone> InFlight<V, E, M> {
     /// Run `lead(meta)` as this key's leader, or follow the identical run in flight while
     /// attaching to the active leader's metadata `M` (e.g. live progress tracker + single-submit
     /// escalation slot — `Opus M4`).
-    pub(crate) async fn run_with_meta<MInit, OnFollow, F, Fut>(
+    pub async fn run_with_meta<MInit, OnFollow, F, Fut>(
         &self,
         key: &str,
         mut init_meta: MInit,
@@ -171,7 +171,7 @@ impl<V: Clone, E, M: Clone> InFlight<V, E, M> {
     /// instead of re-running the search one after another. Any other failure
     /// (an admission refusal, a cancel, a dependency blip) and a cancelled
     /// leader hand the run to ONE follower, which calls `lead` again.
-    pub(crate) async fn run<F, Fut>(&self, key: &str, mut lead: F, shared_failure: fn(&E) -> Option<E>) -> (Result<V, E>, Role)
+    pub async fn run<F, Fut>(&self, key: &str, mut lead: F, shared_failure: fn(&E) -> Option<E>) -> (Result<V, E>, Role)
     where
         M: Default,
         F: FnMut() -> Fut,
@@ -224,7 +224,7 @@ pub(crate) fn share_eligible(query: &str, deny_set: &std::collections::BTreeSet<
 }
 
 /// Like [`share_eligible`] using a pre-parsed nPL AST and pre-scanned time-modifier flag (`CP-12`).
-pub(crate) fn share_eligible_parsed(
+pub fn share_eligible_parsed(
     parsed: Option<&nanosiem_core::query::Query>,
     has_outer_time_modifiers: bool,
     deny_set: &std::collections::BTreeSet<String>,
@@ -253,7 +253,7 @@ pub(crate) fn names_denied_source(query: &str, deny_set: &std::collections::BTre
 }
 
 /// Like [`names_denied_source`] using a pre-parsed nPL AST (`CP-12`).
-pub(crate) fn names_denied_source_parsed(
+pub fn names_denied_source_parsed(
     parsed: Option<&nanosiem_core::query::Query>,
     deny_set: &std::collections::BTreeSet<String>,
 ) -> bool {

@@ -920,6 +920,9 @@ impl AppState {
         // Mutations through the repo must call `resolver.invalidate()`.
         let source_scope_repo = SourceScopeRepository::new(pg_pool.clone());
         let source_scope_resolver = SourceScopeResolver::new(pg_pool.clone());
+        let nanostore_obs_eval_permits = super::schedulers::resolve_nanostore_obs_concurrency(
+            pg_pool.options().get_max_connections(),
+        );
 
         Self {
             // Services using DualPool for ClickHouse log queries
@@ -1052,6 +1055,9 @@ impl AppState {
             backparse_jobs: Arc::new(crate::handlers::backparse_jobs::BackparseJobRegistry::new()),
             nano_signal_processor: Arc::new(std::sync::OnceLock::new()),
             tier0_rules_sync: Arc::new(super::schedulers::Tier0RulesSyncCoordinator::default()),
+            nanostore_obs_eval_sem: Arc::new(tokio::sync::Semaphore::new(
+                nanostore_obs_eval_permits,
+            )),
             #[cfg(feature = "enterprise")]
             tuning_cache: nanosiem_core::tuning::TuningCache::new(),
         }

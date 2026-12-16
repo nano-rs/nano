@@ -690,6 +690,100 @@ impl SchedulerService {
             .await;
     }
 
+    /// Pure concurrency cap for scheduled inputlookup / BulkFeed jobs:
+    /// - ClickHouse (`!nano_mode`): stays strictly at `1` to preserve ClickHouse mutation/HTTP pacing.
+    /// - `nano/spool` (`nano_mode`): defaults to `2` on `<= 8 GiB` pods (so 6–8 GiB `jobs` pods do
+    ///   not hold 4 × 256 MiB raw feed buffers simultaneously) and `4` above `8 GiB`, with explicit
+    ///   `NANO_SCHEDULER_MAX_CONCURRENT_JOBS` override clamped to `1..=8`.
+    pub fn max_concurrent_jobs_for(
+        nano_mode: bool,
+        mem_mib: u64,
+        env_override: Option<&str>,
+    ) -> usize {
+        if !nano_mode {
+            return 1;
+        }
+        if let Some(raw) = env_override {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+                if let Ok(parsed) = trimmed.parse::<usize>() {
+                    return parsed.clamp(1, 8);
+                }
+            }
+        }
+        if mem_mib <= 8_192 { 2 } else { 4 }
+    }
+
+    fn configured_max_concurrent_jobs() -> usize {
+        let nano_mode = crate::enrichment::nano_feeds::is_nano_ocsf_mode();
+        let env_override = std::env::var("NANO_SCHEDULER_MAX_CONCURRENT_JOBS").ok();
+        let mem_mib = nano_budget::RuntimeResourceBudget::detect().memory_mib();
+        Self::max_concurrent_jobs_for(nano_mode, mem_mib, env_override.as_deref())
+    }
+
+    async fn execute_and_release_claimed_job(
+        &self,
+        job: ScheduledJob,
+        node_id: &str,
+        stale_timeout_secs: i64,
+    ) {
+        let result = self
+            .execute_claimed_job(&job, node_id, stale_timeout_secs)
+            .await;
+
+        let next_run_at = if job.enabled {
+            calculate_next_run(&job.cron_expression).ok().flatten()
+        } else {
+            None
+        };
+
+        let (status, error_msg) = match result {
+            Ok((records_processed, records_ingested)) => {
+                info!(
+                    job_id = %job.id,
+                    records_processed,
+                    records_ingested,
+                    "Job completed successfully"
+                );
+                (super::types::JobStatus::Success, None)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                warn!(job_id = %job.id, error = %msg, "Job failed");
+                (super::types::JobStatus::Failed, Some(msg))
+            }
+        };
+
+        match tokio::time::timeout(
+            Self::claim_database_timeout(),
+            self.repository.release_job_claim(
+                job.id,
+                node_id,
+                job.claim_generation,
+                status,
+                error_msg.as_deref(),
+                next_run_at,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => warn!(
+                job_id = %job.id,
+                generation = job.claim_generation,
+                "Skipped stale scheduled-job completion"
+            ),
+            Ok(Err(e)) => {
+                warn!(job_id = %job.id, "Failed to release job claim: {}", e)
+            }
+            Err(_) => warn!(
+                job_id = %job.id,
+                generation = job.claim_generation,
+                "Timed out completing scheduled-job claim"
+            ),
+        }
+    }
+
     /// Run the scheduler until cancellation, draining jobs already claimed by this node.
     pub async fn run_scheduler_loop_with_shutdown(
         &self,
@@ -708,11 +802,23 @@ impl SchedulerService {
             .max(3)
             .max(minimum_stale_timeout); // 45 minutes by default
 
+        let max_concurrent = Self::configured_max_concurrent_jobs();
         if let Some(ref node_id) = self.node_id {
-            info!(poll_interval_secs, node_id = %node_id, "Starting distributed scheduler loop (SKIP LOCKED)");
+            info!(
+                poll_interval_secs,
+                node_id = %node_id,
+                max_concurrent,
+                "Starting distributed scheduler loop (SKIP LOCKED)"
+            );
         } else {
-            info!(poll_interval_secs, "Starting scheduler loop (legacy)");
+            info!(
+                poll_interval_secs,
+                max_concurrent,
+                "Starting scheduler loop (legacy)"
+            );
         }
+
+        let mut inflight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
         loop {
             if shutdown.is_cancelled() {
@@ -721,81 +827,95 @@ impl SchedulerService {
 
             let mut ran_distributed_job = false;
             if let Some(ref node_id) = self.node_id {
-                // Distributed mode: claim jobs via SKIP LOCKED. Claim one at a
-                // time so a later feed never ages while waiting behind a slow
-                // fetch or retry owned by the same node, and keep the claim
-                // cancellable so shutdown drains cleanly.
-                let claim = self
-                    .repository
-                    .claim_due_jobs(1, node_id, stale_timeout_secs);
-                match shutdown.run_until_cancelled(claim).await {
-                    None => break,
-                    Some(Ok(jobs)) => {
-                        ran_distributed_job = !jobs.is_empty();
-                        if !jobs.is_empty() {
-                            info!(job_count = jobs.len(), node_id = %node_id, "Claimed due jobs");
-                        }
-
-                        for job in jobs {
-                            let result = self
-                                .execute_claimed_job(&job, node_id, stale_timeout_secs)
-                                .await;
-
-                            let next_run_at = if job.enabled {
-                                calculate_next_run(&job.cron_expression).ok().flatten()
-                            } else {
-                                None
-                            };
-
-                            let (status, error_msg) = match result {
-                                Ok((records_processed, records_ingested)) => {
-                                    info!(
-                                        job_id = %job.id,
-                                        records_processed,
-                                        records_ingested,
-                                        "Job completed successfully"
-                                    );
-                                    (super::types::JobStatus::Success, None)
-                                }
-                                Err(e) => {
-                                    let msg = e.to_string();
-                                    warn!(job_id = %job.id, error = %msg, "Job failed");
-                                    (super::types::JobStatus::Failed, Some(msg))
-                                }
-                            };
-
-                            match tokio::time::timeout(
-                                Self::claim_database_timeout(),
-                                self.repository.release_job_claim(
-                                    job.id,
+                if max_concurrent <= 1 {
+                    // ClickHouse mode: claim strictly 1 job at a time and execute serially so
+                    // a later feed never ages behind a slow fetch and ClickHouse mutation pacing
+                    // stays untouched.
+                    let claim = self
+                        .repository
+                        .claim_due_jobs(1, node_id, stale_timeout_secs);
+                    match shutdown.run_until_cancelled(claim).await {
+                        None => break,
+                        Some(Ok(jobs)) => {
+                            ran_distributed_job = !jobs.is_empty();
+                            if !jobs.is_empty() {
+                                info!(job_count = jobs.len(), node_id = %node_id, "Claimed due jobs");
+                            }
+                            for job in jobs {
+                                self.execute_and_release_claimed_job(
+                                    job,
                                     node_id,
-                                    job.claim_generation,
-                                    status,
-                                    error_msg.as_deref(),
-                                    next_run_at,
-                                ),
-                            )
-                            .await
-                            {
-                                Ok(Ok(true)) => {}
-                                Ok(Ok(false)) => warn!(
-                                    job_id = %job.id,
-                                    generation = job.claim_generation,
-                                    "Skipped stale scheduled-job completion"
-                                ),
-                                Ok(Err(e)) => {
-                                    warn!(job_id = %job.id, "Failed to release job claim: {}", e)
+                                    stale_timeout_secs,
+                                )
+                                .await;
+                            }
+                        }
+                        Some(Err(e)) => {
+                            warn!(error = %e, "Failed to claim due jobs");
+                        }
+                    }
+                } else {
+                    // `nano/spool` mode: bound concurrent feed jobs to `max_concurrent` (2–4),
+                    // claiming only up to the currently free slots and spawning each job
+                    // immediately so no claimed job sits waiting behind another slow fetch.
+                    while let Some(res) = inflight.try_join_next() {
+                        if let Err(err) = res {
+                            tracing::error!(error = %err, "Scheduled job worker task panicked");
+                        }
+                    }
+                    if inflight.len() >= max_concurrent {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => break,
+                            joined = inflight.join_next() => {
+                                if let Some(Err(err)) = joined {
+                                    tracing::error!(error = %err, "Scheduled job worker task panicked");
                                 }
-                                Err(_) => warn!(
-                                    job_id = %job.id,
-                                    generation = job.claim_generation,
-                                    "Timed out completing scheduled-job claim"
-                                ),
+                                while let Some(res) = inflight.try_join_next() {
+                                    if let Err(err) = res {
+                                        tracing::error!(error = %err, "Scheduled job worker task panicked");
+                                    }
+                                }
+                                continue;
                             }
                         }
                     }
-                    Some(Err(e)) => {
-                        warn!(error = %e, "Failed to claim due jobs");
+                    let available_slots = (max_concurrent - inflight.len()) as i64;
+                    let claim = self.repository.claim_due_jobs(
+                        available_slots,
+                        node_id,
+                        stale_timeout_secs,
+                    );
+                    match shutdown.run_until_cancelled(claim).await {
+                        None => break,
+                        Some(Ok(jobs)) => {
+                            let claimed = jobs.len();
+                            ran_distributed_job = claimed >= available_slots as usize;
+                            if claimed > 0 {
+                                info!(
+                                    job_count = claimed,
+                                    node_id = %node_id,
+                                    inflight = inflight.len() + claimed,
+                                    max_concurrent,
+                                    "Claimed due jobs"
+                                );
+                            }
+                            for job in jobs {
+                                let svc = self.clone();
+                                let node = node_id.clone();
+                                inflight.spawn(async move {
+                                    svc.execute_and_release_claimed_job(
+                                        job,
+                                        &node,
+                                        stale_timeout_secs,
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
+                        Some(Err(e)) => {
+                            warn!(error = %e, "Failed to claim due jobs");
+                        }
                     }
                 }
             } else {
@@ -807,14 +927,32 @@ impl SchedulerService {
                             info!(job_count = jobs.len(), "Found due jobs to execute");
                         }
 
-                        for job in jobs {
-                            if let Err(e) = self.execute_job(&job).await {
-                                warn!(
-                                    job_id = %job.id,
-                                    job_name = %job.name,
-                                    error = %e,
-                                    "Failed to execute scheduled job"
-                                );
+                        if max_concurrent > 1 && jobs.len() > 1 {
+                            use futures::stream::{self, StreamExt};
+                            stream::iter(jobs)
+                                .map(|job| async move {
+                                    if let Err(e) = self.execute_job(&job).await {
+                                        warn!(
+                                            job_id = %job.id,
+                                            job_name = %job.name,
+                                            error = %e,
+                                            "Failed to execute scheduled job"
+                                        );
+                                    }
+                                })
+                                .buffer_unordered(max_concurrent)
+                                .collect::<Vec<()>>()
+                                .await;
+                        } else {
+                            for job in jobs {
+                                if let Err(e) = self.execute_job(&job).await {
+                                    warn!(
+                                        job_id = %job.id,
+                                        job_name = %job.name,
+                                        error = %e,
+                                        "Failed to execute scheduled job"
+                                    );
+                                }
                             }
                         }
                     }
@@ -829,15 +967,40 @@ impl SchedulerService {
                 continue;
             }
 
-            // Sleep until next poll
-            if shutdown
-                .run_until_cancelled(tokio::time::sleep(std::time::Duration::from_secs(
-                    poll_interval_secs,
-                )))
-                .await
-                .is_none()
-            {
-                break;
+            // Sleep until next poll (or wake early on task completion / shutdown).
+            if inflight.is_empty() {
+                if shutdown
+                    .run_until_cancelled(tokio::time::sleep(std::time::Duration::from_secs(
+                        poll_interval_secs,
+                    )))
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    joined = inflight.join_next() => {
+                        if let Some(Err(err)) = joined {
+                            tracing::error!(error = %err, "Scheduled job worker task panicked");
+                        }
+                        while let Some(res) = inflight.try_join_next() {
+                            if let Err(err) = res {
+                                tracing::error!(error = %err, "Scheduled job worker task panicked");
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)) => {}
+                }
+            }
+        }
+
+        // Drain already-claimed jobs cleanly on shutdown so their PG claims are released.
+        while let Some(res) = inflight.join_next().await {
+            if let Err(err) = res {
+                tracing::error!(error = %err, "Scheduled job worker task panicked");
             }
         }
 
@@ -1529,5 +1692,23 @@ mod airgap_tests {
             err.to_string().contains("Failed to resolve vault connection"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn max_concurrent_jobs_keeps_clickhouse_serial_and_scales_nanostore() {
+        // ClickHouse always stays strictly at 1 regardless of pod RAM or env override.
+        assert_eq!(SchedulerService::max_concurrent_jobs_for(false, 4_096, None), 1);
+        assert_eq!(SchedulerService::max_concurrent_jobs_for(false, 32_768, None), 1);
+        assert_eq!(SchedulerService::max_concurrent_jobs_for(false, 32_768, Some("4")), 1);
+
+        // nano/spool scales 2 on <= 8 GiB, 4 above, and honors explicit overrides clamped 1..=8.
+        assert_eq!(SchedulerService::max_concurrent_jobs_for(true, 4_096, None), 2);
+        assert_eq!(SchedulerService::max_concurrent_jobs_for(true, 6_144, None), 2);
+        assert_eq!(SchedulerService::max_concurrent_jobs_for(true, 8_192, None), 2);
+        assert_eq!(SchedulerService::max_concurrent_jobs_for(true, 12_288, None), 4);
+        assert_eq!(SchedulerService::max_concurrent_jobs_for(true, 16_384, Some("auto")), 4);
+        assert_eq!(SchedulerService::max_concurrent_jobs_for(true, 4_096, Some("6")), 6);
+        assert_eq!(SchedulerService::max_concurrent_jobs_for(true, 4_096, Some("20")), 8);
+        assert_eq!(SchedulerService::max_concurrent_jobs_for(true, 8_192, Some("0")), 1);
     }
 }

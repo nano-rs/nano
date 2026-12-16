@@ -4,6 +4,8 @@ import React from 'react';
 import { BarChart3, ChevronRight, Download, Grid3x3, TrendingDown } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { csvExportFilename, csvFromRows, downloadCsv } from '@/lib/csv-download';
+import { FieldName } from '@/components/ui/field-label';
+import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
 
 interface SearchResult {
   id: string;
@@ -258,6 +260,8 @@ function RankedTable({
   setHoverRank,
   colorFor,
   onDrilldown,
+  knownSchemaFields,
+  isOcsf,
 }: {
   rows: Row[];
   labelKeys: string[];
@@ -265,6 +269,8 @@ function RankedTable({
   setHoverRank: (r: number | null) => void;
   colorFor: (rank: number) => string;
   onDrilldown?: (filters: Record<string, unknown>) => void;
+  knownSchemaFields?: ReadonlySet<string>;
+  isOcsf: boolean;
 }) {
   const max = rows.reduce((m, r) => Math.max(m, r.count), 0);
   return (
@@ -275,7 +281,15 @@ function RankedTable({
             <th className="py-2 px-3 text-right font-semibold uppercase tracking-[0.12em] text-[10px] w-[44px]">#</th>
             {labelKeys.map((f) => (
               <th key={f} className="py-2 px-3 text-left font-semibold uppercase tracking-[0.12em] text-[10px]">
-                {f}
+                <div className="flex items-center min-w-0">
+                  <FieldName
+                    name={f}
+                    knownSchemaFields={knownSchemaFields}
+                    isOcsf={isOcsf}
+                    truncate
+                    className="min-w-0"
+                  />
+                </div>
               </th>
             ))}
             <th className="py-2 px-3 text-right font-semibold uppercase tracking-[0.12em] text-[10px] w-[80px]">Count</th>
@@ -352,6 +366,8 @@ export function RankedBarChart({
   fieldsCount,
   onExpandFields,
 }: RankedBarChartProps) {
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
   const transformed = React.useMemo(() => transform(results), [results]);
   const { rows, labelKeys } = transformed;
 
@@ -398,8 +414,23 @@ export function RankedBarChart({
           )}
           <span>{isRare ? 'Rare' : 'Top'}</span>
           <span className="text-muted-foreground/60">·</span>
-          <span className="normal-case tracking-normal text-foreground">
-            {labelKeys.join(', ') || '(field)'}
+          <span className="inline-flex items-center gap-1.5 flex-wrap normal-case tracking-normal text-foreground">
+            {labelKeys.length > 0 ? (
+              labelKeys.map((k, idx) => (
+                <span key={k} className="inline-flex items-center">
+                  <FieldName
+                    name={k}
+                    knownSchemaFields={knownSchemaFields}
+                    isOcsf={isOcsf}
+                  />
+                  {idx < labelKeys.length - 1 && (
+                    <span className="text-muted-foreground/60">,</span>
+                  )}
+                </span>
+              ))
+            ) : (
+              '(field)'
+            )}
           </span>
         </span>
         {isRare && (
@@ -478,6 +509,8 @@ export function RankedBarChart({
             setHoverRank={setHoverRank}
             colorFor={colorFor}
             onDrilldown={onDrilldown}
+            knownSchemaFields={knownSchemaFields}
+            isOcsf={isOcsf}
           />
         )}
       </div>

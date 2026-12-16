@@ -37,7 +37,7 @@ import {
 } from '@/hooks/use-api';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useSchemaEntityMap } from '@/hooks/useSchemaEntityMap';
-import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
+import { useSchemaFieldMap, useIsOcsfOptional } from '@/hooks/useSchemaFieldMap';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
 import { useRecordActivity } from '@/hooks/useRecentActivity';
 import { cn } from '@/lib/utils';
@@ -49,6 +49,7 @@ import { parseMonitorAlert } from '@/components/alerts/monitorAlert';
 import { AlertTriageBar } from '@/components/alerts/AlertTriageBar';
 import { AssociateCaseButton } from '@/components/alerts/AssociateCaseButton';
 import { EventViewer } from '@/components/matches/EventViewer';
+import { FieldName } from '@/components/ui/field-label';
 import { isAggregateRow } from '@/components/matches/helpers';
 import { retroMatchOf, retroSearchUrl, type RetroMatch } from '@/components/search/retro/links';
 import { RiskNotableBreakdown } from '@/enterprise/components/risk/RiskNotableBreakdown';
@@ -494,6 +495,7 @@ function fmtBreachValue(v: unknown): string {
 }
 
 function BreachCard({ payload, index }: { payload: Record<string, unknown>; index?: number }) {
+  const isOcsf = useIsOcsfOptional();
   const entries = Object.entries(payload);
   return (
     <div className="rounded-md border border-border bg-card overflow-hidden">
@@ -510,7 +512,12 @@ function BreachCard({ payload, index }: { payload: Record<string, unknown>; inde
               key={k}
               className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5 py-1.5 border-b border-border/40 min-w-0"
             >
-              <span className="text-muted-foreground max-w-full [overflow-wrap:anywhere]">{k}</span>
+              <FieldName
+                name={k}
+                isOcsf={isOcsf}
+                className="text-muted-foreground max-w-full"
+                nameClassName="[overflow-wrap:anywhere]"
+              />
               <span className="text-foreground text-right flex-1 min-w-[140px] max-w-full [overflow-wrap:anywhere]">{fmtBreachValue(v)}</span>
             </div>
           ))}

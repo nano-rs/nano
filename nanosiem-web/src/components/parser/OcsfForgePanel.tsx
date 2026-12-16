@@ -1616,6 +1616,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                 <Button
                   type="button"
                   size="sm"
+                  variant="outline"
                   className="h-7 text-[11px] font-mono"
                   disabled={!canEdit || syncProfilesMutation.isPending}
                   title={!canEdit ? 'Requires parsers:edit permission' : 'Fetch and hot-reload profiles from GitHub or bundle URL'}

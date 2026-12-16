@@ -163,6 +163,8 @@ describe('EventViewer aggregate rows', () => {
             time: 1796496112000,
             enrichments,
             'unmapped.jsonPayload.backendTargetProjectNumber': 'projects/792849002245',
+            'unmapped.user': 'vendor-shadow-user',
+            'unmapped.origin_source_types': ['gcp_audit'],
           },
         ],
       });
@@ -179,9 +181,16 @@ describe('EventViewer aggregate rows', () => {
       expect(g.getByText('185.12.59.118:80')).toBeTruthy();
       expect(grid.textContent).not.toContain('[{"data"');
 
-      // Long unmapped field uses flex-wrap row so the value gets full width instead of squashing.
-      const longKey = g.getByText('unmapped.jsonPayload.backendTargetProjectNumber:');
-      expect(longKey.parentElement?.className).toContain('flex-wrap');
+      // Long non-colliding unmapped field strips `unmapped.`, carries a `raw` badge,
+      // and sits inside a flex-wrap row so the value gets full width instead of squashing.
+      const longKey = g.getByText('jsonPayload.backendTargetProjectNumber:');
+      expect(longKey.closest('.flex-wrap')).toBeTruthy();
+      const badges = g.getAllByTestId('vendor-field-badge');
+      expect(badges.length).toBe(2);
+      // Colliding `unmapped.user` keeps its explicit `unmapped.` prefix.
+      expect(g.getByText('unmapped.user:')).toBeTruthy();
+      // Internal bookkeeping key stays hidden from the grid (still in Raw JSON).
+      expect(g.queryByText(/origin_source_types/)).toBeNull();
     }
   });
 });

@@ -86,22 +86,54 @@ export const GROUP_BY_ROW_LIMIT = 20;
 
 /**
  * A bare (unquoted) nPL field reference: an identifier, optionally dotted for
- * OCSF paths (`src_endpoint.ip`, `actor.process.name`) or `ext.` keys.
+ * OCSF paths (`src_endpoint.ip`, `actor.process.name`), `ext.` keys, or RFC
+ * 6901 escaped spill keys (`labels.app~1kubernetes~1io`).
  */
-const NPL_BARE_FIELD = /^[A-Za-z_][A-Za-z0-9_.]*$/;
+const NPL_BARE_FIELD = /^[A-Za-z_](?:[A-Za-z0-9_]|~[01])*(?:\.(?:[A-Za-z0-9_]|~[01])+)*$/;
+
+/**
+ * Double-quoted glued segment for `unmapped."..."` LHS paths parsed by
+ * `parse_glued_quoted_unmapped_segment` (`nanosiem-core/src/query/parser/values.rs`),
+ * which honors `\\`, `\"`, `\n`, `\r`, and `\t` escapes so crafted JSON keys
+ * stay inside a single safe `FieldFilter` LHS token without clause injection.
+ */
+function nplGluedQuotedSegment(seg: string): string {
+  return `"${seg
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')}"`;
+}
 
 /**
  * A field name in a position that expects an identifier (e.g. `stats … by`).
  *
- * UDM/OCSF column names are bare identifiers and dotted OCSF paths parse
- * correctly unquoted — verified against the live query planner, which emits
- * `"src_endpoint.ip"` in the generated SQL either way. But `ext.*` keys come
- * from parsed log data and can carry spaces or punctuation, so anything that is
- * not a plain identifier is quoted (the parser accepts the quoted form in the
- * same position).
+ * UDM/OCSF column names are bare identifiers and dotted OCSF paths (including
+ * RFC 6901 `~0`/`~1` escaped spill keys) parse correctly unquoted — verified
+ * against the live query planner, which emits `"src_endpoint.ip"` in the
+ * generated SQL either way. Keys carrying spaces or punctuation are quoted.
  */
 export function nplFieldRef(field: string): string {
   return NPL_BARE_FIELD.test(field) ? field : nplQuoted(field);
+}
+
+/**
+ * Format a field name for the LHS of a filter predicate (`field="value"` or
+ * `| where field = "value"`):
+ * - Plain identifiers (including dotted OCSF paths and RFC 6901 `~0`/`~1`
+ *   escaped keys like `labels.app~1kubernetes~1io`) remain unquoted.
+ * - Non-identifier `unmapped.<rest>` keys emit `unmapped."<escaped>"`, which
+ *   `nanosiem-core/src/query/parser/values.rs` parses as a single `FieldFilter`
+ *   while escaping `"` and `\` to prevent `OR` clause injection.
+ * - Other non-identifier fields fall back to `nplQuoted(field)`.
+ */
+export function nplFilterFieldRef(field: string): string {
+  if (NPL_BARE_FIELD.test(field)) return field;
+  if (field.startsWith('unmapped.') && field.length > 'unmapped.'.length) {
+    return `unmapped.${nplGluedQuotedSegment(field.slice('unmapped.'.length))}`;
+  }
+  return nplQuoted(field);
 }
 
 /**

@@ -2491,7 +2491,22 @@ fn extract_json_values_for_kind<'j>(
     field: &str,
 ) -> Vec<&'j Value> {
     match kind {
-        JsonFallbackKind::FullOcsfJson => extract_json_values(doc, field),
+        JsonFallbackKind::FullOcsfJson => {
+            let vals = extract_json_values(doc, field);
+            if !vals.is_empty() {
+                return vals;
+            }
+            if CompatAdapter::is_bare_unmapped_fallback_eligible(field) {
+                if let Some(unmapped) = doc.get("unmapped") {
+                    return extract_json_values(unmapped, field);
+                }
+            } else if let Some(bare) = field.strip_prefix("unmapped.") {
+                if CompatAdapter::is_bare_unmapped_fallback_eligible(bare) {
+                    return extract_json_values(doc, bare);
+                }
+            }
+            Vec::new()
+        }
         JsonFallbackKind::UnmappedTail => {
             if let Some(sub) = field.strip_prefix("unmapped.") {
                 let vals = extract_json_values(doc, sub);
@@ -2514,6 +2529,8 @@ fn extract_json_values_for_kind<'j>(
                 vec![doc]
             } else if let Some(sub) = field.strip_prefix("unmapped.") {
                 extract_json_values(doc, sub)
+            } else if CompatAdapter::is_bare_unmapped_fallback_eligible(field) {
+                extract_json_values(doc, field)
             } else {
                 Vec::new()
             }
@@ -2527,7 +2544,20 @@ fn json_get_path_for_kind<'j>(
     path: &str,
 ) -> Option<&'j Value> {
     match kind {
-        JsonFallbackKind::FullOcsfJson => json_get_path(doc, path),
+        JsonFallbackKind::FullOcsfJson => json_get_path(doc, path).or_else(|| {
+            if CompatAdapter::is_bare_unmapped_fallback_eligible(path) {
+                doc.get("unmapped")
+                    .and_then(|unmapped| json_get_path(unmapped, path))
+            } else if let Some(bare) = path.strip_prefix("unmapped.") {
+                if CompatAdapter::is_bare_unmapped_fallback_eligible(bare) {
+                    json_get_path(doc, bare)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }),
         JsonFallbackKind::UnmappedTail => {
             if let Some(sub) = path.strip_prefix("unmapped.") {
                 json_get_path(doc, sub).or_else(|| json_get_path(doc, path))
@@ -2540,9 +2570,12 @@ fn json_get_path_for_kind<'j>(
         JsonFallbackKind::UnmappedObject => {
             if path == "unmapped" {
                 Some(doc)
+            } else if let Some(sub) = path.strip_prefix("unmapped.") {
+                json_get_path(doc, sub)
+            } else if CompatAdapter::is_bare_unmapped_fallback_eligible(path) {
+                json_get_path(doc, path)
             } else {
-                path.strip_prefix("unmapped.")
-                    .and_then(|sub| json_get_path(doc, sub))
+                None
             }
         }
     }
@@ -14361,5 +14394,70 @@ mod tests {
             ),
             "zero-cold Open fast path must return FallbackToDuckDb via Gear-1-only without double-running DuckDB, got {out_zero_cold:?}"
         );
+    }
+
+    #[test]
+    fn cold_parquet_json_fallback_bare_vs_unmapped_parity_on_full_ocsf_and_unmapped_object() {
+        let full_doc = serde_json::json!({
+            "class_uid": 6003,
+            "status": "Success",
+            "unmapped": {
+                "gcp_resource_type": "gce_instance",
+                "jsonPayload": {
+                    "backendTargetProjectNumber": "projects/12345",
+                    "items": [
+                        { "name": "alpha", "tier": "gold" },
+                        { "name": "beta", "tier": "silver" }
+                    ]
+                },
+                "status": "vendor_override"
+            }
+        });
+        let unmapped_doc = full_doc.get("unmapped").unwrap();
+
+        for (doc, kind) in [
+            (&full_doc, JsonFallbackKind::FullOcsfJson),
+            (unmapped_doc, JsonFallbackKind::UnmappedObject),
+        ] {
+            // Flat & dotted nested bare vendor fields match explicit `unmapped.*`
+            for (bare, prefixed, expected) in [
+                ("gcp_resource_type", "unmapped.gcp_resource_type", "gce_instance"),
+                (
+                    "jsonPayload.backendTargetProjectNumber",
+                    "unmapped.jsonPayload.backendTargetProjectNumber",
+                    "projects/12345",
+                ),
+            ] {
+                let bare_vals = extract_json_values_for_kind(doc, kind, bare);
+                let pref_vals = extract_json_values_for_kind(doc, kind, prefixed);
+                assert_eq!(bare_vals, pref_vals, "{kind:?} extract_json_values parity for {bare}");
+                assert_eq!(bare_vals, vec![&serde_json::json!(expected)]);
+
+                let bare_path = json_get_path_for_kind(doc, kind, bare);
+                let pref_path = json_get_path_for_kind(doc, kind, prefixed);
+                assert_eq!(bare_path, pref_path, "{kind:?} json_get_path parity for {bare}");
+                assert_eq!(bare_path, Some(&serde_json::json!(expected)));
+            }
+
+            // Array container lookup (`ArrayElemMatch` path) matches bare vs `unmapped.*`
+            let bare_arr = json_get_path_for_kind(doc, kind, "jsonPayload.items");
+            let pref_arr = json_get_path_for_kind(doc, kind, "unmapped.jsonPayload.items");
+            assert!(matches!(bare_arr, Some(Value::Array(items)) if items.len() == 2));
+            assert_eq!(bare_arr, pref_arr);
+
+            // Collision guard: bare `status` MUST NOT read `unmapped.status`!
+            let pref_status = extract_json_values_for_kind(doc, kind, "unmapped.status");
+            assert_eq!(pref_status, vec![&serde_json::json!("vendor_override")]);
+            let bare_status = extract_json_values_for_kind(doc, kind, "status");
+            match kind {
+                JsonFallbackKind::FullOcsfJson => {
+                    assert_eq!(bare_status, vec![&serde_json::json!("Success")]);
+                }
+                JsonFallbackKind::UnmappedObject => {
+                    assert!(bare_status.is_empty());
+                }
+                JsonFallbackKind::UnmappedTail => unreachable!(),
+            }
+        }
     }
 }

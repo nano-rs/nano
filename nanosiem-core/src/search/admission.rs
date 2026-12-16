@@ -87,6 +87,22 @@ impl QueryPriority {
         }
     }
 
+    /// Storage-engine-aware variant of [`Self::admit_delay`].
+    ///
+    /// ClickHouse deployments retain the exact 250ms [`QueryPriority::Analytics`]
+    /// yield (NAN-709) so Interactive panels win the initial burst race.
+    /// On `nano/spool` (`is_nanostore == true`), dedicated isolated `TierA` /
+    /// `Fast` / `Primary` admission pools already prevent slow panels from
+    /// head-of-line blocking fast KPI panels, so sleeping unconditionally adds
+    /// artificial latency on `>7d` dashboards and hunts.
+    pub fn admit_delay_for_backend(&self, is_nanostore: bool) -> Option<std::time::Duration> {
+        if is_nanostore {
+            None
+        } else {
+            self.admit_delay()
+        }
+    }
+
     /// Returns ClickHouse query settings for this priority level
     pub fn to_ch_settings(&self) -> ClickHouseQuerySettings {
         match self {

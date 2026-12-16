@@ -1168,7 +1168,13 @@ pub(super) fn infer_column_specs(
                         }
                     }
                 }
-                if !matched_scalar && resolve_array_leaf_in_stripe(col, stripe).is_some() {
+                if !matched_scalar
+                    && (resolve_array_leaf_in_stripe(col, stripe).is_some()
+                        || resolved
+                            .physical_paths()
+                            .iter()
+                            .any(|p| resolve_array_leaf_in_stripe(p, stripe).is_some()))
+                {
                     saw_array_leaf = true;
                 }
                 if mixed {
@@ -1274,16 +1280,18 @@ impl<'a> PushdownStripeView<'a> {
         let mut resolved_cache = HashMap::new();
         let uniform_source = single_source_type.is_some() || row_source_types.is_none();
         for f in logical_fields {
+            let rf = CompatAdapter::resolve_field(f, ocsf_version, class_uid, single_source_type);
             if !arrays.is_empty() && !batch.columns.contains_key(f) {
-                if let Some(target) = resolve_array_leaf_in_loaded(f, arrays) {
+                if let Some(target) = resolve_array_leaf_in_loaded(f, arrays).or_else(|| {
+                    rf.candidates
+                        .iter()
+                        .find_map(|c| resolve_array_leaf_in_loaded(&c.physical_path, arrays))
+                }) {
                     array_leaf_map.insert(f.to_string(), target);
                 }
             }
             if uniform_source && !resolved_cache.contains_key(f) {
-                resolved_cache.insert(
-                    f.to_string(),
-                    CompatAdapter::resolve_field(f, ocsf_version, class_uid, single_source_type),
-                );
+                resolved_cache.insert(f.to_string(), rf);
             }
         }
         Self {
@@ -1526,13 +1534,22 @@ impl<'a> PushdownStripeView<'a> {
         if !raw.is_empty() {
             return raw;
         }
-        // Fallback into `unmapped_tail` for unshredded `unmapped.*` and spilled `#513+` root cols.
+        // Fallback into `unmapped_tail` for unshredded `unmapped.*` (including bare vendor
+        // fields whose compat candidates include `unmapped.<logical_path>`) and spilled `#513+`
+        // root cols.
         if let Some(tail_str) = self.batch.column(UNMAPPED_TAIL_COLUMN).and_then(|c| c.as_str(row_idx)) {
             if tail_str.starts_with('{') {
                 if let Ok(tail_json) = serde_json::from_str::<Value>(tail_str) {
                     if let Some(v) = logical_path
                         .strip_prefix("unmapped.")
                         .and_then(|bare| json_get_path(&tail_json, bare))
+                        .or_else(|| {
+                            resolved.candidates.iter().find_map(|c| {
+                                c.physical_path
+                                    .strip_prefix("unmapped.")
+                                    .and_then(|bare| json_get_path(&tail_json, bare))
+                            })
+                        })
                         .or_else(|| {
                             tail_json
                                 .get("__spilled_root__")
@@ -1986,6 +2003,13 @@ pub(super) fn push_array_paths_for_logical(
 ) {
     if let Some((arr_path, _)) = resolve_array_leaf_in_stripe(logical, s_dir) {
         out.insert(arr_path);
+        return;
+    }
+    if CompatAdapter::is_bare_unmapped_fallback_eligible(logical) {
+        let unmapped = format!("unmapped.{logical}");
+        if let Some((arr_path, _)) = resolve_array_leaf_in_stripe(&unmapped, s_dir) {
+            out.insert(arr_path);
+        }
     }
 }
 
@@ -8861,6 +8885,9 @@ where
                         overwritten.insert(m.to.clone());
                     }
                     rename_map.insert(from, m.to.clone());
+                    // Register `m.to` as derived unconditionally (even when `m.from` is absent
+                    // from `st.cur_cols`) so downstream stages never remap `m.to` to `unmapped.<to>`.
+                    st.derived_fields.insert(m.to.clone());
                 }
                 let mut entries: Vec<(String, String)> = Vec::new();
                 let mut next_types = HashMap::new();
@@ -15366,13 +15393,24 @@ mod tests {
         rbac.tenant_id = Some(test_tenant.clone());
         let scope = ScopeSet::unrestricted();
 
-        // 1. Hold all `per_tenant_cap()` permits for this dedicated `test_tenant` so we saturate
-        //    this tenant's DuckDB gate budget WITHOUT starving unrelated parallel tests, and
-        //    cancel after 80ms: federated cold+hot pushdown MUST wait on the gate and fail on
-        //    cancellation rather than bypassing the gate ungated!
+        // 1. Hold 1 sibling tenant permit + all `per_tenant_cap()` permits for `test_tenant` so
+        //    work-conserving fairness engages immediately and saturates `test_tenant`'s budget
+        //    (without locking out unrelated parallel tests on >= 8-slot hosts), then cancel after
+        //    80ms: federated cold+hot pushdown MUST wait on the gate and fail on cancellation
+        //    rather than bypassing the gate ungated!
         let gate = global_duckdb_concurrency_gate();
         let tenant_cap = gate.per_tenant_cap().max(1);
-        let mut held = Vec::with_capacity(tenant_cap);
+        let mut held = Vec::with_capacity(tenant_cap + 1);
+        if gate.max_concurrent() > 1 {
+            held.push(
+                gate.acquire_timeout_for(
+                    Some("__federated_cancel_sibling_guard__"),
+                    std::time::Duration::from_secs(10),
+                    None,
+                )
+                .expect("acquire sibling guard gate permit"),
+            );
+        }
         for _ in 0..tenant_cap {
             held.push(
                 gate.acquire_timeout_for(
@@ -18910,5 +18948,63 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duckdb_pushdown_rename_absent_source_marks_target_derived_not_unmapped() {
+        fn extract_cmds(q: &nanosiem_core::query::Query) -> Vec<Command> {
+            match q {
+                nanosiem_core::query::Query::Search(_) => Vec::new(),
+                nanosiem_core::query::Query::Piped { source, command } => {
+                    let mut cmds = extract_cmds(source);
+                    cmds.push(command.clone());
+                    cmds
+                }
+            }
+        }
+        let q = nanosiem_core::query::parse_query(
+            r#"* | rename absent_src_field as custom_renamed | where custom_renamed="needle" | table custom_renamed"#,
+        )
+        .unwrap();
+        let cmds = extract_cmds(&q);
+        let initial_cols = vec![
+            "event_time_ms".to_string(),
+            "device.hostname".to_string(),
+            "unmapped.custom_renamed".to_string(),
+        ];
+        let mut initial_types = HashMap::new();
+        initial_types.insert("event_time_ms".to_string(), DataType::Int64);
+        initial_types.insert("device.hostname".to_string(), DataType::Utf8);
+        initial_types.insert("unmapped.custom_renamed".to_string(), DataType::Utf8);
+
+        let compiled = compile_duckdb_pipeline_with_opts(
+            "base_rel",
+            &initial_cols,
+            &initial_types,
+            &HashSet::new(),
+            &cmds,
+            1_765_000_000_000,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("compile_duckdb_pipeline_with_opts must succeed");
+        let after_rename = compiled
+            .sql
+            .split_once("\"_p1\"")
+            .map(|(_, rest)| rest)
+            .expect("compiled SQL must contain downstream CTE _p1");
+        assert!(
+            !after_rename.contains("\"unmapped.custom_renamed\""),
+            "downstream stages after rename must treat renamed target as derived (not unmapped.custom_renamed): {}",
+            compiled.sql
+        );
+        assert!(
+            after_rename.contains("AS \"custom_renamed\""),
+            "downstream table stage must project derived custom_renamed: {}",
+            compiled.sql
+        );
     }
 }

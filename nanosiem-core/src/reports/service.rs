@@ -28,10 +28,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use futures::stream::{self, StreamExt};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use thiserror::Error;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -59,6 +61,24 @@ tokio::task_local! {
     /// and piped identity enrichment (`| resolve_identity`, `| asset`) may read
     /// `EntityDirectorySnapshot` inside the current async task (Fable R1 P1-1 / P1-2 / P2-9).
     static ENRICHMENT_VIEWS_ALLOWED: bool;
+
+    /// Task-local flag indicating whether the active report execution was triggered by the
+    /// background scheduler (`true`) vs. an interactive manual run (`false`), so `nano/spool`
+    /// routes scheduled report queries to the `Background` query lane without starving
+    /// interactive analysts.
+    static SCHEDULED_REPORT_EXECUTION: bool;
+}
+
+/// Bind whether the active report run is scheduled (`true`) or manual (`false`).
+async fn with_scheduled_report_execution<F, T>(is_scheduled: bool, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    SCHEDULED_REPORT_EXECUTION.scope(is_scheduled, fut).await
+}
+
+fn current_report_is_scheduled() -> bool {
+    SCHEDULED_REPORT_EXECUTION.try_with(|v| *v).unwrap_or(false)
 }
 
 /// Bind an explicit `enrichments:view` grant for the duration of `fut`.
@@ -132,6 +152,63 @@ fn default_max_concurrent_runs_for_mem_mib(mem_mib: Option<u64>) -> usize {
         Some(mib) if mib <= 5_120 => 1,
         _ => 2,
     }
+}
+
+/// Dynamic scheduled/manual report concurrency ceiling on `nano/spool`, scaled
+/// from cgroup/host RAM and CPU via [`nano_budget::RuntimeResourceBudget`].
+///
+/// ClickHouse deployments continue using [`default_max_concurrent_runs_for_mem_mib`]
+/// and the 1-at-a-time scheduler loop so ClickHouse memory/concurrency budgets
+/// stay 100% unchanged.
+fn nano_max_concurrent_report_runs(budget: &nano_budget::RuntimeResourceBudget) -> usize {
+    let mem_mib = budget.memory_mib();
+    let cpus = budget.effective_cpus.max(1);
+    let by_mem = if mem_mib <= 2_560 {
+        1
+    } else if mem_mib <= 5_120 {
+        2
+    } else if mem_mib <= 10_240 {
+        4
+    } else if mem_mib <= 20_480 {
+        6
+    } else if mem_mib <= 40_960 {
+        8
+    } else {
+        ((mem_mib / 8_192) as usize).clamp(8, 12)
+    };
+    by_mem.min(cpus).max(1)
+}
+
+/// Bounded in-flight dashboard panel concurrency inside `produce_dashboard` on
+/// `nano/spool`, scaled from RAM and CPU (`2..=8`). ClickHouse deployments keep
+/// `1` (serial) to preserve existing ClickHouse query pressure limits.
+fn nano_dashboard_panel_concurrency(budget: &nano_budget::RuntimeResourceBudget) -> usize {
+    let mem_mib = budget.memory_mib();
+    let cpus = budget.effective_cpus.max(1);
+    let by_mem = if mem_mib <= 2_560 {
+        2
+    } else if mem_mib <= 5_120 {
+        4
+    } else if mem_mib <= 10_240 {
+        6
+    } else {
+        8
+    };
+    by_mem.min(cpus.saturating_mul(2).max(2)).clamp(2, 8)
+}
+
+fn dashboard_panel_concurrency_for_backend(is_nanostore: bool) -> usize {
+    if !is_nanostore {
+        return 1;
+    }
+    std::env::var("REPORT_DASHBOARD_PANEL_CONCURRENCY")
+        .ok()
+        .filter(|v| !nano_budget::is_auto_or_empty(v))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 16))
+        .unwrap_or_else(|| {
+            nano_dashboard_panel_concurrency(nano_budget::RuntimeResourceBudget::detect())
+        })
 }
 
 fn default_result_row_cap_for_mem_mib(mem_mib: Option<u64>) -> usize {
@@ -244,11 +321,50 @@ fn exec_semaphore() -> &'static Arc<Semaphore> {
             default_max_concurrent_runs_for_mem_mib(effective_container_memory_mib());
         let permits = std::env::var("REPORT_MAX_CONCURRENT_RUNS")
             .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(default_permits)
             .max(1);
         Arc::new(Semaphore::new(permits))
     })
+}
+
+fn nano_exec_max_permits() -> usize {
+    static NANO_MAX: OnceLock<usize> = OnceLock::new();
+    *NANO_MAX.get_or_init(|| {
+        let default_permits =
+            nano_max_concurrent_report_runs(nano_budget::RuntimeResourceBudget::detect());
+        std::env::var("REPORT_MAX_CONCURRENT_RUNS")
+            .ok()
+            .filter(|v| !nano_budget::is_auto_or_empty(v))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(default_permits)
+            .max(1)
+    })
+}
+
+/// Maximum permits the background report scheduler may hold concurrently out of
+/// `total_permits`. When `total_permits >= 2`, reserves 1 permit for interactive
+/// manual `trigger_now` runs so idle scheduler polls never cause spurious `429 Busy`.
+fn scheduled_run_cap(total_permits: usize) -> usize {
+    if total_permits >= 2 {
+        total_permits - 1
+    } else {
+        1
+    }
+}
+
+fn nano_exec_semaphore() -> &'static Arc<Semaphore> {
+    static NANO_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    NANO_SEM.get_or_init(|| Arc::new(Semaphore::new(nano_exec_max_permits())))
+}
+
+fn exec_semaphore_for_backend(is_nanostore: bool) -> &'static Arc<Semaphore> {
+    if is_nanostore {
+        nano_exec_semaphore()
+    } else {
+        exec_semaphore()
+    }
 }
 
 /// Terminal decision from an isolated execution.
@@ -276,6 +392,29 @@ struct ExecutionOutput {
     requires_search_sql: bool,
     /// P2-4 (R2-14): whether the authorized source snapshot required `enrichments:view`.
     requires_enrichments_view: bool,
+}
+
+/// Decide whether a zero-I/O metadata provenance result may replace the companion scan.
+///
+/// - Exact-for-filters (`*` and/or exact `class_uid`/`source_type` predicates): always accepted.
+/// - Selective filters (`exact_for_filters == false`): accepted when `source_types` is disjoint
+///   from the restricted-source registry (zero risk of false 403 download denial); falls back
+///   to the exact companion scan whenever it intersects a restricted source or the registry
+///   could not be read.
+fn metadata_provenance_acceptable(
+    meta: &crate::search::external_executor::MetadataProvenanceResolution,
+    restricted: Option<&BTreeSet<String>>,
+) -> bool {
+    if meta.source_types.is_empty() {
+        return false;
+    }
+    if meta.exact_for_filters {
+        return true;
+    }
+    match restricted {
+        Some(reg) => meta.source_types.is_disjoint(reg),
+        None => false,
+    }
 }
 
 /// F-31: authorization predicate for downloading (or seeing the artifact
@@ -347,6 +486,21 @@ impl ReportService {
 
     pub fn repository(&self) -> &ReportRepository {
         &self.repository
+    }
+
+    fn is_nanostore(&self) -> bool {
+        self.search_service.has_external_executor()
+    }
+
+    /// Route scheduled `nano/spool` report panel and companion queries to the
+    /// `Background` query lane so unattended reports never starve interactive
+    /// analysts. ClickHouse keeps `None` (exact legacy behavior).
+    fn panel_query_priority(&self, is_scheduled: bool) -> Option<String> {
+        if self.is_nanostore() && is_scheduled {
+            Some("background".to_string())
+        } else {
+            None
+        }
     }
 
     // ==================== DEFINITION CRUD ====================
@@ -544,7 +698,7 @@ impl ReportService {
     ) -> Result<Uuid, ReportError> {
         let def = self.get_definition(id).await?;
 
-        let permit = exec_semaphore()
+        let permit = exec_semaphore_for_backend(self.is_nanostore())
             .clone()
             .try_acquire_owned()
             .map_err(|_| ReportError::Busy)?;
@@ -725,11 +879,15 @@ impl ReportService {
                                 // companion provenance, dashboard panels) so nanostore segment
                                 // isolation, entity-directory RBAC, and GDPR Art. 17 redaction hold
                                 // even inside spawned manual & scheduled report worker tasks.
+                                let is_scheduled = triggered_by == "schedule";
                                 let produce = crate::search::external_executor::with_gdpr_tenant(
                                     tenant_id,
-                                    with_enrichment_views_access(
-                                        allow_enrichment_views,
-                                        self.produce(def, &scope, &authorization),
+                                    with_scheduled_report_execution(
+                                        is_scheduled,
+                                        with_enrichment_views_access(
+                                            allow_enrichment_views,
+                                            self.produce(def, &scope, &authorization),
+                                        ),
                                     ),
                                 );
                                 let produced = match audit_scope {
@@ -963,6 +1121,23 @@ impl ReportService {
         }
     }
 
+    /// Fail-closed restricted-registry loader for metadata provenance exactness checks.
+    /// Returns `None` on DB error so selective queries fall back to the exact companion scan.
+    async fn try_restricted_registry(&self) -> Option<BTreeSet<String>> {
+        match sqlx::query_scalar::<_, String>("SELECT source_type FROM restricted_source_types")
+            .fetch_all(&self.pool)
+            .await
+        {
+            Ok(rows) => Some(
+                rows.into_iter()
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            ),
+            Err(_) => None,
+        }
+    }
+
     /// F-31: derive `(source_types, complete)` for ONE rendered result set.
     ///
     /// - No rows → `({}, true)`: an empty artifact has nothing to protect.
@@ -984,6 +1159,7 @@ impl ReportService {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         scope: &ScopeSet,
+        is_scheduled: bool,
     ) -> (BTreeSet<String>, bool) {
         if rows.is_empty() {
             return (BTreeSet::new(), true);
@@ -1008,13 +1184,43 @@ impl ReportService {
         } else {
             "source_type"
         };
-        let bases = match companion_query
-            .and_then(|q| report_companion_queries_for_field(q, group_field))
-        {
+        let Some(raw_query) = companion_query else {
+            return (direct, false);
+        };
+        let bases = match report_companion_queries_for_field(raw_query, group_field) {
             Some(bases) => bases,
             None => return (direct, false),
         };
         let mut union = direct;
+
+        // `nano/spool` native provenance fast path: read touched `source_type`s
+        // directly from in-memory segment catalog metadata (zero I/O) and skip
+        // the redundant 2nd provenance scan per panel. Falls through cleanly to
+        // the companion scan whenever metadata is absent/incomplete, or when a
+        // selective query over-approximates into a restricted source type (avoiding
+        // false 403 download denials for restricted viewers).
+        if self.is_nanostore() {
+            let tr = TimeRangeInput::new(start, end);
+            if let Ok(Some(meta)) = self
+                .search_service
+                .resolve_window_source_types_from_metadata(raw_query, &tr, scope)
+                .await
+            {
+                if !meta.source_types.is_empty() {
+                    let restricted = if meta.exact_for_filters {
+                        None
+                    } else {
+                        self.try_restricted_registry().await
+                    };
+                    if metadata_provenance_acceptable(&meta, restricted.as_ref()) {
+                        union.extend(meta.source_types);
+                        return (union, true);
+                    }
+                }
+            }
+        }
+
+        let priority = self.panel_query_priority(is_scheduled);
         for base in bases {
             // Audit-strip the companion exactly as the main query is stripped; a
             // strip error means we can't trust it → incomplete.
@@ -1034,7 +1240,7 @@ impl ReportService {
                 table_view: false,
                 request_id: None,
                 async_mode: false,
-                priority: None,
+                priority: priority.clone(),
                 dataset: None,
             };
             match self.search_service.search(req, scope).await {
@@ -1061,10 +1267,11 @@ impl ReportService {
         scope: &ScopeSet,
         authorization: &ReportExecutionAuthorization,
     ) -> Result<ExecutionOutput, ReportError> {
+        let is_scheduled = current_report_is_scheduled();
         let requires_enrichments_view = authorization.requires_enrichments_view();
         match def.source_type {
             ReportSourceType::Search => {
-                self.produce_search(def, scope, requires_enrichments_view)
+                self.produce_search(def, scope, requires_enrichments_view, is_scheduled)
                     .await
             }
             ReportSourceType::Dashboard => {
@@ -1081,6 +1288,7 @@ impl ReportService {
                     dashboard_authorization.dashboard(),
                     dashboard_authorization.requires_search_sql(),
                     requires_enrichments_view,
+                    is_scheduled,
                 )
                 .await
             }
@@ -1092,6 +1300,7 @@ impl ReportService {
         def: &ReportDefinition,
         scope: &ScopeSet,
         requires_enrichments_view: bool,
+        is_scheduled: bool,
     ) -> Result<ExecutionOutput, ReportError> {
         let query = def
             .source_query
@@ -1107,6 +1316,12 @@ impl ReportService {
         let safe_query =
             enforce_non_audit_query(&query).map_err(|e| ReportError::Execution(e.to_string()))?;
 
+        let search_priority = if self.is_nanostore() && is_scheduled {
+            "background"
+        } else {
+            "analytics"
+        };
+
         let req = SearchRequest {
             query: safe_query,
             time_range: TimeRangeInput::new(start, now),
@@ -1120,10 +1335,10 @@ impl ReportService {
             request_id: None,
             async_mode: false,
             // Run report exports in the analytics/background lane so `nano/spool`
-            // routes them to `SearchLane::HeavyLongHaul` (up to REPORT_RESULT_ROW_CAP
-            // = 50,000 rows instead of the 10,000-row interactive cap) and keeps
-            // ClickHouse interactive traffic isolated.
-            priority: Some("analytics".to_string()),
+            // routes them to `QueryLane::Background` / `SearchLane::HeavyLongHaul`
+            // (up to REPORT_RESULT_ROW_CAP = 50,000 rows instead of the 10,000-row
+            // interactive cap) and keeps ClickHouse interactive traffic isolated.
+            priority: Some(search_priority.to_string()),
             dataset: None,
         };
 
@@ -1177,7 +1392,7 @@ impl ReportService {
         // ORIGINAL (not audit-stripped) query as the companion base; the
         // companion runs owner-scoped so it reflects exactly what the owner saw.
         let (mut source_types, complete) = self
-            .source_types_for_result(Some(query.as_str()), &rows, start, now, scope)
+            .source_types_for_result(Some(query.as_str()), &rows, start, now, scope, is_scheduled)
             .await;
         if !complete {
             source_types.extend(self.restricted_registry().await);
@@ -1202,31 +1417,66 @@ impl ReportService {
         dashboard: &Dashboard,
         requires_search_sql: bool,
         requires_enrichments_view: bool,
+        is_scheduled: bool,
     ) -> Result<ExecutionOutput, ReportError> {
         let now = Utc::now();
         let start = now - chrono::Duration::seconds(def.time_range_seconds.max(1));
 
-        let panels = dashboard.panels.as_array().cloned().unwrap_or_default();
-        let mut outputs = Vec::new();
+        let panels: Vec<Value> = dashboard
+            .panels
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .take(MAX_DASHBOARD_PANELS)
+            .collect();
+
+        // On `nano/spool`, parallelize panel queries (+ provenance resolution)
+        // inside this task using bounded `buffer_unordered` so task-local tenant,
+        // `enrichments:view`, and denied-source-audit scopes stay bound cleanly
+        // while preserving deterministic panel order in the rendered HTML.
+        // ClickHouse keeps concurrency = 1 (strictly serial).
+        let panel_concurrency = dashboard_panel_concurrency_for_backend(self.is_nanostore());
+        let mut completed: Vec<(usize, PanelOutput, BTreeSet<String>, bool)> =
+            stream::iter(panels.into_iter().enumerate())
+                .map(|(idx, panel)| async move {
+                    let out = self.run_panel(&panel, start, now, scope, is_scheduled).await;
+                    // Only piped-mode panels with a query are companionable; SQL panels
+                    // (and query-less widgets) that dropped source_type force incomplete.
+                    let mode = panel
+                        .get("queryMode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("piped");
+                    let query = panel.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let companion = if mode != "sql" && !query.trim().is_empty() {
+                        Some(query)
+                    } else {
+                        None
+                    };
+                    let (types, complete) = self
+                        .source_types_for_result(
+                            companion,
+                            &out.rows,
+                            start,
+                            now,
+                            scope,
+                            is_scheduled,
+                        )
+                        .await;
+                    (idx, out, types, complete)
+                })
+                .buffer_unordered(panel_concurrency)
+                .collect()
+                .await;
+        completed.sort_by_key(|(idx, _, _, _)| *idx);
+
+        let mut outputs = Vec::with_capacity(completed.len());
         // F-31: the dashboard artifact aggregates every panel, so its manifest is
         // the UNION of the panels' source types, and it is COMPLETE only if every
         // panel that produced rows had a trustworthy per-panel manifest.
         let mut union: BTreeSet<String> = BTreeSet::new();
         let mut all_complete = true;
-        for panel in panels.iter().take(MAX_DASHBOARD_PANELS) {
-            let out = self.run_panel(panel, start, now, scope).await;
-            // Only piped-mode panels with a query are companionable; SQL panels
-            // (and query-less widgets) that dropped source_type force incomplete.
-            let mode = panel.get("queryMode").and_then(|v| v.as_str()).unwrap_or("piped");
-            let query = panel.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let companion = if mode != "sql" && !query.trim().is_empty() {
-                Some(query)
-            } else {
-                None
-            };
-            let (types, complete) = self
-                .source_types_for_result(companion, &out.rows, start, now, scope)
-                .await;
+        for (_, out, types, complete) in completed {
             union.extend(types);
             all_complete = all_complete && complete;
             outputs.push(out);
@@ -1276,6 +1526,7 @@ impl ReportService {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         scope: &ScopeSet,
+        is_scheduled: bool,
     ) -> PanelOutput {
         let title = panel
             .get("title")
@@ -1349,6 +1600,7 @@ impl ReportService {
                 )
                 .await
         } else {
+            let priority = self.panel_query_priority(is_scheduled);
             match enforce_non_audit_query(&query) {
                 Ok(safe) => {
                     self.search_service
@@ -1364,7 +1616,7 @@ impl ReportService {
                             table_view: false,
                             request_id: None,
                             async_mode: false,
-                            priority: None,
+                            priority,
                             dataset: None,
                         },
                         // OWNER-SCOPED (NAN-1809): the report owner's per-source
@@ -1458,52 +1710,165 @@ impl ReportService {
             }
         };
         let stale_timeout = stale_timeout_secs();
-        info!(node_id = %node_id, poll_interval_secs, "Starting report scheduler loop");
+        let is_nanostore = self.is_nanostore();
+        info!(
+            node_id = %node_id,
+            poll_interval_secs,
+            is_nanostore,
+            "Starting report scheduler loop"
+        );
 
-        loop {
-            if shutdown.is_cancelled() {
-                break;
-            }
+        if !is_nanostore {
+            // ClickHouse: preserve exact 1-at-a-time scheduled report execution per node.
+            loop {
+                if shutdown.is_cancelled() {
+                    break;
+                }
 
-            // Take a run slot BEFORE claiming. Claiming first and then waiting for
-            // capacity would hold a claim while blocked, risking a stale-reclaim
-            // of work we haven't started. The permit is held across the run.
-            let permit = match shutdown
-                .run_until_cancelled(exec_semaphore().clone().acquire_owned())
-                .await
-            {
-                None => break,
-                Some(Ok(p)) => p,
-                Some(Err(_)) => break, // semaphore closed — shutting down
-            };
+                // Take a run slot BEFORE claiming. Claiming first and then waiting for
+                // capacity would hold a claim while blocked, risking a stale-reclaim
+                // of work we haven't started. The permit is held across the run.
+                let permit = match shutdown
+                    .run_until_cancelled(exec_semaphore().clone().acquire_owned())
+                    .await
+                {
+                    None => break,
+                    Some(Ok(p)) => p,
+                    Some(Err(_)) => break, // semaphore closed — shutting down
+                };
 
-            let mut ran = false;
-            let claim = self
-                .repository
-                .claim_due_definitions(1, &node_id, stale_timeout);
-            match shutdown.run_until_cancelled(claim).await {
-                None => break,
-                Some(Ok(claimed)) => {
-                    ran = !claimed.is_empty();
-                    for c in claimed {
-                        self.run_claimed(c, &node_id).await;
+                let mut ran = false;
+                let claim = self
+                    .repository
+                    .claim_due_definitions(1, &node_id, stale_timeout);
+                match shutdown.run_until_cancelled(claim).await {
+                    None => break,
+                    Some(Ok(claimed)) => {
+                        ran = !claimed.is_empty();
+                        for c in claimed {
+                            self.run_claimed(c, &node_id).await;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        warn!(error = %e, "Report scheduler: failed to claim due definitions")
                     }
                 }
-                Some(Err(e)) => warn!(error = %e, "Report scheduler: failed to claim due definitions"),
-            }
-            drop(permit);
+                drop(permit);
 
-            if ran {
-                tokio::task::yield_now().await;
-                continue;
+                if ran {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+
+                if shutdown
+                    .run_until_cancelled(tokio::time::sleep(Duration::from_secs(poll_interval_secs)))
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
+            }
+        } else {
+            // `nano/spool`: scale concurrent scheduled report runs dynamically via
+            // `nano_budget` / `nano_exec_semaphore()`, reserving 1 permit for
+            // interactive manual `trigger_now` runs whenever `total_permits >= 2`
+            // so idle scheduler polls never cause spurious `429 Busy`.
+            let total_permits = nano_exec_max_permits();
+            let scheduler_cap = scheduled_run_cap(total_permits);
+            let sem = exec_semaphore_for_backend(true);
+            let mut in_flight: JoinSet<()> = JoinSet::new();
+
+            loop {
+                while let Some(res) = in_flight.try_join_next() {
+                    if let Err(e) = res {
+                        warn!(error = %e, "Report scheduler: spawned run task failed");
+                    }
+                }
+                if shutdown.is_cancelled() {
+                    break;
+                }
+
+                // Never hold more than `scheduler_cap` concurrent scheduled permits so
+                // interactive `trigger_now` always keeps a reserved slot when `total >= 2`.
+                while in_flight.len() >= scheduler_cap {
+                    match shutdown.run_until_cancelled(in_flight.join_next()).await {
+                        None => break,
+                        Some(Some(Ok(()))) => {}
+                        Some(Some(Err(e))) => {
+                            warn!(error = %e, "Report scheduler: spawned run task failed");
+                        }
+                        Some(None) => break,
+                    }
+                }
+                if shutdown.is_cancelled() {
+                    break;
+                }
+
+                let remaining_cap = scheduler_cap.saturating_sub(in_flight.len()).min(16);
+                let first_permit = match shutdown
+                    .run_until_cancelled(sem.clone().acquire_owned())
+                    .await
+                {
+                    None => break,
+                    Some(Ok(p)) => p,
+                    Some(Err(_)) => break,
+                };
+
+                let mut permits = vec![first_permit];
+                let manual_reserve = usize::from(total_permits >= 2);
+                while permits.len() < remaining_cap && sem.available_permits() > manual_reserve {
+                    match sem.clone().try_acquire_owned() {
+                        Ok(extra) => permits.push(extra),
+                        Err(_) => break,
+                    }
+                }
+
+                let claim_limit = permits.len() as i64;
+                let claim = self
+                    .repository
+                    .claim_due_definitions(claim_limit, &node_id, stale_timeout);
+                let mut claimed_any = false;
+                match shutdown.run_until_cancelled(claim).await {
+                    None => break,
+                    Some(Ok(claimed)) => {
+                        claimed_any = !claimed.is_empty();
+                        for c in claimed {
+                            if let Some(permit) = permits.pop() {
+                                let svc = self.clone();
+                                let nid = node_id.clone();
+                                in_flight.spawn(async move {
+                                    let _permit = permit;
+                                    svc.run_claimed(c, &nid).await;
+                                });
+                            }
+                        }
+                    }
+                    Some(Err(e)) => {
+                        warn!(error = %e, "Report scheduler: failed to claim due definitions")
+                    }
+                }
+                // Release any unclaimed permits immediately before sleeping/looping.
+                drop(permits);
+
+                if claimed_any {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+
+                if shutdown
+                    .run_until_cancelled(tokio::time::sleep(Duration::from_secs(poll_interval_secs)))
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
             }
 
-            if shutdown
-                .run_until_cancelled(tokio::time::sleep(Duration::from_secs(poll_interval_secs)))
-                .await
-                .is_none()
-            {
-                break;
+            // Drain any active scheduled runs cleanly on shutdown so DB claims release.
+            while let Some(res) = in_flight.join_next().await {
+                if let Err(e) = res {
+                    warn!(error = %e, "Report scheduler: spawned run task failed during shutdown");
+                }
             }
         }
 
@@ -1937,5 +2302,367 @@ mod memory_scaling_tests {
         .await;
         assert!(allowed);
         assert!(!current_enrichment_views_access());
+    }
+
+    #[test]
+    fn wave3_nanostore_report_concurrency_scales_dynamically_while_clickhouse_stays_conservative() {
+        use nano_budget::{RuntimeResourceBudget, GIB};
+
+        // ClickHouse panel concurrency stays strictly serial (1).
+        assert_eq!(dashboard_panel_concurrency_for_backend(false), 1);
+
+        // nano/spool scheduled run concurrency scales dynamically via nano_budget.
+        let b2 = RuntimeResourceBudget::for_testing(2 * GIB, 2);
+        let b4 = RuntimeResourceBudget::for_testing(4 * GIB, 2);
+        let b8 = RuntimeResourceBudget::for_testing(8 * GIB, 4);
+        let b16 = RuntimeResourceBudget::for_testing(16 * GIB, 8);
+        let b32 = RuntimeResourceBudget::for_testing(32 * GIB, 16);
+        let b64 = RuntimeResourceBudget::for_testing(64 * GIB, 16);
+        let b128 = RuntimeResourceBudget::for_testing(128 * GIB, 32);
+
+        assert_eq!(nano_max_concurrent_report_runs(&b2), 1);
+        assert_eq!(nano_max_concurrent_report_runs(&b4), 2);
+        assert_eq!(nano_max_concurrent_report_runs(&b8), 4);
+        assert_eq!(nano_max_concurrent_report_runs(&b16), 6);
+        assert_eq!(nano_max_concurrent_report_runs(&b32), 8);
+        assert_eq!(nano_max_concurrent_report_runs(&b64), 8);
+        assert_eq!(nano_max_concurrent_report_runs(&b128), 12);
+
+        // High-RAM low-CPU container respects CPU bound.
+        let low_cpu = RuntimeResourceBudget::for_testing(64 * GIB, 2);
+        assert_eq!(nano_max_concurrent_report_runs(&low_cpu), 2);
+
+        // nano/spool dashboard panel parallelism scales 2..=8.
+        assert_eq!(nano_dashboard_panel_concurrency(&b2), 2);
+        assert_eq!(nano_dashboard_panel_concurrency(&b4), 4);
+        assert_eq!(nano_dashboard_panel_concurrency(&b8), 6);
+        assert_eq!(nano_dashboard_panel_concurrency(&b16), 8);
+        assert_eq!(nano_dashboard_panel_concurrency(&b64), 8);
+    }
+
+    #[tokio::test]
+    async fn wave3_produce_dashboard_parallelizes_skips_redundant_provenance_and_routes_background() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+        use crate::search::service::{
+            DynamicFieldBucket, DynamicFieldInventory, FieldStatsOutcome, RawSqlAuditAccess,
+        };
+        use crate::search::{
+            ExternalSearchExecutor, FieldValueInfo, SearchError, SearchResponse,
+        };
+
+        struct RecordingNanoReportExecutor {
+            native_provenance: Option<BTreeSet<String>>,
+            in_flight: AtomicUsize,
+            peak_in_flight: AtomicUsize,
+            search_calls: AtomicUsize,
+            priorities_seen: StdMutex<Vec<Option<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ExternalSearchExecutor for RecordingNanoReportExecutor {
+            async fn execute_search(
+                &self,
+                request: SearchRequest,
+                _scope: &ScopeSet,
+            ) -> Result<SearchResponse, SearchError> {
+                let now_in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_in_flight
+                    .fetch_max(now_in_flight, Ordering::SeqCst);
+                self.search_calls.fetch_add(1, Ordering::SeqCst);
+                self.priorities_seen
+                    .lock()
+                    .unwrap()
+                    .push(request.priority.clone());
+
+                // Hold briefly so concurrent panel tasks overlap deterministically.
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                let rows = if request.query.contains("metadata.log_source") {
+                    vec![json!({"metadata.log_source": "windows_sysmon", "count": 5})]
+                } else {
+                    vec![json!({"host": request.query, "count": 5})]
+                };
+                Ok(SearchResponse {
+                    results: rows,
+                    total_count: 1,
+                    execution_time_ms: 1,
+                    server_wall_ms: None,
+                    queue_wait_ms: None,
+                    fields: vec![],
+                    generated_sql: None,
+                    histogram: None,
+                    warnings: None,
+                    cost_score: None,
+                    display_type: None,
+                    column_order: Some(vec!["host".to_string(), "count".to_string()]),
+                    truncated: false,
+                })
+            }
+
+            async fn get_field_stats(
+                &self,
+                _query: &str,
+                _time_range: &TimeRangeInput,
+                _requested_columns: Option<&[String]>,
+                _dataset: Option<&str>,
+                _scope: &ScopeSet,
+            ) -> Result<FieldStatsOutcome, SearchError> {
+                unimplemented!()
+            }
+
+            async fn get_field_values(
+                &self,
+                _field: &str,
+                _query: &str,
+                _time_range: &TimeRangeInput,
+                _limit: usize,
+                _dataset: Option<&str>,
+                _scope: &ScopeSet,
+            ) -> Result<Vec<FieldValueInfo>, SearchError> {
+                unimplemented!()
+            }
+
+            async fn fetch_log_by_id(
+                &self,
+                _id: &str,
+                _time_range: Option<&TimeRangeInput>,
+                _source_type: Option<&str>,
+                _scope: &ScopeSet,
+            ) -> Result<Option<Value>, SearchError> {
+                unimplemented!()
+            }
+
+            async fn get_dynamic_field_inventory(
+                &self,
+                _bucket: DynamicFieldBucket,
+                _query: Option<&str>,
+                _time_range: Option<&TimeRangeInput>,
+                _scope: &ScopeSet,
+            ) -> Result<DynamicFieldInventory, SearchError> {
+                unimplemented!()
+            }
+
+            async fn explain(
+                &self,
+                _query: &str,
+                _time_range: &TimeRangeInput,
+                _table_view: bool,
+                _dataset: Option<&str>,
+                _scope: &ScopeSet,
+            ) -> Result<String, SearchError> {
+                unimplemented!()
+            }
+
+            async fn execute_raw_sql(
+                &self,
+                _request: RawSqlRequest,
+                _scope: &ScopeSet,
+                _audit: RawSqlAuditAccess,
+            ) -> Result<SearchResponse, SearchError> {
+                unimplemented!()
+            }
+
+            async fn resolve_window_source_types_from_metadata(
+                &self,
+                _query: &str,
+                _time_range: &TimeRangeInput,
+                _scope: &ScopeSet,
+            ) -> Result<
+                Option<crate::search::external_executor::MetadataProvenanceResolution>,
+                SearchError,
+            > {
+                Ok(self.native_provenance.clone().map(|source_types| {
+                    crate::search::external_executor::MetadataProvenanceResolution {
+                        source_types,
+                        exact_for_filters: true,
+                    }
+                }))
+            }
+        }
+
+        let lazy_pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres@127.0.0.1:1/nanosiem")
+            .unwrap();
+        let now = Utc::now();
+        let def = ReportDefinition {
+            id: Uuid::now_v7(),
+            name: "SOC Overview".to_string(),
+            description: None,
+            source_type: ReportSourceType::Dashboard,
+            source_query: None,
+            saved_query_id: None,
+            source_dashboard_id: Some(Uuid::now_v7()),
+            time_range_seconds: 3600,
+            cron_expression: "0 * * * *".to_string(),
+            owner_id: Uuid::now_v7(),
+            owner_name: None,
+            tenant_id: None,
+            enabled: true,
+            retention_runs: 10,
+            last_run_at: None,
+            last_run_status: None,
+            last_run_error: None,
+            next_run_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let make_dashboard = |count: usize| Dashboard {
+            id: def.source_dashboard_id.unwrap(),
+            name: "SOC Board".to_string(),
+            description: None,
+            layout: json!({}),
+            panels: Value::Array(
+                (0..count)
+                    .map(|i| {
+                        json!({
+                            "id": format!("p-{i}"),
+                            "title": format!("Panel-{i}"),
+                            "queryMode": "piped",
+                            "visualizationType": "table",
+                            "query": format!("class_uid=1007 device.hostname=\"h{i}\" | stats count by device.hostname"),
+                        })
+                    })
+                    .collect(),
+            ),
+            refresh_interval: None,
+            owner_id: Some(def.owner_id),
+            visibility: "public".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        // 1. Native provenance present: 6 panels execute in parallel with ZERO companion scans
+        //    (exactly 6 searches total instead of 12), deterministic HTML panel order, and
+        //    `priority == Some("background")` for scheduled execution.
+        let native_exec = Arc::new(RecordingNanoReportExecutor {
+            native_provenance: Some(["windows_sysmon".to_string()].into_iter().collect()),
+            in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
+            search_calls: AtomicUsize::new(0),
+            priorities_seen: StdMutex::new(Vec::new()),
+        });
+        let search_svc = crate::search::service::sql_only_service_for_tests("ocsf")
+            .with_external_executor(native_exec.clone());
+        let report_svc = ReportService::new(lazy_pool.clone(), search_svc);
+        let dash6 = make_dashboard(6);
+        let out = report_svc
+            .produce_dashboard(&def, &ScopeSet::unrestricted(), &dash6, false, false, true)
+            .await
+            .expect("produce_dashboard should succeed");
+
+        assert!(
+            native_exec.peak_in_flight.load(Ordering::SeqCst) >= 2,
+            "nano/spool dashboard report must execute panels in parallel (peak={})",
+            native_exec.peak_in_flight.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            native_exec.search_calls.load(Ordering::SeqCst),
+            6,
+            "native provenance must skip all 6 redundant companion scans"
+        );
+        assert!(out.source_types_complete);
+        assert_eq!(out.source_types, vec!["windows_sysmon".to_string()]);
+        let priorities = native_exec.priorities_seen.lock().unwrap().clone();
+        assert!(
+            priorities.iter().all(|p| p.as_deref() == Some("background")),
+            "scheduled nano/spool report panels must use Background lane: {priorities:?}"
+        );
+        let html = String::from_utf8(out.artifacts[0].content.clone()).unwrap();
+        let mut last_pos = 0;
+        for i in 0..6 {
+            let marker = format!("Panel-{i}");
+            let pos = html.find(&marker).expect("panel title rendered in HTML");
+            assert!(pos >= last_pos, "panel order must be preserved in HTML");
+            last_pos = pos;
+        }
+
+        // 2. Native provenance absent (`None`): falls back cleanly to companion scans
+        //    (2 panels × 2 = 4 searches), all still routed to Background lane!
+        let fallback_exec = Arc::new(RecordingNanoReportExecutor {
+            native_provenance: None,
+            in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
+            search_calls: AtomicUsize::new(0),
+            priorities_seen: StdMutex::new(Vec::new()),
+        });
+        let fallback_search = crate::search::service::sql_only_service_for_tests("ocsf")
+            .with_external_executor(fallback_exec.clone());
+        let fallback_report = ReportService::new(lazy_pool, fallback_search);
+        let dash2 = make_dashboard(2);
+        let fb_out = fallback_report
+            .produce_dashboard(&def, &ScopeSet::unrestricted(), &dash2, false, false, true)
+            .await
+            .expect("fallback produce_dashboard should succeed");
+        assert_eq!(
+            fallback_exec.search_calls.load(Ordering::SeqCst),
+            4,
+            "absent native provenance must fall back to companion scan per panel"
+        );
+        assert!(fb_out.source_types_complete);
+        assert_eq!(fb_out.source_types, vec!["windows_sysmon".to_string()]);
+        let fb_priorities = fallback_exec.priorities_seen.lock().unwrap().clone();
+        assert!(
+            fb_priorities.iter().all(|p| p.as_deref() == Some("background")),
+            "scheduled fallback companion queries must also use Background lane: {fb_priorities:?}"
+        );
+    }
+
+    #[test]
+    fn wave3_scheduler_reserves_manual_permit_and_selective_provenance_respects_restricted_registry() {
+        use crate::search::external_executor::MetadataProvenanceResolution;
+
+        // P2 #7: when total permits >= 2, scheduler reserves 1 permit for interactive trigger_now.
+        assert_eq!(scheduled_run_cap(1), 1);
+        assert_eq!(scheduled_run_cap(2), 1);
+        assert_eq!(scheduled_run_cap(4), 3);
+        assert_eq!(scheduled_run_cap(8), 7);
+
+        for total in [2usize, 4, 8] {
+            let sem = Arc::new(Semaphore::new(total));
+            let cap = scheduled_run_cap(total);
+            let mut held = Vec::new();
+            for _ in 0..cap {
+                held.push(sem.clone().try_acquire_owned().expect("scheduler permit"));
+            }
+            // Interactive manual `trigger_now` MUST still acquire immediately without 429 Busy!
+            let manual = sem
+                .clone()
+                .try_acquire_owned()
+                .expect("manual trigger_now must always have a reserved permit");
+            drop(manual);
+            drop(held);
+        }
+
+        // P2 #8: exact_for_filters accepts zero-I/O metadata immediately; selective queries
+        // accept when disjoint from restricted sources and fall back when intersecting/unknown.
+        let restricted: BTreeSet<String> = ["hr_payroll".to_string()].into_iter().collect();
+        let exact_restricted = MetadataProvenanceResolution {
+            source_types: ["windows_sysmon".to_string(), "hr_payroll".to_string()]
+                .into_iter()
+                .collect(),
+            exact_for_filters: true,
+        };
+        assert!(metadata_provenance_acceptable(&exact_restricted, Some(&restricted)));
+        assert!(metadata_provenance_acceptable(&exact_restricted, None));
+
+        let selective_clean = MetadataProvenanceResolution {
+            source_types: ["windows_sysmon".to_string()].into_iter().collect(),
+            exact_for_filters: false,
+        };
+        assert!(metadata_provenance_acceptable(&selective_clean, Some(&restricted)));
+        assert!(!metadata_provenance_acceptable(&selective_clean, None));
+
+        let selective_intersecting = MetadataProvenanceResolution {
+            source_types: ["windows_sysmon".to_string(), "hr_payroll".to_string()]
+                .into_iter()
+                .collect(),
+            exact_for_filters: false,
+        };
+        assert!(!metadata_provenance_acceptable(
+            &selective_intersecting,
+            Some(&restricted)
+        ));
     }
 }

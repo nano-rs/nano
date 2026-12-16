@@ -390,6 +390,9 @@ pub struct AppState {
         Arc<std::sync::OnceLock<Arc<nanosiem_search::nano_ocsf::signals::NanoSignalProcessor>>>,
     /// Serializes Tier-0 rule hot-swaps behind an async mutex + monotonic revision check.
     pub(crate) tier0_rules_sync: Arc<schedulers::Tier0RulesSyncCoordinator>,
+    /// Shared semaphore capping combined concurrent `nano/spool` metric-monitor + SLO
+    /// evaluations so coinciding 30s/60s ticks share ONE jobs PG pool budget (`Fable R1 P1-5`).
+    pub(crate) nanostore_obs_eval_sem: Arc<tokio::sync::Semaphore>,
     /// Shared tuning cache cleaned by both ClickHouse and `nano/spool` tuning schedulers.
     #[cfg(feature = "enterprise")]
     pub tuning_cache: nanosiem_core::tuning::TuningCache,

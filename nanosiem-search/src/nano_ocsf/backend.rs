@@ -108,7 +108,7 @@ use super::lanes::{
     QueryLaneController,
 };
 use super::pipes::{
-    collect_post_stage_required_fields, execute_post_pipeline, extract_row_timestamp_ms,
+    apply_post_stage_required_columns, execute_post_pipeline, extract_row_timestamp_ms,
     finalize_post_pipeline_row_for_ui, post_stages_have_closed_projection,
     prepare_row_for_post_pipeline_owned, query_contains_in_subsearch,
     resolve_non_duckdb_in_subsearches, with_scoped_post_pipe_runtime, LookupTableProvider,
@@ -12224,7 +12224,7 @@ impl NanoOcsfBackend {
             .unwrap_or_else(|| Arc::new(AgentLaneCancelToken::new()));
         let lane_permit = self
             .lane_controller
-            .acquire(QueryLane::Interactive, Some(cancel_token.as_ref()))
+            .acquire(QueryLane::InteractiveTierA, Some(cancel_token.as_ref()))
             .await?;
         let this = Arc::clone(self);
         let query = req.query.clone();
@@ -12988,9 +12988,15 @@ impl NanoOcsfBackend {
         let cancel_token = cancel
             .or_else(|| self.default_cancel_token.clone())
             .unwrap_or_else(|| Arc::new(AgentLaneCancelToken::new()));
+        let companion_lane = companion_lane_for_field_inventory(
+            &req.query,
+            req.dataset.as_deref(),
+            scope,
+            req.bucket,
+        );
         let lane_permit = self
             .lane_controller
-            .acquire(QueryLane::Interactive, Some(cancel_token.as_ref()))
+            .acquire(companion_lane, Some(cancel_token.as_ref()))
             .await?;
         let this = Arc::clone(self);
         let eff_bucket = req.bucket.unwrap_or(DynamicFieldBucket::Spill);
@@ -13078,6 +13084,21 @@ impl NanoOcsfBackend {
             let sample_deadline = Instant::now() + INVENTORY_SAMPLE_TIME_BUDGET;
             const MAX_INVENTORY_MIXED_SAMPLES_PER_SIG: usize = 2;
             let mut mixed_sig_counts: HashMap<(u32, Vec<u16>), usize> = HashMap::new();
+            let sample_workers = field_inventory_sample_workers_for(
+                nano_spool::sizing::effective_container_memory_mib(),
+                nano_spool::sizing::effective_container_cpus(),
+            );
+            let mixed_sample_plan = optimize_plan(NplPlan {
+                search: FilterExpr::True,
+                stages: vec![PipeStage::Head(512)],
+            });
+
+            #[derive(Clone, Copy)]
+            enum InventorySampleTask {
+                QueryFilter(usize),
+                MixedRbac(usize),
+                UnmappedTail(usize),
+            }
 
             let mut names: BTreeSet<String> = BTreeSet::new();
             let mut rows_examined: u64 = 0;
@@ -13138,8 +13159,9 @@ impl NanoOcsfBackend {
                     Some(cancel_worker.as_ref()),
                 )?;
                 let scan_resistant = active_live.len() > LIVE_SEGMENT_WAVE_THRESHOLD;
+                let mut pending_samples: Vec<InventorySampleTask> = Vec::new();
 
-                for live in &active_live {
+                for (seg_idx, live) in active_live.iter().enumerate() {
                     if cancel_worker.is_cancelled() {
                         return Err(SearchError::Cancelled);
                     }
@@ -13166,56 +13188,13 @@ impl NanoOcsfBackend {
                             || row_mask.is_some();
                     let constant_true = seg_is_constant_true(meta);
 
-                    if let Some(plan) = query_sample_plan.as_ref().filter(|_| !constant_true) {
-                        if sampled_segments >= MAX_INVENTORY_SAMPLE_SEGMENTS
-                            || sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
-                            || Instant::now() >= sample_deadline
-                            || names.len() >= MAX_INVENTORY_FIELD_NAMES
-                        {
+                    if query_sample_plan.is_some() && !constant_true {
+                        if sampled_segments >= MAX_INVENTORY_SAMPLE_SEGMENTS {
                             sample_capped = true;
                             break;
                         }
                         sampled_segments += 1;
-                        let opened = if scan_resistant {
-                            live.open_uncached()
-                        } else {
-                            live.open()
-                        };
-                        if let Ok(seg) = opened {
-                            match this.engine.execute_plan_with_cancel(
-                                plan,
-                                std::slice::from_ref(&seg),
-                                &rbac,
-                                None,
-                                query_cancel_ctx.as_ref(),
-                            ) {
-                                Ok((qres, _)) => {
-                                    for row in &qres.rows {
-                                        sampled_rows = sampled_rows.saturating_add(1);
-                                        rows_examined = rows_examined.saturating_add(1);
-                                        collect_inventory_names_from_row(
-                                            row,
-                                            eff_bucket,
-                                            &mut names,
-                                        );
-                                        if names.len() >= MAX_INVENTORY_FIELD_NAMES
-                                            || sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
-                                        {
-                                            sample_capped = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(e) if cancel_worker.is_cancelled() => {
-                                    return Err(map_nano_execution_error(
-                                        e,
-                                        Some(cancel_worker.as_ref()),
-                                    ));
-                                }
-                                Err(_) => {}
-                            }
-                            drop(seg);
-                        }
+                        pending_samples.push(InventorySampleTask::QueryFilter(seg_idx));
                         continue;
                     }
                     let seg_rows = row_mask
@@ -13230,64 +13209,13 @@ impl NanoOcsfBackend {
                         {
                             continue;
                         }
-                        if sampled_segments >= MAX_INVENTORY_SAMPLE_SEGMENTS
-                            || sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
-                            || Instant::now() >= sample_deadline
-                            || names.len() >= MAX_INVENTORY_FIELD_NAMES
-                        {
+                        if sampled_segments >= MAX_INVENTORY_SAMPLE_SEGMENTS {
                             sample_capped = true;
                             break;
                         }
                         sampled_segments += 1;
                         *mixed_sig_counts.entry(sig).or_insert(0) += 1;
-                        let opened = if scan_resistant {
-                            live.open_uncached()
-                        } else {
-                            live.open()
-                        };
-                        if let Ok(seg) = opened {
-                            let sample_plan = optimize_plan(NplPlan {
-                                search: FilterExpr::True,
-                                stages: vec![PipeStage::Head(512)],
-                            });
-                            match this.engine.execute_plan_with_cancel(
-                                &sample_plan,
-                                std::slice::from_ref(&seg),
-                                &rbac,
-                                None,
-                                query_cancel_ctx.as_ref(),
-                            ) {
-                                Ok((qres, _)) => {
-                                    for row in &qres.rows {
-                                        sampled_rows = sampled_rows.saturating_add(1);
-                                        for (k, v) in row {
-                                            if !is_non_empty_json(v) {
-                                                continue;
-                                            }
-                                            collect_inventory_name(k, eff_bucket, &mut names);
-                                            if names.len() >= MAX_INVENTORY_FIELD_NAMES {
-                                                sample_capped = true;
-                                                break;
-                                            }
-                                        }
-                                        if names.len() >= MAX_INVENTORY_FIELD_NAMES
-                                            || sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
-                                        {
-                                            sample_capped = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(e) if cancel_worker.is_cancelled() => {
-                                    return Err(map_nano_execution_error(
-                                        e,
-                                        Some(cancel_worker.as_ref()),
-                                    ));
-                                }
-                                Err(_) => {}
-                            }
-                            drop(seg);
-                        }
+                        pending_samples.push(InventorySampleTask::MixedRbac(seg_idx));
                         continue;
                     }
 
@@ -13319,32 +13247,13 @@ impl NanoOcsfBackend {
                             }
                             if !schema.unmapped_tail_all_null
                                 && (!live.is_cold() || live.cached_schema().is_some())
-                                && !sample_capped
-                                && sampled_segments < MAX_INVENTORY_SAMPLE_SEGMENTS
-                                && sampled_rows < MAX_INVENTORY_SAMPLE_ROWS
-                                && Instant::now() < sample_deadline
                                 && names.len() < MAX_INVENTORY_FIELD_NAMES
                             {
-                                sampled_segments += 1;
-                                let opened = if scan_resistant {
-                                    live.open_uncached()
+                                if sampled_segments < MAX_INVENTORY_SAMPLE_SEGMENTS {
+                                    sampled_segments += 1;
+                                    pending_samples.push(InventorySampleTask::UnmappedTail(seg_idx));
                                 } else {
-                                    live.open()
-                                };
-                                if let Ok(seg) = opened {
-                                    collect_inventory_names_from_unmapped_tail_segment(
-                                        &seg,
-                                        DynamicFieldBucket::Spill,
-                                        &mut names,
-                                        &mut sampled_rows,
-                                        &mut sample_capped,
-                                        sample_deadline,
-                                        cancel_worker.as_ref(),
-                                    );
-                                    if cancel_worker.is_cancelled() {
-                                        return Err(SearchError::Cancelled);
-                                    }
-                                    drop(seg);
+                                    sample_capped = true;
                                 }
                             }
                         }
@@ -13367,6 +13276,213 @@ impl NanoOcsfBackend {
                                     names.insert(a.clone());
                                 }
                             }
+                        }
+                    }
+                }
+
+                if !pending_samples.is_empty() && cancel_worker.is_cancelled() {
+                    return Err(SearchError::Cancelled);
+                }
+                if field_inventory_sampling_gate(
+                    !pending_samples.is_empty(),
+                    names.len(),
+                    sampled_rows,
+                    Instant::now(),
+                    sample_deadline,
+                    &mut sample_capped,
+                ) {
+                    let next_task = AtomicUsize::new(0);
+                    let shared_sampled_rows = AtomicU64::new(sampled_rows);
+                    let worker_count = pending_samples.len().min(sample_workers);
+                    let run_worker = || -> Result<(BTreeSet<String>, u64, bool), SearchError> {
+                        let mut local_names = BTreeSet::new();
+                        let mut local_rows_examined: u64 = 0;
+                        let mut local_capped = false;
+                        loop {
+                            if cancel_worker.is_cancelled() {
+                                return Err(SearchError::Cancelled);
+                            }
+                            if shared_sampled_rows.load(Ordering::Relaxed)
+                                >= MAX_INVENTORY_SAMPLE_ROWS
+                                || Instant::now() >= sample_deadline
+                                || local_names.len() >= MAX_INVENTORY_FIELD_NAMES
+                            {
+                                local_capped = true;
+                                break;
+                            }
+                            let idx = next_task.fetch_add(1, Ordering::Relaxed);
+                            let Some(&task) = pending_samples.get(idx) else {
+                                break;
+                            };
+                            match task {
+                                InventorySampleTask::QueryFilter(seg_idx) => {
+                                    let Some(plan) = query_sample_plan.as_ref() else {
+                                        continue;
+                                    };
+                                    let live = &active_live[seg_idx];
+                                    let opened = if scan_resistant {
+                                        live.open_uncached()
+                                    } else {
+                                        live.open()
+                                    };
+                                    if let Ok(seg) = opened {
+                                        match this.engine.execute_plan_with_cancel(
+                                            plan,
+                                            std::slice::from_ref(&seg),
+                                            &rbac,
+                                            None,
+                                            query_cancel_ctx.as_ref(),
+                                        ) {
+                                            Ok((qres, _)) => {
+                                                for row in &qres.rows {
+                                                    let prev = shared_sampled_rows
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    local_rows_examined =
+                                                        local_rows_examined.saturating_add(1);
+                                                    collect_inventory_names_from_row(
+                                                        row,
+                                                        eff_bucket,
+                                                        &mut local_names,
+                                                    );
+                                                    if local_names.len()
+                                                        >= MAX_INVENTORY_FIELD_NAMES
+                                                        || prev.saturating_add(1)
+                                                            >= MAX_INVENTORY_SAMPLE_ROWS
+                                                    {
+                                                        local_capped = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            Err(e) if cancel_worker.is_cancelled() => {
+                                                return Err(map_nano_execution_error(
+                                                    e,
+                                                    Some(cancel_worker.as_ref()),
+                                                ));
+                                            }
+                                            Err(_) => {}
+                                        }
+                                        drop(seg);
+                                    }
+                                }
+                                InventorySampleTask::MixedRbac(seg_idx) => {
+                                    let live = &active_live[seg_idx];
+                                    let opened = if scan_resistant {
+                                        live.open_uncached()
+                                    } else {
+                                        live.open()
+                                    };
+                                    if let Ok(seg) = opened {
+                                        match this.engine.execute_plan_with_cancel(
+                                            &mixed_sample_plan,
+                                            std::slice::from_ref(&seg),
+                                            &rbac,
+                                            None,
+                                            query_cancel_ctx.as_ref(),
+                                        ) {
+                                            Ok((qres, _)) => {
+                                                for row in &qres.rows {
+                                                    let prev = shared_sampled_rows
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    for (k, v) in row {
+                                                        if !is_non_empty_json(v) {
+                                                            continue;
+                                                        }
+                                                        collect_inventory_name(
+                                                            k,
+                                                            eff_bucket,
+                                                            &mut local_names,
+                                                        );
+                                                        if local_names.len()
+                                                            >= MAX_INVENTORY_FIELD_NAMES
+                                                        {
+                                                            local_capped = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if local_names.len()
+                                                        >= MAX_INVENTORY_FIELD_NAMES
+                                                        || prev.saturating_add(1)
+                                                            >= MAX_INVENTORY_SAMPLE_ROWS
+                                                    {
+                                                        local_capped = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            Err(e) if cancel_worker.is_cancelled() => {
+                                                return Err(map_nano_execution_error(
+                                                    e,
+                                                    Some(cancel_worker.as_ref()),
+                                                ));
+                                            }
+                                            Err(_) => {}
+                                        }
+                                        drop(seg);
+                                    }
+                                }
+                                InventorySampleTask::UnmappedTail(seg_idx) => {
+                                    let live = &active_live[seg_idx];
+                                    let opened = if scan_resistant {
+                                        live.open_uncached()
+                                    } else {
+                                        live.open()
+                                    };
+                                    if let Ok(seg) = opened {
+                                        collect_inventory_names_from_unmapped_tail_segment(
+                                            &seg,
+                                            DynamicFieldBucket::Spill,
+                                            &mut local_names,
+                                            &shared_sampled_rows,
+                                            &mut local_capped,
+                                            sample_deadline,
+                                            cancel_worker.as_ref(),
+                                        );
+                                        drop(seg);
+                                        if cancel_worker.is_cancelled() {
+                                            return Err(SearchError::Cancelled);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok((local_names, local_rows_examined, local_capped))
+                    };
+
+                    let worker_results: Vec<Result<(BTreeSet<String>, u64, bool), SearchError>> =
+                        if worker_count <= 1 {
+                            vec![run_worker()]
+                        } else {
+                            std::thread::scope(|s| {
+                                let handles: Vec<_> = (0..worker_count)
+                                    .map(|_| s.spawn(&run_worker))
+                                    .collect();
+                                handles
+                                    .into_iter()
+                                    .map(|h| {
+                                        h.join().unwrap_or_else(|_| {
+                                            Err(SearchError::InternalError(
+                                                "field_inventory sample worker panicked"
+                                                    .to_string(),
+                                            ))
+                                        })
+                                    })
+                                    .collect()
+                            })
+                        };
+                    sampled_rows = shared_sampled_rows.load(Ordering::Relaxed);
+                    for wres in worker_results {
+                        let (local_names, local_rows_examined, local_capped) = wres?;
+                        rows_examined = rows_examined.saturating_add(local_rows_examined);
+                        if local_capped {
+                            sample_capped = true;
+                        }
+                        for name in local_names {
+                            if names.len() >= MAX_INVENTORY_FIELD_NAMES {
+                                sample_capped = true;
+                                break;
+                            }
+                            names.insert(name);
                         }
                     }
                 }
@@ -13393,8 +13509,9 @@ impl NanoOcsfBackend {
                     Some(cancel_worker.as_ref()),
                     false,
                 )?;
+                let mut pending_samples: Vec<InventorySampleTask> = Vec::new();
 
-                for seg in &active_segs {
+                for (seg_idx, seg) in active_segs.iter().enumerate() {
                     if cancel_worker.is_cancelled() {
                         return Err(SearchError::Cancelled);
                     }
@@ -13416,47 +13533,13 @@ impl NanoOcsfBackend {
                             || row_mask.is_some();
                     let constant_true = seg_is_constant_true(meta);
 
-                    if let Some(plan) = query_sample_plan.as_ref().filter(|_| !constant_true) {
-                        // R2 bug 3: a filtered search lists only non-empty keys of rows that match
-                        // the filter (bounded sample per segment and overall). Rows of other sources
-                        // sharing the segment never contribute.
-                        if sampled_segments >= MAX_INVENTORY_SAMPLE_SEGMENTS
-                            || sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
-                            || Instant::now() >= sample_deadline
-                            || names.len() >= MAX_INVENTORY_FIELD_NAMES
-                        {
+                    if query_sample_plan.is_some() && !constant_true {
+                        if sampled_segments >= MAX_INVENTORY_SAMPLE_SEGMENTS {
                             sample_capped = true;
                             break;
                         }
                         sampled_segments += 1;
-                        match this.engine.execute_plan_with_cancel(
-                            plan,
-                            std::slice::from_ref(seg),
-                            &rbac,
-                            None,
-                            query_cancel_ctx.as_ref(),
-                        ) {
-                            Ok((qres, _)) => {
-                                for row in &qres.rows {
-                                    sampled_rows = sampled_rows.saturating_add(1);
-                                    rows_examined = rows_examined.saturating_add(1);
-                                    collect_inventory_names_from_row(row, eff_bucket, &mut names);
-                                    if names.len() >= MAX_INVENTORY_FIELD_NAMES
-                                        || sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
-                                    {
-                                        sample_capped = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(e) if cancel_worker.is_cancelled() => {
-                                return Err(map_nano_execution_error(
-                                    e,
-                                    Some(cancel_worker.as_ref()),
-                                ));
-                            }
-                            Err(_) => {}
-                        }
+                        pending_samples.push(InventorySampleTask::QueryFilter(seg_idx));
                         continue;
                     }
                     let seg_rows = row_mask
@@ -13471,56 +13554,13 @@ impl NanoOcsfBackend {
                         {
                             continue;
                         }
-                        if sampled_segments >= MAX_INVENTORY_SAMPLE_SEGMENTS
-                            || sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
-                            || Instant::now() >= sample_deadline
-                            || names.len() >= MAX_INVENTORY_FIELD_NAMES
-                        {
+                        if sampled_segments >= MAX_INVENTORY_SAMPLE_SEGMENTS {
                             sample_capped = true;
                             break;
                         }
                         sampled_segments += 1;
                         *mixed_sig_counts.entry(sig).or_insert(0) += 1;
-                        let sample_plan = optimize_plan(NplPlan {
-                            search: FilterExpr::True,
-                            stages: vec![PipeStage::Head(512)],
-                        });
-                        match this.engine.execute_plan_with_cancel(
-                            &sample_plan,
-                            std::slice::from_ref(seg),
-                            &rbac,
-                            None,
-                            query_cancel_ctx.as_ref(),
-                        ) {
-                            Ok((qres, _)) => {
-                                for row in &qres.rows {
-                                    sampled_rows = sampled_rows.saturating_add(1);
-                                    for (k, v) in row {
-                                        if !is_non_empty_json(v) {
-                                            continue;
-                                        }
-                                        collect_inventory_name(k, eff_bucket, &mut names);
-                                        if names.len() >= MAX_INVENTORY_FIELD_NAMES {
-                                            sample_capped = true;
-                                            break;
-                                        }
-                                    }
-                                    if names.len() >= MAX_INVENTORY_FIELD_NAMES
-                                        || sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
-                                    {
-                                        sample_capped = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(e) if cancel_worker.is_cancelled() => {
-                                return Err(map_nano_execution_error(
-                                    e,
-                                    Some(cancel_worker.as_ref()),
-                                ));
-                            }
-                            Err(_) => {}
-                        }
+                        pending_samples.push(InventorySampleTask::MixedRbac(seg_idx));
                         continue;
                     }
 
@@ -13553,25 +13593,12 @@ impl NanoOcsfBackend {
                                     .get(nano_spool::storage::dremel::UNMAPPED_TAIL_COLUMN)
                                     .is_some_and(|c| c.null_count != Some(s.row_count))
                             });
-                            if has_unmapped_tail
-                                && !sample_capped
-                                && sampled_segments < MAX_INVENTORY_SAMPLE_SEGMENTS
-                                && sampled_rows < MAX_INVENTORY_SAMPLE_ROWS
-                                && Instant::now() < sample_deadline
-                                && names.len() < MAX_INVENTORY_FIELD_NAMES
-                            {
-                                sampled_segments += 1;
-                                collect_inventory_names_from_unmapped_tail_segment(
-                                    seg,
-                                    DynamicFieldBucket::Spill,
-                                    &mut names,
-                                    &mut sampled_rows,
-                                    &mut sample_capped,
-                                    sample_deadline,
-                                    cancel_worker.as_ref(),
-                                );
-                                if cancel_worker.is_cancelled() {
-                                    return Err(SearchError::Cancelled);
+                            if has_unmapped_tail && names.len() < MAX_INVENTORY_FIELD_NAMES {
+                                if sampled_segments < MAX_INVENTORY_SAMPLE_SEGMENTS {
+                                    sampled_segments += 1;
+                                    pending_samples.push(InventorySampleTask::UnmappedTail(seg_idx));
+                                } else {
+                                    sample_capped = true;
                                 }
                             }
                         }
@@ -13594,6 +13621,187 @@ impl NanoOcsfBackend {
                                     names.insert(a.clone());
                                 }
                             }
+                        }
+                    }
+                }
+
+                if !pending_samples.is_empty() && cancel_worker.is_cancelled() {
+                    return Err(SearchError::Cancelled);
+                }
+                if field_inventory_sampling_gate(
+                    !pending_samples.is_empty(),
+                    names.len(),
+                    sampled_rows,
+                    Instant::now(),
+                    sample_deadline,
+                    &mut sample_capped,
+                ) {
+                    let next_task = AtomicUsize::new(0);
+                    let shared_sampled_rows = AtomicU64::new(sampled_rows);
+                    let worker_count = pending_samples.len().min(sample_workers);
+                    let run_worker = || -> Result<(BTreeSet<String>, u64, bool), SearchError> {
+                        let mut local_names = BTreeSet::new();
+                        let mut local_rows_examined: u64 = 0;
+                        let mut local_capped = false;
+                        loop {
+                            if cancel_worker.is_cancelled() {
+                                return Err(SearchError::Cancelled);
+                            }
+                            if shared_sampled_rows.load(Ordering::Relaxed)
+                                >= MAX_INVENTORY_SAMPLE_ROWS
+                                || Instant::now() >= sample_deadline
+                                || local_names.len() >= MAX_INVENTORY_FIELD_NAMES
+                            {
+                                local_capped = true;
+                                break;
+                            }
+                            let idx = next_task.fetch_add(1, Ordering::Relaxed);
+                            let Some(&task) = pending_samples.get(idx) else {
+                                break;
+                            };
+                            match task {
+                                InventorySampleTask::QueryFilter(seg_idx) => {
+                                    let Some(plan) = query_sample_plan.as_ref() else {
+                                        continue;
+                                    };
+                                    let seg = &active_segs[seg_idx];
+                                    match this.engine.execute_plan_with_cancel(
+                                        plan,
+                                        std::slice::from_ref(seg),
+                                        &rbac,
+                                        None,
+                                        query_cancel_ctx.as_ref(),
+                                    ) {
+                                        Ok((qres, _)) => {
+                                            for row in &qres.rows {
+                                                let prev = shared_sampled_rows
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                local_rows_examined =
+                                                    local_rows_examined.saturating_add(1);
+                                                collect_inventory_names_from_row(
+                                                    row,
+                                                    eff_bucket,
+                                                    &mut local_names,
+                                                );
+                                                if local_names.len() >= MAX_INVENTORY_FIELD_NAMES
+                                                    || prev.saturating_add(1)
+                                                        >= MAX_INVENTORY_SAMPLE_ROWS
+                                                {
+                                                    local_capped = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Err(e) if cancel_worker.is_cancelled() => {
+                                            return Err(map_nano_execution_error(
+                                                e,
+                                                Some(cancel_worker.as_ref()),
+                                            ));
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                InventorySampleTask::MixedRbac(seg_idx) => {
+                                    let seg = &active_segs[seg_idx];
+                                    match this.engine.execute_plan_with_cancel(
+                                        &mixed_sample_plan,
+                                        std::slice::from_ref(seg),
+                                        &rbac,
+                                        None,
+                                        query_cancel_ctx.as_ref(),
+                                    ) {
+                                        Ok((qres, _)) => {
+                                            for row in &qres.rows {
+                                                let prev = shared_sampled_rows
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                for (k, v) in row {
+                                                    if !is_non_empty_json(v) {
+                                                        continue;
+                                                    }
+                                                    collect_inventory_name(
+                                                        k,
+                                                        eff_bucket,
+                                                        &mut local_names,
+                                                    );
+                                                    if local_names.len()
+                                                        >= MAX_INVENTORY_FIELD_NAMES
+                                                    {
+                                                        local_capped = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if local_names.len() >= MAX_INVENTORY_FIELD_NAMES
+                                                    || prev.saturating_add(1)
+                                                        >= MAX_INVENTORY_SAMPLE_ROWS
+                                                {
+                                                    local_capped = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Err(e) if cancel_worker.is_cancelled() => {
+                                            return Err(map_nano_execution_error(
+                                                e,
+                                                Some(cancel_worker.as_ref()),
+                                            ));
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                InventorySampleTask::UnmappedTail(seg_idx) => {
+                                    let seg = &active_segs[seg_idx];
+                                    collect_inventory_names_from_unmapped_tail_segment(
+                                        seg,
+                                        DynamicFieldBucket::Spill,
+                                        &mut local_names,
+                                        &shared_sampled_rows,
+                                        &mut local_capped,
+                                        sample_deadline,
+                                        cancel_worker.as_ref(),
+                                    );
+                                    if cancel_worker.is_cancelled() {
+                                        return Err(SearchError::Cancelled);
+                                    }
+                                }
+                            }
+                        }
+                        Ok((local_names, local_rows_examined, local_capped))
+                    };
+
+                    let worker_results: Vec<Result<(BTreeSet<String>, u64, bool), SearchError>> =
+                        if worker_count <= 1 {
+                            vec![run_worker()]
+                        } else {
+                            std::thread::scope(|s| {
+                                let handles: Vec<_> = (0..worker_count)
+                                    .map(|_| s.spawn(&run_worker))
+                                    .collect();
+                                handles
+                                    .into_iter()
+                                    .map(|h| {
+                                        h.join().unwrap_or_else(|_| {
+                                            Err(SearchError::InternalError(
+                                                "field_inventory sample worker panicked"
+                                                    .to_string(),
+                                            ))
+                                        })
+                                    })
+                                    .collect()
+                            })
+                        };
+                    sampled_rows = shared_sampled_rows.load(Ordering::Relaxed);
+                    for wres in worker_results {
+                        let (local_names, local_rows_examined, local_capped) = wres?;
+                        rows_examined = rows_examined.saturating_add(local_rows_examined);
+                        if local_capped {
+                            sample_capped = true;
+                        }
+                        for name in local_names {
+                            if names.len() >= MAX_INVENTORY_FIELD_NAMES {
+                                sample_capped = true;
+                                break;
+                            }
+                            names.insert(name);
                         }
                     }
                 }
@@ -13620,9 +13828,10 @@ impl NanoOcsfBackend {
                 let surviving_cold: Vec<_> = surviving_cold
                     .into_iter()
                     .filter(|c| {
-                        class_uid_set
-                            .as_ref()
-                            .is_none_or(|set| set.matches(c.class_uid))
+                        !(scope.signals_denied() && c.class_uid == 2004)
+                            && class_uid_set
+                                .as_ref()
+                                .is_none_or(|set| set.matches(c.class_uid))
                             && cold_filter.as_ref().is_none_or(|cf| {
                                 super::cold_tier::cold_segment_may_match_constant_filter(c, cf)
                             })
@@ -13632,115 +13841,207 @@ impl NanoOcsfBackend {
                     if let Some(cold_store) = this.effective_cold_store() {
                         if let Ok(cache) = shared_cold_lru_cache(&this.cold_cache_dir()) {
                             const COLD_INVENTORY_SAMPLE_ROWS_PER_SEG: usize = 512;
-                            for cref in surviving_cold {
-                                if cancel_worker.is_cancelled() {
-                                    return Err(SearchError::Cancelled);
-                                }
-                                if sampled_segments >= MAX_INVENTORY_SAMPLE_SEGMENTS
-                                    || sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
-                                    || Instant::now() >= sample_deadline
-                                    || names.len() >= MAX_INVENTORY_FIELD_NAMES
-                                {
-                                    sample_capped = true;
-                                    break;
-                                }
-                                if scope.signals_denied() && cref.class_uid == 2004 {
-                                    continue;
-                                }
-                                sampled_segments += 1;
-                                let Ok(pinned) = ensure_cold_parquet_cached_pinned_gated(
-                                    cref,
-                                    cold_store.as_ref(),
-                                    cache.as_ref(),
-                                    rbac.tenant_id.as_deref(),
-                                    Some(cancel_worker.cancel_flag()),
-                                ) else {
-                                    if cancel_worker.is_cancelled() {
-                                        return Err(SearchError::Cancelled);
-                                    }
-                                    continue;
-                                };
-                                let Ok(rows) = read_cold_parquet_records_limited(
-                                    pinned.path(),
-                                    (Some(start_ms), Some(end_ms)),
-                                    &rbac,
-                                    Some(COLD_INVENTORY_SAMPLE_ROWS_PER_SEG),
-                                ) else {
-                                    continue;
-                                };
-                                let mut sampled = 0usize;
-                                for crow in rows {
-                                    if cancel_worker.is_cancelled() {
-                                        return Err(SearchError::Cancelled);
-                                    }
-                                    if sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
-                                        || Instant::now() >= sample_deadline
-                                        || names.len() >= MAX_INVENTORY_FIELD_NAMES
-                                    {
-                                        sample_capped = true;
-                                        break;
-                                    }
-                                    if !rbac.allows(crow.source_type_id) {
-                                        continue;
-                                    }
-                                    let Ok(payload) = serde_json::from_str::<Value>(&crow.ocsf_json)
-                                    else {
-                                        continue;
+                            let remaining_budget =
+                                MAX_INVENTORY_SAMPLE_SEGMENTS.saturating_sub(sampled_segments);
+                            let cold_to_sample = if surviving_cold.len() > remaining_budget {
+                                sample_capped = true;
+                                &surviving_cold[..remaining_budget]
+                            } else {
+                                &surviving_cold[..]
+                            };
+                            if !cold_to_sample.is_empty() && cancel_worker.is_cancelled() {
+                                return Err(SearchError::Cancelled);
+                            }
+                            if field_inventory_sampling_gate(
+                                !cold_to_sample.is_empty(),
+                                names.len(),
+                                sampled_rows,
+                                Instant::now(),
+                                sample_deadline,
+                                &mut sample_capped,
+                            ) {
+                                let next_cold = AtomicUsize::new(0);
+                                let shared_sampled_rows = AtomicU64::new(sampled_rows);
+                                let cold_workers = field_inventory_cold_workers_for(
+                                    sample_workers,
+                                    nano_spool::query::gear2_duckdb::global_duckdb_concurrency_gate()
+                                        .max_concurrent(),
+                                );
+                                let worker_count = cold_to_sample.len().min(cold_workers);
+                                let run_cold_worker =
+                                    || -> Result<(BTreeSet<String>, u64, bool), SearchError> {
+                                        let mut local_names = BTreeSet::new();
+                                        let mut local_rows_examined: u64 = 0;
+                                        let mut local_capped = false;
+                                        loop {
+                                            if cancel_worker.is_cancelled() {
+                                                return Err(SearchError::Cancelled);
+                                            }
+                                            if shared_sampled_rows.load(Ordering::Relaxed)
+                                                >= MAX_INVENTORY_SAMPLE_ROWS
+                                                || Instant::now() >= sample_deadline
+                                                || local_names.len() >= MAX_INVENTORY_FIELD_NAMES
+                                            {
+                                                local_capped = true;
+                                                break;
+                                            }
+                                            let idx = next_cold.fetch_add(1, Ordering::Relaxed);
+                                            let Some(&cref) = cold_to_sample.get(idx) else {
+                                                break;
+                                            };
+                                            let Ok(pinned) = ensure_cold_parquet_cached_pinned_gated(
+                                                cref,
+                                                cold_store.as_ref(),
+                                                cache.as_ref(),
+                                                rbac.tenant_id.as_deref(),
+                                                Some(cancel_worker.cancel_flag()),
+                                            ) else {
+                                                if cancel_worker.is_cancelled() {
+                                                    return Err(SearchError::Cancelled);
+                                                }
+                                                continue;
+                                            };
+                                            let Ok(rows) = read_cold_parquet_records_limited(
+                                                pinned.path(),
+                                                (Some(start_ms), Some(end_ms)),
+                                                &rbac,
+                                                Some(COLD_INVENTORY_SAMPLE_ROWS_PER_SEG),
+                                            ) else {
+                                                continue;
+                                            };
+                                            let mut sampled = 0usize;
+                                            for crow in rows {
+                                                if cancel_worker.is_cancelled() {
+                                                    return Err(SearchError::Cancelled);
+                                                }
+                                                if shared_sampled_rows.load(Ordering::Relaxed)
+                                                    >= MAX_INVENTORY_SAMPLE_ROWS
+                                                    || Instant::now() >= sample_deadline
+                                                    || local_names.len()
+                                                        >= MAX_INVENTORY_FIELD_NAMES
+                                                {
+                                                    local_capped = true;
+                                                    break;
+                                                }
+                                                if !rbac.allows(crow.source_type_id) {
+                                                    continue;
+                                                }
+                                                let Ok(payload) =
+                                                    serde_json::from_str::<Value>(&crow.ocsf_json)
+                                                else {
+                                                    continue;
+                                                };
+                                                if crow.class_uid == 2004
+                                                    && scope.is_restricted()
+                                                    && !finding_origin_visible_record(
+                                                        &crow.source_type,
+                                                        &payload,
+                                                        &scope,
+                                                    )
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some(cf) = cold_filter.as_ref() {
+                                                    let mut doc = payload.clone();
+                                                    if let Some(obj) = doc.as_object_mut() {
+                                                        obj.entry("event_time_ms".to_string())
+                                                            .or_insert_with(|| {
+                                                                Value::from(crow.event_time_ms)
+                                                            });
+                                                        obj.entry("class_uid".to_string())
+                                                            .or_insert_with(|| {
+                                                                Value::from(crow.class_uid)
+                                                            });
+                                                        obj.entry("source_type".to_string())
+                                                            .or_insert_with(|| {
+                                                                Value::String(
+                                                                    crow.source_type.clone(),
+                                                                )
+                                                            });
+                                                    }
+                                                    if !cf.eval_json_with_compat(
+                                                        &doc,
+                                                        crow.ocsf_version,
+                                                        crow.class_uid,
+                                                        Some(&crow.source_type),
+                                                    ) {
+                                                        continue;
+                                                    }
+                                                }
+                                                let prev = shared_sampled_rows
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                local_rows_examined =
+                                                    local_rows_examined.saturating_add(1);
+                                                collect_inventory_names_from_json(
+                                                    &payload,
+                                                    "",
+                                                    eff_bucket,
+                                                    &mut local_names,
+                                                    0,
+                                                );
+                                                sampled += 1;
+                                                if sampled >= COLD_INVENTORY_SAMPLE_ROWS_PER_SEG
+                                                    || prev.saturating_add(1)
+                                                        >= MAX_INVENTORY_SAMPLE_ROWS
+                                                    || local_names.len()
+                                                        >= MAX_INVENTORY_FIELD_NAMES
+                                                {
+                                                    if prev.saturating_add(1)
+                                                        >= MAX_INVENTORY_SAMPLE_ROWS
+                                                        || local_names.len()
+                                                            >= MAX_INVENTORY_FIELD_NAMES
+                                                    {
+                                                        local_capped = true;
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Ok((local_names, local_rows_examined, local_capped))
                                     };
-                                    if crow.class_uid == 2004
-                                        && scope.is_restricted()
-                                        && !finding_origin_visible_record(
-                                            &crow.source_type,
-                                            &payload,
-                                            &scope,
-                                        )
-                                    {
-                                        continue;
+                                let worker_results: Vec<
+                                    Result<(BTreeSet<String>, u64, bool), SearchError>,
+                                > = if worker_count <= 1 {
+                                    vec![run_cold_worker()]
+                                } else {
+                                    std::thread::scope(|s| {
+                                        let handles: Vec<_> = (0..worker_count)
+                                            .map(|_| s.spawn(&run_cold_worker))
+                                            .collect();
+                                        handles
+                                            .into_iter()
+                                            .map(|h| {
+                                                h.join().unwrap_or_else(|_| {
+                                                    Err(SearchError::InternalError(
+                                                        "field_inventory cold sample worker panicked"
+                                                            .to_string(),
+                                                    ))
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                };
+                                for wres in worker_results {
+                                    let (local_names, local_rows_examined, local_capped) = wres?;
+                                    rows_examined =
+                                        rows_examined.saturating_add(local_rows_examined);
+                                    if local_capped {
+                                        sample_capped = true;
                                     }
-                                    if let Some(cf) = cold_filter.as_ref() {
-                                        let mut doc = payload.clone();
-                                        if let Some(obj) = doc.as_object_mut() {
-                                            obj.entry("event_time_ms".to_string())
-                                                .or_insert_with(|| Value::from(crow.event_time_ms));
-                                            obj.entry("class_uid".to_string())
-                                                .or_insert_with(|| Value::from(crow.class_uid));
-                                            obj.entry("source_type".to_string()).or_insert_with(
-                                                || Value::String(crow.source_type.clone()),
-                                            );
-                                        }
-                                        if !cf.eval_json_with_compat(
-                                            &doc,
-                                            crow.ocsf_version,
-                                            crow.class_uid,
-                                            Some(&crow.source_type),
-                                        ) {
-                                            continue;
-                                        }
-                                    }
-                                    sampled_rows = sampled_rows.saturating_add(1);
-                                    rows_examined = rows_examined.saturating_add(1);
-                                    collect_inventory_names_from_json(
-                                        &payload,
-                                        "",
-                                        eff_bucket,
-                                        &mut names,
-                                        0,
-                                    );
-                                    sampled += 1;
-                                    if sampled >= COLD_INVENTORY_SAMPLE_ROWS_PER_SEG
-                                        || sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
-                                        || names.len() >= MAX_INVENTORY_FIELD_NAMES
-                                    {
-                                        if sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
-                                            || names.len() >= MAX_INVENTORY_FIELD_NAMES
-                                        {
+                                    for name in local_names {
+                                        if names.len() >= MAX_INVENTORY_FIELD_NAMES {
                                             sample_capped = true;
+                                            break;
                                         }
-                                        break;
+                                        names.insert(name);
                                     }
                                 }
                             }
+                        } else {
+                            sample_capped = true;
                         }
+                    } else {
+                        sample_capped = true;
                     }
                 }
             }
@@ -13796,7 +14097,7 @@ impl NanoOcsfBackend {
             .unwrap_or_else(|| Arc::new(AgentLaneCancelToken::new()));
         let lane_permit = self
             .lane_controller
-            .acquire(QueryLane::Interactive, Some(cancel_token.as_ref()))
+            .acquire(QueryLane::InteractiveFastWave, Some(cancel_token.as_ref()))
             .await?;
         let this = Arc::clone(self);
         let query = req.query.clone();
@@ -14309,9 +14610,11 @@ impl NanoOcsfBackend {
         let cancel_token = cancel
             .or_else(|| self.default_cancel_token.clone())
             .unwrap_or_else(|| Arc::new(AgentLaneCancelToken::new()));
+        let companion_lane =
+            companion_lane_for_field_values(&req.field, &req.query, req.dataset.as_deref());
         let lane_permit = self
             .lane_controller
-            .acquire(QueryLane::Interactive, Some(cancel_token.as_ref()))
+            .acquire(companion_lane, Some(cancel_token.as_ref()))
             .await?;
         let this = Arc::clone(self);
         let field_name = req.field.clone();
@@ -14557,9 +14860,10 @@ impl NanoOcsfBackend {
             .default_cancel_token
             .clone()
             .unwrap_or_else(|| Arc::new(AgentLaneCancelToken::new()));
+        let companion_lane = companion_lane_for_prevalence_artifacts(&query, scope);
         let lane_permit = self
             .lane_controller
-            .acquire(QueryLane::Interactive, Some(cancel_token.as_ref()))
+            .acquire(companion_lane, Some(cancel_token.as_ref()))
             .await?;
         let this = Arc::clone(self);
         let scope = scope.clone();
@@ -17781,8 +18085,11 @@ const NANO_JOB_TTL_HOURS: i64 = 24;
 const NANO_JOB_MAX_STORED_ROWS: usize = 50_000;
 const DEFAULT_MAX_LIVE_JOBS_PER_OWNER: usize = 10;
 const DEFAULT_NANO_JOB_PART_ROWS: usize = 2_000;
-/// Maximum rows held per incremental background-job spill page (`#480 #5`).
-const MAX_NANO_JOB_PART_ROWS: usize = 5_000;
+/// Maximum rows held per incremental background-job spill page.
+/// Scales up dynamically on `>= 16 GiB` pods to amortize Zstd framing and ObjectStore PUTs;
+/// a per-part heap-byte ceiling (`MAX_ZSTD_PART_DECOMPRESSED_BYTES`) prevents huge rows from
+/// ever overflowing the decompressor cap on read.
+const MAX_NANO_JOB_PART_ROWS: usize = 20_000;
 const MAX_ZSTD_PART_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RESULT_PAGE_JSON_BYTES: usize = 16 * 1024 * 1024;
 const NANO_JOB_ZSTD_LEVEL: i32 = 3;
@@ -17797,6 +18104,44 @@ pub(crate) fn default_bg_workers_for(mem_mib: u64, cpus: usize) -> usize {
     } else {
         crate::nano_ocsf::lanes::default_background_admission_for(mem_mib, cpus)
     }
+}
+
+/// Pure cgroup-scaled default rows per Zstd background-job result part:
+/// keeps parts small (`2_000`) on `<= 4 GiB` pods, `5_000` on `8 GiB`, and scales to
+/// `10_000` / `20_000` on `>= 16 GiB` / `>= 32 GiB` pods to reduce ObjectStore PUT overhead.
+pub(crate) fn default_bg_job_part_rows_for(mem_mib: u64) -> usize {
+    if mem_mib <= 5_120 {
+        DEFAULT_NANO_JOB_PART_ROWS
+    } else if mem_mib < 16_384 {
+        5_000
+    } else if mem_mib < 32_768 {
+        10_000
+    } else {
+        MAX_NANO_JOB_PART_ROWS
+    }
+}
+
+/// Pure cgroup-scaled concurrency for pipelined Zstd compression + `ObjectStore::put` uploads:
+/// `2` on `<= 2 GiB`, `4` on `4–8 GiB`, `8` on `> 8 GiB` pods.
+pub(crate) fn bg_job_put_concurrency_for(mem_mib: u64) -> usize {
+    if mem_mib <= 2_560 {
+        2
+    } else if mem_mib <= 8_192 {
+        4
+    } else {
+        8
+    }
+}
+
+fn configured_bg_job_put_concurrency() -> usize {
+    std::env::var("NANO_OCSF_JOB_PUT_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            bg_job_put_concurrency_for(nano_spool::sizing::effective_container_memory_mib())
+        })
+        .clamp(1, 16)
 }
 
 /// Pure cgroup-scaled resident byte budget for a single background job's stored result rows
@@ -18092,7 +18437,11 @@ impl NanoBackgroundJobs {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or(DEFAULT_NANO_JOB_PART_ROWS)
+            .unwrap_or_else(|| {
+                default_bg_job_part_rows_for(
+                    nano_spool::sizing::effective_container_memory_mib(),
+                )
+            })
             .clamp(1, MAX_NANO_JOB_PART_ROWS);
         let max_result_bytes = configured_bg_job_max_result_bytes();
 
@@ -18663,6 +19012,168 @@ impl NanoBackgroundJobs {
         if let Ok(manifest_bytes) = serde_json::to_vec(manifest) {
             let _ = store.put(&manifest_key, &manifest_bytes);
         }
+    }
+
+    /// Outcome of [`Self::persist_rows_pipelined`]: manifest parts sorted by ascending
+    /// `part_index` (and monotonic `row_offset`), total persisted rows, and whether the
+    /// per-job resident byte cap truncated remaining rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn persist_rows_pipelined(
+        store: Arc<dyn ObjectStore>,
+        tenant_id: Option<String>,
+        job_id: uuid::Uuid,
+        attempt: i32,
+        mut pending_rows: std::collections::VecDeque<Value>,
+        part_rows: usize,
+        max_result_bytes: usize,
+        max_in_flight: usize,
+        redact_chunks: bool,
+        cancel: Option<&AgentLaneCancelToken>,
+    ) -> Result<(Vec<NanoJobPartMeta>, u64, bool), SearchError> {
+        let chunk_size = part_rows.clamp(1, MAX_NANO_JOB_PART_ROWS);
+        let concurrency = max_in_flight.clamp(1, 16);
+        let mut in_flight: tokio::task::JoinSet<Result<NanoJobPartMeta, SearchError>> =
+            tokio::task::JoinSet::new();
+        let mut parts: Vec<NanoJobPartMeta> = Vec::new();
+        let mut next_row_offset: u64 = 0;
+        let mut total_estimated_bytes: u64 = 0;
+        let mut byte_capped = false;
+        let mut part_index: u32 = 0;
+        let mut first_err: Option<SearchError> = None;
+
+        while !pending_rows.is_empty() && first_err.is_none() {
+            if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
+                pending_rows.clear();
+                first_err = Some(SearchError::Cancelled);
+                break;
+            }
+            while in_flight.len() >= concurrency {
+                match in_flight.join_next().await {
+                    Some(Ok(Ok(meta))) => parts.push(meta),
+                    Some(Ok(Err(err))) => {
+                        first_err = Some(err);
+                        pending_rows.clear();
+                        break;
+                    }
+                    Some(Err(join_err)) => {
+                        first_err = Some(SearchError::InternalError(format!(
+                            "job spill worker failed: {join_err}"
+                        )));
+                        pending_rows.clear();
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if first_err.is_some() {
+                break;
+            }
+            if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
+                pending_rows.clear();
+                first_err = Some(SearchError::Cancelled);
+                break;
+            }
+
+            let mut chunk: Vec<Value> = Vec::with_capacity(pending_rows.len().min(chunk_size));
+            let mut chunk_estimated_bytes: u64 = 0;
+            while chunk.len() < chunk_size {
+                let Some(row) = pending_rows.pop_front() else {
+                    break;
+                };
+                let row_bytes = estimate_json_value_heap_bytes(&row);
+                if (next_row_offset > 0 || !chunk.is_empty())
+                    && total_estimated_bytes.saturating_add(row_bytes) > max_result_bytes as u64
+                {
+                    byte_capped = true;
+                    drop(row);
+                    pending_rows.clear();
+                    break;
+                }
+                // Keep every individual Zstd part safely below `MAX_ZSTD_PART_DECOMPRESSED_BYTES`
+                // even when dynamic `part_rows` scales up to 10k-20k rows on large pods.
+                if !chunk.is_empty()
+                    && chunk_estimated_bytes.saturating_add(row_bytes)
+                        > MAX_ZSTD_PART_DECOMPRESSED_BYTES as u64
+                {
+                    pending_rows.push_front(row);
+                    break;
+                }
+                total_estimated_bytes = total_estimated_bytes.saturating_add(row_bytes);
+                chunk_estimated_bytes = chunk_estimated_bytes.saturating_add(row_bytes);
+                chunk.push(row);
+            }
+            if chunk.is_empty() {
+                break;
+            }
+
+            let redacted_chunk = if redact_chunks {
+                let mut chunk_resp = SearchResponse {
+                    results: chunk,
+                    total_count: 0,
+                    execution_time_ms: 0,
+                    server_wall_ms: None,
+                    queue_wait_ms: None,
+                    fields: Vec::new(),
+                    generated_sql: None,
+                    histogram: None,
+                    warnings: None,
+                    cost_score: None,
+                    display_type: None,
+                    column_order: None,
+                    truncated: false,
+                };
+                nanosiem_core::search::external_executor::redact_search_response_for_tenant(
+                    &mut chunk_resp,
+                    tenant_id.as_deref(),
+                )
+                .await;
+                chunk_resp.results
+            } else {
+                chunk
+            };
+
+            let row_offset = next_row_offset;
+            let chunk_rows = redacted_chunk.len() as u64;
+            next_row_offset = next_row_offset.saturating_add(chunk_rows);
+            let this_part_index = part_index;
+            part_index = part_index.saturating_add(1);
+
+            let spill_store = Arc::clone(&store);
+            let spill_tenant = tenant_id.clone();
+            in_flight.spawn_blocking(move || {
+                Self::persist_single_result_part(
+                    spill_store.as_ref(),
+                    spill_tenant.as_deref(),
+                    job_id,
+                    attempt,
+                    this_part_index,
+                    row_offset,
+                    redacted_chunk,
+                )
+            });
+        }
+
+        while let Some(res) = in_flight.join_next().await {
+            if first_err.is_none() {
+                match res {
+                    Ok(Ok(meta)) => parts.push(meta),
+                    Ok(Err(err)) => first_err = Some(err),
+                    Err(join_err) => {
+                        first_err = Some(SearchError::InternalError(format!(
+                            "job spill worker failed: {join_err}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        parts.sort_by_key(|p| p.part_index);
+        let stored_row_count: u64 = parts.iter().map(|p| p.row_count).sum();
+        Ok((parts, stored_row_count, byte_capped))
     }
 
     /// Persist completed job rows as Zstd-compressed JSONL chunks
@@ -19507,7 +20018,7 @@ impl NanoBackgroundJobs {
                     // redact + Zstd-spill one bounded `<= 5,000`-row page at a time under a
                     // cgroup-scaled byte budget (`64 MiB` on `<=2G`, `128 MiB` on `4G`, `256 MiB`
                     // on `>=8G`), freeing each page's DOMs before reading the next page.
-                    let mut pending_rows =
+                    let pending_rows =
                         std::collections::VecDeque::from(std::mem::take(&mut resp.results));
                     let original_rows_len = pending_rows.len();
                     // Redact any non-row metadata (e.g. sidebar field top values) on `resp`.
@@ -19518,89 +20029,27 @@ impl NanoBackgroundJobs {
                     .await;
 
                     let chunk_size = part_rows.clamp(1, MAX_NANO_JOB_PART_ROWS);
-                    let mut parts: Vec<NanoJobPartMeta> = Vec::new();
-                    let mut stored_row_count: u64 = 0;
-                    let mut total_estimated_bytes: u64 = 0;
-                    let mut byte_capped = false;
-                    let mut part_index: u32 = 0;
-                    let mut spill_err: Option<SearchError> = None;
-
-                    while !pending_rows.is_empty() {
-                        let mut chunk: Vec<Value> =
-                            Vec::with_capacity(pending_rows.len().min(chunk_size));
-                        while chunk.len() < chunk_size {
-                            let Some(row) = pending_rows.pop_front() else {
-                                break;
-                            };
-                            let row_bytes = estimate_json_value_heap_bytes(&row);
-                            if (stored_row_count > 0 || !chunk.is_empty())
-                                && total_estimated_bytes.saturating_add(row_bytes)
-                                    > max_result_bytes as u64
-                            {
-                                byte_capped = true;
-                                drop(row);
-                                pending_rows.clear();
-                                break;
-                            }
-                            total_estimated_bytes =
-                                total_estimated_bytes.saturating_add(row_bytes);
-                            chunk.push(row);
-                        }
-                        if chunk.is_empty() {
-                            break;
-                        }
-                        let mut chunk_resp = SearchResponse {
-                            results: chunk,
-                            total_count: 0,
-                            execution_time_ms: 0,
-                            server_wall_ms: None,
-                            queue_wait_ms: None,
-                            fields: Vec::new(),
-                            generated_sql: None,
-                            histogram: None,
-                            warnings: None,
-                            cost_score: None,
-                            display_type: None,
-                            column_order: None,
-                            truncated: false,
-                        };
-                        nanosiem_core::search::external_executor::redact_search_response_for_tenant(
-                            &mut chunk_resp,
-                            norm_tenant.as_deref(),
+                    let put_concurrency = configured_bg_job_put_concurrency();
+                    let (parts, stored_row_count, byte_capped, spill_err) =
+                        match Self::persist_rows_pipelined(
+                            Arc::clone(&store_for_task),
+                            norm_tenant.clone(),
+                            job_id,
+                            active_attempt,
+                            pending_rows,
+                            chunk_size,
+                            max_result_bytes,
+                            put_concurrency,
+                            true,
+                            Some(cancel_token.as_ref()),
                         )
-                        .await;
-                        let redacted_chunk = chunk_resp.results;
-                        let spill_store = Arc::clone(&store_for_task);
-                        let spill_tenant = norm_tenant.clone();
-                        let row_offset = stored_row_count;
-                        let part_res = tokio::task::spawn_blocking(move || {
-                            Self::persist_single_result_part(
-                                spill_store.as_ref(),
-                                spill_tenant.as_deref(),
-                                job_id,
-                                active_attempt,
-                                part_index,
-                                row_offset,
-                                redacted_chunk,
-                            )
-                        })
                         .await
-                        .map_err(|e| {
-                            SearchError::InternalError(format!("job spill worker failed: {e}"))
-                        });
-                        match part_res {
-                            Ok(Ok(meta)) => {
-                                stored_row_count = stored_row_count.saturating_add(meta.row_count);
-                                part_index = part_index.saturating_add(1);
-                                parts.push(meta);
+                        {
+                            Ok((parts, stored_row_count, byte_capped)) => {
+                                (parts, stored_row_count, byte_capped, None)
                             }
-                            Ok(Err(err)) | Err(err) => {
-                                pending_rows.clear();
-                                spill_err = Some(err);
-                                break;
-                            }
-                        }
-                    }
+                            Err(err) => (Vec::new(), 0, false, Some(err)),
+                        };
 
                     if byte_capped {
                         let mut warnings = resp.warnings.take().unwrap_or_default();
@@ -19702,8 +20151,13 @@ impl NanoBackgroundJobs {
                         }
                         Ok(Err(err)) | Err(err) => {
                             let finished = Utc::now();
-                            let msg = err.to_string();
-                            if pg_claimed {
+                            let is_cancelled = matches!(&err, SearchError::Cancelled);
+                            let msg = if is_cancelled {
+                                "Search was cancelled".to_string()
+                            } else {
+                                err.to_string()
+                            };
+                            if pg_claimed && !is_cancelled {
                                 if let Some(ref repo) = pg_repo_opt {
                                     let _ = repo
                                         .fail(
@@ -19719,8 +20173,16 @@ impl NanoBackgroundJobs {
                             if let Ok(mut guard) = jobs_map.write() {
                                 if let Some(entry) = guard.get_mut(&job_id) {
                                     if entry.job.state != SearchJobStatus::Cancelled {
-                                        entry.job.state = SearchJobStatus::Failed;
-                                        entry.job.error_kind = Some(JobErrorKind::Internal);
+                                        entry.job.state = if is_cancelled {
+                                            SearchJobStatus::Cancelled
+                                        } else {
+                                            SearchJobStatus::Failed
+                                        };
+                                        entry.job.error_kind = Some(if is_cancelled {
+                                            JobErrorKind::Cancelled
+                                        } else {
+                                            JobErrorKind::Internal
+                                        });
                                         entry.job.error_message = Some(msg);
                                         entry.job.finished_at = Some(finished);
                                         entry.job.heartbeat_at = Some(finished);
@@ -20217,25 +20679,7 @@ pub(crate) fn build_post_pipeline_prefix_plan(
         search: plan.scan_filter.clone(),
         stages,
     });
-    for col in collect_post_stage_required_fields(post_stages) {
-        exec_plan.required_columns.insert(col.clone());
-        exec_plan.pre_join_columns.insert(col);
-    }
-    // Fable P1 #1: back-propagate post-stage required columns through prefix `Rename` stages
-    // (walking in reverse to handle chained renames) BEFORE disabling `select_all_fields`, because
-    // `optimize_plan` left `old` out of `required_columns` while `select_all_fields` was `true`.
-    for stage in exec_plan.stages.iter().rev() {
-        if let PipeStage::Rename(mappings) = stage {
-            for (old, new) in mappings.iter().rev() {
-                if exec_plan.required_columns.contains(new)
-                    || exec_plan.pre_join_columns.contains(new)
-                {
-                    exec_plan.required_columns.insert(old.clone());
-                    exec_plan.pre_join_columns.insert(old.clone());
-                }
-            }
-        }
-    }
+    apply_post_stage_required_columns(&mut exec_plan, post_stages);
     if exec_plan.select_all_fields && post_stages_have_closed_projection(post_stages) {
         exec_plan.select_all_fields = false;
         for col in ["_id", "event_time_ms", "class_uid", "source_type"] {
@@ -21225,6 +21669,136 @@ fn collect_inventory_name(
     }
 }
 
+/// Bounded worker parallelism for `field_inventory` segment sampling so filtered / mixed-RBAC /
+/// unmapped-tail sampling scales across cores without opening unbounded segments in RAM.
+const INVENTORY_SAMPLE_CONCURRENCY: usize = 8;
+
+/// Choose the isolated fast [`QueryLane`] for `/api/search/field-inventory` so sidebar discovery
+/// never stalls on the main `Interactive` semaphore:
+/// - match-all logs queries (`*` / empty) hit the 0-open metadata path (`InteractiveTierA`);
+/// Pure RAM- and CPU-bounded worker count for `field_inventory` segment sampling:
+/// `1` on `<= 2 GiB`, `2` on `<= 5 GiB`, `4` on `<= 10 GiB`, up to `INVENTORY_SAMPLE_CONCURRENCY`
+/// (`8`) above, capped by container CPUs so concurrent sidebar requests never overcommit OS threads
+/// or RAM on small pods.
+pub(crate) fn field_inventory_sample_workers_for(mem_mib: u64, cpus: usize) -> usize {
+    let ram_cap = if mem_mib <= 2_560 {
+        1
+    } else if mem_mib <= 5_120 {
+        2
+    } else if mem_mib <= 10_240 {
+        4
+    } else {
+        INVENTORY_SAMPLE_CONCURRENCY
+    };
+    ram_cap.min(cpus.max(1)).max(1)
+}
+
+/// Gate for `field_inventory`'s deferred sampling phase (`Fable R1 P2-8`):
+/// returns `true` iff sampling should proceed, and explicitly sets
+/// `*sample_capped = true` whenever non-empty candidate segments are skipped
+/// because `sample_deadline`, `MAX_INVENTORY_SAMPLE_ROWS`, or
+/// `MAX_INVENTORY_FIELD_NAMES` was already reached — ensuring the response
+/// reports `partial: true` and is NOT cached as complete for up to 3600s.
+pub(crate) fn field_inventory_sampling_gate(
+    has_candidates: bool,
+    names_len: usize,
+    sampled_rows: u64,
+    now: Instant,
+    sample_deadline: Instant,
+    sample_capped: &mut bool,
+) -> bool {
+    if !has_candidates {
+        return false;
+    }
+    if names_len >= MAX_INVENTORY_FIELD_NAMES
+        || sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
+        || now >= sample_deadline
+    {
+        *sample_capped = true;
+        return false;
+    }
+    true
+}
+
+/// Pure cold Parquet worker cap for `field_inventory`: bounded by `sample_workers`,
+/// `max_concurrent_duckdb`, and `2` so sidebar loads never saturate `COLD_FETCH_GATE`.
+pub(crate) fn field_inventory_cold_workers_for(
+    sample_workers: usize,
+    max_concurrent_duckdb: usize,
+) -> usize {
+    sample_workers.min(max_concurrent_duckdb.max(1)).min(2).max(1)
+}
+
+/// Choose the isolated fast [`QueryLane`] for `/api/search/field-inventory` so sidebar schema
+/// loads never stall behind heavy interactive searches:
+/// - unrestricted match-all logs queries on `Extended` bucket (O(1) segment-schema fast path)
+///   use `InteractiveTierA`;
+/// - `Spill` (unmapped-tail scan), restricted RBAC scopes (MixedRbac sampling), filtered, or
+///   non-log dataset queries use `InteractiveFastWave`.
+pub(crate) fn companion_lane_for_field_inventory(
+    query: &str,
+    dataset: Option<&str>,
+    scope: &ScopeSet,
+    bucket: Option<DynamicFieldBucket>,
+) -> QueryLane {
+    let trimmed = query.trim();
+    let is_logs = dataset
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|d| d.eq_ignore_ascii_case("logs"));
+    if is_logs
+        && (trimmed.is_empty() || trimmed == "*")
+        && !scope.is_restricted()
+        && bucket == Some(DynamicFieldBucket::Extended)
+    {
+        QueryLane::InteractiveTierA
+    } else {
+        QueryLane::InteractiveFastWave
+    }
+}
+
+/// Choose the isolated fast [`QueryLane`] for `/api/search/field-values` so sidebar field
+/// expansions never stall behind heavy interactive searches:
+/// - match-all logs queries on header-indexed fields (`source_type`, `class_uid`, `class_name`,
+///   `metadata.log_source`) use `InteractiveTierA`;
+/// - all other expansions use `InteractiveFastWave`.
+pub(crate) fn companion_lane_for_field_values(
+    field: &str,
+    query: &str,
+    dataset: Option<&str>,
+) -> QueryLane {
+    let trimmed = query.trim();
+    let is_logs = dataset
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|d| d.eq_ignore_ascii_case("logs"));
+    let field_norm = field.trim();
+    let is_tier_a_field = matches!(
+        field_norm,
+        "source_type" | "class_uid" | "class_name" | "metadata.log_source"
+    );
+    if is_logs && (trimmed.is_empty() || trimmed == "*") && is_tier_a_field {
+        QueryLane::InteractiveTierA
+    } else {
+        QueryLane::InteractiveFastWave
+    }
+}
+
+/// Choose the isolated fast [`QueryLane`] for `/api/search/prevalence-artifacts`:
+/// - unrestricted match-all queries read the in-memory `PrevalenceSnapshot` directly (`InteractiveTierA`);
+/// - filtered or scoped queries use `InteractiveFastWave`.
+pub(crate) fn companion_lane_for_prevalence_artifacts(
+    query: &str,
+    scope: &ScopeSet,
+) -> QueryLane {
+    let trimmed = query.trim();
+    if prevalence_snapshot_direct_read_allowed(scope) && (trimmed.is_empty() || trimmed == "*") {
+        QueryLane::InteractiveTierA
+    } else {
+        QueryLane::InteractiveFastWave
+    }
+}
+
 /// R2 bug 3: rows a filtered field inventory samples per segment.
 const INVENTORY_SAMPLE_ROWS_PER_SEGMENT: usize = 512;
 /// R2 bug 3: most hot segments a filtered field inventory samples (bounds latency).
@@ -21287,7 +21861,7 @@ fn collect_inventory_names_from_unmapped_tail_segment(
     seg: &SegmentReader,
     bucket: DynamicFieldBucket,
     out: &mut BTreeSet<String>,
-    sampled_rows: &mut u64,
+    shared_sampled_rows: &AtomicU64,
     sample_capped: &mut bool,
     sample_deadline: Instant,
     cancel: &AgentLaneCancelToken,
@@ -21301,8 +21875,9 @@ fn collect_inventory_names_from_unmapped_tail_segment(
         if seg_sampled >= UNMAPPED_TAIL_SAMPLE_ROWS_PER_SEG {
             break;
         }
+        let current_sampled = shared_sampled_rows.load(Ordering::Relaxed);
         if out.len() >= MAX_INVENTORY_FIELD_NAMES
-            || *sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
+            || current_sampled >= MAX_INVENTORY_SAMPLE_ROWS
             || Instant::now() >= sample_deadline
         {
             *sample_capped = true;
@@ -21315,7 +21890,15 @@ fn collect_inventory_names_from_unmapped_tail_segment(
         if !has_tail || s_dir.row_count == 0 {
             continue;
         }
-        let want = (s_dir.row_count as usize).min(UNMAPPED_TAIL_SAMPLE_ROWS_PER_SEG - seg_sampled);
+        let remaining_global =
+            MAX_INVENTORY_SAMPLE_ROWS.saturating_sub(current_sampled) as usize;
+        let want = (s_dir.row_count as usize)
+            .min(UNMAPPED_TAIL_SAMPLE_ROWS_PER_SEG - seg_sampled)
+            .min(remaining_global);
+        if want == 0 {
+            *sample_capped = true;
+            break;
+        }
         let row_indices: Vec<u32> = (0..want as u32).collect();
         let Ok(batch) = seg.read_stripe_columns_for_rows(
             stripe_idx as u32,
@@ -21326,13 +21909,17 @@ fn collect_inventory_names_from_unmapped_tail_segment(
         };
         if let Some(tail_col) = batch.column(nano_spool::storage::dremel::UNMAPPED_TAIL_COLUMN) {
             for r in 0..batch.row_count {
+                let prev = shared_sampled_rows.fetch_add(1, Ordering::Relaxed);
+                if prev >= MAX_INVENTORY_SAMPLE_ROWS {
+                    *sample_capped = true;
+                    break;
+                }
                 seg_sampled += 1;
-                *sampled_rows = sampled_rows.saturating_add(1);
                 if let Some(raw_tail) = tail_col.as_str(r) {
                     collect_inventory_names_from_unmapped_tail_json(raw_tail, bucket, out);
                 }
                 if out.len() >= MAX_INVENTORY_FIELD_NAMES
-                    || *sampled_rows >= MAX_INVENTORY_SAMPLE_ROWS
+                    || prev.saturating_add(1) >= MAX_INVENTORY_SAMPLE_ROWS
                 {
                     *sample_capped = true;
                     break;
@@ -28748,10 +29335,19 @@ mod ws3_multivm_cold_tier_tests {
 
     #[test]
     fn cf4_bg_jobs_sizing_byte_budget_and_incremental_spill() {
-        // 1. Worker count and byte budget scale cleanly with container cgroup RAM.
+        // 1. Worker count, part rows, PUT concurrency, and byte budget scale cleanly with container cgroup RAM.
         assert_eq!(default_bg_workers_for(2_048, 60), 1);
-        assert_eq!(default_bg_workers_for(4_096, 60), 1);
+        assert_eq!(default_bg_workers_for(4_096, 60), 2);
         assert_eq!(default_bg_workers_for(8_192, 60), 4);
+        assert_eq!(default_bg_job_part_rows_for(2_048), 2_000);
+        assert_eq!(default_bg_job_part_rows_for(4_096), 2_000);
+        assert_eq!(default_bg_job_part_rows_for(8_192), 5_000);
+        assert_eq!(default_bg_job_part_rows_for(16_384), 10_000);
+        assert_eq!(default_bg_job_part_rows_for(32_768), 20_000);
+        assert_eq!(bg_job_put_concurrency_for(2_048), 2);
+        assert_eq!(bg_job_put_concurrency_for(4_096), 4);
+        assert_eq!(bg_job_put_concurrency_for(8_192), 4);
+        assert_eq!(bg_job_put_concurrency_for(16_384), 8);
         assert_eq!(default_bg_job_max_result_bytes_for(2_048), 64 * 1024 * 1024);
         assert_eq!(default_bg_job_max_result_bytes_for(4_096), 128 * 1024 * 1024);
         assert_eq!(default_bg_job_max_result_bytes_for(8_192), 256 * 1024 * 1024);
@@ -28771,6 +29367,382 @@ mod ws3_multivm_cold_tier_tests {
         assert_eq!(page.len(), 5);
         assert_eq!(page[0]["seq"], serde_json::json!(4));
         assert_eq!(page[4]["seq"], serde_json::json!(8));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bg_jobs_pipelined_put_preserves_part_order_and_propagates_errors() {
+        use nano_spool::storage::{InMemoryObjectStore, ObjectMeta, ObjectStore};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        /// Test ObjectStore wrapper that injects reverse-order latency on `put` (so higher part
+        /// indices finish before lower ones), records peak concurrent PUTs, and optionally fails
+        /// a specific part key.
+        struct DelayedFaultyStore {
+            inner: InMemoryObjectStore,
+            active_puts: AtomicUsize,
+            peak_puts: AtomicUsize,
+            fail_key_substring: Option<String>,
+        }
+
+        impl DelayedFaultyStore {
+            fn new(fail_key_substring: Option<&str>) -> Self {
+                Self {
+                    inner: InMemoryObjectStore::new(),
+                    active_puts: AtomicUsize::new(0),
+                    peak_puts: AtomicUsize::new(0),
+                    fail_key_substring: fail_key_substring.map(str::to_string),
+                }
+            }
+        }
+
+        impl ObjectStore for DelayedFaultyStore {
+            fn head(&self, key: &str) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                offset: u64,
+                len: usize,
+            ) -> nano_spool::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> nano_spool::storage::Result<Vec<u8>> {
+                self.inner.get_all(key)
+            }
+            fn put(&self, key: &str, data: &[u8]) -> nano_spool::storage::Result<ObjectMeta> {
+                let now_active = self.active_puts.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                self.peak_puts.fetch_max(now_active, AtomicOrdering::SeqCst);
+
+                // Make lower-numbered parts sleep longer so completions arrive out of order.
+                let part_num: u64 = key
+                    .rsplit_once("part_")
+                    .and_then(|(_, rest)| rest.split('.').next())
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let delay_ms = 60u64.saturating_sub(part_num.saturating_mul(8)).max(5);
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+
+                let res = if self
+                    .fail_key_substring
+                    .as_deref()
+                    .is_some_and(|needle| key.contains(needle))
+                {
+                    Err(nano_spool::storage::StorageError::ObjectStore {
+                        backend: "delayed-faulty-test",
+                        detail: format!("injected put failure for {key}"),
+                    })
+                } else {
+                    self.inner.put(key, data)
+                };
+
+                self.active_puts.fetch_sub(1, AtomicOrdering::SeqCst);
+                res
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> nano_spool::storage::Result<ObjectMeta> {
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn delete(&self, key: &str) -> nano_spool::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> nano_spool::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        // 1. Out-of-order completions still produce strictly ordered manifest parts and exact reads.
+        let store = Arc::new(DelayedFaultyStore::new(None));
+        let store_dyn: Arc<dyn ObjectStore> = store.clone();
+        let job_id = uuid::Uuid::new_v4();
+        let rows: std::collections::VecDeque<Value> = (0..32)
+            .map(|i| serde_json::json!({ "seq": i, "host": format!("host-{i}") }))
+            .collect();
+        let (parts, stored_rows, byte_capped) = NanoBackgroundJobs::persist_rows_pipelined(
+            Arc::clone(&store_dyn),
+            Some("default".to_string()),
+            job_id,
+            1,
+            rows,
+            5,
+            64 * 1024 * 1024,
+            4,
+            false,
+            None,
+        )
+        .await
+        .expect("pipelined persist should succeed");
+
+        assert!(!byte_capped);
+        assert_eq!(stored_rows, 32);
+        assert_eq!(parts.len(), 7);
+        assert!(
+            store.peak_puts.load(AtomicOrdering::SeqCst) >= 2,
+            "pipelined PUTs should overlap concurrently"
+        );
+        let expected_offsets = [0u64, 5, 10, 15, 20, 25, 30];
+        let expected_counts = [5u64, 5, 5, 5, 5, 5, 2];
+        for (idx, part) in parts.iter().enumerate() {
+            assert_eq!(part.part_index, idx as u32);
+            assert_eq!(part.row_offset, expected_offsets[idx]);
+            assert_eq!(part.row_count, expected_counts[idx]);
+        }
+
+        let manifest = NanoJobResultManifest {
+            attempt: 1,
+            total_rows: stored_rows,
+            part_rows: 5,
+            parts,
+        };
+        let slice = NanoBackgroundJobs::read_result_rows_range(store_dyn.as_ref(), &manifest, 8, 15)
+            .expect("range read across pipelined parts should succeed");
+        assert_eq!(slice.len(), 15);
+        for (i, row) in slice.iter().enumerate() {
+            assert_eq!(row["seq"], serde_json::json!(8 + i));
+        }
+
+        // 2. A failure in a middle part propagates cleanly and drains in-flight workers.
+        let failing_store: Arc<dyn ObjectStore> =
+            Arc::new(DelayedFaultyStore::new(Some("part_2.jsonl.zst")));
+        let rows2: std::collections::VecDeque<Value> = (0..40)
+            .map(|i| serde_json::json!({ "seq": i }))
+            .collect();
+        let err = NanoBackgroundJobs::persist_rows_pipelined(
+            failing_store,
+            Some("default".to_string()),
+            uuid::Uuid::new_v4(),
+            1,
+            rows2,
+            5,
+            64 * 1024 * 1024,
+            4,
+            false,
+            None,
+        )
+        .await
+        .expect_err("middle part failure must propagate");
+        assert!(
+            err.to_string().contains("part_2.jsonl.zst"),
+            "unexpected error message: {err}"
+        );
+
+        // 3. Cancellation aborts before uploading parts and returns `SearchError::Cancelled`.
+        let cancel = AgentLaneCancelToken::new();
+        cancel.cancel();
+        let cancel_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let rows3: std::collections::VecDeque<Value> = (0..10)
+            .map(|i| serde_json::json!({ "seq": i }))
+            .collect();
+        let cancel_err = NanoBackgroundJobs::persist_rows_pipelined(
+            Arc::clone(&cancel_store),
+            Some("default".to_string()),
+            uuid::Uuid::new_v4(),
+            1,
+            rows3,
+            5,
+            64 * 1024 * 1024,
+            4,
+            false,
+            Some(&cancel),
+        )
+        .await
+        .expect_err("cancelled job must stop uploading");
+        assert!(
+            matches!(cancel_err, SearchError::Cancelled),
+            "expected Cancelled, got {cancel_err:?}"
+        );
+        assert!(
+            cancel_store.list_prefix("search_jobs/").unwrap().is_empty(),
+            "cancelled job must not upload any parts"
+        );
+    }
+
+    #[test]
+    fn fable_r1_p2_8_field_inventory_sampling_gate_marks_partial_on_deadline() {
+        // Fable R1 P2-8: skipping sampling on non-empty candidates due to deadline or budget
+        // MUST mark `sample_capped = true` so `partial: true` is returned and never cached 3600s.
+        let now = Instant::now();
+        let future = now + std::time::Duration::from_secs(5);
+        let expired = now - std::time::Duration::from_millis(1);
+
+        let mut capped = false;
+        assert!(field_inventory_sampling_gate(
+            true,
+            10,
+            100,
+            now,
+            future,
+            &mut capped,
+        ));
+        assert!(!capped);
+
+        // Empty candidates + expired deadline: nothing skipped, stays complete.
+        let mut capped = false;
+        assert!(!field_inventory_sampling_gate(
+            false,
+            10,
+            100,
+            now,
+            expired,
+            &mut capped,
+        ));
+        assert!(!capped);
+
+        // Non-empty candidates + expired deadline: skipped AND marked partial (`sample_capped = true`).
+        let mut capped = false;
+        assert!(!field_inventory_sampling_gate(
+            true,
+            10,
+            100,
+            now,
+            expired,
+            &mut capped,
+        ));
+        assert!(capped);
+
+        // Non-empty candidates + exact deadline boundary (`now == deadline`): skipped AND marked partial.
+        let mut capped = false;
+        assert!(!field_inventory_sampling_gate(
+            true,
+            10,
+            100,
+            now,
+            now,
+            &mut capped,
+        ));
+        assert!(capped);
+
+        // Non-empty candidates + row cap reached: skipped AND marked partial.
+        let mut capped = false;
+        assert!(!field_inventory_sampling_gate(
+            true,
+            10,
+            MAX_INVENTORY_SAMPLE_ROWS,
+            now,
+            future,
+            &mut capped,
+        ));
+        assert!(capped);
+
+        // Non-empty candidates + field-name cap reached: skipped AND marked partial.
+        let mut capped = false;
+        assert!(!field_inventory_sampling_gate(
+            true,
+            MAX_INVENTORY_FIELD_NAMES,
+            0,
+            now,
+            future,
+            &mut capped,
+        ));
+        assert!(capped);
+    }
+
+    #[test]
+    fn sidebar_companions_route_to_fast_lanes() {
+        let full_scope = ScopeSet::unrestricted();
+        let restricted_scope = ScopeSet::from_denied(["audit".to_string()].into_iter().collect());
+
+        // Only unrestricted match-all logs on `Extended` bucket use `InteractiveTierA`;
+        // `Spill`, omitted bucket (defaults to Spill), restricted RBAC, filtered, and non-log
+        // datasets all route to `InteractiveFastWave`.
+        assert_eq!(
+            companion_lane_for_field_inventory(
+                "*",
+                None,
+                &full_scope,
+                Some(DynamicFieldBucket::Extended)
+            ),
+            QueryLane::InteractiveTierA
+        );
+        assert_eq!(
+            companion_lane_for_field_inventory(
+                "  ",
+                Some("logs"),
+                &full_scope,
+                Some(DynamicFieldBucket::Extended)
+            ),
+            QueryLane::InteractiveTierA
+        );
+        assert_eq!(
+            companion_lane_for_field_inventory(
+                "*",
+                Some("logs"),
+                &full_scope,
+                Some(DynamicFieldBucket::Spill)
+            ),
+            QueryLane::InteractiveFastWave
+        );
+        assert_eq!(
+            companion_lane_for_field_inventory("*", None, &full_scope, None),
+            QueryLane::InteractiveFastWave
+        );
+        assert_eq!(
+            companion_lane_for_field_inventory(
+                "*",
+                Some("logs"),
+                &restricted_scope,
+                Some(DynamicFieldBucket::Extended)
+            ),
+            QueryLane::InteractiveFastWave
+        );
+        assert_eq!(
+            companion_lane_for_field_inventory(
+                "source_type=firewall",
+                Some("logs"),
+                &full_scope,
+                Some(DynamicFieldBucket::Extended)
+            ),
+            QueryLane::InteractiveFastWave
+        );
+        assert_eq!(
+            companion_lane_for_field_inventory(
+                "*",
+                Some("signals"),
+                &full_scope,
+                Some(DynamicFieldBucket::Extended)
+            ),
+            QueryLane::InteractiveFastWave
+        );
+
+        // RAM- and CPU-bounded `field_inventory` sampling workers + cold Parquet cap.
+        assert_eq!(field_inventory_sample_workers_for(2_048, 60), 1);
+        assert_eq!(field_inventory_sample_workers_for(4_096, 60), 2);
+        assert_eq!(field_inventory_sample_workers_for(8_192, 60), 4);
+        assert_eq!(field_inventory_sample_workers_for(16_384, 60), 8);
+        assert_eq!(field_inventory_sample_workers_for(16_384, 2), 2);
+        assert_eq!(field_inventory_cold_workers_for(8, 8), 2);
+        assert_eq!(field_inventory_cold_workers_for(4, 1), 1);
+        assert_eq!(field_inventory_cold_workers_for(1, 8), 1);
+
+        assert_eq!(
+            companion_lane_for_field_values("source_type", "*", None),
+            QueryLane::InteractiveTierA
+        );
+        assert_eq!(
+            companion_lane_for_field_values("class_uid", "*", Some("logs")),
+            QueryLane::InteractiveTierA
+        );
+        assert_eq!(
+            companion_lane_for_field_values("actor.user.name", "*", Some("logs")),
+            QueryLane::InteractiveFastWave
+        );
+        assert_eq!(
+            companion_lane_for_field_values("source_type", "severity=High", Some("logs")),
+            QueryLane::InteractiveFastWave
+        );
+
+        assert_eq!(
+            companion_lane_for_prevalence_artifacts("*", &full_scope),
+            QueryLane::InteractiveTierA
+        );
+        assert_eq!(
+            companion_lane_for_prevalence_artifacts("dst.ip=10.0.0.1", &full_scope),
+            QueryLane::InteractiveFastWave
+        );
     }
 
     #[test]
@@ -30543,18 +31515,31 @@ mod ws3_multivm_cold_tier_tests {
     #[tokio::test]
     async fn ws3_prefix_rename_preserved_under_closed_projection() {
         let now_ms = Utc::now().timestamp_millis();
-        for (query, expected_cols) in [
+        for (query, expected_cols, forbidden_cols) in [
             (
                 "* | rename src_endpoint.ip as ip | sample 10 | table ip",
-                &["src_endpoint.ip", "ip"][..],
+                &["src_endpoint.ip"][..],
+                &["ip", "unmapped.ip"][..],
             ),
             (
                 "* | rename src_endpoint.ip as a | rename a as b | sample 10 | table b",
-                &["src_endpoint.ip", "a", "b"][..],
+                &["src_endpoint.ip"][..],
+                &["a", "b", "unmapped.a", "unmapped.b"][..],
             ),
             (
                 "* | rename src_endpoint.ip as ip | lookup owners ip OUTPUT owner | table ip, owner",
-                &["src_endpoint.ip", "ip"][..],
+                &["src_endpoint.ip"][..],
+                &["ip", "unmapped.ip", "owner", "unmapped.owner"][..],
+            ),
+            (
+                "* | rename device.hostname as my_host | lookup assets my_host OUTPUT owner | table my_host, owner",
+                &["device.hostname"][..],
+                &["my_host", "unmapped.my_host", "owner", "unmapped.owner"][..],
+            ),
+            (
+                "* | eval my_score = 42 | streamstats sum(my_score) as running_score | table my_score, running_score",
+                &[][..],
+                &["my_score", "unmapped.my_score", "running_score", "unmapped.running_score"][..],
             ),
         ] {
             let parsed = nanosiem_core::query::parse_query(query).unwrap();
@@ -30590,6 +31575,20 @@ mod ws3_multivm_cold_tier_tests {
                     prefix_plan.pre_join_columns
                 );
             }
+            for col in forbidden_cols {
+                assert!(
+                    !prefix_plan.required_columns.contains(*col),
+                    "required_columns must NOT contain phantom/synthetic `{col}` for `{query}`: {:?}",
+                    prefix_plan.required_columns
+                );
+                if col.starts_with("unmapped.") {
+                    assert!(
+                        !prefix_plan.pre_join_columns.contains(*col),
+                        "pre_join_columns must NOT contain phantom `{col}` for `{query}`: {:?}",
+                        prefix_plan.pre_join_columns
+                    );
+                }
+            }
         }
 
         // End-to-end verification: `* | rename src_endpoint.ip as ip | sample 10 | table ip`
@@ -30613,6 +31612,8 @@ mod ws3_multivm_cold_tier_tests {
                     payload: serde_json::json!({
                         "class_uid": 4001,
                         "src_endpoint": { "ip": "10.9.8.7" },
+                        "device": { "hostname": "edge-gw-01" },
+                        "message": "{\"k\":\"v_ok\"}",
                         "metadata": { "log_source": "paloalto_panos" },
                         "raw_data": "Z".repeat(256),
                     }),
@@ -30670,6 +31671,56 @@ mod ws3_multivm_cold_tier_tests {
                 "renamed src_endpoint.ip must survive closed projection: {row:?}"
             );
         }
+
+        // End-to-end verification (R2 P0 #1): prefix `rename device.hostname as my_host`
+        // followed by post-pipeline `spath` + closed `table` returns non-null `my_host`
+        // AND `extracted`.
+        let spath_req = SearchRequest {
+            query: "* | rename device.hostname as my_host | spath input=message path=k output=extracted | table my_host, extracted"
+                .to_string(),
+            ..req.clone()
+        };
+        let spath_resp = backend
+            .execute_search(&spath_req, &ScopeSet::unrestricted())
+            .await
+            .unwrap();
+        assert_eq!(spath_resp.results.len(), 15);
+        for row in &spath_resp.results {
+            assert_eq!(
+                row.get("my_host").and_then(|v| v.as_str()),
+                Some("edge-gw-01"),
+                "renamed device.hostname must survive spath + closed table: {row:?}"
+            );
+            assert_eq!(
+                row.get("extracted").and_then(|v| v.as_str()),
+                Some("v_ok"),
+                "spath output must be populated alongside renamed column: {row:?}"
+            );
+        }
+
+        // End-to-end verification (R2 P0 #1): prefix `eval` followed by post-pipeline
+        // `streamstats` + closed `table` returns exact derived values without phantom
+        // `unmapped.<derived>` scans.
+        let eval_req = SearchRequest {
+            query: "* | eval my_score = 42 | streamstats sum(my_score) as running_score | table my_score, running_score"
+                .to_string(),
+            ..req
+        };
+        let eval_resp = backend
+            .execute_search(&eval_req, &ScopeSet::unrestricted())
+            .await
+            .unwrap();
+        assert_eq!(eval_resp.results.len(), 15);
+        assert!(
+            eval_resp.results.iter().all(|r| r.get("my_score").and_then(|v| v.as_f64()) == Some(42.0)),
+            "prefix eval field must survive streamstats + closed table: {:?}",
+            eval_resp.results
+        );
+        assert!(
+            eval_resp.results.iter().any(|r| r.get("running_score").and_then(|v| v.as_f64()) == Some(630.0)),
+            "streamstats sum over prefix eval must reach 15 * 42 = 630: {:?}",
+            eval_resp.results
+        );
         let _ = std::fs::remove_dir_all(&dir_path);
     }
 

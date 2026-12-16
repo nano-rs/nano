@@ -6,6 +6,8 @@
 // (metadata / prevalence / enriched / lookup / ext / UDM) matches Search.
 
 import { Term } from '@/components/ui/term';
+import { FieldName } from '@/components/ui/field-label';
+import { formatVendorField, isInternalBookkeepingField } from '@/lib/vendor-fields';
 import { useMemo, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, ChevronLeft, Copy, History } from 'lucide-react';
 import { cn, isClickHouseDefault } from '@/lib/utils';
@@ -147,7 +149,7 @@ function fieldKeyColor(name: string): string {
 // Engine / envelope plumbing (`_match_kind`, `_nano_window_start_ms`, …).
 // Hidden from the analyst grid; the Raw JSON toggle still shows every key.
 function isInternalField(key: string): boolean {
-  return key.startsWith('_match_') || key.startsWith('_nano_');
+  return key.startsWith('_match_') || key.startsWith('_nano_') || isInternalBookkeepingField(key);
 }
 
 function visibleFieldEntries(event: Record<string, unknown>): Array<{ key: string; value: unknown }> {
@@ -460,7 +462,12 @@ export function EventViewer({
                       ) : (
                         previewPairs.map(([k, v]) => (
                           <span key={k} className="inline-flex items-baseline gap-1 min-w-0">
-                            <span className="text-muted-foreground/80 shrink-0">{k}:</span>
+                            <FieldName
+                              name={k}
+                              suffix=":"
+                              isOcsf={profile === 'ocsf'}
+                              className="text-muted-foreground/80 shrink-0"
+                            />
                             <span className="text-foreground truncate max-w-[260px]">{v}</span>
                           </span>
                         ))
@@ -505,17 +512,23 @@ export function EventViewer({
                         {fieldEntries.map(({ key: f, value: rawVal }) => {
                           const v = previewFormattedValue(rawVal, f);
                           if (!v) return null;
+                          const isOcsfProfile = profile === 'ocsf';
+                          const vendorInfo = formatVendorField(f, { isOcsf: isOcsfProfile });
                           return (
                             <div key={f} className="group flex items-start gap-2 border-b border-border/20 py-[3px] min-w-0">
                               <div className="flex-1 min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                                <span className={cn('min-w-[130px] max-w-full shrink-0 text-[10.5px] font-mono [overflow-wrap:anywhere]', fieldKeyColor(f))}>
-                                  {f}:
-                                </span>
+                                <FieldName
+                                  name={f}
+                                  suffix=":"
+                                  isOcsf={isOcsfProfile}
+                                  className={cn('min-w-[130px] max-w-full shrink-0 text-[10.5px] font-mono', fieldKeyColor(f))}
+                                  nameClassName="[overflow-wrap:anywhere]"
+                                />
                                 <span className="flex-1 min-w-[160px] max-w-full text-[10.5px] font-mono text-foreground/90 [overflow-wrap:anywhere] leading-[1.5]">
                                   {v}
                                 </span>
                               </div>
-                              <CopyValueButton field={f} value={fullFormattedValue(rawVal, f)} />
+                              <CopyValueButton field={vendorInfo.displayName} value={fullFormattedValue(rawVal, f)} />
                             </div>
                           );
                         })}

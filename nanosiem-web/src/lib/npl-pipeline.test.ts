@@ -18,6 +18,7 @@ import {
   getPipeCommands,
   findFirstPipePosition,
   nplFieldRef,
+  nplFilterFieldRef,
   GROUP_BY_ROW_LIMIT,
 } from './npl-pipeline.ts';
 
@@ -136,5 +137,28 @@ test('the base search is preserved verbatim, including quoted values', () => {
   assert.equal(
     buildGroupByQuery('src_host="web-01" dest_port=443', 'user'),
     `src_host="web-01" dest_port=443 | stats count by user | sort -count | head ${GROUP_BY_ROW_LIMIT}`
+  );
+});
+
+test('RFC 6901 ~0/~1 escaped keys remain unquoted in nplFieldRef and nplFilterFieldRef', () => {
+  assert.equal(nplFieldRef('labels.app~1kubernetes~1io'), 'labels.app~1kubernetes~1io');
+  assert.equal(nplFilterFieldRef('labels.app~1kubernetes~1io'), 'labels.app~1kubernetes~1io');
+  assert.equal(nplFilterFieldRef('unmapped.app~0tag'), 'unmapped.app~0tag');
+  // Invalid tilde escape (~2) is NOT bare
+  assert.equal(nplFilterFieldRef('unmapped.app~2bad'), 'unmapped."app~2bad"');
+});
+
+test('nplFilterFieldRef quotes non-identifier unmapped keys as a single glued LHS token', () => {
+  assert.equal(
+    nplFilterFieldRef('unmapped.foo="x" OR class_uid'),
+    'unmapped."foo=\\"x\\" OR class_uid"'
+  );
+  assert.equal(
+    nplFilterFieldRef('unmapped.a\\b="c"'),
+    'unmapped."a\\\\b=\\"c\\""'
+  );
+  assert.equal(
+    nplFilterFieldRef('ext.foo="x" OR class_uid'),
+    '"ext.foo=x OR class_uid"'
   );
 });

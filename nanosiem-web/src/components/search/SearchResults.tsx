@@ -8,7 +8,11 @@ import { api } from '@/lib/api';
 import { useScrollContainer } from '@/contexts/ScrollContainerContext';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useSchemaEntityMap } from '@/hooks/useSchemaEntityMap';
-import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
+import {
+  useIsOcsfOptional,
+  useKnownSchemaFieldsOptional,
+  useSchemaFieldMap,
+} from '@/hooks/useSchemaFieldMap';
 import { keyChipSpecs, readKeyChip } from './key-chips';
 import { SEMANTIC_FIELDS, isSchemaField, semanticFieldsFor, type SemanticField } from '@/lib/schema-fields';
 import { Card, CardContent } from '@/components/ui/card';
@@ -81,8 +85,9 @@ const MetricPageView = lazy(() => import('./metric-page-view').then(m => ({ defa
 import {
   flattenEventFields,
   buildFieldCategories,
-  splitFieldKey,
 } from './event-flatten';
+import { FieldName } from '@/components/ui/field-label';
+import { formatVendorField, vendorFieldQueryName } from '@/lib/vendor-fields';
 
 // ============================================================================
 // Detail view mode — persisted to localStorage
@@ -119,7 +124,7 @@ import type { DisplayType } from '@/lib/api/types';
 import { nplQuotedBody, nplRegexBody } from '@/lib/npl-quote';
 // NAN-2209: the single regex-aware base-search extractor. SearchResults
 // previously carried a quote-only copy that split inside `field=/re|gex/`.
-import { getBaseSearch, buildGroupByQuery } from '@/lib/npl-pipeline';
+import { getBaseSearch, buildGroupByQuery, nplFilterFieldRef } from '@/lib/npl-pipeline';
 import { csvCell } from '@/lib/csv-safe';
 import { csvExportFilename, downloadCsv } from '@/lib/csv-download';
 import { grantSearchAutoRun } from '@/lib/search-auto-run';
@@ -398,6 +403,10 @@ interface FieldValueMenuProps {
    * back to a recent now-anchored window. NAN-1451.
    */
   eventTimestamp?: Date;
+  /** Active schema's known promoted column set (prevents stripping colliding vendor keys). */
+  knownSchemaFields?: ReadonlySet<string>;
+  /** Override whether the active schema is OCSF (defaults to React Query cache via `useIsOcsfOptional`). */
+  isOcsf?: boolean;
 }
 
 // NAN-1450: entity types the search-native asset view (`| asset`) handles —
@@ -465,10 +474,16 @@ export function FieldValueMenu({
   notebookActive,
   onAddToNotebook,
   eventTimestamp,
+  knownSchemaFields: knownSchemaFieldsProp,
+  isOcsf: isOcsfProp,
 }: FieldValueMenuProps) {
   const navigate = useNavigate();
   const { resolveEntityType } = useSchemaEntityMap({ fallback: FIELD_TO_ENTITY_TYPE });
   const schemaMap = useSchemaFieldMap();
+  const isOcsf = useIsOcsfOptional(isOcsfProp);
+  const knownSchemaFields = useKnownSchemaFieldsOptional(knownSchemaFieldsProp);
+  const vendorInfo = formatVendorField(fieldName, { isOcsf, knownSchemaFields });
+  const queryFieldName = vendorInfo.queryName;
   // NAN-1466: Array(String) columns (url.categories, tags, *_tags) must filter
   // on an ELEMENT — the backend compiles `field="x"` to has(col,'x'). Using the
   // JSON-stringified whole array (`["x"]`) matches nothing. Single-element is the
@@ -480,7 +495,7 @@ export function FieldValueMenu({
     : typeof value === 'object'
       ? JSON.stringify(value)
       : String(value);
-  const fieldType = getFieldType(fieldName);
+  const fieldType = getFieldType(queryFieldName);
   // On-demand threat-intel enrichment for external IPs, hashes, domains and
   // URLs: the enterprise Enrich flyout, gated on the `threatIntel` capability
   // so an open build never renders an inert Enrich item (NAN-2356 rule).
@@ -560,7 +575,7 @@ export function FieldValueMenu({
           icon: <ChartColumn className="w-4 h-4" />,
           onClick: () => {
             if (onSetQuery) {
-              onSetQuery(buildPrevalenceQuery(fieldName, stringValue));
+              onSetQuery(buildPrevalenceQuery(queryFieldName, stringValue));
             }
           },
         });
@@ -586,7 +601,7 @@ export function FieldValueMenu({
             icon: <ChartColumn className="w-4 h-4" />,
             onClick: () => {
               if (onSetQuery) {
-                onSetQuery(buildPrevalenceQuery(fieldName, stringValue));
+                onSetQuery(buildPrevalenceQuery(queryFieldName, stringValue));
               }
             },
           });
@@ -626,7 +641,7 @@ export function FieldValueMenu({
           icon: <ChartColumn className="w-4 h-4" />,
           onClick: () => {
             if (onSetQuery) {
-              onSetQuery(buildPrevalenceQuery(fieldName, stringValue));
+              onSetQuery(buildPrevalenceQuery(queryFieldName, stringValue));
             }
           },
         });
@@ -650,7 +665,7 @@ export function FieldValueMenu({
           icon: <ChartColumn className="w-4 h-4" />,
           onClick: () => {
             if (onSetQuery) {
-              onSetQuery(buildPrevalenceQuery(fieldName, stringValue));
+              onSetQuery(buildPrevalenceQuery(queryFieldName, stringValue));
             }
           },
         });
@@ -674,7 +689,7 @@ export function FieldValueMenu({
           icon: <ChartColumn className="w-4 h-4" />,
           onClick: () => {
             if (onSetQuery) {
-              onSetQuery(buildPrevalenceQuery(fieldName, stringValue));
+              onSetQuery(buildPrevalenceQuery(queryFieldName, stringValue));
             }
           },
         });
@@ -747,12 +762,12 @@ export function FieldValueMenu({
         valueRef.current?.focus();
       }}>
         <DropdownMenuLabel className="px-2 py-1 text-[11px] tracking-normal normal-case text-muted-foreground font-normal break-all">
-          {fieldName} ={' '}
+          {vendorInfo.displayName} ={' '}
           <span className="text-primary font-medium">{stringValue}</span>
         </DropdownMenuLabel>
         <DropdownMenuSeparator className="-mx-1 my-1 h-px bg-border" />
         <DropdownMenuItem
-          onClick={() => onAddToQuery(fieldName, stringValue, false)}
+          onClick={() => onAddToQuery(queryFieldName, stringValue, false)}
           className="gap-1.5 px-2 py-1 text-[12px]"
         >
           <Plus className="w-[13px] h-[13px]" />
@@ -760,7 +775,7 @@ export function FieldValueMenu({
           <DropdownMenuShortcut className="text-[10.5px]">⏎</DropdownMenuShortcut>
         </DropdownMenuItem>
         <DropdownMenuItem
-          onClick={() => onAddToQuery(fieldName, stringValue, true)}
+          onClick={() => onAddToQuery(queryFieldName, stringValue, true)}
           className="gap-1.5 px-2 py-1 text-[12px]"
         >
           <Minus className="w-[13px] h-[13px]" />
@@ -774,11 +789,11 @@ export function FieldValueMenu({
             StatsView has no query to rewrite). */}
         {onSetQuery && (
           <DropdownMenuItem
-            onClick={() => onSetQuery(buildGroupByQuery(query, fieldName))}
+            onClick={() => onSetQuery(buildGroupByQuery(query, queryFieldName))}
             className="gap-1.5 px-2 py-1 text-[12px]"
           >
             <GroupIcon className="w-[13px] h-[13px]" />
-            <span>Group by {fieldName}</span>
+            <span>Group by {vendorInfo.displayName}</span>
           </DropdownMenuItem>
         )}
         <DropdownMenuItem
@@ -943,6 +958,8 @@ export function SearchResults({
   onExpandFields,
 }: SearchResultsProps) {
   // NAN-5328: free-text terms vs field-scoped terms, parsed once per query.
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
   const highlightTerms = React.useMemo(() => extractHighlightTerms(executedQuery), [executedQuery]);
   // Determine effective display type - prefer backend hint, fall back to isAggregateQuery
   const effectiveDisplayType: DisplayType = displayType ?? (isAggregateQuery ? 'table' : 'events');
@@ -1388,14 +1405,15 @@ title="These results were saved from an earlier run. Click to run the search aga
               onFilter={(field, value) => {
                 // Tree clicks: keep base search, add filter, drop pipe commands
                 const escapedValue = nplQuotedBody(value);
-                const newFilter = `${field}="${escapedValue}"`;
+                const queryField = vendorFieldQueryName(field, { knownSchemaFields, isOcsf });
+                const newFilter = `${nplFilterFieldRef(queryField)}="${escapedValue}"`;
                 // Extract base search (before pipes) from current query
                 const baseSearch = query ? getBaseSearch(query) : '';
                 const newQuery = baseSearch ? `${baseSearch} ${newFilter}` : newFilter;
                 if (onSetQuery) {
                   onSetQuery(newQuery);
                 } else {
-                  onAddToQuery(field, value, false);
+                  onAddToQuery(queryField, value, false);
                 }
               }}
               fieldsCollapsed={fieldsCollapsed}
@@ -2200,9 +2218,11 @@ function RawView({
                           if (Array.isArray(v) && v.length === 0) continue;
                           totalDisplayFields += 1;
                           const dv = formatValue(v);
+                          const displayKey = formatVendorField(k, { knownSchemaFields, isOcsf }).displayName;
                           if (
                             fieldFilter &&
                             !k.toLowerCase().includes(fieldFilter) &&
+                            !displayKey.toLowerCase().includes(fieldFilter) &&
                             !dv.toLowerCase().includes(fieldFilter)
                           ) {
                             continue;
@@ -2296,23 +2316,20 @@ function RawView({
                                     const truncatedValue = shouldTruncate
                                       ? row.displayValue.substring(0, 220)
                                       : row.displayValue;
-                                    const { namespace, leaf } = splitFieldKey(row.key);
                                     return (
                                       <div
                                         key={row.key}
                                         className="group/irow hover:bg-[color-mix(in_srgb,var(--primary)_6%,transparent)] px-2.5 py-1 grid grid-cols-1 md:grid-cols-[240px_minmax(0,1fr)] gap-0.5 md:gap-2 items-baseline text-[12px]"
                                       >
                                         <div className="flex items-start gap-1 text-foreground/90 min-w-0 pr-2">
-                                          <span className="break-all leading-snug" title={row.key}>
-                                            {namespace ? (
-                                              <>
-                                                <span className="text-muted-foreground/75">{namespace}</span>
-                                                <span>{leaf}</span>
-                                              </>
-                                            ) : (
-                                              leaf
-                                            )}
-                                          </span>
+                                          <FieldName
+                                            name={row.key}
+                                            knownSchemaFields={knownSchemaFields}
+                                            isOcsf={isOcsf}
+                                            splitNamespace
+                                            namespaceClassName="text-muted-foreground/75"
+                                            nameClassName="break-all leading-snug"
+                                          />
                                           <button
                                             type="button"
                                             onClick={(e) => {
@@ -2337,6 +2354,8 @@ function RawView({
                                         <div className="min-w-0 font-mono text-[12px] break-all whitespace-pre-wrap">
                                           <FieldValueMenu
                                             fieldName={row.key}
+                                            knownSchemaFields={knownSchemaFields}
+                                            isOcsf={isOcsf}
                                             value={row.value}
                                             displayValue={truncatedValue}
                                             onAddToQuery={onAddToQuery}

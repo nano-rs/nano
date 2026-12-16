@@ -67,11 +67,11 @@ describe('OCSF', () => {
   beforeEach(() => {
     mocks.schema.mockResolvedValue({ schema: 'ocsf', fields: [] });
     // The API contract: bare spill keys, full Extended attribute paths.
-    mocks.ext.mockResolvedValue(['client_ip', 'event_data.utc_time', 'task']);
+    mocks.ext.mockResolvedValue(['client_ip', 'event_data.utc_time', 'task', 'user', 'origin_source_types']);
     mocks.extended.mockResolvedValue(['module.file.company_name', 'module.file.hashes', 'actor.process.file.name']);
   });
 
-  it('merges OCSF attributes directly into Available without an Extended section while keeping Unmapped', async () => {
+  it('merges OCSF attributes directly into Available while showing bare vendor fields with raw badge and collision guard', async () => {
     render(panel(props()));
     await waitFor(() => expect(header('Unmapped')).toBeTruthy());
     expect(screen.queryByRole('button', { name: /^Extended/i })).toBeNull();
@@ -79,7 +79,8 @@ describe('OCSF', () => {
     for (const core of ['Selected', 'Available']) {
       expect(screen.getByText(core).closest('[title]')?.getAttribute('title')).toBe(GLOSSARY['core-field'].short);
     }
-    expect(header('Unmapped').textContent).toMatch(/3$/);
+    // Internal bookkeeping `origin_source_types` is filtered out -> 4 visible vendor fields.
+    expect(header('Unmapped').textContent).toMatch(/4$/);
     expect(mocks.extended).toHaveBeenCalledWith('source_type=windows_sysmon', range.start, range.end, expect.any(AbortSignal));
 
     // OCSF attributes from the extended inventory appear directly in Available (no click to expand).
@@ -87,33 +88,46 @@ describe('OCSF', () => {
       expect(await screen.findByText(f)).toBeTruthy();
     }
     fireEvent.click(header('Unmapped'));
-    for (const f of ['unmapped.client_ip', 'unmapped.event_data.utc_time', 'unmapped.task']) {
+    // Non-colliding vendor fields strip `unmapped.`; colliding `user` keeps `unmapped.user`.
+    for (const f of ['client_ip', 'event_data.utc_time', 'task', 'unmapped.user']) {
       expect(screen.getByText(f)).toBeTruthy();
     }
+    expect(screen.getAllByTestId('vendor-field-badge')).toHaveLength(4);
     expect(screen.queryByText(/unmapped\.unmapped\./)).toBeNull();
+    expect(screen.queryByText('origin_source_types')).toBeNull();
     expect(screen.queryByText('unmapped.module.file.company_name')).toBeNull();
   });
 
-  it('click, expand and add-to-filter all use the single-prefix name a user would type', async () => {
+  it('click, expand, add-to-filter, and group-by emit bare queryName for non-colliding fields and unmapped.* on collision', async () => {
     const onToggleField = vi.fn();
     const onAddToQuery = vi.fn();
+    const onGroupBy = vi.fn();
     const onFetchFieldValues = vi.fn().mockResolvedValue({ values: [{ value: '7', count: 6991, percentage: 100 }], total_count: 6991 });
-    const view = render(panel(props({ onToggleField, onAddToQuery, onFetchFieldValues })));
+    const view = render(panel(props({ onToggleField, onAddToQuery, onGroupBy, onFetchFieldValues })));
     await waitFor(() => expect(header('Unmapped')).toBeTruthy());
     fireEvent.click(header('Unmapped'));
-    fireEvent.click(screen.getByText('unmapped.task'));
+    fireEvent.click(screen.getByText('task'));
     expect(onToggleField).toHaveBeenCalledWith('unmapped.task');
 
-    view.rerender(panel(props({ onToggleField, onAddToQuery, onFetchFieldValues, expandedFields: new Set(['unmapped.task']) })));
+    view.rerender(panel(props({ onToggleField, onAddToQuery, onGroupBy, onFetchFieldValues, expandedFields: new Set(['unmapped.task', 'unmapped.user']) })));
     await waitFor(() => expect(onFetchFieldValues).toHaveBeenCalledWith('unmapped.task', 'source_type=windows_sysmon', range.start, range.end));
-    const valueRow = await screen.findByTitle('7');
-    fireEvent.contextMenu(valueRow);
+
+    // Non-colliding `task`: group-by & add-to-filter emit bare `task`.
+    fireEvent.click(screen.getByRole('button', { name: 'Group by task' }));
+    expect(onGroupBy).toHaveBeenCalledWith('task');
+    const valueRows = await screen.findAllByTitle('7');
+    fireEvent.contextMenu(valueRows[0]);
     fireEvent.click(await screen.findByText('Add to filter'));
-    expect(onAddToQuery).toHaveBeenCalledWith('unmapped.task', '7', false);
-    // Search.addToQuery appends `${field}="${value}"` — the exact hand-typed
-    // filter that returns rows, not the `unmapped.unmapped.task` that matched 0.
+    expect(onAddToQuery).toHaveBeenCalledWith('task', '7', false);
     const [field, value] = onAddToQuery.mock.calls[0];
-    expect(`${field}="${value}"`).toBe('unmapped.task="7"');
+    expect(`${field}="${value}"`).toBe('task="7"');
+
+    // Colliding `unmapped.user`: group-by & add-to-filter preserve explicit `unmapped.user`!
+    fireEvent.click(screen.getByRole('button', { name: 'Group by unmapped.user' }));
+    expect(onGroupBy).toHaveBeenCalledWith('unmapped.user');
+    fireEvent.contextMenu(valueRows[1]);
+    fireEvent.click(await screen.findByText('Add to filter'));
+    expect(onAddToQuery).toHaveBeenCalledWith('unmapped.user', '7', false);
   });
 
   it('labels a partial unmapped inventory instead of showing it as every field (NAN-5485)', async () => {

@@ -92,7 +92,8 @@ pub async fn get_cloud_overview(
     );
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache.get_cached::<CloudOverview>(&cache_key).await {
+            if let Some(mut cached) = cache.get_cached::<CloudOverview>(&cache_key).await {
+                crate::redact_gdpr_serde_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("cloud_overview_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((crate::cache::cache_status_headers(true, age), Json(cached)));
@@ -115,12 +116,17 @@ pub async fn get_cloud_overview(
             .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("cloud_overview_nano_ocsf", duration_ms, result.is_ok());
-        let response = result?;
+        let mut response = result?;
+        crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
         if let Some(cache) = state.result_cache.as_ref() {
             let cache = cache.clone();
             let resp = response.clone();
+            let ttl_secs = super::search::nano_search_cache_ttl_secs(
+                request.time_range.end,
+                chrono::Utc::now(),
+            );
             tokio::spawn(async move {
-                cache.set_cached(&cache_key, &resp).await;
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
             });
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
@@ -143,7 +149,7 @@ pub async fn get_cloud_overview(
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     record_search_query("cloud_overview", duration_ms, result.is_ok());
 
-    let response = result.map_err(|e| match e {
+    let mut response = result.map_err(|e| match e {
         // NAN-3282: memory-bound refusals keep their 413 / retryable 503.
         e @ (nanosiem_core::SearchError::ViewTooLarge { .. }
         | nanosiem_core::SearchError::ViewMemoryBusy { .. }) => SearchError::from(e),
@@ -152,6 +158,7 @@ pub async fn get_cloud_overview(
             SearchError::QueryError("Failed to fetch cloud overview".to_string())
         }
     })?;
+    crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
 
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();

@@ -167,8 +167,18 @@ pub async fn get_trace(
         if let Some(cache) = state.result_cache.as_ref() {
             let cache = cache.clone();
             let resp = response.clone();
+            let nano_ttl = state
+                .nano_ocsf
+                .is_some()
+                .then(|| nano_trace_cache_ttl_secs(&response.spans, chrono::Utc::now()));
             tokio::spawn(async move {
-                cache.set_cached_owned(cache_key, resp).await;
+                if let Some(ttl_secs) = nano_ttl {
+                    cache
+                        .set_cached_with_ttl_owned(cache_key, resp, ttl_secs)
+                        .await;
+                } else {
+                    cache.set_cached_owned(cache_key, resp).await;
+                }
             });
         }
     }
@@ -399,8 +409,15 @@ pub async fn get_metric_timeseries(
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();
+        let nano_ttl = state.nano_ocsf.is_some().then(|| {
+            super::search::nano_search_cache_ttl_secs(time_range.end, chrono::Utc::now())
+        });
         tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
+            if let Some(ttl_secs) = nano_ttl {
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+            } else {
+                cache.set_cached(&cache_key, &resp).await;
+            }
         });
     }
 
@@ -565,8 +582,15 @@ pub async fn list_metric_tags(
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();
+        let nano_ttl = state.nano_ocsf.is_some().then(|| {
+            super::search::nano_search_cache_ttl_secs(time_range.end, chrono::Utc::now())
+        });
         tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
+            if let Some(ttl_secs) = nano_ttl {
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+            } else {
+                cache.set_cached(&cache_key, &resp).await;
+            }
         });
     }
 
@@ -721,8 +745,15 @@ pub async fn list_traces(
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();
+        let nano_ttl = state.nano_ocsf.is_some().then(|| {
+            super::search::nano_search_cache_ttl_secs(time_range.end, chrono::Utc::now())
+        });
         tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
+            if let Some(ttl_secs) = nano_ttl {
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+            } else {
+                cache.set_cached(&cache_key, &resp).await;
+            }
         });
     }
 
@@ -1096,8 +1127,15 @@ pub async fn list_services(
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();
+        let nano_ttl = state.nano_ocsf.is_some().then(|| {
+            super::search::nano_search_cache_ttl_secs(time_range.end, chrono::Utc::now())
+        });
         tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
+            if let Some(ttl_secs) = nano_ttl {
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+            } else {
+                cache.set_cached(&cache_key, &resp).await;
+            }
         });
     }
 
@@ -1232,8 +1270,15 @@ pub async fn get_service_detail(
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();
+        let nano_ttl = state.nano_ocsf.is_some().then(|| {
+            super::search::nano_search_cache_ttl_secs(time_range.end, chrono::Utc::now())
+        });
         tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
+            if let Some(ttl_secs) = nano_ttl {
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+            } else {
+                cache.set_cached(&cache_key, &resp).await;
+            }
         });
     }
 
@@ -1408,8 +1453,15 @@ pub async fn list_infra_hosts(
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();
+        let nano_ttl = state.nano_ocsf.is_some().then(|| {
+            super::search::nano_search_cache_ttl_secs(time_range.end, chrono::Utc::now())
+        });
         tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
+            if let Some(ttl_secs) = nano_ttl {
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+            } else {
+                cache.set_cached(&cache_key, &resp).await;
+            }
         });
     }
 
@@ -1530,12 +1582,37 @@ pub async fn get_rum_summary(
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();
+        let nano_ttl = state.nano_ocsf.is_some().then(|| {
+            super::search::nano_search_cache_ttl_secs(time_range.end, chrono::Utc::now())
+        });
         tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
+            if let Some(ttl_secs) = nano_ttl {
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+            } else {
+                cache.set_cached(&cache_key, &resp).await;
+            }
         });
     }
 
     Ok((crate::cache::cache_status_headers(false, None), Json(response)))
+}
+
+/// Settled-window cache TTL for `nano/spool` trace-by-id responses (`3600s` when the latest
+/// span ended >5m ago, `300s` while still live/settling).
+fn nano_trace_cache_ttl_secs(
+    spans: &[serde_json::Value],
+    now: chrono::DateTime<chrono::Utc>,
+) -> u64 {
+    let latest_end = spans
+        .iter()
+        .filter_map(|s| s.get("end_time").and_then(|v| v.as_str()))
+        .filter_map(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .max();
+    match latest_end {
+        Some(end) => super::search::nano_search_cache_ttl_secs(end, now),
+        None => 300,
+    }
 }
 
 // ============================================================================

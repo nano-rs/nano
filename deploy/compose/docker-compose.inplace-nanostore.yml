@@ -30,7 +30,8 @@ x-nanostore-engine-env: &nanostore-engine-env
   NANO_STORAGE_ENGINE: nanostore
   NANO_OCSF_DATA_DIR: /var/lib/nanostore
   NANO_OCSF_SCRATCH_DIR: /var/tmp/nanostore-scratch
-  NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-2GiB}
+  # Empty default lets nano-budget auto-size DuckDB temp spill to the scratch volume.
+  NANO_OCSF_DUCKDB_MAX_TEMP_SIZE: ${NANO_OCSF_DUCKDB_MAX_TEMP_SIZE:-}
   NANO_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
   NANO_OCSF_ENRICHMENT_FEEDS_DIR: /var/lib/nanosiem/enrichment_feeds
   NANO_OCSF_IPINFO_MMDB: ${NANO_OCSF_IPINFO_MMDB:-/var/lib/nanosiem/enrichment_feeds/ipinfo.mmdb}
@@ -173,7 +174,12 @@ services:
           cpus: ${NANO_SPOOL_API_CPU_LIMIT:-2}
 
   nano-search:
-    environment: *nanostore-engine-env
+    environment:
+      <<: *nanostore-engine-env
+      NANO_AGENTLANE_MAX_CONCURRENT: ${NANO_AGENTLANE_MAX_CONCURRENT:-auto}
+      NANO_AGENTLANE_MAX_MEMORY_MB: ${NANO_AGENTLANE_MAX_MEMORY_MB:-auto}
+      NANO_AGENTLANE_DUCKDB_THREADS: ${NANO_AGENTLANE_DUCKDB_THREADS:-auto}
+      NANO_AGENTLANE_MAX_SCAN_ROWS: ${NANO_AGENTLANE_MAX_SCAN_ROWS:-auto}
     volumes:
       - nanostore_data:/var/lib/nanostore:ro
       - nanostore_enrichment_feeds:/var/lib/nanosiem/enrichment_feeds:ro

@@ -34,6 +34,19 @@ use super::types::{
 };
 use crate::auth::ScopeSet;
 
+/// Result of zero-I/O segment-metadata source-type provenance resolution (`nano/spool`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataProvenanceResolution {
+    /// Complete upper-bound set of non-reserved `source_type` values overlapping `(query, time_range, scope)`.
+    pub source_types: std::collections::BTreeSet<String>,
+    /// `true` when the query contains only `*` and/or exact `class_uid`/`source_type`
+    /// constraints with no selective row predicates (`host=...`, `NOT`, `| where`, etc.).
+    /// When `false`, `source_types` is a sound over-approximation and `ReportService`
+    /// falls back to the exact companion provenance scan whenever `source_types`
+    /// intersects the restricted-source registry so restricted viewers never get false 403s.
+    pub exact_for_filters: bool,
+}
+
 /// Async backend contract plugged into [`SearchService`](super::SearchService) when log search
 /// executes on an external engine (for example, stateless `nano-ocsf` / DuckDB) instead of
 /// ClickHouse.
@@ -107,6 +120,21 @@ pub trait ExternalSearchExecutor: Send + Sync {
     /// Best-effort cancellation of in-flight queries by ID.
     async fn cancel_queries(&self, _query_ids: &[String]) -> Result<bool, SearchError> {
         Ok(false)
+    }
+
+    /// Zero-I/O segment-metadata source-type provenance for `(query, time_range, scope)`.
+    ///
+    /// Segment-indexed backends (`nano/spool`) may return `Some(MetadataProvenanceResolution)`
+    /// directly from in-memory catalog metadata so `ReportService` can skip redundant
+    /// companion provenance scans per panel. Returns `Ok(None)` when metadata alone cannot
+    /// prove completeness (causing the caller to fall back cleanly to the companion scan).
+    async fn resolve_window_source_types_from_metadata(
+        &self,
+        _query: &str,
+        _time_range: &TimeRangeInput,
+        _scope: &ScopeSet,
+    ) -> Result<Option<MetadataProvenanceResolution>, SearchError> {
+        Ok(None)
     }
 }
 
@@ -736,6 +764,17 @@ impl ExternalSearchExecutor for GdprRedactingExternalExecutor {
 
     async fn cancel_queries(&self, query_ids: &[String]) -> Result<bool, SearchError> {
         self.inner.cancel_queries(query_ids).await
+    }
+
+    async fn resolve_window_source_types_from_metadata(
+        &self,
+        query: &str,
+        time_range: &TimeRangeInput,
+        scope: &ScopeSet,
+    ) -> Result<Option<MetadataProvenanceResolution>, SearchError> {
+        self.inner
+            .resolve_window_source_types_from_metadata(query, time_range, scope)
+            .await
     }
 }
 

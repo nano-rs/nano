@@ -9,6 +9,9 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Term } from '@/components/ui/term';
+import { FieldName } from '@/components/ui/field-label';
+import { formatVendorField } from '@/lib/vendor-fields';
+import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
 
 // ─────────────────────────── types ───────────────────────────
 
@@ -49,7 +52,7 @@ function parseFunnelCmd(query: string | undefined): ParsedFunnelCmd {
   if (!m) return empty;
   const body = m[1];
 
-  const byM = body.match(/\bby\s+([a-zA-Z_][\w,\s]*?)(?=\s*(?:window\s*=|maxspan\s*=|\[|step\d+\s*=|$))/i);
+  const byM = body.match(/\bby\s+([a-zA-Z_](?:[\w.,\s]|~[01]|[-/])*?)(?=\s*(?:window\s*=|maxspan\s*=|\[|step\d+\s*=|$))/i);
   const byFields = byM
     ? byM[1]
       .split(/[\s,]+/)
@@ -255,6 +258,8 @@ interface FunnelGapProps {
   gapIdx: number;
   dropperMedianIdleS: number | null;
   dropperTopAttrs: DropperAttr[];
+  isOcsf: boolean;
+  knownSchemaFields?: ReadonlySet<string>;
 }
 
 function FunnelGap({
@@ -266,6 +271,8 @@ function FunnelGap({
   gapIdx,
   dropperMedianIdleS,
   dropperTopAttrs,
+  isOcsf,
+  knownSchemaFields,
 }: FunnelGapProps) {
   const [expanded, setExpanded] = useState(false);
   const width = Math.max(barWPrev, barWNext);
@@ -356,7 +363,12 @@ function FunnelGap({
           <div className="grid grid-cols-2 gap-x-6 gap-y-1.5">
             {dropperTopAttrs.map((a, i) => (
               <div key={`${a.field}:${a.value}:${i}`} className="flex items-center gap-2 min-w-0">
-                <span className="text-muted-foreground shrink-0">{a.field}</span>
+                <FieldName
+                  name={a.field}
+                  isOcsf={isOcsf}
+                  knownSchemaFields={knownSchemaFields}
+                  className="text-muted-foreground shrink-0"
+                />
                 <span className="text-foreground truncate" title={a.value}>{a.value}</span>
                 <span className="flex-1 h-1 bg-foreground/10 rounded-full overflow-hidden min-w-[30px]">
                   <span
@@ -381,11 +393,15 @@ function FunnelTrapezoid({
   topCount,
   selectedStage,
   setSelectedStage,
+  isOcsf,
+  knownSchemaFields,
 }: {
   stages: Stage[];
   topCount: number;
   selectedStage: number | null;
   setSelectedStage: (i: number | null) => void;
+  isOcsf: boolean;
+  knownSchemaFields?: ReadonlySet<string>;
 }) {
   const MAX_W = 720;
   const MIN_W = 140;
@@ -465,6 +481,8 @@ function FunnelTrapezoid({
                   gapIdx={i}
                   dropperMedianIdleS={stg.dropperMedianIdleS}
                   dropperTopAttrs={stg.dropperTopAttrs}
+                  isOcsf={isOcsf}
+                  knownSchemaFields={knownSchemaFields}
                 />
               );
             })()}
@@ -502,8 +520,12 @@ export function FunnelView({
   fieldsCount,
   onExpandFields,
 }: FunnelViewProps) {
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
+  const formatField = (field: string) =>
+    formatVendorField(field, { knownSchemaFields, isOcsf }).displayName;
   const parsed = useMemo(() => parseFunnelCmd(query), [query]);
-  const byKey = parsed.byFields[0] ?? 'entity';
+  const byKey = parsed.byFields[0] ? formatField(parsed.byFields[0]) : 'entity';
 
   const stages = useMemo(
     () => adaptStages(results, parsed.conditions),
@@ -527,7 +549,7 @@ export function FunnelView({
           <Term id="funnel">Funnel</Term>
           <span className="text-muted-foreground/60">·</span>
           <span className="normal-case tracking-normal text-foreground">
-            by {parsed.byFields.join(', ') || '(fields)'}
+            by {parsed.byFields.map(formatField).join(', ') || '(fields)'}
           </span>
         </span>
         {parsed.window && (
@@ -575,6 +597,8 @@ export function FunnelView({
               topCount={topCount}
               selectedStage={selectedStage}
               setSelectedStage={setSelectedStage}
+              isOcsf={isOcsf}
+              knownSchemaFields={knownSchemaFields}
             />
           ) : (
             <FunnelEmpty conditions={parsed.conditions} byKey={byKey} />

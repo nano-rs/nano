@@ -562,6 +562,24 @@ pub(crate) fn nano_search_cache_ttl_secs(
     }
 }
 
+/// Companion-endpoint cache TTL on `nano/spool`: returns `Some(3600)` for settled or `Some(300)`
+/// for hot windows ONLY when `query` is deterministic and free of external-state/clock/identity
+/// modifiers (`nano_query_cacheable(query)` && `!query_uses_identity_enrichment(query)`).
+/// Returns `None` (skip cache read/write) for live/stateful queries, matching `/api/search`.
+pub(crate) fn nano_companion_cache_ttl_secs(
+    query: &str,
+    end: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<u64> {
+    if nano_query_cacheable(query)
+        && !crate::nano_ocsf::backend::query_uses_identity_enrichment(query)
+    {
+        Some(nano_search_cache_ttl_secs(end, now))
+    } else {
+        None
+    }
+}
+
 /// TTL in seconds for `nano_ocsf` `/api/search/field-inventory` caching: `3600s` for settled
 /// historical windows (`end <= now - 5m`), `60s` for hot windows.
 pub(crate) fn nano_field_inventory_cache_ttl_secs(
@@ -600,7 +618,7 @@ pub(crate) fn nano_field_inventory_cache_key(
     )
 }
 
-fn nano_query_ast_cacheable(parsed: &nanosiem_core::query::Query) -> bool {
+pub fn nano_query_ast_cacheable(parsed: &nanosiem_core::query::Query) -> bool {
     use nanosiem_core::query::{Command, EvalExpression, Query, SearchExpr};
 
     fn eval_uses_uncacheable_fn(e: &EvalExpression) -> bool {
@@ -1808,13 +1826,28 @@ pub async fn search_sql(
             time_range: Some(request.time_range.clone()),
             limit: Some(fetch_limit),
         };
-        // Carbon #480 #1: preserve `state.agentlane` env overrides (`NANO_AGENTLANE_MAX_MEMORY_MB`,
-        // `NANO_AGENTLANE_MAX_SCAN_ROWS`, etc.) and clamp to cgroup container sizing instead of
-        // overriding with hardcoded `max_memory_mb = 512, max_concurrent = 16`.
-        let mut sql_quota = state.agentlane.quota().clone();
+        // Carbon #480 #1 + Wave 4 P2 #6: preserve explicit `state.agentlane` custom quotas/env
+        // overrides, and when `NANO_AGENTLANE_*` vars are unset (e.g. multi-VM `nano-search` pods),
+        // auto-size `MAX_CONCURRENT`, `MAX_MEMORY_MB`, `DUCKDB_THREADS`, and `MAX_SCAN_ROWS` from
+        // container cgroup sizing instead of inheriting the hardcoded 256 MiB `standard` tier.
+        let mut sql_quota = if state.agentlane.quota().tier_name == "custom" {
+            state.agentlane.quota().clone()
+        } else {
+            crate::nano_ocsf::agentlane::AgentLaneQuota::for_interactive_sql_from_env()
+        };
         sql_quota.max_queries_per_minute = sql_quota.max_queries_per_minute.max(600);
         sql_quota.max_rows = sql_quota.max_rows.max(fetch_limit.max(1_000));
-        sql_quota.timeout_secs = sql_quota.timeout_secs.min(30).max(1);
+        // Align raw SQL timeout on `nano/spool` with the configured interactive search timeout
+        // budget (removing the ClickHouse-era `min(30s)` clamp while honoring higher explicit
+        // `NANO_AGENTLANE_TIMEOUT_SECS` / `NANO_SEARCH_QUERY_TIMEOUT_SECS` up to 300s).
+        let interactive_timeout_secs =
+            crate::nano_ocsf::backend::configured_interactive_search_timeout()
+                .as_secs()
+                .clamp(1, 300);
+        sql_quota.timeout_secs = sql_quota
+            .timeout_secs
+            .max(interactive_timeout_secs)
+            .clamp(1, 300);
         let sql_quota = sql_quota.clamped_to_container_sizing();
         let start = Instant::now();
         let exec_res = state
@@ -2290,7 +2323,11 @@ pub async fn prevalence_artifacts(
         ],
         &scope,
     );
-    if !bypass {
+    let nano_cache_ttl = state.nano_ocsf.is_some().then(|| {
+        nano_companion_cache_ttl_secs(&request.query, request.time_range.end, chrono::Utc::now())
+    });
+    let read_cache = !bypass && nano_cache_ttl.map_or(true, |ttl| ttl.is_some());
+    if read_cache {
         if let Some(cache) = state.result_cache.as_ref() {
             if let Some(mut cached) = cache.get_cached::<PrevalenceScatterData>(&cache_key).await {
                 redact_prevalence_scatter_for_tenant(&mut cached, caller_tenant.as_deref()).await;
@@ -2310,11 +2347,11 @@ pub async fn prevalence_artifacts(
         record_search_query("prevalence_artifacts", duration_ms, result.is_ok());
         let mut response = result?;
         redact_prevalence_scatter_for_tenant(&mut response, caller_tenant.as_deref()).await;
-        if let Some(cache) = state.result_cache.as_ref() {
+        if let (Some(cache), Some(Some(ttl_secs))) = (state.result_cache.as_ref(), nano_cache_ttl) {
             let cache = cache.clone();
             let resp = response.clone();
             tokio::spawn(async move {
-                cache.set_cached(&cache_key, &resp).await;
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
             });
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
@@ -2402,7 +2439,11 @@ pub async fn field_stats_for_query(
         ],
         &scope,
     );
-    if !bypass {
+    let nano_cache_ttl = state.nano_ocsf.is_some().then(|| {
+        nano_companion_cache_ttl_secs(&request.query, request.end, chrono::Utc::now())
+    });
+    let read_cache = !bypass && nano_cache_ttl.map_or(true, |ttl| ttl.is_some());
+    if read_cache {
         if let Some(cache) = state.result_cache.as_ref() {
             if let Some(mut cached) = cache.get_cached::<FieldStatsResponse>(&cache_key).await {
                 redact_field_stats_response_for_tenant(&mut cached, caller_tenant.as_deref()).await;
@@ -2441,11 +2482,11 @@ pub async fn field_stats_for_query(
         record_search_query("field_stats", duration_ms, result.is_ok());
         let mut response = result?;
         redact_field_stats_response_for_tenant(&mut response, caller_tenant.as_deref()).await;
-        if let Some(cache) = state.result_cache.as_ref() {
+        if let (Some(cache), Some(Some(ttl_secs))) = (state.result_cache.as_ref(), nano_cache_ttl) {
             let cache = cache.clone();
             let resp = response.clone();
             tokio::spawn(async move {
-                cache.set_cached(&cache_key, &resp).await;
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
             });
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
@@ -2562,7 +2603,11 @@ pub async fn field_values(
         ],
         &scope,
     );
-    if !bypass {
+    let nano_cache_ttl = state.nano_ocsf.is_some().then(|| {
+        nano_companion_cache_ttl_secs(&query, request.end, chrono::Utc::now())
+    });
+    let read_cache = !bypass && nano_cache_ttl.map_or(true, |ttl| ttl.is_some());
+    if read_cache {
         if let Some(cache) = state.result_cache.as_ref() {
             if let Some(mut cached) = cache.get_cached::<FieldValuesResponse>(&cache_key).await {
                 redact_field_values_response_for_tenant(&mut cached, caller_tenant.as_deref())
@@ -2596,11 +2641,11 @@ pub async fn field_values(
         record_search_query("field_values", duration_ms, result.is_ok());
         let mut response = result?;
         redact_field_values_response_for_tenant(&mut response, caller_tenant.as_deref()).await;
-        if let Some(cache) = state.result_cache.as_ref() {
+        if let (Some(cache), Some(Some(ttl_secs))) = (state.result_cache.as_ref(), nano_cache_ttl) {
             let cache = cache.clone();
             let resp = response.clone();
             tokio::spawn(async move {
-                cache.set_cached(&cache_key, &resp).await;
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
             });
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
@@ -3000,6 +3045,7 @@ pub async fn field_inventory(
                 if let Some(cached) = cache
                     .get_cached::<CachedDynamicFieldInventory>(&cache_key)
                     .await
+                    .filter(|c| !c.partial)
                 {
                     record_search_query("field_inventory_cached", 0.0, true);
                     return Ok(Json(cached.into_inventory()));
@@ -3036,7 +3082,9 @@ pub async fn field_inventory(
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("field_inventory", duration_ms, result.is_ok());
         let inventory = result?;
-        if cacheable {
+        // Fable R2 P2-20: never cache partial inventories (e.g. after a transient deadline
+        // skip) for up to 3600s.
+        if should_cache_nano_field_inventory(cacheable, &inventory) {
             if let Some(ref cache) = state.result_cache {
                 let cache = cache.clone();
                 let cached_dto = CachedDynamicFieldInventory::from_inventory(&inventory);
@@ -3397,6 +3445,40 @@ mod effective_scope_split_tests {
             super::nano_field_inventory_cache_ttl_secs(now - Duration::minutes(1), now),
             60
         );
+
+        // 3b. Companion cache TTL gate rejects stateful/clock/identity queries even on settled windows.
+        assert_eq!(
+            super::nano_companion_cache_ttl_secs(
+                "class_uid=1007 status=200",
+                now - Duration::minutes(10),
+                now
+            ),
+            Some(3_600)
+        );
+        assert_eq!(
+            super::nano_companion_cache_ttl_secs(
+                "class_uid=1007 status=200",
+                now - Duration::minutes(1),
+                now
+            ),
+            Some(300)
+        );
+        for uncacheable in [
+            "earliest=-1h class_uid=1007",
+            "* | resolve_identity field=src_ip",
+            "* | eval u = resolve_identity(actor.user.name)",
+            "* | lookup threat_intel src_ip OUTPUT score",
+        ] {
+            assert_eq!(
+                super::nano_companion_cache_ttl_secs(
+                    uncacheable,
+                    now - Duration::minutes(10),
+                    now
+                ),
+                None,
+                "companion cache must skip non-cacheable query: {uncacheable}"
+            );
+        }
 
         // 4. Field inventory cache key normalizes whitespace & isolates tenant/scope/bucket.
         let inv1 = super::FieldInventoryRequest {
@@ -4116,6 +4198,39 @@ mod effective_scope_split_tests {
     }
 
     #[test]
+    fn fable_r2_p2_20_partial_field_inventory_is_never_cached() {
+        use super::should_cache_nano_field_inventory;
+        use nanosiem_core::search::service::{DynamicFieldInventory, InventoryGap};
+
+        let complete = DynamicFieldInventory {
+            names: vec!["unmapped.foo".to_string()],
+            partial: false,
+            reason: None,
+            rows_examined: Some(100),
+            row_limit: Some(50_000),
+        };
+        assert!(should_cache_nano_field_inventory(true, &complete));
+        assert!(!should_cache_nano_field_inventory(false, &complete));
+
+        let partial = DynamicFieldInventory {
+            names: vec!["unmapped.foo".to_string()],
+            partial: true,
+            reason: Some(InventoryGap::ScanFailed),
+            rows_examined: Some(10),
+            row_limit: Some(50_000),
+        };
+        assert!(
+            !should_cache_nano_field_inventory(true, &partial),
+            "partial field inventory must never be cached"
+        );
+        // Rolling-upgrade read guard: pre-existing cached partial DTOs are also bypassed on hit.
+        let cached_partial = super::CachedDynamicFieldInventory::from_inventory(&partial);
+        assert!(Some(cached_partial).filter(|c| !c.partial).is_none());
+        let cached_complete = super::CachedDynamicFieldInventory::from_inventory(&complete);
+        assert!(Some(cached_complete).filter(|c| !c.partial).is_some());
+    }
+
+    #[test]
     fn nano_response_truncated_flag_is_consistent_on_cache_hit_and_miss() {
         use super::apply_nano_response_truncated_flag;
         use chrono::Utc;
@@ -4313,6 +4428,18 @@ fn should_cache_nano_search_response(
         && !follower
         && !response.results.is_empty()
         && !crate::cache::response_has_uncacheable_warnings(response.warnings.as_deref())
+}
+
+/// Decide whether a completed `nano_ocsf` dynamic field inventory may be written to
+/// `SearchResultCache` (`Fable R2 P2-20`).
+///
+/// Skips any `partial == true` inventory (e.g. after a transient deadline skip) so a
+/// degraded snapshot is never pinned in cache for up to 3600s.
+fn should_cache_nano_field_inventory(
+    cacheable: bool,
+    inventory: &nanosiem_core::search::service::DynamicFieldInventory,
+) -> bool {
+    cacheable && !inventory.partial
 }
 
 /// NAN-5817: a mistyped query lands on the prevalence-artifacts call on every

@@ -212,7 +212,8 @@ pub mod config;
 pub mod denied_source_audit;
 pub mod error;
 pub mod handlers;
-pub(crate) mod inflight;
+pub mod inflight;
+pub mod internal_dashboards;
 pub mod internal_observability;
 pub mod metric_catalog;
 pub mod metrics;
@@ -1817,26 +1818,40 @@ pub(crate) async fn redact_gdpr_string_slice_for_tenant(
     }
 }
 
+/// Pure serde round-trip helper applying GDPR tombstones to any serializable response DTO.
+pub(crate) fn apply_gdpr_redaction_to_serde<T>(
+    item: &mut T,
+    tombstones: &[nanosiem_core::search::external_executor::GdprTombstone],
+    salt: Option<&str>,
+) where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    use nanosiem_core::search::external_executor::redact_json_value;
+
+    if tombstones.is_empty() {
+        return;
+    }
+    if let Ok(mut json_val) = serde_json::to_value(&*item) {
+        redact_json_value(&mut json_val, tombstones, salt);
+        if let Ok(redacted) = serde_json::from_value(json_val) {
+            *item = redacted;
+        }
+    }
+}
+
 /// Redact any serializable response struct (such as `AssetDossier`, `AssetEventsResponse`,
-/// `CloudEventsResponse`, etc.) strictly scoped to `tenant_id`.
+/// `CloudDossier`, `CloudOverview`, `RetroResponse`, etc.) strictly scoped to `tenant_id`.
 ///
 /// Fast-paths immediately with zero allocations when the tenant has no active tombstones.
 pub(crate) async fn redact_gdpr_serde_for_tenant<T>(item: &mut T, tenant_id: Option<&str>)
 where
     T: serde::Serialize + serde::de::DeserializeOwned,
 {
-    use nanosiem_core::search::external_executor::redact_json_value;
-
     let Some((_caller_tenant, tombstones, salt)) = load_gdpr_redaction_context(tenant_id).await
     else {
         return;
     };
-    if let Ok(mut json_val) = serde_json::to_value(&*item) {
-        redact_json_value(&mut json_val, &tombstones, salt.as_deref());
-        if let Ok(redacted) = serde_json::from_value(json_val) {
-            *item = redacted;
-        }
-    }
+    apply_gdpr_redaction_to_serde(item, &tombstones, salt.as_deref());
 }
 
 /// Create the Axum router for the Search Service
@@ -1926,6 +1941,8 @@ pub fn create_router(
     // Clone auth_state and nano_ocsf for middleware/internal routers
     let auth_state = state.auth_state.clone();
     let nano_ocsf_for_internal = state.nano_ocsf.clone();
+    let admission_for_internal = state.search.admission_controller().cloned();
+    let cache_for_internal = state.result_cache.clone();
 
     let router = build_service_routes(config.role)
         // NAN-4930: explicit fallback so unmatched paths pass through the
@@ -2013,7 +2030,13 @@ pub fn create_router(
         .merge(search_metrics.metrics_router());
 
     if config.role.serves_search() {
-        router.merge(internal_observability::router(nano_ocsf_for_internal))
+        router
+            .merge(internal_observability::router(nano_ocsf_for_internal.clone()))
+            .merge(internal_dashboards::router(
+                nano_ocsf_for_internal,
+                admission_for_internal,
+                cache_for_internal,
+            ))
     } else {
         router
     }
@@ -2100,5 +2123,83 @@ mod trace_classifier_tests {
 
         let ok = StatusCode::OK.into_response();
         assert!(!is_failure(ok));
+    }
+
+    #[test]
+    fn gdpr_redaction_scrubs_cached_cloud_dossier_overview_and_retro_responses() {
+        use nanosiem_core::search::external_executor::GdprTombstone;
+        use nanosiem_core::search::{
+            CloudDossier, CloudOverview, CloudOverviewAnomaly, RetroResponse,
+        };
+
+        let erased = "alice.erased@example.test";
+        let tombstones = vec![GdprTombstone {
+            tenant_id: "default".to_string(),
+            subject_identifier: erased.to_string(),
+            subject_hash: None,
+            subject_type: "email".to_string(),
+            request_id: uuid::Uuid::now_v7(),
+        }];
+
+        // 1. CloudDossier
+        let mut dossier = CloudDossier::default();
+        dossier.identity.id = erased.to_string();
+        dossier.identity.created_by = Some(erased.to_string());
+        crate::apply_gdpr_redaction_to_serde(&mut dossier, &tombstones, None);
+        assert!(
+            !dossier.identity.id.contains(erased),
+            "CloudDossier identity.id must be GDPR-redacted: {}",
+            dossier.identity.id
+        );
+        assert!(
+            !dossier
+                .identity
+                .created_by
+                .as_deref()
+                .unwrap_or("")
+                .contains(erased),
+            "CloudDossier identity.created_by must be GDPR-redacted"
+        );
+
+        // 2. CloudOverview
+        let mut overview = CloudOverview::default();
+        overview.anomalies.push(CloudOverviewAnomaly {
+            id: "a1".to_string(),
+            at: "2026-01-01T00:00:00Z".to_string(),
+            severity: "high".to_string(),
+            kind: "iam".to_string(),
+            title: "Suspicious grant".to_string(),
+            detail: format!("Principal {erased} elevated role"),
+            principal: Some(erased.to_string()),
+            account: Some("123456789012".to_string()),
+            service: Some("iam".to_string()),
+        });
+        crate::apply_gdpr_redaction_to_serde(&mut overview, &tombstones, None);
+        let ov_json = serde_json::to_string(&overview).unwrap();
+        assert!(
+            !ov_json.contains(erased),
+            "CloudOverview must not contain erased subject after GDPR redaction: {ov_json}"
+        );
+
+        // 3. RetroResponse
+        let mut retro: RetroResponse = serde_json::from_value(serde_json::json!({
+            "submode": "list",
+            "axis": "user",
+            "total_hosts": 5,
+            "no_hits": [erased, "bob.keep@example.test"],
+            "offset": 0,
+            "limit": 50
+        }))
+        .unwrap();
+        crate::apply_gdpr_redaction_to_serde(&mut retro, &tombstones, None);
+        let retro_json = serde_json::to_string(&retro).unwrap();
+        assert!(
+            !retro_json.contains(erased),
+            "RetroResponse must not contain erased subject after GDPR redaction: {retro_json}"
+        );
+        assert!(
+            retro_json.contains("bob.keep@example.test"),
+            "non-erased subjects must remain intact"
+        );
     }
 }

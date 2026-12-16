@@ -3,10 +3,10 @@
 This directory contains **20 messy, real-world vendor log feeds** (**10 polymorphic JSON SaaS/cloud-native** + **10 non-JSON/enveloped wire formats**: RFC3164 syslog prose, RFC5424 SD, CEF:0, LEEF:2.0, quoted KV, headerless CSV, pipe-delimited HTTP, multi-EID Windows Sysmon XML, Splunk HEC envelope, Combined Nginx HTTP) designed to catch blind spots that the 1,310-feed training/parity corpus misses:
 
 1. **Nested single-element arrays** (`metadata[0].request[0].headers[0]`, Logflare/Supabase).
-2. **Long spaceless discriminator identifiers** (37–52 chars, FleetDM/osquery packs).
+2. **Long spaceless discriminator identifiers** (37 to 52 chars, FleetDM/osquery packs).
 3. **Non-GCP SaaS distractors** (`project.id`, `config.id`, `actor.type`, `workplace.id`, `environment`).
 4. **Top-level `"source"` discriminators & lowercase `"https"` protocols**.
-5. **Polymorphic multi-class streams** (`3002` + `6003`, `4002` + `3002` + `6005`, `4001` + `6003`) with 5–8+ distinct sub-clusters that exercise automatic sharding and real LLM latency limits.
+5. **Polymorphic multi-class streams** (`3002` + `6003`, `4002` + `3002` + `6005`, `4001` + `6003`) with 5 to 8+ distinct sub-clusters that exercise automatic sharding and real LLM latency limits.
 6. **Semantic correctness assertions** beyond 5-Gate structural validity (`forbidden_values`, `expected_classes`, `expected_activities`, `zero_warnings`, `max_live_latency_secs`).
 
 ## Rules of Engagement (Prevent Overfitting!)

@@ -118,10 +118,17 @@ pub fn map_udm_to_ocsf_field(field: &str) -> Cow<'_, str> {
         "api_operation" => Cow::Borrowed("api.operation"),
         "event_code" | "event_id" => Cow::Borrowed("metadata.event_code"),
 
-        // Legacy UDM `ext.*` tail → OCSF `unmapped.*`; all native OCSF dotted paths pass through.
+        // Legacy UDM `ext.*` tail → OCSF `unmapped.*`; bare non-colliding vendor fields
+        // (e.g. `gcp_resource_type`, `jsonPayload.backendTargetProjectNumber`) also resolve
+        // to `unmapped.<field>` for full parity with ClickHouse (`OcsfProfile::resolve`);
+        // all native OCSF/operational/colliding paths pass through untouched.
         other => {
             if let Some(rest) = other.strip_prefix("ext.") {
                 Cow::Owned(format!("unmapped.{rest}"))
+            } else if !other.is_empty()
+                && !nanosiem_core::schema::OcsfProfile::bare_unmapped_collides(other)
+            {
+                Cow::Owned(format!("unmapped.{other}"))
             } else {
                 Cow::Borrowed(field)
             }
@@ -580,5 +587,399 @@ mod tests {
             normalize_ui_column_order(cols),
             vec!["timestamp", "activity_name", "status", "user.name"]
         );
+    }
+
+    #[test]
+    fn maps_bare_non_colliding_vendor_fields_to_unmapped_and_guards_collisions() {
+        // Non-colliding bare vendor names (flat & nested) map to `unmapped.*`.
+        assert_eq!(
+            map_udm_to_ocsf_field("gcp_resource_type"),
+            "unmapped.gcp_resource_type"
+        );
+        assert_eq!(
+            map_udm_to_ocsf_field("jsonPayload.backendTargetProjectNumber"),
+            "unmapped.jsonPayload.backendTargetProjectNumber"
+        );
+        assert_eq!(
+            map_udm_to_ocsf_field("event_data.TargetUserName"),
+            "unmapped.event_data.TargetUserName"
+        );
+        // Explicit `unmapped.*` and `ext.*` remain 100% backward compatible.
+        assert_eq!(
+            map_udm_to_ocsf_field("unmapped.gcp_resource_type"),
+            "unmapped.gcp_resource_type"
+        );
+        assert_eq!(
+            map_udm_to_ocsf_field("ext.gcp_resource_type"),
+            "unmapped.gcp_resource_type"
+        );
+        assert_eq!(
+            map_udm_to_ocsf_field("unmapped.status"),
+            "unmapped.status"
+        );
+        // Colliding OCSF / UDM / RBA fields MUST NOT map to `unmapped.*`.
+        assert_eq!(map_udm_to_ocsf_field("user"), "actor.user.name");
+        assert_eq!(map_udm_to_ocsf_field("status"), "status");
+        assert_eq!(map_udm_to_ocsf_field("action"), "activity_name");
+        assert_eq!(map_udm_to_ocsf_field("src_ip"), "src_endpoint.ip");
+        assert_eq!(map_udm_to_ocsf_field("risk_score"), "risk_score");
+        assert_eq!(map_udm_to_ocsf_field("user.custom_tag"), "user.custom_tag");
+    }
+
+    #[test]
+    fn cross_layer_collision_parity_across_fields_ocsf_profile_and_compat_adapter() {
+        use nano_spool::query::compat::CompatAdapter;
+        use nanosiem_core::schema::{OcsfProfile, SchemaProfile};
+
+        // Every LHS alias mapped by `map_udm_to_ocsf_field`, every `normalize_field_name` alias
+        // that resolves on OCSF, and every Tier-0 legacy alias MUST be marked colliding by BOTH
+        // `OcsfProfile::bare_unmapped_collides` AND `!CompatAdapter::is_bare_unmapped_fallback_eligible`.
+        let aliases_to_pin = [
+            // System & operational
+            "timestamp", "_time", "time", "time_dt", "id", "_id", "source_type", "sourcetype",
+            "_raw", "raw_data", "message", "class_uid",
+            // Network / host / identity / process / file / HTTP / DNS / cloud / enrichment aliases
+            "src_ip", "dest_ip", "dst_ip", "src_port", "dest_port", "dst_port",
+            "src_host", "dest_host", "dst_host", "host", "hostname", "user", "username",
+            "src_user", "dest_user", "target_user", "process_name", "command_line",
+            "cmd_line", "cmdline", "parent_process_name", "parent_command_line",
+            "process", "parent_process", "pid", "ppid", "action", "status", "severity",
+            "auth_result", "auth_type", "event_type", "url", "url_path", "http_host",
+            "http_method", "http_user_agent", "http_referrer", "referrer", "referer",
+            "http_status", "http_status_code", "domain", "query", "dns_query", "dns_response",
+            "dns_answer", "bytes_in", "bytes_out", "file_path", "file_name", "file_hash",
+            "process_hash", "cloud_provider", "cloud_region", "cloud_account_id", "cloud_service",
+            "api_operation", "event_code", "event_id", "eventid", "service_name",
+            "method", "request_method", "http_response_code", "resp_code", "response_code",
+            "outcome", "uri", "useragent", "filename", "filepath", "source_ip",
+            "destination", "destination_ip", "dest_hostname", "src_hostname",
+            "src_address", "dest_address", "source_port", "destination_port",
+            "source_mac", "destination_mac",
+            "enriched_src_country", "enriched_dest_country", "enriched_dst_country",
+            "enriched_src_country_name", "enriched_dest_country_name", "enriched_dst_country_name",
+            "enriched_src_asn", "enriched_dest_asn", "enriched_dst_asn",
+            "enriched_src_as_name", "enriched_dest_as_name", "enriched_dst_as_name",
+            "prevalence_dest_ip", "prevalence_dest_domain", "prevalence_process_hash",
+            "risk_score", "raw_risk_score", "risk_entity", "risk_level", "risk_factors",
+        ];
+
+        for alias in aliases_to_pin
+            .into_iter()
+            .chain(nano_spool::detection::LEGACY_ALIAS_KEYS.iter().copied())
+        {
+            assert!(
+                OcsfProfile::bare_unmapped_collides(alias),
+                "OcsfProfile::bare_unmapped_collides({alias}) must be true"
+            );
+            assert!(
+                !CompatAdapter::is_bare_unmapped_fallback_eligible(alias),
+                "CompatAdapter::is_bare_unmapped_fallback_eligible({alias}) must be false"
+            );
+            let mapped = map_udm_to_ocsf_field(alias);
+            assert!(
+                !mapped.starts_with("unmapped."),
+                "map_udm_to_ocsf_field({alias}) must not map colliding alias to unmapped.* (got {mapped})"
+            );
+        }
+
+        // Every promoted OCSF column in OcsfProfile::fields() MUST also agree!
+        let profile = OcsfProfile::new();
+        for f in profile.fields() {
+            assert!(
+                OcsfProfile::bare_unmapped_collides(f.name),
+                "promoted column {} must collide",
+                f.name
+            );
+            assert!(
+                !CompatAdapter::is_bare_unmapped_fallback_eligible(f.name),
+                "promoted column {} must not be bare-unmapped eligible in CompatAdapter",
+                f.name
+            );
+        }
+
+        // Non-colliding vendor keys MUST agree in the positive direction across all 3 layers!
+        for bare in [
+            "gcp_resource_type",
+            "jsonPayload.backendTargetProjectNumber",
+            "event_data.TargetUserName",
+            "rare_vendor_key",
+            "client_ip",
+            "task",
+        ] {
+            assert!(!OcsfProfile::bare_unmapped_collides(bare), "{bare}");
+            assert!(CompatAdapter::is_bare_unmapped_fallback_eligible(bare), "{bare}");
+            assert_eq!(map_udm_to_ocsf_field(bare), format!("unmapped.{bare}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn nano_ocsf_backend_bare_vs_unmapped_vendor_parity_e2e() {
+        use crate::handlers::search::{FieldStatsRequest, FieldValuesRequest};
+        use crate::nano_ocsf::backend::NanoOcsfBackend;
+        use chrono::{TimeZone, Utc};
+        use nano_spool::storage::{
+            ManifestCoordinator, ManifestSegmentEntry, SegmentWriter, WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::{SearchRequest, TimeRangeInput};
+
+        let dir = std::env::temp_dir().join(format!(
+            "bare_vendor_parity_e2e_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let now_ms: i64 = 1_767_560_000_000;
+
+        let mut recs = Vec::with_capacity(6);
+        for i in 0..6usize {
+            let ts = now_ms - ((6 - i) as i64) * 1_000;
+            let rtype = if i < 4 { "gce_instance" } else { "gke_cluster" };
+            let proj = if i < 2 { "projects/1001" } else { "projects/2002" };
+            recs.push(OcsfRecord {
+                id: mint_uuidv8(ts, 6003, 1, i as u64 + 1),
+                event_time_ms: ts,
+                ingest_time_ms: ts + 5,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "gcp_audit".to_string(),
+                wire_bytes: 256,
+                payload: json!({
+                    "class_uid": 6003,
+                    "status": "Success",
+                    "actor": { "user": { "name": "alice" } },
+                    "unmapped": {
+                        "gcp_resource_type": rtype,
+                        "jsonPayload": { "backendTargetProjectNumber": proj },
+                        "status": "vendor_only_status"
+                    }
+                }),
+                matched_rule_ids: Vec::new(),
+            });
+        }
+
+        let seg_path = dir.join("seg_bare_vendor.seg");
+        let meta = SegmentWriter::write_to_file(
+            &seg_path,
+            recs,
+            WriterConfig {
+                segment_id: "seg_bare_vendor".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_bare_vendor.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = std::sync::Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let start = Utc.timestamp_millis_opt(now_ms - 60_000).unwrap();
+        let end = Utc.timestamp_millis_opt(now_ms + 60_000).unwrap();
+        let tr = TimeRangeInput::new(start, end);
+        let scope = ScopeSet::unrestricted();
+
+        let run = |q: &str| {
+            let backend = std::sync::Arc::clone(&backend);
+            let tr = tr.clone();
+            let scope = scope.clone();
+            let q = q.to_string();
+            async move {
+                let req = SearchRequest {
+                    query: q,
+                    time_range: tr,
+                    limit: Some(50),
+                    offset: Some(0),
+                    include_sql: Some(false),
+                    skip_histogram: true,
+                    skip_field_stats: true,
+                    use_cache: false,
+                    table_view: false,
+                    request_id: None,
+                    async_mode: false,
+                    priority: None,
+                    dataset: None,
+                };
+                backend.execute_search(&req, &scope).await.unwrap()
+            }
+        };
+
+        // 1. WHERE operators: =, !=, wildcard, regex, IN, exists, nested dotted path
+        for (bare, pref, expected_len) in [
+            (
+                r#"gcp_resource_type="gce_instance""#,
+                r#"unmapped.gcp_resource_type="gce_instance""#,
+                4usize,
+            ),
+            (
+                r#"gcp_resource_type!="gce_instance""#,
+                r#"unmapped.gcp_resource_type!="gce_instance""#,
+                2usize,
+            ),
+            (
+                r#"gcp_resource_type="gce_*""#,
+                r#"unmapped.gcp_resource_type="gce_*""#,
+                4usize,
+            ),
+            (
+                r#"gcp_resource_type=/^gke_/"#,
+                r#"unmapped.gcp_resource_type=/^gke_/"#,
+                2usize,
+            ),
+            (
+                r#"gcp_resource_type IN ("gce_instance", "gke_cluster")"#,
+                r#"unmapped.gcp_resource_type IN ("gce_instance", "gke_cluster")"#,
+                6usize,
+            ),
+            (
+                r#"gcp_resource_type=*"#,
+                r#"unmapped.gcp_resource_type=*"#,
+                6usize,
+            ),
+            (
+                r#"jsonPayload.backendTargetProjectNumber="projects/1001""#,
+                r#"unmapped.jsonPayload.backendTargetProjectNumber="projects/1001""#,
+                2usize,
+            ),
+        ] {
+            let rb = run(bare).await;
+            let rp = run(pref).await;
+            assert_eq!(rb.results.len(), expected_len, "bare: {bare}");
+            assert_eq!(rp.results.len(), expected_len, "prefixed: {pref}");
+        }
+
+        // 2. Pipeline commands: stats, top, rare, table, fields, sort, where, eval
+        let stats_bare = run("* | stats count by gcp_resource_type | sort -count").await;
+        let stats_pref = run("* | stats count by unmapped.gcp_resource_type | sort -count").await;
+        assert_eq!(stats_bare.results, stats_pref.results);
+        assert_eq!(stats_bare.results.len(), 2);
+        assert_eq!(stats_bare.results[0]["count"].as_u64(), Some(4));
+
+        let top_bare = run("* | top gcp_resource_type").await;
+        let top_pref = run("* | top unmapped.gcp_resource_type").await;
+        assert_eq!(top_bare.results, top_pref.results);
+        assert_eq!(top_bare.results.len(), 2);
+
+        let rare_bare = run("* | rare gcp_resource_type").await;
+        let rare_pref = run("* | rare unmapped.gcp_resource_type").await;
+        assert_eq!(rare_bare.results, rare_pref.results);
+        assert_eq!(rare_bare.results[0]["count"].as_u64(), Some(2));
+
+        let table_bare = run("* | table gcp_resource_type | sort gcp_resource_type").await;
+        let table_pref =
+            run("* | table unmapped.gcp_resource_type | sort unmapped.gcp_resource_type").await;
+        assert_eq!(table_bare.results, table_pref.results);
+        assert_eq!(table_bare.results.len(), 6);
+
+        let fields_bare = run("* | fields gcp_resource_type").await;
+        let fields_pref = run("* | fields unmapped.gcp_resource_type").await;
+        assert_eq!(fields_bare.results.len(), 6);
+        assert_eq!(fields_bare.results.len(), fields_pref.results.len());
+
+        let where_bare = run(r#"* | where gcp_resource_type="gke_cluster""#).await;
+        let where_pref = run(r#"* | where unmapped.gcp_resource_type="gke_cluster""#).await;
+        assert_eq!(where_bare.results.len(), 2);
+        assert_eq!(where_pref.results.len(), 2);
+
+        let eval_bare =
+            run(r#"* | eval x=gcp_resource_type | where x="gce_instance" | stats count by x"#).await;
+        let eval_pref = run(
+            r#"* | eval x=unmapped.gcp_resource_type | where x="gce_instance" | stats count by x"#,
+        )
+        .await;
+        assert_eq!(eval_bare.results, eval_pref.results);
+        assert_eq!(eval_bare.results[0]["count"].as_u64(), Some(4));
+
+        // 3. Collision preservation: bare `status` reads OCSF `status`, NOT `unmapped.status`!
+        let col_bare = run(r#"status="vendor_only_status""#).await;
+        let col_pref = run(r#"unmapped.status="vendor_only_status""#).await;
+        assert_eq!(col_bare.results.len(), 0);
+        assert_eq!(col_pref.results.len(), 6);
+
+        // 4. `field_values` parity for bare vs `unmapped.*` (flat AND nested)
+        for (bare_f, pref_f) in [
+            ("gcp_resource_type", "unmapped.gcp_resource_type"),
+            (
+                "jsonPayload.backendTargetProjectNumber",
+                "unmapped.jsonPayload.backendTargetProjectNumber",
+            ),
+        ] {
+            let vb = backend
+                .field_values(
+                    &FieldValuesRequest {
+                        field: bare_f.to_string(),
+                        query: "*".to_string(),
+                        start,
+                        end,
+                        limit: 20,
+                        dataset: None,
+                    },
+                    &scope,
+                )
+                .await
+                .unwrap();
+            let vp = backend
+                .field_values(
+                    &FieldValuesRequest {
+                        field: pref_f.to_string(),
+                        query: "*".to_string(),
+                        start,
+                        end,
+                        limit: 20,
+                        dataset: None,
+                    },
+                    &scope,
+                )
+                .await
+                .unwrap();
+            assert_eq!(vb.total_count, 6, "field_values total_count for {bare_f}");
+            assert_eq!(vb.values.len(), vp.values.len(), "field_values len for {bare_f}");
+            let bare_pairs: Vec<(&str, u64)> =
+                vb.values.iter().map(|v| (v.value.as_str(), v.count)).collect();
+            let pref_pairs: Vec<(&str, u64)> =
+                vp.values.iter().map(|v| (v.value.as_str(), v.count)).collect();
+            assert_eq!(bare_pairs, pref_pairs, "field_values parity for {bare_f}");
+        }
+
+        // 5. `field_stats` parity when columns request bare vs `unmapped.*`
+        let sb = backend
+            .field_stats_for_query(
+                &FieldStatsRequest {
+                    query: "*".to_string(),
+                    start,
+                    end,
+                    request_id: None,
+                    columns: Some(vec!["gcp_resource_type".to_string()]),
+                    dataset: None,
+                },
+                &scope,
+            )
+            .await
+            .unwrap();
+        let sp = backend
+            .field_stats_for_query(
+                &FieldStatsRequest {
+                    query: "*".to_string(),
+                    start,
+                    end,
+                    request_id: None,
+                    columns: Some(vec!["unmapped.gcp_resource_type".to_string()]),
+                    dataset: None,
+                },
+                &scope,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sb.fields.len(), sp.fields.len());
+        assert_eq!(sb.fields[0].cardinality, sp.fields[0].cardinality);
+        assert_eq!(sb.fields[0].cardinality, Some(2));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1426,6 +1426,26 @@ impl SearchService {
         self.external_executor.is_some()
     }
 
+    /// Resolve native window source-type provenance from an attached segment-indexed
+    /// external executor (`nano/spool`) without executing a companion scan.
+    /// Returns `Ok(None)` on ClickHouse or whenever metadata cannot prove completeness.
+    pub async fn resolve_window_source_types_from_metadata(
+        &self,
+        query: &str,
+        time_range: &TimeRangeInput,
+        scope: &crate::auth::ScopeSet,
+    ) -> Result<Option<crate::search::external_executor::MetadataProvenanceResolution>, SearchError>
+    {
+        match self.external_executor {
+            Some(ref executor) => {
+                executor
+                    .resolve_window_source_types_from_metadata(query, time_range, scope)
+                    .await
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Active schema profile identifier (`SchemaId::Ocsf` or `SchemaId::Udm`).
     pub fn active_profile_id(&self) -> crate::schema::SchemaId {
         self.active_profile.id()

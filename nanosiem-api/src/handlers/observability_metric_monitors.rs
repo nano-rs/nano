@@ -235,44 +235,65 @@ pub(crate) async fn evaluate_monitors_nano_ocsf(
     Vec<MetricMonitorEvaluationSummary>,
     Vec<MetricMonitorEvaluation>,
 ) {
+    use futures::stream::{self, StreamExt};
+
     let proxy_target = crate::handlers::observability_search_proxy::resolve_otel_search_proxy(nano);
-    let mut summaries = Vec::new();
+    let enabled: Vec<(usize, MetricMonitor)> = monitors
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.enabled)
+        .map(|(idx, m)| (idx, m.clone()))
+        .collect();
+
+    let mut outcomes: Vec<(usize, MetricMonitorEvaluationSummary, Vec<MetricMonitorEvaluation>)> =
+        stream::iter(enabled)
+            .map(|(idx, monitor)| {
+                let proxy_target = proxy_target.as_ref();
+                async move {
+                    let eval_res = if let Some((base_url, token)) = proxy_target {
+                        crate::handlers::observability_search_proxy::proxy_evaluate_metric_monitor(
+                            base_url,
+                            token,
+                            Some(tenant_id),
+                            monitor.clone(),
+                            now,
+                            false,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
+                    } else {
+                        nano.otel_evaluate_metric_monitor_for_tenant(Some(tenant_id), &monitor, now)
+                            .await
+                            .map_err(|e| e.to_string())
+                    };
+                    match eval_res {
+                        Ok((summary, rows)) => Some((idx, summary, rows)),
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                monitor_id = %monitor.id,
+                                metric_name = %monitor.metric_name,
+                                tenant_id = %tenant_id,
+                                "Native OTel metric-monitor evaluation failed"
+                            );
+                            None
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(8)
+            .filter_map(|item| async move { item })
+            .collect()
+            .await;
+
+    // Restore deterministic input order before assembling `evaluations`, then sort `summaries`
+    // by `monitor_id` so concurrent evaluation produces identical responses to sequential evaluation.
+    outcomes.sort_by_key(|(idx, _, _)| *idx);
+    let mut summaries = Vec::with_capacity(outcomes.len());
     let mut evaluations = Vec::new();
-    for monitor in monitors {
-        if !monitor.enabled {
-            continue;
-        }
-        let eval_res = if let Some((ref base_url, ref token)) = proxy_target {
-            crate::handlers::observability_search_proxy::proxy_evaluate_metric_monitor(
-                base_url,
-                token,
-                Some(tenant_id),
-                monitor.clone(),
-                now,
-                false,
-            )
-            .await
-            .map_err(|e| e.to_string())
-        } else {
-            nano.otel_evaluate_metric_monitor_for_tenant(Some(tenant_id), monitor, now)
-                .await
-                .map_err(|e| e.to_string())
-        };
-        match eval_res {
-            Ok((summary, rows)) => {
-                summaries.push(summary);
-                evaluations.extend(rows);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    monitor_id = %monitor.id,
-                    metric_name = %monitor.metric_name,
-                    tenant_id = %tenant_id,
-                    "Native OTel metric-monitor evaluation failed"
-                );
-            }
-        }
+    for (_, summary, rows) in outcomes {
+        summaries.push(summary);
+        evaluations.extend(rows);
     }
     summaries.sort_by_key(|s| s.monitor_id);
     (summaries, evaluations)
@@ -704,6 +725,84 @@ mod tests {
             evaluate_monitors_nano_ocsf(&nano, &[monitor], now, "tenant-gamma").await;
         assert_eq!(gamma_sums[0].breaching, 0);
         assert_eq!(gamma_sums[0].no_data, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nano_ocsf_metric_monitors_concurrent_eval_preserves_deterministic_order() {
+        let dir = std::env::temp_dir().join(format!("nano_metric_mon_order_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now();
+        let ts_ms = (now - Duration::seconds(15)).timestamp_millis();
+
+        let mut points = Vec::new();
+        let mut monitors = Vec::new();
+        for i in 0..12usize {
+            let metric_name = format!("svc.latency.m{i:02}");
+            let host = format!("host-{i:02}");
+            points.push(OtelMetricPoint {
+                metric_name: metric_name.clone(),
+                metric_type: "gauge".to_string(),
+                service_name: "edge".to_string(),
+                host_name: Some(host.clone()),
+                timestamp_ms: ts_ms,
+                value_f64: (i as f64) * 10.0,
+                count: 1,
+                sum: (i as f64) * 10.0,
+                unit: "ms".to_string(),
+                attributes: serde_json::Map::new(),
+                resource_attributes: json!({ "host.name": host }).as_object().cloned().unwrap(),
+                aggregation_temporality: 0,
+                bucket_counts: Vec::new(),
+                explicit_bounds: Vec::new(),
+                tenant_id: "default".to_string(),
+            });
+            monitors.push(MetricMonitor {
+                id: Uuid::from_u128((100 - i) as u128),
+                name: format!("Monitor {i:02}"),
+                metric_name,
+                agg: "avg".to_string(),
+                service_name: Some("edge".to_string()),
+                group_by: Some("host.name".to_string()),
+                filters: Vec::new(),
+                comparator: MonitorComparator::Gt,
+                threshold: 50.0,
+                window_secs: 300,
+                eval_interval_secs: 60,
+                enabled: i % 5 != 4,
+                created_by: None,
+                created_at: now,
+                updated_at: now,
+            });
+        }
+
+        let otel = nano_spool::storage::otel_store::OtelStore::open_under_data_dir(&dir).unwrap();
+        otel.append_metrics(points).unwrap();
+        drop(otel);
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(&dir).unwrap());
+
+        let (summaries, evals) =
+            evaluate_monitors_nano_ocsf(&nano, &monitors, now, "default").await;
+
+        let expected_enabled_ids: Vec<Uuid> = monitors
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.id)
+            .collect();
+        let actual_eval_ids: Vec<Uuid> = evals.iter().map(|e| e.monitor_id).collect();
+        assert_eq!(
+            actual_eval_ids, expected_enabled_ids,
+            "concurrent monitor evaluation must preserve input monitor order in evaluations"
+        );
+
+        let mut expected_summary_ids = expected_enabled_ids;
+        expected_summary_ids.sort();
+        let actual_summary_ids: Vec<Uuid> = summaries.iter().map(|s| s.monitor_id).collect();
+        assert_eq!(
+            actual_summary_ids, expected_summary_ids,
+            "summaries must remain sorted by monitor_id"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

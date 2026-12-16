@@ -17,8 +17,8 @@ import {
   flattenEventFields,
   buildFieldCategories,
   isFieldHidden,
-  splitFieldKey,
 } from './event-flatten';
+import { FieldName } from '@/components/ui/field-label';
 import { resolveRawView } from './event-raw-text';
 import { keywordsForField, type HighlightTerms } from './keyword-highlight';
 import { Term } from '@/components/ui/term';
@@ -47,6 +47,8 @@ interface FieldValueMenuProps {
   className?: string;
   notebookActive?: boolean;
   onAddToNotebook?: (entityType: string, value: string) => void;
+  knownSchemaFields?: ReadonlySet<string>;
+  isOcsf?: boolean;
 }
 
 export interface EventInspectorPanelProps {
@@ -443,6 +445,8 @@ export function EventInspectorPanel({
                 <span className={`px-1.5 py-0 ${accent ? 'text-primary font-semibold' : 'text-str'}`}>
                   <FieldValueMenu
                     fieldName={field}
+                    knownSchemaFields={knownSchemaFields}
+                    isOcsf={isOcsf}
                     value={value}
                     displayValue={formatValue(value)}
                     onAddToQuery={onAddToQuery}
@@ -541,14 +545,14 @@ export function EventInspectorPanel({
                               wraps instead of truncating, no matter how long the
                               OCSF dotted path (or UDM name) is. */}
                           <div className="flex items-start gap-1 text-muted-foreground min-w-0">
-                            <span className="break-all leading-tight" title={k}>
-                              {(() => {
-                                const { namespace, leaf } = splitFieldKey(k);
-                                return namespace
-                                  ? <><span className="opacity-50">{namespace}</span>{leaf}</>
-                                  : leaf;
-                              })()}
-                            </span>
+                            <FieldName
+                              name={k}
+                              knownSchemaFields={knownSchemaFields}
+                              isOcsf={isOcsf}
+                              splitNamespace
+                              namespaceClassName="opacity-50"
+                              nameClassName="break-all leading-tight"
+                            />
                             <button
                               onClick={() => copyToClipboard(displayValue, k)}
                               className="opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0 mt-px"
@@ -566,6 +570,8 @@ export function EventInspectorPanel({
                           <div className="min-w-0 break-all whitespace-pre-wrap pl-3">
                             <FieldValueMenu
                               fieldName={k}
+                              knownSchemaFields={knownSchemaFields}
+                              isOcsf={isOcsf}
                               value={v}
                               displayValue={truncatedValue}
                               onAddToQuery={onAddToQuery}

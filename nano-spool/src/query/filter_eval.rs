@@ -2518,7 +2518,11 @@ fn array_elem_field_safe_for_fuse_refute(
     sub: &str,
 ) -> bool {
     let norm_arr = normalize_array_path(array_path);
-    if norm_arr == "unmapped" || norm_arr.starts_with("unmapped.") || sub.starts_with("unmapped.") {
+    if norm_arr == "unmapped"
+        || norm_arr.starts_with("unmapped.")
+        || sub.starts_with("unmapped.")
+        || CompatAdapter::is_bare_unmapped_fallback_eligible(norm_arr)
+    {
         return false;
     }
     let has_unmapped_tail = stripe_col_present_and_non_all_null(s_dir, UNMAPPED_TAIL_COLUMN);
@@ -4054,13 +4058,18 @@ fn array_elem_container_unsafe_for_pruning(clean_arr: &str) -> bool {
     CompatAdapter::is_transformed_field(clean_arr)
         || clean_arr == "unmapped"
         || clean_arr.starts_with("unmapped.")
+        || CompatAdapter::is_bare_unmapped_fallback_eligible(clean_arr)
 }
 
 fn array_elem_leaf_unsafe_for_pruning(clean_arr: &str, sub: &str) -> bool {
     if sub.is_empty() {
         return is_non_string_or_transformed_field(clean_arr);
     }
-    if is_non_string_or_transformed_field(sub) {
+    // Check relative leaf `sub` with `check_bare_unmapped = false` so promoted OCSF array
+    // leaves (`observables[].value`, `file.hashes[].value`, `answers[].rdata`) do NOT get
+    // misclassified as bare top-level vendor fields; `full` (`clean_arr.sub`) still checks
+    // bare-unmapped eligibility at the container/root level!
+    if is_non_string_or_transformed_field_inner(sub, false) {
         return true;
     }
     let full = format!("{clean_arr}.{sub}");
@@ -4068,12 +4077,18 @@ fn array_elem_leaf_unsafe_for_pruning(clean_arr: &str, sub: &str) -> bool {
 }
 
 fn is_non_string_or_transformed_field(field: &str) -> bool {
+    is_non_string_or_transformed_field_inner(field, true)
+}
+
+fn is_non_string_or_transformed_field_inner(field: &str, check_bare_unmapped: bool) -> bool {
     CompatAdapter::is_transformed_field(field)
-        // Fable P2: `unmapped` / `unmapped.*` may contain arbitrary JSON objects, arrays, or
-        // numeric leaves serialized with JSON syntax delimiters (`{":,}`) not present in leaf
-        // token/trigram filters — keep 0% FN!
+        // Fable P2: `unmapped` / `unmapped.*` (and bare vendor fields that resolve into
+        // `unmapped.*`) may contain arbitrary JSON objects, arrays, or numeric leaves
+        // serialized with JSON syntax delimiters (`{":,}`) not present in leaf token/trigram
+        // filters — keep 0% FN!
         || field == "unmapped"
         || field.starts_with("unmapped.")
+        || (check_bare_unmapped && CompatAdapter::is_bare_unmapped_fallback_eligible(field))
         || matches!(
             field,
             "class_uid"
@@ -6617,5 +6632,71 @@ mod tests {
             "dst_endpoint.ip",
             false
         ));
+    }
+
+    #[test]
+    fn bare_vendor_array_leaf_pruning_preserves_promoted_ocsf_arrays_and_guards_vendor_arrays() {
+        use crate::types::FilterExpr;
+
+        // Promoted OCSF array leaves (`observables[].value`, `file.hashes[].value`, `answers[].rdata`)
+        // MUST NOT be misclassified as bare top-level vendor fields -> pruning plan is NOT AlwaysScan!
+        for (arr, sub, needle) in [
+            ("observables", "value", "198.51.100.77"),
+            ("file.hashes", "value", "deadbeefdeadbeefdeadbeefdeadbeef"),
+            ("answers", "rdata", "203.0.113.42"),
+        ] {
+            assert!(
+                !array_elem_container_unsafe_for_pruning(arr),
+                "{arr} is a promoted OCSF array container"
+            );
+            assert!(
+                !array_elem_leaf_unsafe_for_pruning(arr, sub),
+                "{arr}[].{sub} must remain prunable"
+            );
+            let expr = FilterExpr::Compare {
+                field: format!("{arr}[].{sub}"),
+                op: CmpOp::Eq,
+                value: needle.to_string(),
+            };
+            let cf = CompiledFilter::compile(&expr).unwrap();
+            assert!(
+                !matches!(cf.pruning, PruningPlan::AlwaysScan),
+                "promoted OCSF array leaf {arr}[].{sub} must produce a non-AlwaysScan pruning plan"
+            );
+            assert!(
+                !matches!(cf.pruning_v2, PruningPlan::AlwaysScan),
+                "promoted OCSF array leaf {arr}[].{sub} must produce a non-AlwaysScan pruning_v2 plan"
+            );
+        }
+
+        // Bare vendor array paths (`jsonPayload.items[].value`, `jsonPayload.items[].id`)
+        // live inside `unmapped` and MUST stay AlwaysScan / unsafe-for-pruning (0% FN)!
+        for (arr, sub, needle) in [
+            ("jsonPayload.items", "value", "prod-bucket"),
+            ("jsonPayload.items", "id", "item-42"),
+        ] {
+            assert!(
+                array_elem_container_unsafe_for_pruning(arr),
+                "{arr} is a bare vendor array container and must not be pruned"
+            );
+            assert!(
+                array_elem_leaf_unsafe_for_pruning(arr, sub),
+                "{arr}[].{sub} must stay unsafe for pruning"
+            );
+            let expr = FilterExpr::Compare {
+                field: format!("{arr}[].{sub}"),
+                op: CmpOp::Eq,
+                value: needle.to_string(),
+            };
+            let cf = CompiledFilter::compile(&expr).unwrap();
+            assert!(
+                matches!(cf.pruning, PruningPlan::AlwaysScan),
+                "bare vendor array leaf {arr}[].{sub} must keep PruningPlan::AlwaysScan"
+            );
+            assert!(
+                matches!(cf.pruning_v2, PruningPlan::AlwaysScan),
+                "bare vendor array leaf {arr}[].{sub} must keep PruningPlan::AlwaysScan (v2)"
+            );
+        }
     }
 }

@@ -19,7 +19,7 @@ pub(crate) mod identity;
 mod otel;
 mod retro;
 mod saved_searches;
-mod search;
+pub(crate) mod search;
 mod search_jobs;
 pub(crate) mod sql_to_npl;
 mod streaming;

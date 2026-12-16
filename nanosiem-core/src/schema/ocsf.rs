@@ -400,6 +400,9 @@ struct OcsfRegistry {
     /// Class-scoped enum-int column → sibling label String column (manifest
     /// `enum_label_column`, NAN-1382), e.g. `activity_id` → `activity`.
     enum_label_columns: std::collections::HashMap<String, String>,
+    /// All canonical UDM column names (`UdmField::all()`), indexed once for
+    /// O(1) zero-allocation lookup inside [`OcsfProfile::bare_unmapped_collides`].
+    udm_names: HashSet<&'static str>,
 }
 
 fn registry() -> &'static OcsfRegistry {
@@ -503,6 +506,11 @@ fn registry() -> &'static OcsfRegistry {
             materialized.push((*u).to_string());
         }
 
+        let udm_names: HashSet<&'static str> = crate::udm::fields::UdmField::all()
+            .iter()
+            .map(|f| f.column_name())
+            .collect();
+
         OcsfRegistry {
             fields,
             promoted,
@@ -513,6 +521,7 @@ fn registry() -> &'static OcsfRegistry {
             udm_to_column,
             enum_values,
             enum_label_columns,
+            udm_names,
         }
     })
 }
@@ -863,6 +872,313 @@ impl OcsfProfile {
     pub fn with_enrichment_mode(mode: EnrichmentMode) -> Self {
         Self {
             enrichment_mode: mode,
+        }
+    }
+
+    /// Zero-allocation syntax check matching `validate_field_name_format(bare)` for
+    /// non-empty, non-underscore-leading bare vendor names (`Fable R2 P2-2`).
+    #[inline]
+    fn is_valid_bare_field_format(bare: &str) -> bool {
+        let bytes = bare.as_bytes();
+        if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+            return false;
+        }
+        let mut i = 1;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'~' && matches!(bytes.get(i + 1), Some(b'0' | b'1')) {
+                i += 2;
+                continue;
+            }
+            if !b.is_ascii_alphanumeric() && b != b'_' && b != b'.' {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Zero-allocation equivalent of `OcsfProfile::resolves_to_physical_column`.
+    #[inline]
+    fn resolves_to_physical_column_fast(npl_field: &str) -> bool {
+        if matches!(
+            npl_field,
+            "timestamp"
+                | "_inserted_at"
+                | "time_dt"
+                | "time"
+                | "id"
+                | OCSF_SOURCE_TYPE_COLUMN
+                | "metadata.log_source"
+        ) {
+            return true;
+        }
+        let reg = registry();
+        if reg.promoted.contains(npl_field) || reg.udm_to_column.contains_key(npl_field) {
+            return true;
+        }
+        if let Some(attr) = vendor_risk_attribute(npl_field) {
+            return reg.promoted.contains(attr);
+        }
+        if let Some(mut rest) = npl_field.strip_prefix("event.") {
+            while let Some(r) = rest.strip_prefix("event.") {
+                rest = r;
+            }
+            return Self::resolves_to_physical_column_fast(rest);
+        }
+        false
+    }
+
+    /// Zero-allocation equivalent of
+    /// `profile.resolve(candidate) != FieldResolution::JsonPath { col: "unmapped", path: candidate.split('.') }`
+    /// (`Fable R2 P2-2`). Avoids allocating `FieldResolution` / `Vec<String>` and avoids
+    /// computing OCSF did-you-mean suggestions on misses.
+    #[inline]
+    fn resolves_outside_unmapped_tail(candidate: &str) -> bool {
+        // Mirror `OcsfProfile::canonicalize`: flat operational aliases (`sourcetype` -> `source_type`).
+        if !candidate.contains('.') {
+            let normalized = normalize_field_name(candidate);
+            if !std::ptr::eq(normalized, candidate)
+                && !Self::resolves_to_physical_column_fast(candidate)
+                && Self::resolves_to_physical_column_fast(normalized)
+            {
+                return true;
+            }
+        }
+        if Self::resolves_to_physical_column_fast(candidate)
+            || vendor_risk_attribute(candidate).is_some()
+        {
+            return true;
+        }
+        if candidate.starts_with("ext.")
+            || candidate.starts_with("unmapped.")
+            || candidate.starts_with("event.")
+        {
+            return true;
+        }
+        if RBA_SPILL_FIELDS.contains(&candidate) {
+            return false;
+        }
+        ocsf_registry::is_known(candidate)
+    }
+
+    /// Returns `true` when querying a vendor spill field by its bare name `bare`
+    /// (without the `unmapped.` prefix) would collide with a promoted OCSF
+    /// column, known OCSF registry attribute/object root, UDM legacy alias, RBA
+    /// spill field, retired bare legacy name, OCSF 2.0 / virtual enrichment /
+    /// prevalence / identity provenance / operational column, or reserved
+    /// namespace prefix (`event.`, `unmapped.`, `ext.`, `metadata.`,
+    /// `metadata_`).
+    ///
+    /// Uses the exact same resolution rules as [`SchemaProfile::resolve`], plus
+    /// leading-segment checks so `unmapped.user.custom` never impersonates an
+    /// OCSF `user.*` attribute.
+    pub fn bare_unmapped_collides(bare: &str) -> bool {
+        let bare = bare.trim();
+        if bare.is_empty()
+            || bare.starts_with('_')
+            || bare.starts_with('.')
+            || bare.ends_with('.')
+            || bare.contains("..")
+            || !Self::is_valid_bare_field_format(bare)
+        {
+            return true;
+        }
+
+        let has_upper = bare.bytes().any(|b| b.is_ascii_uppercase());
+        let lower: Cow<'_, str> = if has_upper {
+            Cow::Owned(bare.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(bare)
+        };
+        let lower_s = lower.as_ref();
+        let root = bare.split('.').next().unwrap_or(bare);
+        let root_lower = lower_s.split('.').next().unwrap_or(lower_s);
+
+        // Reserved namespace roots and prefixes (`metadata_` is stripped by ClickHouse
+        // JSON field filters on UDM/compat paths).
+        if matches!(root_lower, "event" | "unmapped" | "ext" | "metadata")
+            || lower_s.starts_with("metadata_")
+        {
+            return true;
+        }
+
+        // Internal storage, operational, and aggregation output names.
+        if matches!(
+            lower_s,
+            "event_time_ms"
+                | "ingest_time_ms"
+                | "ocsf_version"
+                | "source_type_id"
+                | "time_bucket"
+                | "detection_path"
+                | "count"
+                | "percent"
+                | "first_seen"
+                | "last_seen"
+        ) {
+            return true;
+        }
+
+        // RBA spill fields (`risk_score` / `raw_risk_score` carry Float typing and
+        // belong to risk-based alerting rather than arbitrary vendor data).
+        if RBA_SPILL_FIELDS.contains(&lower_s) {
+            return true;
+        }
+
+        // Prevalence & ingest/resolve_identity provenance columns (top-level on nano-spool & CH).
+        if lower_s.starts_with("prevalence_")
+            || crate::query::validation::is_identity_provenance_field(lower_s)
+        {
+            return true;
+        }
+
+        // OCSF 2.0 / CompatAdapter renamed paths & virtual enrichment fields.
+        if matches!(
+            root_lower,
+            "src_endpoint" | "dst_endpoint" | "device" | "auth_factor" | "kerberos"
+        ) || lower_s.starts_with("network.src.")
+            || lower_s.starts_with("network.dst.")
+            || lower_s.starts_with("endpoint.host.")
+            || matches!(
+                lower_s,
+                "network"
+                    | "endpoint"
+                    | "process.command_line"
+                    | "actor.process.command_line"
+                    | "process.parent_process.command_line"
+                    | "http_request.url.full_url"
+                    | "url.full_url"
+                    | "network.protocol_name"
+                    | "network.protocol_num"
+                    | "network.direction_id"
+                    | "network.bytes"
+                    | "network.bytes_in"
+                    | "network.bytes_out"
+                    | "network.packets"
+                    | "enrichments.data.country_name"
+                    | "enrichments.data.continent_code"
+            )
+            || lower_s.ends_with(".location.country_name")
+            || lower_s.ends_with(".location.continent_code")
+            || lower_s.ends_with(".location.continent")
+            || lower_s.ends_with(".autonomous_system.as_domain")
+            || lower_s.ends_with(".autonomous_system.domain")
+        {
+            return true;
+        }
+
+        // Retired bare legacy names (`host`, `hostname`, `src`, `dest`, `dest_domain`,
+        // `app`, `signature`) — rejected by the query validator unless prefixed with `unmapped.`.
+        if OCSF_RETIRED_FIELDS.iter().any(|(retired, _)| {
+            retired.eq_ignore_ascii_case(bare)
+                || (root != bare && retired.eq_ignore_ascii_case(root))
+        }) {
+            return true;
+        }
+
+        // UDM columns and short legacy aliases handled by ClickHouse or nano-spool.
+        if registry().udm_names.contains(lower_s)
+            || matches!(
+                lower_s,
+                "source_ip"
+                    | "dst_ip"
+                    | "dst_port"
+                    | "dst_host"
+                    | "username"
+                    | "target_user"
+                    | "cmd_line"
+                    | "cmdline"
+                    | "pid"
+                    | "ppid"
+                    | "url_path"
+                    | "http_host"
+                    | "referrer"
+                    | "referer"
+                    | "http_status"
+                    | "dns_query"
+                    | "event_code"
+                    | "event_id"
+                    | "api_operation"
+                    | "process"
+                    | "parent_process"
+                    | "sourcetype"
+                    | "dest_hostname"
+                    | "src_hostname"
+                    | "destination_ip"
+                    | "src_address"
+                    | "dest_address"
+                    | "source_port"
+                    | "destination_port"
+                    | "source_mac"
+                    | "destination_mac"
+                    | "uri"
+                    | "useragent"
+                    | "filename"
+                    | "filepath"
+                    | "outcome"
+                    | "response_code"
+                    | "domain"
+                    | "method"
+                    | "request_method"
+                    | "http_response_code"
+                    | "resp_code"
+                    | "dns_response"
+                    | "dns_answer"
+                    | "eventid"
+                    | "service_name"
+                    | "destination"
+                    | "enriched_src_country_name"
+                    | "enriched_dest_country_name"
+                    | "enriched_dst_country"
+                    | "enriched_dst_country_name"
+                    | "enriched_dst_asn"
+                    | "enriched_dst_as_name"
+            )
+        {
+            return true;
+        }
+
+        // Fast O(1) resolution check on exact path, leading segment, and lowercase forms
+        // (matching `OcsfProfile::resolve` with zero heap allocations on lowercase inputs).
+        if Self::resolves_outside_unmapped_tail(bare)
+            || (root != bare && Self::resolves_outside_unmapped_tail(root))
+        {
+            return true;
+        }
+        if has_upper
+            && (Self::resolves_outside_unmapped_tail(lower_s)
+                || (root_lower != lower_s && Self::resolves_outside_unmapped_tail(root_lower)))
+        {
+            return true;
+        }
+
+        false
+    }
+
+    /// Return the canonical analyst query token for a vendor spill key
+    /// (accepting either bare `gcp_resource_type` or prefixed
+    /// `unmapped.gcp_resource_type`).
+    ///
+    /// - Non-colliding & validator-safe keys return bare `<bare>` (e.g.
+    ///   `gcp_resource_type`, `jsonPayload.backendTargetProjectNumber`).
+    /// - Colliding or validator-rejected keys keep explicit `unmapped.<bare>`
+    ///   (e.g. `unmapped.user`, `unmapped.status`, `unmapped.action`,
+    ///   `unmapped.risk_score`, `unmapped.src_ip`).
+    /// - A key literally starting with `unmapped.` inside the spill object
+    ///   returns `ext.<bare>` so `unmapped.unmapped.*` is never emitted.
+    pub fn unmapped_query_field(raw_key: &str) -> String {
+        let bare = raw_key.strip_prefix("unmapped.").unwrap_or(raw_key);
+        if bare.starts_with("unmapped.") {
+            return format!("ext.{bare}");
+        }
+        let profile = OcsfProfile::new();
+        if Self::bare_unmapped_collides(bare)
+            || crate::query::validation::bare_field_rejected_by_validator(bare, &profile)
+        {
+            format!("unmapped.{bare}")
+        } else {
+            bare.to_string()
         }
     }
 
@@ -2256,5 +2572,621 @@ mod tests {
         let p = OcsfProfile::new();
         assert_eq!(p.field_type("connection_info.direction_id"), Some(FieldType::Integer));
         assert!(p.is_numeric_field("connection_info.direction_id"));
+    }
+
+    #[test]
+    fn bare_unmapped_collision_and_query_field_rules() {
+        // Non-colliding vendor fields (flat + nested dotted) emit bare names.
+        for bare in [
+            "gcp_resource_type",
+            "jsonPayload.backendTargetProjectNumber",
+            "protoPayload.authenticationInfo.principalEmail",
+            "event_data.TargetUserName",
+            "debugContext.debugData.factor",
+            "TicketEncryptionType",
+            "vendor_custom_tag",
+        ] {
+            assert!(
+                !OcsfProfile::bare_unmapped_collides(bare),
+                "{bare} should not collide"
+            );
+            assert_eq!(
+                OcsfProfile::unmapped_query_field(bare),
+                bare,
+                "bare input `{bare}` should stay bare"
+            );
+            assert_eq!(
+                OcsfProfile::unmapped_query_field(&format!("unmapped.{bare}")),
+                bare,
+                "prefixed `unmapped.{bare}` should strip to bare"
+            );
+            // Bare and unmapped.* resolve identically to the unmapped JSON path.
+            let p = OcsfProfile::new();
+            assert_eq!(
+                p.resolve(bare),
+                p.resolve(&format!("unmapped.{bare}")),
+                "bare `{bare}` must resolve identically to `unmapped.{bare}`"
+            );
+        }
+
+        // Colliding names (promoted OCSF, OCSF object roots & registry attrs,
+        // UDM aliases, RBA spill fields, retired legacy names, reserved prefixes,
+        // operational / OCSF 2.0 / prevalence / identity columns) stay explicit.
+        for colliding in [
+            "user",
+            "User",
+            "user.name",
+            "user.custom_vendor_attr",
+            "status",
+            "action",
+            "risk_score",
+            "raw_risk_score",
+            "risk_level",
+            "risk_entity",
+            "risk_factors",
+            "src_ip",
+            "dest_ip",
+            "src_host",
+            "dest_host",
+            "process_name",
+            "command_line",
+            "auth_result",
+            "source_type",
+            "event_type",
+            "host",
+            "hostname",
+            "src",
+            "dest",
+            "app",
+            "signature",
+            "event",
+            "event.foo",
+            "ext",
+            "ext.foo",
+            "unmapped",
+            "metadata",
+            "metadata.foo",
+            "metadata_channel",
+            "raw_data",
+            "message",
+            "timestamp",
+            "time",
+            "id",
+            "class_uid",
+            "category_uid",
+            "activity_id",
+            "type_uid",
+            "status_id",
+            "disposition_id",
+            "action_id",
+            "severity",
+            "vendor_risk_score",
+            "answers.rdata",
+            "is_mfa",
+            "src_endpoint.ip",
+            "src_endpoint.custom",
+            "resource.type",
+            "prevalence_dst_ip",
+            "identity_source",
+            "event_time_ms",
+            "_id",
+            "count",
+        ] {
+            assert!(
+                OcsfProfile::bare_unmapped_collides(colliding),
+                "{colliding} must collide"
+            );
+            let expected = format!("unmapped.{colliding}");
+            assert_eq!(
+                OcsfProfile::unmapped_query_field(&expected),
+                expected,
+                "`{expected}` must stay explicit"
+            );
+        }
+
+        // Doubled spill key `unmapped.unmapped.foo` uses `ext.unmapped.foo`, never `unmapped.unmapped.*`.
+        assert!(OcsfProfile::bare_unmapped_collides("unmapped.foo"));
+        assert_eq!(
+            OcsfProfile::unmapped_query_field("unmapped.unmapped.foo"),
+            "ext.unmapped.foo"
+        );
+
+        // Validator typo-gate safeguard: `source_ip` and real 1-edit-from-OCSF vendor keys
+        // (`srcip`, `destip`, `userid`, `user_uid`, `session_uid`, `process_uid`, `resource_uid`,
+        // `messages`, `stats`, `states`, `src_id`) stay explicit `unmapped.<key>` so
+        // click-to-filter never 400s!
+        for typo_near in [
+            "source_ip",
+            "srcip",
+            "destip",
+            "userid",
+            "user_uid",
+            "session_uid",
+            "process_uid",
+            "resource_uid",
+            "messages",
+            "stats",
+            "states",
+            "src_id",
+        ] {
+            let expected = format!("unmapped.{typo_near}");
+            assert_eq!(
+                OcsfProfile::unmapped_query_field(&expected),
+                expected,
+                "`{expected}` must stay explicit to match OCSF validator typo gate"
+            );
+        }
+        assert_eq!(
+            OcsfProfile::unmapped_query_field("unmapped.gcp_resource_type"),
+            "gcp_resource_type"
+        );
+    }
+
+    #[test]
+    fn clickhouse_sql_parity_for_bare_vs_unmapped_vendor_fields() {
+        use crate::query::{
+            parse_query, validate_query_fields_with_profile, ClickHouseSqlGenerator, TimeRange,
+        };
+        use chrono::Utc;
+        use std::sync::Arc;
+
+        let profile = Arc::new(OcsfProfile::new());
+        let gen = ClickHouseSqlGenerator::new().with_profile(profile.clone());
+        let now = Utc::now();
+        let tr = TimeRange::new(now - chrono::Duration::hours(1), now);
+
+        // Flat and nested dotted vendor fields must produce identical ClickHouse
+        // `unmapped` subcolumn extraction for WHERE, stats, top, rare, table,
+        // fields, sort, where, eval, and field_values_display_expr.
+        for bare in [
+            "gcp_resource_type",
+            "jsonPayload.backendTargetProjectNumber",
+        ] {
+            let prefixed = format!("unmapped.{bare}");
+
+            // field_values_display_expr must be byte-identical.
+            assert_eq!(
+                gen.field_values_display_expr(bare),
+                gen.field_values_display_expr(&prefixed),
+                "field_values_display_expr diverged for {bare}"
+            );
+
+            // WHERE filter parity (equality, wildcard, regex, IN, !=, exists)
+            for tmpl in [
+                "{f}=\"gce_instance\"",
+                "{f}=\"gce_*\"",
+                "{f}=/gce_inst.*/",
+                "{f} IN (\"gce_instance\", \"cloud_run\")",
+                "{f}!=\"cloud_run\"",
+                "{f}=*",
+            ] {
+                let q_bare = tmpl.replace("{f}", bare);
+                let q_pref = tmpl.replace("{f}", &prefixed);
+                let parsed_bare = parse_query(&q_bare).expect(&q_bare);
+                let parsed_pref = parse_query(&q_pref).expect(&q_pref);
+                assert!(
+                    validate_query_fields_with_profile(&parsed_bare, Some(profile.as_ref()))
+                        .is_empty(),
+                    "bare query `{q_bare}` must pass field validation"
+                );
+                let sql_bare = gen.generate(&parsed_bare, &tr).expect(&q_bare);
+                let sql_pref = gen.generate(&parsed_pref, &tr).expect(&q_pref);
+                assert_eq!(
+                    sql_bare, sql_pref,
+                    "ClickHouse WHERE SQL must match for `{q_bare}` vs `{q_pref}`"
+                );
+                assert!(
+                    sql_bare.contains("unmapped."),
+                    "SQL for `{q_bare}` must read the unmapped JSON column: {sql_bare}"
+                );
+            }
+
+            // Pipeline commands must validate and generate valid unmapped subcolumn SQL.
+            for tmpl in [
+                "* | stats count by {f}",
+                "* | top {f}",
+                "* | rare {f}",
+                "* | table {f}",
+                "* | fields {f}",
+                "* | sort {f}",
+                "* | where {f}=\"gce_instance\"",
+                "* | eval x={f} | where x=\"gce_instance\"",
+            ] {
+                let q_bare = tmpl.replace("{f}", bare);
+                let parsed = parse_query(&q_bare).expect(&q_bare);
+                assert!(
+                    validate_query_fields_with_profile(&parsed, Some(profile.as_ref())).is_empty(),
+                    "pipeline query `{q_bare}` must pass field validation"
+                );
+                let sql = gen.generate(&parsed, &tr).expect(&q_bare);
+                assert!(
+                    sql.contains("unmapped."),
+                    "pipeline SQL for `{q_bare}` must read unmapped JSON column:\n{sql}"
+                );
+            }
+        }
+
+        // Collision safety: bare colliding fields resolve to their OCSF targets, NOT unmapped,
+        // while explicit `unmapped.<name>` reads the `unmapped` column.
+        for (bare, must_not_read_unmapped) in [
+            ("user=\"alice\"", true),
+            ("status=\"Success\"", true),
+            ("action=\"Allow\"", true),
+            ("src_ip=\"10.0.0.1\"", true),
+        ] {
+            let parsed = parse_query(bare).expect(bare);
+            let sql = gen.generate(&parsed, &tr).expect(bare);
+            if must_not_read_unmapped {
+                assert!(
+                    !sql.contains("unmapped."),
+                    "colliding bare query `{bare}` must NOT read unmapped:\n{sql}"
+                );
+            }
+            let prefixed = format!("unmapped.{bare}");
+            let parsed_pref = parse_query(&prefixed).expect(&prefixed);
+            let sql_pref = gen.generate(&parsed_pref, &tr).expect(&prefixed);
+            assert!(
+                sql_pref.contains("unmapped."),
+                "explicit `{prefixed}` must read unmapped:\n{sql_pref}"
+            );
+        }
+    }
+
+    /// Fable R2 P2-2: Verify the O(1) zero-alloc `OcsfProfile::bare_unmapped_collides`
+    /// implementation is 100% byte-identical to the legacy `profile.resolve(...)` oracle
+    /// across 120+ tricky inputs covering every promoted, registry, UDM, retired, RBA,
+    /// OCSF 2.0, operational, mixed-case, invalid, escaped, and vendor field shape.
+    #[test]
+    fn bare_unmapped_collides_fast_path_matches_full_resolve_oracle() {
+        fn oracle_bare_unmapped_collides(bare: &str) -> bool {
+            let bare = bare.trim();
+            if bare.is_empty()
+                || bare.starts_with('_')
+                || bare.starts_with('.')
+                || bare.ends_with('.')
+                || bare.contains("..")
+                || crate::query::validation::validate_field_name_format(bare).is_err()
+            {
+                return true;
+            }
+            let lower = bare.to_ascii_lowercase();
+            let root = bare.split('.').next().unwrap_or(bare);
+            let root_lower = lower.split('.').next().unwrap_or(lower.as_str());
+            if matches!(root_lower, "event" | "unmapped" | "ext" | "metadata")
+                || lower.starts_with("metadata_")
+            {
+                return true;
+            }
+            if matches!(
+                lower.as_str(),
+                "event_time_ms"
+                    | "ingest_time_ms"
+                    | "ocsf_version"
+                    | "source_type_id"
+                    | "time_bucket"
+                    | "detection_path"
+                    | "count"
+                    | "percent"
+                    | "first_seen"
+                    | "last_seen"
+            ) {
+                return true;
+            }
+            if RBA_SPILL_FIELDS.contains(&lower.as_str()) {
+                return true;
+            }
+            if lower.starts_with("prevalence_")
+                || crate::query::validation::is_identity_provenance_field(&lower)
+            {
+                return true;
+            }
+            if matches!(
+                root_lower,
+                "src_endpoint" | "dst_endpoint" | "device" | "auth_factor" | "kerberos"
+            ) || lower.starts_with("network.src.")
+                || lower.starts_with("network.dst.")
+                || lower.starts_with("endpoint.host.")
+                || matches!(
+                    lower.as_str(),
+                    "network"
+                        | "endpoint"
+                        | "process.command_line"
+                        | "actor.process.command_line"
+                        | "process.parent_process.command_line"
+                        | "http_request.url.full_url"
+                        | "url.full_url"
+                        | "network.protocol_name"
+                        | "network.protocol_num"
+                        | "network.direction_id"
+                        | "network.bytes"
+                        | "network.bytes_in"
+                        | "network.bytes_out"
+                        | "network.packets"
+                        | "enrichments.data.country_name"
+                        | "enrichments.data.continent_code"
+                )
+                || lower.ends_with(".location.country_name")
+                || lower.ends_with(".location.continent_code")
+                || lower.ends_with(".location.continent")
+                || lower.ends_with(".autonomous_system.as_domain")
+                || lower.ends_with(".autonomous_system.domain")
+            {
+                return true;
+            }
+            let profile = OcsfProfile::new();
+            if profile.retired_field_suggestions(bare).is_some()
+                || profile.retired_field_suggestions(root).is_some()
+            {
+                return true;
+            }
+            if lower.parse::<crate::udm::fields::UdmField>().is_ok()
+                || matches!(
+                    lower.as_str(),
+                    "source_ip"
+                        | "dst_ip"
+                        | "dst_port"
+                        | "dst_host"
+                        | "username"
+                        | "target_user"
+                        | "cmd_line"
+                        | "cmdline"
+                        | "pid"
+                        | "ppid"
+                        | "url_path"
+                        | "http_host"
+                        | "referrer"
+                        | "referer"
+                        | "http_status"
+                        | "dns_query"
+                        | "event_code"
+                        | "event_id"
+                        | "api_operation"
+                        | "process"
+                        | "parent_process"
+                        | "sourcetype"
+                        | "dest_hostname"
+                        | "src_hostname"
+                        | "destination_ip"
+                        | "src_address"
+                        | "dest_address"
+                        | "source_port"
+                        | "destination_port"
+                        | "source_mac"
+                        | "destination_mac"
+                        | "uri"
+                        | "useragent"
+                        | "filename"
+                        | "filepath"
+                        | "outcome"
+                        | "response_code"
+                        | "domain"
+                        | "method"
+                        | "request_method"
+                        | "http_response_code"
+                        | "resp_code"
+                        | "dns_response"
+                        | "dns_answer"
+                        | "eventid"
+                        | "service_name"
+                        | "destination"
+                        | "enriched_src_country_name"
+                        | "enriched_dest_country_name"
+                        | "enriched_dst_country"
+                        | "enriched_dst_country_name"
+                        | "enriched_dst_asn"
+                        | "enriched_dst_as_name"
+                )
+            {
+                return true;
+            }
+            let expected_tail = |candidate: &str| FieldResolution::JsonPath {
+                col: OCSF_TAIL_COLUMN.to_string(),
+                path: candidate.split('.').map(String::from).collect(),
+            };
+            profile.resolve(bare) != expected_tail(bare)
+                || profile.resolve(&lower) != expected_tail(&lower)
+                || profile.resolve(root) != expected_tail(root)
+                || profile.resolve(root_lower) != expected_tail(root_lower)
+        }
+
+        let cases: &[&str] = &[
+            // Empty / malformed / whitespace / invalid chars / RFC 6901 escapes
+            "",
+            "   ",
+            "_id",
+            "_time",
+            "_raw",
+            "_nano_replay",
+            ".leading",
+            "trailing.",
+            "a..b",
+            "123numeric",
+            "x-forwarded-for",
+            "has space",
+            "bad~2escape",
+            "trailing~",
+            "ok~0key",
+            "ok~1key",
+            "nested.ok~1part.val",
+            "café_field",
+            // Reserved prefixes & namespaces
+            "event",
+            "event.time",
+            "event.custom",
+            "EVENT.custom",
+            "unmapped",
+            "unmapped.foo",
+            "UNMAPPED.foo",
+            "ext",
+            "ext.foo",
+            "EXT.bar",
+            "metadata",
+            "metadata.uid",
+            "metadata.log_source",
+            "metadata.custom",
+            "metadata_channel",
+            "METADATA_CHANNEL",
+            // Internal / operational / bookkeeping
+            "timestamp",
+            "TIMESTAMP",
+            "time",
+            "time_dt",
+            "id",
+            "ID",
+            "id.orig_h",
+            "source_type",
+            "SOURCE_TYPE",
+            "sourcetype",
+            "event_time_ms",
+            "ingest_time_ms",
+            "ocsf_version",
+            "source_type_id",
+            "time_bucket",
+            "detection_path",
+            "count",
+            "COUNT",
+            "percent",
+            "first_seen",
+            "last_seen",
+            // RBA & vendor risk
+            "risk_score",
+            "raw_risk_score",
+            "risk_entity",
+            "risk_level",
+            "risk_factors",
+            "RISK_SCORE",
+            "vendor_risk_score",
+            "vendor_risk_level",
+            "VENDOR_RISK_SCORE",
+            // Prevalence & identity provenance
+            "prevalence_dst_ip",
+            "prevalence_custom",
+            "identity_source",
+            "identity_confidence",
+            "src_identity_source",
+            "dest_identity_gap_secs",
+            "user_identity_candidates",
+            "host_identity_reassignment_suspected",
+            // OCSF promoted & unpromoted attributes + object roots + mixed case
+            "class_uid",
+            "CLASS_UID",
+            "category_uid",
+            "activity_id",
+            "type_uid",
+            "status_id",
+            "status",
+            "Status",
+            "severity",
+            "severity_id",
+            "disposition_id",
+            "action_id",
+            "action",
+            "activity",
+            "message",
+            "raw_data",
+            "is_mfa",
+            "user",
+            "User",
+            "user.name",
+            "user.custom_vendor_leaf",
+            "User.CustomLeaf",
+            "actor.user.name",
+            "actor.custom",
+            "src_endpoint.ip",
+            "src_endpoint.custom",
+            "dst_endpoint.ip",
+            "device.hostname",
+            "device.custom",
+            "process.name",
+            "process.command_line",
+            "answers.rdata",
+            "answers.custom",
+            "resource.type",
+            "cloud.provider",
+            "http_request.url.hostname",
+            "http_request.url.full_url",
+            "network",
+            "network.src.ip",
+            "network.bytes_in",
+            "endpoint",
+            "endpoint.host.name",
+            "auth_factor.factor_type",
+            "kerberos.realm",
+            "foo.location.country_name",
+            "foo.autonomous_system.domain",
+            // Retired legacy names & dotted variants
+            "host",
+            "HOST",
+            "host.custom",
+            "hostname",
+            "src",
+            "src.port",
+            "dest",
+            "dest_domain",
+            "app",
+            "app.name",
+            "signature",
+            "signature.id",
+            // UDM fields & short legacy aliases
+            "src_ip",
+            "SRC_IP",
+            "dest_ip",
+            "dst_ip",
+            "source_ip",
+            "username",
+            "target_user",
+            "cmd_line",
+            "cmdline",
+            "pid",
+            "ppid",
+            "url",
+            "uri",
+            "method",
+            "domain",
+            "protocol",
+            "event_id",
+            "event_code",
+            "service_name",
+            "enriched_dst_asn",
+            // Bare non-colliding vendor fields (flat, nested, camelCase, acronyms, derived)
+            "pair",
+            "gcp_resource_type",
+            "GCP_RESOURCE_TYPE",
+            "jsonPayload.backendTargetProjectNumber",
+            "jsonPayload.requestMetadata.callerIp",
+            "aws_request_id",
+            "k8s_pod_uid",
+            "custom_vendor_flag",
+            "vendor_only.nested.deep.leaf",
+            "VendorOnly.Nested.Leaf",
+            "zeek_uid",
+            "suricata_flow_id",
+            "okta_debug_id",
+            "crowdstrike_aid",
+            "sentinel_one_agent_ver",
+            "my_eval_field",
+            "attributes.env",
+            "resource_attributes.service.name",
+            "j.user.type",
+            "j.msg",
+            "  gcp_resource_type  ",
+        ];
+
+        assert!(cases.len() >= 120, "parity suite must cover >=120 inputs, got {}", cases.len());
+        for &input in cases {
+            let fast = OcsfProfile::bare_unmapped_collides(input);
+            let oracle = oracle_bare_unmapped_collides(input);
+            assert_eq!(
+                fast, oracle,
+                "bare_unmapped_collides parity mismatch for `{input}`: fast={fast}, oracle={oracle}"
+            );
+            // Also verify `ocsf_registry::is_known` matches `ocsf_registry::known().is_some()`.
+            let trimmed = input.trim();
+            assert_eq!(
+                ocsf_registry::is_known(trimmed),
+                ocsf_registry::known(trimmed).is_some(),
+                "ocsf_registry::is_known parity mismatch for `{trimmed}`"
+            );
+        }
     }
 }

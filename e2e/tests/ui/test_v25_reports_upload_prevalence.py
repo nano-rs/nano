@@ -260,7 +260,7 @@ def test_v25_retro_hunt_new_author_and_cleanup(
 
         page.wait_text(rule_name, exact=False, timeout_ms=15_000)
         page.wait_for({"role": "link", "name": "View hits"}, timeout_ms=10_000)
-        page.wait_for({"role": "button", "name": "Save config"}, timeout_ms=10_000)
+        page.wait_for({"role": "button", "name": "Saved"}, timeout_ms=10_000)
     finally:
         if created_id:
             expect(nano.api.delete(f"/api/detections/{created_id}"), 200, 204, 404)

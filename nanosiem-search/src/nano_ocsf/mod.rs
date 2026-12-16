@@ -20,6 +20,7 @@ pub mod pipes;
 pub mod fields;
 pub mod workload_monitor;
 
+pub use adapter::expand_source_type_alias_positive;
 pub use backend::{
     CancelTokenDropGuard, NanoMetadataSnapshot, NanoOcsfBackend, NanoOcsfHealthSummary,
     NanoSegmentMetaSummary,
@@ -36,8 +37,9 @@ pub use workload_monitor::{
 pub use cold_tier::NanoColdTierStats;
 pub use cutover::{SourceTelemetrySummary, TelemetryOverview};
 pub use detections::{
-    DetectionTickReport, LateArrivalBackcheckConfig, NanoDetectionAlert, NanoOcsfDetectionRunner,
-    NanoOcsfRuleSpec, RuleEvalError,
+    classify_scheduled_rule_weight, DetectionTickReport, LateArrivalBackcheckConfig,
+    NanoDetectionAlert, NanoOcsfDetectionRunner, NanoOcsfRuleSpec, RuleEvalError,
+    ScheduledRuleWeight,
 };
 pub use pipes::{CoreLookupServiceProvider, InMemoryLookupProvider, LookupTableProvider};
 

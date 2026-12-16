@@ -46,7 +46,7 @@ impl SearchService {
         // Lower-priority requests yield briefly before claiming a slot so
         // Interactive requests win the initial admit burst (see
         // `search_with_admission` / NAN-709).
-        if let Some(delay) = priority.admit_delay() {
+        if let Some(delay) = priority.admit_delay_for_backend(self.has_external_executor()) {
             tokio::time::sleep(delay).await;
         }
 

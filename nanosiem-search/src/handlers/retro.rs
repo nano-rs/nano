@@ -63,12 +63,21 @@ pub async fn retro(
     // NAN-1595: skip the read on an explicit refresh (CacheBypass), and stamp
     // x-nano-cache hit/age so the UI can show "cached Ns ago · refresh".
     let cache_key = retro_cache_key(&request, &scope, caller_tenant.as_deref());
-    if !bypass {
+    let nano_cache_ttl = state.nano_ocsf.is_some().then(|| {
+        super::search::nano_companion_cache_ttl_secs(
+            &request.query,
+            request.time_range.end,
+            chrono::Utc::now(),
+        )
+    });
+    let read_cache = !bypass && nano_cache_ttl.map_or(true, |ttl| ttl.is_some());
+    if read_cache {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(cached) = cache
+            if let Some(mut cached) = cache
                 .get_cached::<nanosiem_core::search::RetroResponse>(&cache_key)
                 .await
             {
+                crate::redact_gdpr_serde_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("retro_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
                 return Ok((cache_status_headers(true, age), Json(cached)));
@@ -83,12 +92,13 @@ pub async fn retro(
             .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("retro_nano_ocsf", duration_ms, result.is_ok());
-        let response = result?;
-        if let Some(cache) = state.result_cache.as_ref() {
+        let mut response = result?;
+        crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
+        if let (Some(cache), Some(Some(ttl_secs))) = (state.result_cache.as_ref(), nano_cache_ttl) {
             let cache = cache.clone();
             let resp = response.clone();
             tokio::spawn(async move {
-                cache.set_cached(&cache_key, &resp).await;
+                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
             });
         }
         return Ok((cache_status_headers(false, None), Json(response)));
@@ -98,7 +108,8 @@ pub async fn retro(
 
     record_search_query("retro", duration_ms, result.is_ok());
 
-    let response = result?;
+    let mut response = result?;
+    crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
     if let Some(cache) = state.result_cache.as_ref() {
         let cache = cache.clone();
         let resp = response.clone();

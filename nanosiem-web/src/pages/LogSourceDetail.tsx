@@ -77,7 +77,11 @@ import { VrlLine } from '@/components/editor/VrlHighlight';
 import { useVrlHighlight } from '@/components/editor/use-vrl-highlight';
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from '@/components/ui/resizable';
 import { useDefaultLayout } from 'react-resizable-panels';
-import { deployDialogDescription } from '@/lib/log-source-deploy-copy';
+import {
+  deployActionPresentation,
+  deployDialogDescription,
+  saveVrlDialogDescription,
+} from '@/lib/log-source-deploy-copy';
 import { useVrlDraftGuard } from '@/hooks/use-vrl-draft-guard';
 import { computeDiff, type DiffLine, type VrlUpdateInfo } from '@/lib/parser-diff';
 import { showInitialLoader } from '@/lib/detail-initial-loader';
@@ -884,6 +888,8 @@ export function LogSourceDetail() {
           source={logSource}
           ocsfAttestation={ocsfAttestation}
           dirty={vrlDirty}
+          hasDraft={hasDraft}
+          activeVersion={draftStatus?.active_version_number}
           health={health}
           deploying={deploying}
           undeploying={undeploying}
@@ -1041,9 +1047,17 @@ export function LogSourceDetail() {
         <ConfirmDialog
           open={deployDialogOpen}
           onOpenChange={setDeployDialogOpen}
-          title="Deploy log source"
+          title={logSource.deployed ? 'Redeploy log source' : 'Deploy log source'}
           description={deployDialogDescription(logSource.name, draftStatus?.active_version_number, hasDraft)}
-          confirmLabel={deploying ? 'Deploying…' : 'Deploy'}
+          confirmLabel={
+            deploying
+              ? logSource.deployed
+                ? 'Redeploying…'
+                : 'Deploying…'
+              : logSource.deployed
+                ? 'Redeploy'
+                : 'Deploy'
+          }
           confirmIcon={deploying ? <LoadingIcon className="w-3.5 h-3.5" /> : <Rocket className="w-3.5 h-3.5" />}
           onConfirm={handleDeploy}
           disabled={deploying}
@@ -1065,7 +1079,11 @@ export function LogSourceDetail() {
           open={saveVrlDialogOpen}
           onOpenChange={setSaveVrlDialogOpen}
           title="Save VRL changes?"
-          description={`Save VRL changes to "${logSource.name}". Deploy the log source to apply them to incoming logs.`}
+          description={saveVrlDialogDescription(
+            logSource.name,
+            draftStatus?.active_version_number,
+            logSource.deployed,
+          )}
           confirmLabel={updating ? 'Saving…' : 'Save changes'}
           confirmIcon={updating ? <LoadingIcon className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
           onConfirm={handleSaveVrlConfirmed}
@@ -1132,10 +1150,12 @@ export function LogSourceDetail() {
 // Hero
 // ============================================================================
 
-function LogSourceHero({
+export function LogSourceHero({
   source,
   ocsfAttestation,
   dirty,
+  hasDraft = false,
+  activeVersion,
   health,
   deploying,
   undeploying,
@@ -1148,6 +1168,8 @@ function LogSourceHero({
   source: LogSource;
   ocsfAttestation?: import('@/lib/api/types').OcsfAttestationStatus;
   dirty: boolean;
+  hasDraft?: boolean;
+  activeVersion?: number | null;
   health: { events_last_24h?: number; events_last_hour?: number; last_event_at?: string } | null | undefined;
   deploying: boolean;
   undeploying: boolean;
@@ -1159,6 +1181,13 @@ function LogSourceHero({
   onViewLogs?: () => void;
 }) {
   const transportLabel = logSourceTransportLabel(source);
+  const deployAction = deployActionPresentation({
+    deployed: source.deployed,
+    validated: source.validated,
+    hasDraft,
+    dirty,
+    activeVersion,
+  });
   return (
     <div className="shrink-0 border-b border-border bg-card/40">
       {/* Top band */}
@@ -1188,9 +1217,19 @@ function LogSourceHero({
           )}
           <div className="flex items-center gap-1.5 mt-2 flex-wrap">
             {source.deployed ? (
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-mono text-emerald-500 bg-emerald-500/15 rounded px-1.5 py-0.5">
-                <Check className="w-3 h-3" /> DEPLOYED
-              </span>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span
+                    tabIndex={0}
+                    className="inline-flex items-center gap-1 text-[10.5px] font-mono text-emerald-500 bg-emerald-500/15 rounded px-1.5 py-0.5 cursor-help focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <Check className="w-3 h-3" /> DEPLOYED
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom" className="max-w-[320px] text-[11px]">
+                  Saved and live in the ingest pipeline. No need to redeploy unless you want to re-sync.
+                </TooltipContent>
+              </Tooltip>
             ) : (
               <span className="inline-flex items-center gap-1 text-[10.5px] font-mono text-foreground/80 bg-foreground/[0.05] border border-border rounded px-1.5 py-0.5">
                 READY
@@ -1269,6 +1308,15 @@ function LogSourceHero({
           Clone
         </Button>
         <div className="flex-1" />
+        {deployAction.statusHint && (
+          <span
+            className="hidden sm:inline-flex items-center gap-1.5 text-[10.5px] font-mono text-muted-foreground mr-1 whitespace-nowrap"
+            data-testid="deploy-status-hint"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+            {deployAction.statusHint}
+          </span>
+        )}
         {source.deployed && (
           <Button
             variant="ghost"
@@ -1281,16 +1329,28 @@ function LogSourceHero({
             Undeploy
           </Button>
         )}
-        <Button
-          variant="default"
-          size="sm"
-          disabled={!source.validated || deploying}
-          onClick={onDeploy}
-          className="h-7 gap-1.5"
-        >
-          {deploying ? <LoadingIcon className="w-3.5 h-3.5" /> : <Upload className="w-3.5 h-3.5" />}
-          {source.deployed ? 'Redeploy' : 'Deploy'}
-        </Button>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="inline-flex" tabIndex={!source.validated || deploying ? 0 : undefined}>
+              <Button
+                variant={deployAction.variant}
+                size="sm"
+                disabled={!source.validated || deploying}
+                onClick={onDeploy}
+                className={cn(
+                  'h-7 gap-1.5',
+                  deployAction.variant === 'outline' && 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {deploying ? <LoadingIcon className="w-3.5 h-3.5" /> : <Upload className="w-3.5 h-3.5" />}
+                {deployAction.label}
+              </Button>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" align="end" className="max-w-[320px] text-[11px] leading-snug">
+            {deployAction.tooltip}
+          </TooltipContent>
+        </Tooltip>
       </div>
     </div>
   );
@@ -2482,19 +2542,21 @@ function VrlEditorTab({
           <>
             <Tooltip>
               <TooltipTrigger asChild>
-                <span className="inline-flex" tabIndex={updating || validating ? 0 : undefined}>
+                <span className="inline-flex" tabIndex={!dirty || updating || validating ? 0 : undefined}>
                   <Button
                     size="sm"
                     className="h-7 text-[11.5px] gap-1.5"
                     onClick={onSaveVrl}
-                    disabled={updating || validating}
+                    disabled={!dirty || updating || validating}
                   >
                     {updating ? <LoadingIcon className="w-3 h-3" /> : <Save className="w-3 h-3" />}
                     Save VRL
                   </Button>
                 </span>
               </TooltipTrigger>
-              <TooltipContent className="text-[11px]">{SAVE_DRAFT_TOOLTIP}</TooltipContent>
+              <TooltipContent className="text-[11px]">
+                {!dirty ? 'No unsaved VRL changes.' : SAVE_DRAFT_TOOLTIP}
+              </TooltipContent>
             </Tooltip>
             <Button
               variant="outline"

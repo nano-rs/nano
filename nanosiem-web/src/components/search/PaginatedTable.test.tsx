@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PaginatedTable } from './PaginatedTable';
 
@@ -143,5 +144,53 @@ describe('PaginatedTable cell formatting (NAN-6140)', () => {
     expect(screen.getByText('ws-1, ws-2')).toBeTruthy();
     expect(screen.queryByText('_time_bucket_ms')).toBeNull();
     expect(screen.queryByText(String(last))).toBeNull();
+  });
+
+  it('preserves ext.* column headers under UDM schema profile while stripping unmapped.* under OCSF', () => {
+    const udmClient = new QueryClient();
+    udmClient.setQueryData(['schema-fields'], { schema: 'udm', fields: [] });
+    const { unmount } = render(
+      <QueryClientProvider client={udmClient}>
+        <PaginatedTable
+          results={[
+            {
+              id: 'r0',
+              timestamp: new Date('2026-12-01T00:00:00Z'),
+              source: 'x',
+              fields: { 'ext.custom_tag': 'v1' },
+            },
+          ] as never}
+          totalCount={1}
+          currentPage={0}
+          pageSize={50}
+          columnOrder={['ext.custom_tag']}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText('ext.custom_tag')).toBeTruthy();
+    unmount();
+
+    const ocsfClient = new QueryClient();
+    ocsfClient.setQueryData(['schema-fields'], { schema: 'ocsf', fields: [] });
+    render(
+      <QueryClientProvider client={ocsfClient}>
+        <PaginatedTable
+          results={[
+            {
+              id: 'r1',
+              timestamp: new Date('2026-12-01T00:00:00Z'),
+              source: 'x',
+              fields: { 'unmapped.gcp_resource_type': 'gce_instance' },
+            },
+          ] as never}
+          totalCount={1}
+          currentPage={0}
+          pageSize={50}
+          columnOrder={['unmapped.gcp_resource_type']}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText('gcp_resource_type')).toBeTruthy();
+    expect(screen.queryByText('unmapped.gcp_resource_type')).toBeNull();
   });
 });

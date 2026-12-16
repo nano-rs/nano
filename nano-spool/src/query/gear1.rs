@@ -5948,7 +5948,11 @@ impl<'a> SegmentStripeView<'a> {
         for field in logical_fields {
             let rf = CompatAdapter::resolve_field(&field, version, class_uid, single_source_type);
             if !arrays.is_empty() && !batch.columns.contains_key(&field) {
-                if let Some(target) = resolve_array_leaf_in_loaded(&field, arrays) {
+                if let Some(target) = resolve_array_leaf_in_loaded(&field, arrays).or_else(|| {
+                    rf.candidates
+                        .iter()
+                        .find_map(|c| resolve_array_leaf_in_loaded(&c.physical_path, arrays))
+                }) {
                     array_leaf_map.insert(field.clone(), target);
                 }
             }
@@ -15633,9 +15637,21 @@ fn ci_node_needs_json_eval(
             {
                 return false;
             }
-            let child = format!("{field}.");
-            s_dir.arrays.contains_key(field.as_str())
-                || s_dir.columns.keys().any(|c| c.starts_with(&child))
+            let has_non_scalar = |p: &str| {
+                let child = format!("{p}.");
+                s_dir.arrays.contains_key(p)
+                    || s_dir.columns.keys().any(|c| c.starts_with(&child))
+            };
+            if has_non_scalar(field.as_str()) {
+                return true;
+            }
+            if let Some(bare) = field.strip_prefix("unmapped.") {
+                CompatAdapter::is_bare_unmapped_fallback_eligible(bare) && has_non_scalar(bare)
+            } else if CompatAdapter::is_bare_unmapped_fallback_eligible(field) {
+                has_non_scalar(&format!("unmapped.{field}"))
+            } else {
+                false
+            }
         }
     }
 }
@@ -50973,5 +50989,157 @@ mod tests {
             absent_stats.stripes_pruned_fuse >= 1,
             "normal <480-col OCSF 1.x dst_endpoint.ip + unmapped_tail must still fuse-prune absent IP"
         );
+    }
+
+    #[test]
+    fn bare_vendor_fields_match_explicit_unmapped_across_shredded_nested_and_tail() {
+        use crate::query::compat::CompatAdapter;
+        use crate::storage::dremel::UNMAPPED_TAIL_COLUMN;
+        use crate::types::{OcsfRecord, OcsfVersion, RbacScope};
+
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let rbac = RbacScope::default();
+        let base_ts: i64 = 1_767_550_000_000;
+
+        // Build 12 records: `gcp_resource_type` and `jsonPayload.backendTargetProjectNumber`
+        // are dense (promoted/shredded as `unmapped.*` columns), while `rare_vendor_key`
+        // appears on 1 row so it lands in `unmapped_tail`. `status` and `user.name` are
+        // standard OCSF columns whose bare names MUST NOT read `unmapped.status` / `unmapped.user`.
+        let mut recs = Vec::with_capacity(12);
+        for i in 0..12usize {
+            let ts = base_ts + (i as i64) * 1_000;
+            let rtype = if i < 7 { "gce_instance" } else { "cloud_run_revision" };
+            let proj = if i < 4 { "projects/111111" } else { "projects/222222" };
+            let mut unmapped = serde_json::Map::new();
+            unmapped.insert("gcp_resource_type".into(), serde_json::json!(rtype));
+            unmapped.insert(
+                "jsonPayload".into(),
+                serde_json::json!({ "backendTargetProjectNumber": proj }),
+            );
+            unmapped.insert("status".into(), serde_json::json!("vendor_override"));
+            unmapped.insert("user".into(), serde_json::json!("vendor_bob"));
+            if i == 2 {
+                unmapped.insert("rare_vendor_key".into(), serde_json::json!("needle_in_tail"));
+            }
+            recs.push(OcsfRecord {
+                id: crate::types::mint_uuidv8(ts, 6003, 1, i as u64 + 1),
+                event_time_ms: ts,
+                ingest_time_ms: ts,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "gcp_audit".into(),
+                payload: serde_json::json!({
+                    "class_uid": 6003,
+                    "status": "Success",
+                    "actor": { "user": { "name": "alice" } },
+                    "unmapped": Value::Object(unmapped),
+                }),
+                wire_bytes: 256,
+                matched_rule_ids: Vec::new(),
+            });
+        }
+
+        let (seg_bytes, _) = crate::storage::writer::SegmentWriter::write_to_vec(
+            recs,
+            crate::storage::writer::WriterConfig {
+                segment_id: "bare_vendor_parity".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seg = Arc::new(
+            SegmentReader::open_header(Arc::new(crate::storage::MemoryByteReader::new(seg_bytes)))
+                .unwrap(),
+        );
+        assert!(
+            seg.footer().stripes[0]
+                .columns
+                .contains_key(UNMAPPED_TAIL_COLUMN),
+            "expected unmapped_tail for sparse rare_vendor_key"
+        );
+
+        // Collision guard check: bare OCSF/UDM names must NOT fall back to unmapped.*
+        for colliding in ["user", "status", "action", "risk_score", "src_ip", "source_ip"] {
+            assert!(
+                !CompatAdapter::is_bare_unmapped_fallback_eligible(colliding),
+                "{colliding} must not fall back to unmapped.*"
+            );
+        }
+        assert!(CompatAdapter::is_bare_unmapped_fallback_eligible("gcp_resource_type"));
+        assert!(CompatAdapter::is_bare_unmapped_fallback_eligible(
+            "jsonPayload.backendTargetProjectNumber"
+        ));
+        assert!(CompatAdapter::is_bare_unmapped_fallback_eligible("rare_vendor_key"));
+
+        // Bare vs explicit `unmapped.*` MUST return identical counts across shredded, nested,
+        // sparse `unmapped_tail`, wildcards, regex, IN, negation, exists, stats, and eval.
+        for (bare_q, prefixed_q, expected) in [
+            (
+                r#"gcp_resource_type = "gce_instance" | stats count"#,
+                r#"unmapped.gcp_resource_type = "gce_instance" | stats count"#,
+                7u64,
+            ),
+            (
+                r#"gcp_resource_type != "gce_instance" | stats count"#,
+                r#"unmapped.gcp_resource_type != "gce_instance" | stats count"#,
+                5u64,
+            ),
+            (
+                r#"gcp_resource_type = "gce_*" | stats count"#,
+                r#"unmapped.gcp_resource_type = "gce_*" | stats count"#,
+                7u64,
+            ),
+            (
+                r#"gcp_resource_type IN ("gce_instance", "cloud_run_revision") | stats count"#,
+                r#"unmapped.gcp_resource_type IN ("gce_instance", "cloud_run_revision") | stats count"#,
+                12u64,
+            ),
+            (
+                r#"jsonPayload.backendTargetProjectNumber = "projects/111111" | stats count"#,
+                r#"unmapped.jsonPayload.backendTargetProjectNumber = "projects/111111" | stats count"#,
+                4u64,
+            ),
+            (
+                r#"rare_vendor_key = "needle_in_tail" | stats count"#,
+                r#"unmapped.rare_vendor_key = "needle_in_tail" | stats count"#,
+                1u64,
+            ),
+            (
+                r#"rare_vendor_key = * | stats count"#,
+                r#"unmapped.rare_vendor_key = * | stats count"#,
+                1u64,
+            ),
+        ] {
+            let bare_plan = parse_and_optimize(bare_q).unwrap();
+            let pref_plan = parse_and_optimize(prefixed_q).unwrap();
+            let (bare_res, _) = engine.execute_plan(&bare_plan, &[Arc::clone(&seg)], &rbac).unwrap();
+            let (pref_res, _) = engine.execute_plan(&pref_plan, &[Arc::clone(&seg)], &rbac).unwrap();
+            assert_eq!(bare_res.rows[0]["count"].as_u64(), Some(expected), "bare: {bare_q}");
+            assert_eq!(pref_res.rows[0]["count"].as_u64(), Some(expected), "prefixed: {prefixed_q}");
+        }
+
+        // Grouping (`stats count by`) parity for flat AND nested bare vendor fields.
+        let bare_grp = parse_and_optimize(
+            r#"* | stats count by gcp_resource_type | sort -count"#,
+        )
+        .unwrap();
+        let (grp_res, _) = engine.execute_plan(&bare_grp, &[Arc::clone(&seg)], &rbac).unwrap();
+        assert_eq!(grp_res.rows.len(), 2);
+        assert_eq!(grp_res.rows[0]["gcp_resource_type"], serde_json::json!("gce_instance"));
+        assert_eq!(grp_res.rows[0]["count"].as_u64(), Some(7));
+        assert_eq!(grp_res.rows[1]["gcp_resource_type"], serde_json::json!("cloud_run_revision"));
+        assert_eq!(grp_res.rows[1]["count"].as_u64(), Some(5));
+
+        // Collision safety: bare `status="vendor_override"` reads OCSF `status` ("Success" -> 0),
+        // while explicit `unmapped.status="vendor_override"` reads the vendor spill (12)!
+        let col_bare = parse_and_optimize(r#"status = "vendor_override" | stats count"#).unwrap();
+        let col_unmapped =
+            parse_and_optimize(r#"unmapped.status = "vendor_override" | stats count"#).unwrap();
+        let (cb_res, _) = engine.execute_plan(&col_bare, &[Arc::clone(&seg)], &rbac).unwrap();
+        let (cu_res, _) = engine.execute_plan(&col_unmapped, &[Arc::clone(&seg)], &rbac).unwrap();
+        assert_eq!(cb_res.rows[0]["count"].as_u64(), Some(0));
+        assert_eq!(cu_res.rows[0]["count"].as_u64(), Some(12));
     }
 }

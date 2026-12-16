@@ -19,6 +19,9 @@ import { EventPayloadCache, eventPayloadKey } from './event-payload-cache';
 import { formatUtcDateTimeFull, groupConsecutiveRepeats, parseAsUTC, streamEventUser } from './helpers';
 import { isPrevalenceSentinelField } from '@/lib/prevalence-sentinels';
 import { isIocField } from '@/lib/enrichment-fields';
+import { FieldName } from '@/components/ui/field-label';
+import { isInternalBookkeepingField } from '@/lib/vendor-fields';
+import { useIsOcsfOptional } from '@/hooks/useSchemaFieldMap';
 import { expandEventLeaves } from '../event-flatten';
 
 const TYPE_COLORS: Record<string, { fg: string; bg: string }> = {
@@ -516,6 +519,7 @@ function EventDetail({
   // Asset stream lists carry a slim ~45-column subset for payload reasons.
   // On expand we show the full event (~130 cols incl. ext fields like
   // threat_score, tls_intercepted, etc.); re-expanding reads the cache.
+  const isOcsf = useIsOcsfOptional();
   const sourceType = rowSourceType && rowSourceType !== 'unknown'
     ? rowSourceType
     : (details?.source_type as string | undefined);
@@ -545,7 +549,7 @@ function EventDetail({
       // meaningful in the stream. See lib/prevalence-sentinels.
       if (isPrevalenceSentinelField(k, v)) return false;
       // Hide internal/marker fields the slim payload sometimes carries.
-      if (k === 'event_kind' || k === 'summary' || k === 'time_dt') return false;
+      if (k === 'event_kind' || k === 'summary' || k === 'time_dt' || isInternalBookkeepingField(k)) return false;
       return true;
     };
 
@@ -633,7 +637,12 @@ function EventDetail({
           // Left-align + min-width keeps short labels' values aligned while letting
           // long labels take the room they need before the value.
           <div key={k} className="text-[11px] font-mono flex gap-3">
-            <span className="text-muted-foreground shrink-0 whitespace-nowrap min-w-[150px]">{k}:</span>
+            <FieldName
+              name={k}
+              isOcsf={isOcsf}
+              suffix=":"
+              className="text-muted-foreground shrink-0 whitespace-nowrap min-w-[150px]"
+            />
             <span className={`${valueClass} break-all min-w-0`}>
               {typeof v === 'string' ? v : JSON.stringify(v)}
             </span>

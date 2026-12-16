@@ -274,10 +274,12 @@ impl AppState {
                 self.search_service.clone(),
             );
             let signal_processor = self.shared_nano_signal_processor();
-            // NAN-6033 / P1-8: Tier-0 real-time signal draining runs leader-only (in
+            // NAN-6033 / P1-8 + Wave 2 #7: Tier-0 real-time signal draining runs leader-only (in
             // `start_leader_schedulers` under `LeaderFence`); Tier-1 scheduled rules run
-            // distributed across all replicas via PG `FOR UPDATE SKIP LOCKED`.
-            handles.push(self.start_nano_ocsf_detection_scheduler(
+            // distributed across all replicas via PG `FOR UPDATE SKIP LOCKED`, while leader
+            // late-arrival backchecks & 15m RT safety-net run in their own decoupled task so
+            // heavy backchecks never freeze 5s scheduled claims.
+            handles.extend(self.start_nano_ocsf_detection_scheduler(
                 Arc::clone(nano_ocsf),
                 signal_processor,
             ));
@@ -880,36 +882,48 @@ impl AppState {
         })
     }
 
-    /// Distributed Tier-1 nanostore detection scheduler (`P1-8` + `P1-10`):
-    /// - Seeds `seen_segment_ids` on startup via `runner.seed_seen_segments()` (zero restart
-    ///   72h back-check storm).
-    /// - Backfills missing `next_run_at` via `calculate_next_run_phased`.
-    /// - Claims due scheduled rules via PG `FOR UPDATE SKIP LOCKED` (`claim_due_rules`),
-    ///   supporting `dataset="logs"`, `dataset="risk"` / `"spans"` / `"metrics"`, and
-    ///   `kind="retro_hunt"`, releasing each claim with `calculate_next_run_phased`.
-    /// - Runs leader-fenced (`LeaderFence`) 72h late-arrival back-checks for newly arrived late
-    ///   segments and RealTime fallback when no Tier-0 ingest endpoint is configured.
+    /// Distributed Tier-1 nanostore detection scheduler (`P1-8` + `P1-10` + Wave 2 #7/#8):
+    /// Spawns TWO decoupled background tasks sharing the same `ShutdownToken` and `LeaderFence`:
+    /// 1. **Tier-1 scheduled rule loop (`5s` poll, `FOR UPDATE SKIP LOCKED`)**: backfills missing
+    ///    `next_run_at`, claims co-due rules, runs independent log (fast -> heavy), dataset
+    ///    (`buffer_unordered(8)`), and retro-hunt tracks concurrently with zero HoL blocking, and
+    ///    batch-releases PG claims (`get_schedule_crons` + `release_claims_batch`).
+    /// 2. **Decoupled leader backcheck & 15m RealTime safety-net loop (`>= 15s` interval)**:
+    ///    seeds `seen_segment_ids`, runs 72h late-arrival back-checks and RealTime fallback / gap
+    ///    reconciliation completely off the Tier-1 critical path so heavy backchecks never freeze
+    ///    5s scheduled rule claims on single-node or leader nodes.
     fn start_nano_ocsf_detection_scheduler(
         &self,
         nano_ocsf: Arc<nanosiem_search::NanoOcsfBackend>,
         signal_processor: Arc<nanosiem_search::nano_ocsf::signals::NanoSignalProcessor>,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        use futures::{stream, StreamExt};
         use nanosiem_core::auth::ScopeSet;
-        use nanosiem_core::db::repository::detection_rules::ClaimRelease;
         use nanosiem_core::db::repository::DetectionRuleRepository;
-        use nanosiem_core::detection::scheduler::{
-            calculate_next_run_phased, configured_phase_cap_secs,
-        };
+        use nanosiem_core::detection::scheduler::calculate_next_run_phased;
         use nanosiem_core::query::{contains_risk_command, parse_query, Dataset};
         use nanosiem_core::settings::DeveloperSettingsRepository;
         use nanosiem_search::nano_ocsf::detections::{
-            LateArrivalBackcheckConfig, NanoOcsfDetectionRunner, NanoOcsfRuleSpec,
+            classify_scheduled_rule_weight, LateArrivalBackcheckConfig, NanoOcsfRuleSpec,
+            ScheduledRuleWeight,
         };
-        use nanosiem_search::nano_ocsf::signals::is_tier0_realtime_eligible;
-        use std::collections::{HashMap, HashSet};
+        use std::collections::HashMap;
 
         let dist_config = DistributedSchedulerConfig::from_env();
-        let batch_size = i64::try_from(dist_config.batch_size.max(1)).unwrap_or(50);
+        let explicit_nano_batch = std::env::var("NANO_OCSF_DETECTION_BATCH_SIZE").ok();
+        let explicit_nrt_batch = std::env::var("NRT_CLAIM_BATCH_SIZE").ok();
+        let container_mem_mib = nano_spool::sizing::effective_container_memory_mib();
+        let container_cpus = nano_spool::sizing::effective_container_cpus();
+        let max_concurrent_rules = dist_config.max_concurrent_executions;
+        let initial_batch_size = resolve_dynamic_nanostore_batch_size(
+            explicit_nano_batch.as_deref(),
+            explicit_nrt_batch.as_deref(),
+            max_concurrent_rules,
+            container_mem_mib,
+            container_cpus,
+            nano_ocsf.workload_monitor().pressure_state(),
+            nano_ocsf.lane_controller().is_interactive_idle(),
+        );
         let stale_claim_timeout_secs =
             i64::try_from(dist_config.effective_stale_claim_timeout_secs().max(60)).unwrap_or(600);
         let max_catchup_minutes = dist_config.max_catchup_minutes.max(1);
@@ -924,7 +938,10 @@ impl AppState {
             std::env::var("NANO_OCSF_DETECTION_POLL_INTERVAL_SECS")
                 .ok()
                 .as_deref(),
-            15,
+            DEFAULT_NANOSTORE_DETECTION_POLL_SECS,
+        );
+        let backcheck_interval = std::time::Duration::from_secs(
+            poll_secs.max(DEFAULT_NANOSTORE_BACKCHECK_INTERVAL_SECS),
         );
         let default_lookback_minutes: i64 = std::env::var("NRT_DEFAULT_LOOKBACK_MINUTES")
             .ok()
@@ -933,10 +950,7 @@ impl AppState {
             .unwrap_or(15);
 
         let backcheck_config = LateArrivalBackcheckConfig::from_env();
-        let runner = Arc::new(NanoOcsfDetectionRunner::with_config(
-            Arc::clone(&nano_ocsf),
-            backcheck_config.clone(),
-        ));
+        let post_pipeline_scan_cap = backcheck_config.post_pipeline_scan_cap.max(1);
         let rule_breaker = self.detection_service.rule_circuit_breaker().clone();
         let storm_threshold = backcheck_config.max_alerts_per_rule_per_tick.max(1);
         let pool = self.pool.clone();
@@ -944,37 +958,31 @@ impl AppState {
         let fence = self.leader_fence.clone();
         let shutdown = self.shutdown_token();
 
-        tokio::spawn(async move {
+        // Task 2 (Wave 2 #7): Decoupled leader-only late-arrival backcheck & 15m RT safety-net loop.
+        let backcheck_handle = spawn_nano_ocsf_backcheck_scheduler(
+            pool.clone(),
+            Arc::clone(&nano_ocsf),
+            Arc::clone(&signal_processor),
+            node_id.clone(),
+            fence,
+            shutdown.clone(),
+            backcheck_config,
+            backcheck_interval,
+            default_lookback_minutes,
+            max_catchup_secs,
+            tier0_safety_reconcile_secs,
+        );
+
+        // Task 1: Tier-1 distributed SKIP LOCKED scheduled rule loop (never blocked by backchecks).
+        let scheduled_handle = tokio::spawn(async move {
             let rule_repo = DetectionRuleRepository::new(pool.clone());
             let dev_settings = DeveloperSettingsRepository::new(pool.clone());
             let health_repo = nanosiem_core::system_health::SystemHealthRepository::new(pool.clone());
-            let phase_cap_secs = configured_phase_cap_secs();
-
-            // P1-10 / NEW-P0-4 / W10-P1-5: Seed `runner`'s internal seen segments on startup,
-            // and lazily hydrate `leader_backcheck_state` from PostgreSQL whenever this replica
-            // acquires leadership (on boot OR after failover) so followers never race bootstrap
-            // writes and a newly promoted leader always resumes from the exact latest PG watermarks.
-            let runner_seed = Arc::clone(&runner);
-            match tokio::task::spawn_blocking(move || runner_seed.seed_seen_segments()).await {
-                Ok(Ok(count)) => {
-                    tracing::info!(
-                        node_id = %node_id,
-                        seeded_segments = count,
-                        "Seeded nanostore Tier-1 runner seen segments on startup"
-                    );
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "Failed to seed nanostore Tier-1 seen segments on startup");
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "Seed seen segments blocking worker failed");
-                }
-            }
-            let mut leader_backcheck_state = ScheduledBackcheckState::default();
-            let mut was_backcheck_leader = false;
-            let mut backcheck_watermark_dirty = false;
-            let mut last_persisted_backcheck_tick_ms: Option<i64> = None;
-            let mut last_tier0_safety_reconcile_ms: i64 = chrono::Utc::now().timestamp_millis();
+            let phase_cap_secs = resolve_nanostore_phase_cap_secs(
+                std::env::var("NANO_OCSF_DETECTION_PHASE_MAX_SECS")
+                    .ok()
+                    .as_deref(),
+            );
 
             // Backfill `next_run_at` for any scheduled rules created without one, honoring
             // each rule's `schedule_cron` on the deterministic phased grid.
@@ -1003,22 +1011,49 @@ impl AppState {
 
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_secs));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut lag_checked_at: Option<std::time::Instant> = None;
 
+            // Wave 2 #8 + Fable R1 P1-3: Bounded off-loop semaphore + JoinSet + in-flight
+            // rule-ID set for slow retro-hunt rules so 1-2 active retro-hunts never stall fast
+            // 5s log ticks AND a long-running or queued hunt can never be re-claimed / double-run
+            // by its own node (or prematurely released by the overflow branch).
+            let retro_sem = Arc::new(tokio::sync::Semaphore::new(NANOSTORE_RETRO_HUNT_CONCURRENCY));
+            let in_flight_retro_rule_ids: Arc<
+                std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>,
+            > = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+            let mut retro_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+
+            let initial_dataset_concurrency =
+                resolve_nanostore_dataset_rule_concurrency(pool.options().get_max_connections());
             tracing::info!(
                 node_id = %node_id,
                 poll_secs,
-                batch_size,
+                phase_cap_secs,
+                initial_batch_size,
+                container_mem_mib,
+                container_cpus,
+                dataset_concurrency = initial_dataset_concurrency,
+                retro_hunt_concurrency = NANOSTORE_RETRO_HUNT_CONCURRENCY,
+                max_drain_batches = MAX_NANOSTORE_DRAIN_BATCHES_PER_TICK,
                 stale_claim_timeout_secs,
                 default_lookback_minutes,
-                max_late_arrival_hours = backcheck_config.max_late_arrival_hours,
-                max_backcheck_windows_per_tick = backcheck_config.max_backcheck_windows_per_tick,
-                "Nanostore Tier-1 detection loop running (SKIP LOCKED + LeaderFence)"
+                "Nanostore Tier-1 scheduled detection loop running (SKIP LOCKED + independent tracks + decoupled backchecks)"
             );
 
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = interval.tick() => {}
+                }
+
+                // Reap any completed off-loop retro-hunt tasks cleanly and surface panics/aborts.
+                while let Some(res) = retro_tasks.try_join_next() {
+                    if let Err(err) = res {
+                        tracing::warn!(
+                            error = %err,
+                            "Background nanostore retro-hunt task failed or panicked"
+                        );
+                    }
                 }
 
                 match dev_settings.is_detection_scheduler_enabled().await {
@@ -1032,973 +1067,615 @@ impl AppState {
                     }
                 }
 
+                if lag_checked_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60))
+                {
+                    lag_checked_at = Some(std::time::Instant::now());
+                    match nanosiem_core::detection::schedule_lag::read_dedicated_schedule_lag(&pool)
+                        .await
+                    {
+                        Ok(lag) => {
+                            nanosiem_core::detection::schedule_lag::record_schedule_lag(&lag)
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "Nanostore detection scheduling-lag check failed");
+                        }
+                    }
+                }
+
                 let tenant_id = crate::handlers::parsers_forge::resolve_deployment_tenant_id();
 
-                // 1. Distributed SKIP LOCKED execution of due scheduled rules (logs, risk, spans,
-                //    metrics, and retro_hunt). Co-due `Dataset::Logs` rules are batched together
-                //    through shared-scan grouped execution (`NanoOcsfDetectionRunner::tick` ->
-                //    `evaluate_rule_group_shared` / `execute_shared_stripe_scan`, NEW-P0-4) instead
-                //    of sequential per-rule full scans!
-                let claimed = match rule_repo
-                    .claim_due_rules(batch_size, &node_id, stale_claim_timeout_secs)
-                    .await
-                {
-                    Ok(rules) => rules,
-                    Err(error) => {
-                        tracing::warn!(%error, "Failed to claim due nanostore detection rules");
-                        Vec::new()
-                    }
-                };
-
-                let batch_window_end = chrono::Utc::now();
-                let mut completed_rules: Vec<(
-                    nanosiem_core::models::DetectionRule,
-                    chrono::DateTime<chrono::Utc>,
-                    Result<usize, String>,
-                    Option<nanosiem_core::db::repository::detection_rules::DetectionCoverageGap>,
-                    Option<String>,
-                )> = Vec::with_capacity(claimed.len());
-                let mut batched_log_rules: Vec<(
-                    nanosiem_core::models::DetectionRule,
-                    NanoOcsfRuleSpec,
-                    NanoRuleWindowPlan,
-                )> = Vec::new();
-
-                for rule in claimed {
-                    let window_end = chrono::Utc::now();
-
-                    // NAN-6099: Evaluate per-rule circuit breaker admission BEFORE executing the
-                    // rule so only a spiraling rule is soft-paused while sibling rules continue
-                    // unaffected. Also honors cross-process admin resets via `rule.updated_at`.
-                    match nano_rule_breaker_check_and_sync(&rule_breaker, &rule, window_end) {
-                        nanosiem_core::detection::service::circuit_breaker::BreakerAdmission::Admit => {}
-                        nanosiem_core::detection::service::circuit_breaker::BreakerAdmission::HalfOpenProbe {
-                            previous_reason,
-                        } => {
-                            tracing::info!(
-                                rule_id = %rule.id,
-                                rule_name = %rule.name,
-                                previous_reason = previous_reason.as_str(),
-                                "Admitting half-open probe for previously soft-paused nanostore detection rule"
-                            );
+                // Distributed SKIP LOCKED execution of due scheduled rules across independent tracks:
+                // - Log track: fast shared-scan rules first (released immediately), then heavy chunks
+                // - Non-log dataset track: bounded `buffer_unordered(8)` concurrent evaluation
+                // - Retro-hunt track: off-loop bounded permits (`NANOSTORE_RETRO_HUNT_CONCURRENCY`)
+                //   so slow historical IOC hunts never head-of-line block fast log or dataset rules.
+                let drain_started = std::time::Instant::now();
+                let mut batches_run: usize = 0;
+                loop {
+                    if batches_run > 0 {
+                        if shutdown.is_cancelled() {
+                            break;
                         }
-                        nanosiem_core::detection::service::circuit_breaker::BreakerAdmission::Skipped {
-                            until,
-                            reason,
-                            consecutive_failures,
-                            consecutive_storms,
-                        } => {
-                            metrics::counter!(
-                                "nanosiem_detection_circuit_breaker_skips_total",
-                                "reason" => reason.as_str()
-                            )
-                            .increment(1);
-                            tracing::warn!(
-                                rule_id = %rule.id,
-                                rule_name = %rule.name,
-                                reason = reason.as_str(),
-                                paused_until = %until,
-                                consecutive_failures,
-                                consecutive_storms,
-                                "Skipping soft-paused nanostore detection rule until circuit breaker cooldown expires"
-                            );
-                            let current_cron = rule_repo
-                                .get_schedule_cron(rule.id)
-                                .await
-                                .ok()
-                                .flatten()
-                                .or_else(|| rule.schedule_cron.clone());
-                            let release_now = chrono::Utc::now();
-                            let phased_next = match current_cron.as_deref() {
-                                Some(cron) => calculate_next_run_phased(
-                                    cron,
-                                    release_now,
-                                    rule.id,
-                                    phase_cap_secs,
-                                ),
-                                None => release_now + chrono::Duration::minutes(5),
-                            };
-                            // A4.1: Populate a real coverage gap whenever the circuit breaker
-                            // skips a scheduled detection window.
-                            let breaker_gap = build_breaker_skip_coverage_gap(
-                                &rule,
-                                release_now,
+                        if matches!(dev_settings.is_detection_scheduler_enabled().await, Ok(false))
+                        {
+                            break;
+                        }
+                    }
+                    batches_run += 1;
+
+                    let live_pressure = nano_ocsf.workload_monitor().pressure_state();
+                    let live_interactive_idle = nano_ocsf.lane_controller().is_interactive_idle();
+                    let effective_batch_size = resolve_dynamic_nanostore_batch_size(
+                        explicit_nano_batch.as_deref(),
+                        explicit_nrt_batch.as_deref(),
+                        max_concurrent_rules,
+                        container_mem_mib,
+                        container_cpus,
+                        live_pressure,
+                        live_interactive_idle,
+                    );
+
+                    let claimed = match rule_repo
+                        .claim_due_rules(effective_batch_size, &node_id, stale_claim_timeout_secs)
+                        .await
+                    {
+                        Ok(rules) => rules,
+                        Err(error) => {
+                            tracing::warn!(%error, "Failed to claim due nanostore detection rules");
+                            Vec::new()
+                        }
+                    };
+                    let claimed_count = claimed.len();
+
+                    let batch_window_end = chrono::Utc::now();
+                    let batch_window_end_ms = batch_window_end.timestamp_millis();
+
+                    let mut breaker_skipped_rules: Vec<BreakerSkippedNanoRule> = Vec::new();
+                    let mut invalid_rules: Vec<CompletedNanoRule> = Vec::new();
+                    let mut fast_log_rules: Vec<(
+                        nanosiem_core::models::DetectionRule,
+                        NanoOcsfRuleSpec,
+                        NanoRuleWindowPlan,
+                    )> = Vec::new();
+                    let mut heavy_log_rules: Vec<(
+                        nanosiem_core::models::DetectionRule,
+                        NanoOcsfRuleSpec,
+                        NanoRuleWindowPlan,
+                    )> = Vec::new();
+                    let mut dataset_rules: Vec<(
+                        nanosiem_core::models::DetectionRule,
+                        String,
+                        Option<String>,
+                        NanoRuleWindowPlan,
+                        String,
+                    )> = Vec::new();
+                    let mut retro_hunt_rules: Vec<(
+                        nanosiem_core::models::DetectionRule,
+                        chrono::DateTime<chrono::Utc>,
+                    )> = Vec::new();
+
+                    // Pure-CPU rule admission & track classification (ZERO serial I/O in loop).
+                    for rule in claimed {
+                        let window_end = batch_window_end;
+
+                        match nano_rule_breaker_check_and_sync(&rule_breaker, &rule, window_end) {
+                            nanosiem_core::detection::service::circuit_breaker::BreakerAdmission::Admit => {}
+                            nanosiem_core::detection::service::circuit_breaker::BreakerAdmission::HalfOpenProbe {
+                                previous_reason,
+                            } => {
+                                tracing::info!(
+                                    rule_id = %rule.id,
+                                    rule_name = %rule.name,
+                                    previous_reason = previous_reason.as_str(),
+                                    "Admitting half-open probe for previously soft-paused nanostore detection rule"
+                                );
+                            }
+                            nanosiem_core::detection::service::circuit_breaker::BreakerAdmission::Skipped {
                                 until,
                                 reason,
                                 consecutive_failures,
                                 consecutive_storms,
-                                default_lookback_minutes,
-                            );
-                            if breaker_gap.is_some() {
+                            } => {
                                 metrics::counter!(
-                                    "nanosiem_detection_coverage_gaps_total",
-                                    "class" => "circuit_breaker"
+                                    "nanosiem_detection_circuit_breaker_skips_total",
+                                    "reason" => reason.as_str()
                                 )
                                 .increment(1);
-                            }
-                            let release = ClaimRelease {
-                                next_run_at: phased_next.max(until),
-                                advance_last_run_to: None,
-                                catchup_size_failures: 0,
-                                consecutive_failures: rule.consecutive_failures,
-                                failing_since: rule.failing_since,
-                                failure_class: None,
-                                error: None,
-                                coverage_gap: breaker_gap.as_ref(),
-                            };
-                            if let Err(err) =
-                                rule_repo.release_claim(rule.id, &node_id, &release).await
-                            {
                                 tracing::warn!(
                                     rule_id = %rule.id,
-                                    error = %err,
-                                    "Failed to release claim for circuit-breaker-skipped nanostore detection rule"
+                                    rule_name = %rule.name,
+                                    reason = reason.as_str(),
+                                    paused_until = %until,
+                                    consecutive_failures,
+                                    consecutive_storms,
+                                    "Skipping soft-paused nanostore detection rule until circuit breaker cooldown expires"
                                 );
-                            }
-                            continue;
-                        }
-                    }
-
-                    // A4.1: Compute watermark-aware catch-up window from `rule.last_run_at`
-                    // (clamped to `max_catchup_minutes`, populating `coverage_gap` on clamp).
-                    let window_plan = plan_nano_rule_window(
-                        &rule,
-                        window_end,
-                        default_lookback_minutes,
-                        max_catchup_minutes,
-                    );
-
-                    if rule.is_retro_hunt() {
-                        let res = crate::handlers::execute_nano_retro_hunt_rule(
-                            &pool,
-                            &nano_ocsf,
-                            &signal_processor,
-                            &rule,
-                        )
-                        .await
-                        .map(|()| 0)
-                        .map_err(|e| e.to_string());
-                        completed_rules.push((rule, window_end, res, None, None));
-                    } else if nanosiem_core::search::touches_signals_dataset(
-                        rule.dataset.as_deref(),
-                        &rule.query,
-                    ) {
-                        completed_rules.push((
-                            rule,
-                            window_end,
-                            Err(
-                                "Detection rules cannot read dataset=signals (signal-on-signal loop)"
-                                    .to_string(),
-                            ),
-                            None,
-                            None,
-                        ));
-                    } else {
-                        match nanosiem_core::search::query_processing::resolve_dataset_selector(
-                            rule.query.trim(),
-                            rule.dataset.as_deref(),
-                        ) {
-                            Err(err) => {
-                                completed_rules.push((
+                                breaker_skipped_rules.push(BreakerSkippedNanoRule {
                                     rule,
-                                    window_end,
-                                    Err(err.to_string()),
-                                    None,
-                                    None,
-                                ));
+                                    until,
+                                    reason,
+                                    consecutive_failures,
+                                    consecutive_storms,
+                                });
+                                continue;
                             }
-                            Ok((resolved_query, resolved_dataset)) => {
-                                let effective_dataset = Dataset::from_selector(
-                                    resolved_dataset.as_deref().unwrap_or("logs"),
-                                );
-                                if effective_dataset == Dataset::Risk
-                                    && parse_query(&resolved_query)
-                                        .is_ok_and(|parsed| contains_risk_command(&parsed))
-                                {
-                                    completed_rules.push((
+                        }
+
+                        // A4.1: Compute watermark-aware catch-up window from `rule.last_run_at`
+                        // (clamped to `max_catchup_minutes`, populating `coverage_gap` on clamp).
+                        let window_plan = plan_nano_rule_window(
+                            &rule,
+                            window_end,
+                            default_lookback_minutes,
+                            max_catchup_minutes,
+                        );
+
+                        if rule.is_retro_hunt() {
+                            retro_hunt_rules.push((rule, window_end));
+                        } else if nanosiem_core::search::touches_signals_dataset(
+                            rule.dataset.as_deref(),
+                            &rule.query,
+                        ) {
+                            invalid_rules.push((
+                                rule,
+                                window_end,
+                                Err(
+                                    "Detection rules cannot read dataset=signals (signal-on-signal loop)"
+                                        .to_string(),
+                                ),
+                                None,
+                                None,
+                            ));
+                        } else {
+                            match nanosiem_core::search::query_processing::resolve_dataset_selector(
+                                rule.query.trim(),
+                                rule.dataset.as_deref(),
+                            ) {
+                                Err(err) => {
+                                    invalid_rules.push((
                                         rule,
                                         window_end,
-                                        Err(
-                                            "`| risk` is not allowed in dataset=risk rules (feedback loop)"
-                                                .to_string(),
-                                        ),
+                                        Err(err.to_string()),
                                         None,
                                         None,
                                     ));
-                                } else if effective_dataset != Dataset::Logs {
-                                    let rule_tenant = nanosiem_search::nano_ocsf::signals::rule_tenant_scope_with_fallback(
-                                        &rule,
-                                        &tenant_id,
+                                }
+                                Ok((resolved_query, resolved_dataset)) => {
+                                    let effective_dataset = Dataset::from_selector(
+                                        resolved_dataset.as_deref().unwrap_or("logs"),
                                     );
-                                    let res = match crate::handlers::evaluate_nano_dataset_rule(
-                                        &nano_ocsf,
-                                        &rule,
-                                        &resolved_query,
-                                        resolved_dataset.as_deref(),
-                                        window_plan.window_start,
-                                        window_plan.window_end,
-                                        &ScopeSet::unrestricted(),
-                                        &rule_tenant,
-                                    )
-                                    .await
+                                    if effective_dataset == Dataset::Risk
+                                        && parse_query(&resolved_query)
+                                            .is_ok_and(|parsed| contains_risk_command(&parsed))
                                     {
-                                        Ok(alerts) => {
-                                            let count = alerts.len();
-                                            let mut rules_by_id = HashMap::with_capacity(1);
-                                            rules_by_id.insert(rule.id.to_string(), &rule);
-                                            // Always invoke `process_tier1_alerts` even when
-                                            // `alerts.is_empty()` so pending `2004` findings
-                                            // retries / PG outbox rows drain on quiet ticks!
-                                            let tier1_rep = signal_processor
-                                                .process_tier1_alerts(&rules_by_id, &alerts)
-                                                .await;
-                                            // A4.3: Never mark run Ok or advance `last_run_at`
-                                            // when alert persistence to PostgreSQL failed!
-                                            if tier1_rep.failed_alerts > 0 {
-                                                Err(format!(
-                                                    "failed to persist {} alert(s) to PostgreSQL (transient_errors={}); holding last_run_at for retry",
-                                                    tier1_rep.failed_alerts,
-                                                    tier1_rep.transient_errors
-                                                ))
-                                            } else {
-                                                Ok(count)
-                                            }
-                                        }
-                                        Err(err) => Err(err.to_string()),
-                                    };
-                                    completed_rules.push((
-                                        rule,
-                                        window_plan.window_end,
-                                        res,
-                                        window_plan.coverage_gap,
-                                        None,
-                                    ));
-                                } else {
-                                    let batch_plan = plan_nano_rule_window(
-                                        &rule,
-                                        batch_window_end,
-                                        default_lookback_minutes,
-                                        max_catchup_minutes,
-                                    );
-                                    let mut spec = detection_rule_to_nano_spec_with_suppression(
-                                        &rule,
-                                        default_lookback_minutes,
-                                        &tenant_id,
-                                        signal_processor.config().default_suppression_window_secs,
-                                    );
-                                    // NAN-6063 / W10-P1-6: Ensure replay-tagged historical rows
-                                    // (`unmapped._nano_replay == true`) are excluded from Tier-1
-                                    // scheduled detection scans.
-                                    spec.npl_query =
-                                        append_exclude_nano_replay_filter(&resolved_query);
-                                    batched_log_rules.push((rule, spec, batch_plan));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Batch-execute ALL co-due Tier-1 scheduled log rules in ONE shared-scan pass,
-                // honoring each rule's sliced `[batch_plan.window_start .. batch_plan.window_end]`!
-                if !batched_log_rules.is_empty() {
-                    let batch_specs: Vec<NanoOcsfRuleSpec> = batched_log_rules
-                        .iter()
-                        .map(|(_, spec, _)| spec.clone())
-                        .collect();
-                    let last_run_ms_by_rule: HashMap<String, i64> = batched_log_rules
-                        .iter()
-                        .filter_map(|(r, _, _)| {
-                            r.last_run_at
-                                .map(|ts| (r.id.to_string(), ts.timestamp_millis()))
-                        })
-                        .collect();
-                    let planned_windows_by_rule: HashMap<String, (i64, i64)> = batched_log_rules
-                        .iter()
-                        .map(|(r, _, plan)| {
-                            (
-                                r.id.to_string(),
-                                (
-                                    plan.window_start.timestamp_millis(),
-                                    plan.window_end.timestamp_millis(),
-                                ),
-                            )
-                        })
-                        .collect();
-                    let nano_batch = Arc::clone(&nano_ocsf);
-                    let batch_end_ms = batch_window_end.timestamp_millis();
-
-                    match tokio::task::spawn_blocking(move || {
-                        evaluate_scheduled_log_rules_shared_with_windows(
-                            &nano_batch,
-                            &batch_specs,
-                            batch_end_ms,
-                            &planned_windows_by_rule,
-                            &last_run_ms_by_rule,
-                            max_catchup_secs,
-                        )
-                    })
-                    .await
-                    {
-                        Ok(Ok(mut batch_report)) => {
-                            batch_report.alerts = filter_out_replay_alerts(batch_report.alerts);
-                            let rules_by_id: HashMap<
-                                String,
-                                &nanosiem_core::models::DetectionRule,
-                            > = batched_log_rules
-                                .iter()
-                                .map(|(r, _, _)| (r.id.to_string(), r))
-                                .collect();
-                            // Always invoke `process_tier1_alerts` even when `alerts.is_empty()`
-                            // so pending `2004` findings retry buffer / PG outbox drains on quiet ticks!
-                            let tier1_rep = signal_processor
-                                .process_tier1_alerts(&rules_by_id, &batch_report.alerts)
-                                .await;
-                            if batch_report.truncated {
-                                tracing::warn!(
-                                    truncated_alerts = batch_report.truncated_alerts,
-                                    truncated_rules = ?batch_report.truncated_rules,
-                                    scan_cap_truncated_rules = ?batch_report.scan_cap_truncated_rules,
-                                    "Nanostore scheduled detection batch reported alert or scan-cap truncation"
-                                );
-                            }
-                            let mut err_by_rule: HashMap<String, String> = HashMap::new();
-                            for err in batch_report.errors {
-                                err_by_rule.entry(err.rule_id).or_insert(err.error);
-                            }
-                            let mut alert_counts: HashMap<String, usize> = HashMap::new();
-                            for alert in &batch_report.alerts {
-                                *alert_counts.entry(alert.rule_id.clone()).or_insert(0) += 1;
-                            }
-                            let storm_truncated_set: HashSet<String> =
-                                batch_report.truncated_rules.into_iter().collect();
-                            let scan_truncated_set: HashSet<String> =
-                                batch_report.scan_cap_truncated_rules.into_iter().collect();
-                            let alert_cap_resume_ms = batch_report.alert_cap_resume_ms;
-                            for (rule, _, batch_plan) in batched_log_rules {
-                                let rid = rule.id.to_string();
-                                let eval_err = err_by_rule.remove(&rid);
-                                let alert_cnt = alert_counts.get(&rid).copied().unwrap_or(0);
-                                let res = evaluate_tier1_batch_rule_outcome(
-                                    &rid,
-                                    eval_err,
-                                    alert_cnt,
-                                    &tier1_rep,
-                                );
-                                let partial_note = build_partial_truncation_warning(
-                                    storm_truncated_set.contains(&rid),
-                                    scan_truncated_set.contains(&rid),
-                                    batch_report.truncated_alerts,
-                                );
-                                // R2 G2 (A4.1, A4.3, A4.5): a capped run must not advance the
-                                // watermark past what it covered.
-                                let advance_to = capped_run_advance_point(
-                                    batch_plan.window_start,
-                                    batch_plan.window_end,
-                                    storm_truncated_set.contains(&rid),
-                                    alert_cap_resume_ms.get(&rid).copied(),
-                                    scan_truncated_set.contains(&rid),
-                                );
-                                completed_rules.push((
-                                    rule,
-                                    advance_to,
-                                    res,
-                                    batch_plan.coverage_gap,
-                                    partial_note,
-                                ));
-                            }
-                        }
-                        Ok(Err(err)) => {
-                            let err_msg = err.to_string();
-                            for (rule, _, batch_plan) in batched_log_rules {
-                                completed_rules.push((
-                                    rule,
-                                    batch_plan.window_end,
-                                    Err(err_msg.clone()),
-                                    None,
-                                    None,
-                                ));
-                            }
-                        }
-                        Err(err) => {
-                            let err_msg = format!("detection batch worker panicked: {err}");
-                            for (rule, _, batch_plan) in batched_log_rules {
-                                completed_rules.push((
-                                    rule,
-                                    batch_plan.window_end,
-                                    Err(err_msg.clone()),
-                                    None,
-                                    None,
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                // Ensure failed `2004` findings in `pending_findings_retry` / PG outbox drain
-                // even on completely quiet Tier-1 ticks where no scheduled rules were due.
-                if completed_rules.is_empty() {
-                    let empty_rules: HashMap<String, &nanosiem_core::models::DetectionRule> =
-                        HashMap::new();
-                    let _ = signal_processor
-                        .process_tier1_alerts(&empty_rules, &[])
-                        .await;
-                }
-
-                for (rule, window_end, eval_result, rule_coverage_gap, partial_warning) in
-                    completed_rules
-                {
-                    // Honor any mid-execution `schedule_cron` edit when releasing the claim.
-                    let current_cron = rule_repo
-                        .get_schedule_cron(rule.id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .or_else(|| rule.schedule_cron.clone());
-                    let release_now = chrono::Utc::now();
-                    let breaker_transition = record_nano_rule_breaker_outcome(
-                        &rule_breaker,
-                        Some(&health_repo),
-                        &rule,
-                        &eval_result,
-                        storm_threshold,
-                        release_now,
-                    )
-                    .await;
-                    let mut next_run_at = match current_cron.as_deref() {
-                        Some(cron) => {
-                            calculate_next_run_phased(cron, release_now, rule.id, phase_cap_secs)
-                        }
-                        None => release_now + chrono::Duration::minutes(5),
-                    };
-                    if let nanosiem_core::detection::service::circuit_breaker::BreakerTransition::Tripped {
-                        until,
-                        ..
-                    } = breaker_transition
-                    {
-                        next_run_at = next_run_at.max(until);
-                    }
-
-                    let release = match &eval_result {
-                        Ok(_) => {
-                            if let Some(ref gap) = rule_coverage_gap {
-                                metrics::counter!(
-                                    "nanosiem_detection_coverage_gaps_total",
-                                    "class" => "catchup_horizon"
-                                )
-                                .increment(1);
-                                tracing::warn!(
-                                    rule_id = %rule.id,
-                                    rule_name = %rule.name,
-                                    gap_start = %gap.window_start,
-                                    gap_end = %gap.window_end,
-                                    reason = %gap.error_message,
-                                    "Nanostore scheduled rule catch-up exceeded max horizon; recorded coverage gap"
-                                );
-                            }
-                            if let Some(ref warn_msg) = partial_warning {
-                                metrics::counter!("nanosiem_detection_partial_runs_total")
-                                    .increment(1);
-                                tracing::warn!(
-                                    rule_id = %rule.id,
-                                    rule_name = %rule.name,
-                                    partial = %warn_msg,
-                                    "Nanostore scheduled rule run completed with partial coverage warning"
-                                );
-                            }
-                            ClaimRelease {
-                                next_run_at,
-                                advance_last_run_to: Some(window_end),
-                                catchup_size_failures: 0,
-                                consecutive_failures: 0,
-                                failing_since: None,
-                                failure_class: None,
-                                error: partial_warning.as_deref(),
-                                coverage_gap: rule_coverage_gap.as_ref(),
-                            }
-                        }
-                        Err(err_msg) => {
-                            tracing::warn!(
-                                rule_id = %rule.id,
-                                rule_name = %rule.name,
-                                error = %err_msg,
-                                "Nanostore scheduled rule evaluation failed"
-                            );
-                            ClaimRelease {
-                                next_run_at,
-                                advance_last_run_to: None,
-                                catchup_size_failures: 0,
-                                consecutive_failures: rule.consecutive_failures.saturating_add(1),
-                                failing_since: rule.failing_since.or(Some(window_end)),
-                                failure_class: Some("query"),
-                                error: Some(err_msg.as_str()),
-                                coverage_gap: None,
-                            }
-                        }
-                    };
-
-                    if let Err(err) = rule_repo.release_claim(rule.id, &node_id, &release).await {
-                        tracing::warn!(
-                            rule_id = %rule.id,
-                            error = %err,
-                            "Failed to release nanostore detection rule claim"
-                        );
-                    }
-                }
-
-                // 2. Leader-fenced pass for:
-                //    (a) 72h late-arrival back-checks when genuinely late segments land, and
-                //    (b) RealTime log-rule fallback ONLY when no Tier-0 ingest node is configured.
-                if !fence.still_leader(&pool).await {
-                    was_backcheck_leader = false;
-                    continue;
-                }
-
-                // NAN-6063 / W10-P1-5: Reload durable Tier-1 back-check watermarks from
-                // PostgreSQL whenever this replica acquires leadership (initial boot OR
-                // failover after another leader ran) so we never clobber newer PG watermarks
-                // or re-seed downtime segments as already seen.
-                if !was_backcheck_leader {
-                    let nano_seed = Arc::clone(&nano_ocsf);
-                    let horizon_cutoff_ms = chrono::Utc::now()
-                        .timestamp_millis()
-                        .saturating_sub(
-                            (backcheck_config.max_late_arrival_hours as i64)
-                                .saturating_mul(3_600_000),
-                        );
-                    let live_segment_ids = match tokio::task::spawn_blocking(move || {
-                        collect_live_segment_ids_for_backcheck_within_horizon(
-                            &nano_seed,
-                            horizon_cutoff_ms,
-                        )
-                    })
-                    .await
-                    {
-                        Ok(ids) => ids,
-                        Err(error) => {
-                            tracing::warn!(%error, "Collect live segments blocking worker failed on leadership acquisition");
-                            HashSet::new()
-                        }
-                    };
-                    match load_or_seed_tier1_backcheck_state(&pool, &live_segment_ids).await {
-                        Ok((state, bootstrapped)) => {
-                            tracing::info!(
-                                node_id = %node_id,
-                                bootstrapped,
-                                seen_segments = state.seen_segment_ids.len(),
-                                pending_segments = state.pending_segment_evaluated.len(),
-                                "Hydrated nanostore Tier-1 back-check watermarks on leadership acquisition"
-                            );
-                            last_persisted_backcheck_tick_ms = state.last_tick_ms;
-                            leader_backcheck_state = state;
-                            was_backcheck_leader = true;
-                            backcheck_watermark_dirty = false;
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                "Failed to hydrate nanostore Tier-1 back-check watermarks from PostgreSQL; will retry next tick before running backchecks"
-                            );
-                            continue;
-                        }
-                    }
-                }
-
-                let tier0_active = !crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(&pool)
-                    .await
-                    .is_empty()
-                    || nanosiem_core::nanostore_control_plane::has_active_pg_ingest_nodes(&pool)
-                        .await;
-                let active_rules = match rule_repo.list_active().await {
-                    Ok(rules) => rules,
-                    Err(error) => {
-                        tracing::debug!(%error, "Failed to load active rules for leader back-check pass");
-                        continue;
-                    }
-                };
-
-                // (a) RealTime fallback when no Tier-0 ingest endpoint is configured, OR
-                //     Tier-1 gap reconciliation / safety-net sweep whenever Tier-0 reported a
-                //     restart (`boot_id` change), ring eviction gap, or flood-breaker throttle (`A4.2`).
-                let rt_rules: Vec<nanosiem_core::models::DetectionRule> = active_rules
-                    .iter()
-                    .filter(|rule| is_tier0_realtime_eligible(rule))
-                    .cloned()
-                    .collect();
-                if !rt_rules.is_empty() {
-                    let default_suppression_secs =
-                        signal_processor.config().default_suppression_window_secs;
-                    if !tier0_active {
-                        let specs: Vec<NanoOcsfRuleSpec> = rt_rules
-                            .iter()
-                            .map(|r| {
-                                let mut spec = detection_rule_to_nano_spec_with_suppression(
-                                    r,
-                                    default_lookback_minutes,
-                                    &tenant_id,
-                                    default_suppression_secs,
-                                );
-                                spec.npl_query =
-                                    append_exclude_nano_replay_filter(&spec.npl_query);
-                                spec
-                            })
-                            .collect();
-                        let rules_by_id: HashMap<String, &nanosiem_core::models::DetectionRule> =
-                            rt_rules.iter().map(|r| (r.id.to_string(), r)).collect();
-                        let now_ms = chrono::Utc::now().timestamp_millis();
-                        let runner_clone = Arc::clone(&runner);
-                        if let Ok(Ok(mut report)) =
-                            tokio::task::spawn_blocking(move || runner_clone.tick(&specs, now_ms))
-                                .await
-                        {
-                            report.alerts = filter_out_replay_alerts(report.alerts);
-                            if fence.still_leader(&pool).await {
-                                let rep = signal_processor
-                                    .process_tier1_alerts(&rules_by_id, &report.alerts)
-                                    .await;
-                                if rep.failed_alerts > 0 {
-                                    // R2 A4.3: let the next tick emit the failed alerts again.
-                                    let forgotten = runner.forget_dedup_hashes(
-                                        report
-                                            .alerts
-                                            .iter()
-                                            .filter(|a| rep.failed_rule_ids.contains(&a.rule_id))
-                                            .map(|a| a.dedup_hash.as_str()),
-                                    );
-                                    tracing::warn!(
-                                        failed_alerts = rep.failed_alerts,
-                                        transient_errors = rep.transient_errors,
-                                        requeued_alerts = forgotten,
-                                        "Tier-1 RealTime fallback had transient PG alert persistence failures; failed alerts will be emitted again next tick"
-                                    );
-                                }
-                            }
-                        }
-                    } else {
-                        let now_ms = chrono::Utc::now().timestamp_millis();
-                        let pending_gap = signal_processor.load_pending_tier0_gap_state().await;
-                        let safety_due = tier0_safety_reconcile_secs > 0
-                            && now_ms.saturating_sub(last_tier0_safety_reconcile_ms)
-                                >= (tier0_safety_reconcile_secs as i64).saturating_mul(1_000);
-                        let catchup_window: Option<(
-                            i64,
-                            i64,
-                            String,
-                            Option<nanosiem_search::nano_ocsf::signals::PendingTier0Gap>,
-                        )> = if let Some(gap) = pending_gap {
-                            let sweep_end_ms = gap
-                                .gap_end_ms
-                                .map_or(now_ms, |e| e.min(now_ms))
-                                .max(gap.gap_start_ms);
-                            Some((gap.gap_start_ms, sweep_end_ms, gap.reason.clone(), Some(gap)))
-                        } else if safety_due {
-                            Some((
-                                last_tier0_safety_reconcile_ms.saturating_sub(5_000),
-                                now_ms,
-                                "periodic_safety_net".to_string(),
-                                None,
-                            ))
-                        } else {
-                            None
-                        };
-
-                        if let Some((gap_start_ms, sweep_end_ms, reason, pending_gap_snapshot)) =
-                            catchup_window
-                        {
-                            let specs: Vec<NanoOcsfRuleSpec> = rt_rules
-                                .iter()
-                                .map(|r| {
-                                    let mut spec = detection_rule_to_nano_spec_with_suppression(
-                                        r,
-                                        default_lookback_minutes,
-                                        &tenant_id,
-                                        default_suppression_secs,
-                                    );
-                                    spec.npl_query =
-                                        append_exclude_nano_replay_filter(&spec.npl_query);
-                                    spec
-                                })
-                                .collect();
-                            let rules_by_id: HashMap<String, &nanosiem_core::models::DetectionRule> =
-                                rt_rules.iter().map(|r| (r.id.to_string(), r)).collect();
-                            let nano_rt = Arc::clone(&nano_ocsf);
-                            let catchup_res = tokio::task::spawn_blocking(move || {
-                                evaluate_realtime_gap_catchup_shared(
-                                    &nano_rt,
-                                    &specs,
-                                    gap_start_ms,
-                                    sweep_end_ms,
-                                    max_catchup_secs,
-                                )
-                            })
-                            .await;
-                            match catchup_res {
-                                Ok(Ok(mut report)) => {
-                                    report.alerts = filter_out_replay_alerts(report.alerts);
-                                    report.alerts = filter_already_matched_realtime_catchup_alerts(
-                                        &pool,
-                                        gap_start_ms,
-                                        report.alerts,
-                                    )
-                                    .await;
-                                    let sweep_truncated = !report.truncated_rules.is_empty()
-                                        || !report.scan_cap_truncated_rules.is_empty();
-                                    let mut alerts_created = 0usize;
-                                    let mut failed_alerts = 0usize;
-                                    if fence.still_leader(&pool).await {
-                                        let rep = signal_processor
-                                            .process_tier1_alerts(&rules_by_id, &report.alerts)
-                                            .await;
-                                        alerts_created = rep.alerts_created;
-                                        failed_alerts = rep.failed_alerts;
-                                    }
-                                    // P1-06: Inspect `coverage_gaps` as well as errors/truncation
-                                    // so >24h clamped sweeps narrow the uncovered prefix instead
-                                    // of silently clearing, and non-horizon gaps retain unchanged.
-                                    let decision = decide_realtime_gap_reconciliation(
-                                        gap_start_ms,
-                                        sweep_end_ms,
-                                        &report,
-                                        failed_alerts,
-                                    );
-                                    if fence.still_leader(&pool).await {
-                                        match decision {
-                                            GapReconcileDecision::FullClear {
-                                                scanned_from_ms,
-                                                scanned_to_ms,
-                                            } => {
-                                                if sweep_end_ms >= now_ms {
-                                                    last_tier0_safety_reconcile_ms = now_ms;
-                                                }
-                                                let cleared_all = if let Some(ref gap_snap) =
-                                                    pending_gap_snapshot
-                                                {
-                                                    signal_processor
-                                                        .mark_tier0_gap_interval_reconciled(
-                                                            gap_snap,
-                                                            scanned_from_ms,
-                                                            scanned_to_ms,
-                                                        )
-                                                        .await
-                                                } else {
-                                                    true
-                                                };
-                                                tracing::info!(
-                                                    reason = %reason,
-                                                    gap_start_ms,
-                                                    window_end_ms = sweep_end_ms,
-                                                    realtime_rules = rt_rules.len(),
-                                                    alerts_recovered = alerts_created,
-                                                    gap_fully_cleared = cleared_all,
-                                                    "Completed Tier-1 RealTime gap catch-up reconciliation sweep"
-                                                );
-                                            }
-                                            GapReconcileDecision::NarrowUncoveredPrefix {
-                                                scanned_from_ms,
-                                                scanned_to_ms,
-                                            } => {
-                                                if let Some(ref gap_snap) = pending_gap_snapshot {
-                                                    let _ = signal_processor
-                                                        .mark_tier0_gap_interval_reconciled(
-                                                            gap_snap,
-                                                            scanned_from_ms,
-                                                            scanned_to_ms,
-                                                        )
-                                                        .await;
-                                                }
-                                                tracing::warn!(
-                                                    reason = %reason,
-                                                    gap_start_ms,
-                                                    scanned_from_ms,
-                                                    window_end_ms = scanned_to_ms,
-                                                    coverage_gaps = report.coverage_gaps.len(),
-                                                    alerts_recovered = alerts_created,
-                                                    "Tier-1 RealTime gap catch-up hit max_catchup_secs horizon; reconciled newer suffix and retained uncovered earlier prefix for next bounded pass"
-                                                );
-                                            }
-                                            GapReconcileDecision::RetainUnchanged => {
-                                                tracing::warn!(
-                                                    reason = %reason,
-                                                    gap_start_ms,
-                                                    window_end_ms = sweep_end_ms,
-                                                    eval_errors = report.errors.len(),
-                                                    coverage_gaps = report.coverage_gaps.len(),
-                                                    failed_alerts,
-                                                    sweep_truncated,
-                                                    "Tier-1 RealTime gap catch-up reconciliation had errors, non-horizon coverage gaps, or truncation; retaining gap for retry"
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(Err(err)) => {
-                                    tracing::warn!(
-                                        reason = %reason,
-                                        gap_start_ms,
-                                        error = %err,
-                                        "Tier-1 RealTime gap catch-up reconciliation failed; retaining gap for retry"
-                                    );
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        reason = %reason,
-                                        error = %err,
-                                        "Tier-1 RealTime gap catch-up worker panicked; retaining gap for retry"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // (b) 72h late-arrival back-checks for newly arrived late segments on scheduled
-                //     log rules (evaluated strictly on historical late buckets so scheduled rules'
-                //     normal cron cadence is never bypassed or double-fired).
-                let scheduled_log_rules: Vec<nanosiem_core::models::DetectionRule> = active_rules
-                    .into_iter()
-                    .filter(|rule| {
-                        !rule.is_retro_hunt()
-                            && rule.detection_mode == DetectionMode::Scheduled
-                            && rule
-                                .dataset
-                                .as_deref()
-                                .is_none_or(|d| d.is_empty() || d.eq_ignore_ascii_case("logs"))
-                    })
-                    .collect();
-
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                let default_suppression_secs =
-                    signal_processor.config().default_suppression_window_secs;
-                let specs_for_backcheck: Vec<NanoOcsfRuleSpec> = scheduled_log_rules
-                    .iter()
-                    .map(|r| {
-                        let mut spec = detection_rule_to_nano_spec_with_suppression(
-                            r,
-                            default_lookback_minutes,
-                            &tenant_id,
-                            default_suppression_secs,
-                        );
-                        spec.npl_query = append_exclude_nano_replay_filter(&spec.npl_query);
-                        spec
-                    })
-                    .collect();
-                let state_snapshot = leader_backcheck_state.clone();
-                let runner_bc = Arc::clone(&runner);
-                let nano_bc = Arc::clone(&nano_ocsf);
-                let bc_cfg = backcheck_config.clone();
-
-                match tokio::task::spawn_blocking(move || {
-                    run_late_arrival_backchecks_for_scheduled_rules(
-                        &nano_bc,
-                        &runner_bc,
-                        &specs_for_backcheck,
-                        &state_snapshot,
-                        &bc_cfg,
-                        now_ms,
-                    )
-                })
-                .await
-                {
-                    Ok(Ok((updated_state, bc_alerts, bc_windows))) => {
-                        let bc_alerts = filter_out_replay_alerts(bc_alerts);
-                        let mut alert_commit_failed = false;
-                        if fence.still_leader(&pool).await {
-                            let rules_by_id: HashMap<
-                                String,
-                                &nanosiem_core::models::DetectionRule,
-                            > = scheduled_log_rules
-                                .iter()
-                                .map(|r| (r.id.to_string(), r))
-                                .collect();
-                            let rep = signal_processor
-                                .process_tier1_alerts(&rules_by_id, &bc_alerts)
-                                .await;
-                            if rep.failed_alerts > 0 {
-                                alert_commit_failed = true;
-                                tracing::warn!(
-                                    backcheck_windows = bc_windows,
-                                    failed_alerts = rep.failed_alerts,
-                                    transient_errors = rep.transient_errors,
-                                    "Nanostore 72h late-arrival back-check had PG alert commit failures; holding back-check watermarks for retry"
-                                );
-                            } else if !bc_alerts.is_empty() {
-                                tracing::info!(
-                                    backcheck_windows = bc_windows,
-                                    pending_segments = updated_state.pending_segment_evaluated.len(),
-                                    alerts_persisted = rep.alerts_created,
-                                    live_matches = rep.live_matches_recorded,
-                                    findings_2004 = rep.findings_emitted,
-                                    "Nanostore 72h late-arrival back-check pass completed"
-                                );
-                            }
-                        }
-                        if !alert_commit_failed {
-                            // D30-15 (F-07): Only trigger a full watermark catalog write when
-                            // tracked segment watermarks (`seen_segment_ids` / `pending_segment_evaluated`)
-                            // actually changed. `last_tick_ms` updates every tick in memory (preserving
-                            // continuous `can_skip_compacted` checks) and persists as a 1-row heartbeat
-                            // at most once every 5 minutes.
-                            let watermarks_changed =
-                                !updated_state.watermarks_equal(&leader_backcheck_state);
-                            leader_backcheck_state = updated_state;
-                            if watermarks_changed {
-                                backcheck_watermark_dirty = true;
-                            }
-                        }
-                        // NAN-6063 / W10-P1-5 / D30-15: Persist Tier-1 back-check watermarks
-                        // atomically in PostgreSQL when segment watermarks changed, or coalesce
-                        // `last_tick_ms` heartbeat updates to 1 row every 5 minutes.
-                        if !alert_commit_failed && fence.still_leader(&pool).await {
-                            if backcheck_watermark_dirty {
-                                match persist_tier1_backcheck_state(&pool, &leader_backcheck_state)
-                                    .await
-                                {
-                                    Ok(()) => {
-                                        backcheck_watermark_dirty = false;
-                                        last_persisted_backcheck_tick_ms =
-                                            leader_backcheck_state.last_tick_ms;
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            error = %err,
-                                            seen_segments = leader_backcheck_state.seen_segment_ids.len(),
-                                            pending_segments = leader_backcheck_state.pending_segment_evaluated.len(),
-                                            "Failed to persist nanostore Tier-1 back-check watermarks; will retry next tick"
+                                        invalid_rules.push((
+                                            rule,
+                                            window_end,
+                                            Err(
+                                                "`| risk` is not allowed in dataset=risk rules (feedback loop)"
+                                                    .to_string(),
+                                            ),
+                                            None,
+                                            None,
+                                        ));
+                                    } else if effective_dataset != Dataset::Logs {
+                                        let rule_tenant = nanosiem_search::nano_ocsf::signals::rule_tenant_scope_with_fallback(
+                                            &rule,
+                                            &tenant_id,
                                         );
-                                    }
-                                }
-                            } else if let Some(tick_ms) = leader_backcheck_state.last_tick_ms {
-                                if should_persist_tier1_backcheck_heartbeat(
-                                    last_persisted_backcheck_tick_ms,
-                                    tick_ms,
-                                ) {
-                                    match persist_tier1_backcheck_heartbeat(&pool, tick_ms).await {
-                                        Ok(()) => {
-                                            last_persisted_backcheck_tick_ms = Some(tick_ms);
-                                        }
-                                        Err(err) => {
-                                            tracing::debug!(
-                                                error = %err,
-                                                "Failed to persist Tier-1 back-check heartbeat; will retry later"
-                                            );
+                                        dataset_rules.push((
+                                            rule,
+                                            resolved_query,
+                                            resolved_dataset,
+                                            window_plan,
+                                            rule_tenant,
+                                        ));
+                                    } else {
+                                        let mut spec = detection_rule_to_nano_spec_with_suppression(
+                                            &rule,
+                                            default_lookback_minutes,
+                                            &tenant_id,
+                                            signal_processor.config().default_suppression_window_secs,
+                                        );
+                                        // NAN-6063 / W10-P1-6: Exclude replay-tagged historical rows
+                                        // (`unmapped._nano_replay == true`) from Tier-1 scheduled scans.
+                                        spec.npl_query =
+                                            append_exclude_nano_replay_filter(&resolved_query);
+                                        match classify_scheduled_rule_weight(
+                                            &spec,
+                                            window_plan.window_start.timestamp_millis(),
+                                            window_plan.window_end.timestamp_millis(),
+                                            batch_window_end_ms,
+                                            post_pipeline_scan_cap,
+                                        ) {
+                                            ScheduledRuleWeight::Fast => {
+                                                fast_log_rules.push((rule, spec, window_plan));
+                                            }
+                                            ScheduledRuleWeight::Heavy => {
+                                                heavy_log_rules.push((rule, spec, window_plan));
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    Ok(Err(err)) => {
-                        tracing::debug!(error = %err, "Nanostore late-arrival back-check scan failed");
+
+                    let had_any_work = !breaker_skipped_rules.is_empty()
+                        || !invalid_rules.is_empty()
+                        || !fast_log_rules.is_empty()
+                        || !heavy_log_rules.is_empty()
+                        || !dataset_rules.is_empty()
+                        || !retro_hunt_rules.is_empty();
+
+                    // Quiet-tick drain for any failed `2004` findings retry buffer / PG outbox rows.
+                    if batches_run == 1 && !had_any_work {
+                        let empty_rules: HashMap<String, &nanosiem_core::models::DetectionRule> =
+                            HashMap::new();
+                        let _ = signal_processor
+                            .process_tier1_alerts(&empty_rules, &[])
+                            .await;
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Nanostore late-arrival back-check worker panicked");
+
+                    // Reap completed background retro-hunt tasks before checking queue capacity.
+                    while let Some(res) = retro_tasks.try_join_next() {
+                        if let Err(err) = res {
+                            tracing::warn!(
+                                error = %err,
+                                "Background nanostore retro-hunt task failed or panicked"
+                            );
+                        }
                     }
-                }
+
+                    // Offload retro-hunt rules onto background tasks bounded by `retro_sem`
+                    // (capped at `NANOSTORE_RETRO_HUNT_CONCURRENCY * 2` active + queued tasks so
+                    // `tokio::join!` NEVER stalls behind slow retro-hunts and shutdown exits
+                    // promptly via `tokio::select!`; any excess overflow for NOT-in-flight rules
+                    // is released back to PG cleanly without error penalty, `Wave 2 P1 #6`).
+                    //
+                    // Fable R1 P1-3: track `in_flight_retro_rule_ids` with an RAII drop guard
+                    // AND heartbeat `claimed_at = NOW()` while queued or running so a long-running
+                    // retro-hunt is NEVER double-spawned, NEVER prematurely released by overflow,
+                    // and NEVER stolen by a peer replica at `stale_claim_timeout_secs`.
+                    let pool_max_conns = pool.options().get_max_connections();
+                    let max_queued_retro = NANOSTORE_RETRO_HUNT_CONCURRENCY * 2;
+                    let retro_heartbeat_secs =
+                        resolve_retro_claim_heartbeat_secs(stale_claim_timeout_secs);
+                    let mut deferred_retro_releases: Vec<
+                        nanosiem_core::db::repository::detection_rules::BatchClaimReleaseItem,
+                    > = Vec::new();
+                    for (rule, window_end) in retro_hunt_rules {
+                        match admit_retro_hunt_claim(
+                            &in_flight_retro_rule_ids,
+                            rule.id,
+                            retro_tasks.len(),
+                            max_queued_retro,
+                        ) {
+                            RetroHuntClaimDecision::AlreadyInFlight => {
+                                tracing::debug!(
+                                    rule_id = %rule.id,
+                                    rule_name = %rule.name,
+                                    "Skipping duplicate claim for already in-flight nanostore retro-hunt (keeping active claim intact)"
+                                );
+                            }
+                            RetroHuntClaimDecision::Admitted(in_flight_guard) => {
+                                let pool_rh = pool.clone();
+                                let nano_rh = Arc::clone(&nano_ocsf);
+                                let sp_rh = Arc::clone(&signal_processor);
+                                let repo_rh = rule_repo.clone();
+                                let breaker_rh = rule_breaker.clone();
+                                let health_rh = health_repo.clone();
+                                let node_rh = node_id.clone();
+                                let sem_rh = Arc::clone(&retro_sem);
+                                let shutdown_rh = shutdown.clone();
+                                retro_tasks.spawn(async move {
+                                    // RAII drop guard ensures `rule.id` is always removed from
+                                    // `in_flight_retro_rule_ids` on completion, cancel, or panic.
+                                    let _in_flight_guard = in_flight_guard;
+                                    let rule_id = rule.id;
+                                    let hb_repo = repo_rh.clone();
+                                    let hb_node = node_rh.clone();
+                                    let hb_shutdown = shutdown_rh.clone();
+                                    let hb_interval =
+                                        std::time::Duration::from_secs(retro_heartbeat_secs);
+
+                                    let run_outcome: Option<Result<usize, String>> = tokio::select! {
+                                        biased;
+                                        _ = shutdown_rh.cancelled() => None,
+                                        outcome = async {
+                                            let _permit = match sem_rh.acquire_owned().await {
+                                                Ok(p) => p,
+                                                Err(_) => return None,
+                                            };
+                                            if shutdown_rh.is_cancelled() {
+                                                return None;
+                                            }
+                                            let res = crate::handlers::execute_nano_retro_hunt_rule(
+                                                &pool_rh, &nano_rh, &sp_rh, &rule,
+                                            )
+                                            .await
+                                            .map(|()| 0)
+                                            .map_err(|e| e.to_string());
+                                            Some(res)
+                                        } => outcome,
+                                        _ = async {
+                                            let mut hb_tick = tokio::time::interval(hb_interval);
+                                            hb_tick.set_missed_tick_behavior(
+                                                tokio::time::MissedTickBehavior::Delay,
+                                            );
+                                            // First tick fires immediately; skip since claim was just acquired.
+                                            hb_tick.tick().await;
+                                            loop {
+                                                tokio::select! {
+                                                    _ = hb_shutdown.cancelled() => break,
+                                                    _ = hb_tick.tick() => {
+                                                        match hb_repo.refresh_claim(rule_id, &hb_node).await {
+                                                            Ok(true) => {
+                                                                tracing::debug!(
+                                                                    rule_id = %rule_id,
+                                                                    node_id = %hb_node,
+                                                                    "Refreshed claim heartbeat for in-flight nanostore retro-hunt"
+                                                                );
+                                                            }
+                                                            Ok(false) => {
+                                                                tracing::warn!(
+                                                                    rule_id = %rule_id,
+                                                                    node_id = %hb_node,
+                                                                    "Retro-hunt claim heartbeat found claim no longer owned by this node"
+                                                                );
+                                                                break;
+                                                            }
+                                                            Err(err) => {
+                                                                tracing::warn!(
+                                                                    rule_id = %rule_id,
+                                                                    node_id = %hb_node,
+                                                                    error = %err,
+                                                                    "Failed to refresh claim heartbeat for in-flight nanostore retro-hunt"
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            // Never win the outer `select!` and cancel `outcome`.
+                                            std::future::pending::<()>().await;
+                                        } => None,
+                                    };
+
+                                    if let Some(res) = run_outcome {
+                                        release_nanostore_completed_rules(
+                                            &repo_rh,
+                                            &breaker_rh,
+                                            &health_rh,
+                                            &node_rh,
+                                            phase_cap_secs,
+                                            storm_threshold,
+                                            pool_max_conns,
+                                            vec![(rule, window_end, res, None, None)],
+                                        )
+                                        .await;
+                                    }
+                                });
+                            }
+                            RetroHuntClaimDecision::Overflow => {
+                                // Release overflow retro-hunt claims immediately with a short 15s
+                                // defer and zero failure penalty so another slot or node picks them up.
+                                deferred_retro_releases.push(
+                                    nanosiem_core::db::repository::detection_rules::BatchClaimReleaseItem {
+                                        rule_id: rule.id,
+                                        next_run_at: chrono::Utc::now()
+                                            + chrono::Duration::seconds(15),
+                                        advance_last_run_to: None,
+                                        catchup_size_failures: 0,
+                                        consecutive_failures: rule.consecutive_failures,
+                                        failing_since: rule.failing_since,
+                                        failure_class: None,
+                                        error: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    // Run all independent tracks concurrently (retro-hunts are strictly off-loop):
+                    // - Track 0: batched release of circuit-breaker-skipped, invalid, & overflow retro rules
+                    // - Track A: fast shared-scan log rules (released immediately) -> heavy log chunks
+                    // - Track B: non-log dataset rules via bounded `buffer_unordered(8)`
+                    let admin_release_fut = async {
+                        if !deferred_retro_releases.is_empty() {
+                            if let Err(err) = rule_repo
+                                .release_claims_batch(&node_id, &deferred_retro_releases)
+                                .await
+                            {
+                                tracing::warn!(
+                                    count = deferred_retro_releases.len(),
+                                    error = %err,
+                                    "Failed to release overflow nanostore retro-hunt claims"
+                                );
+                            }
+                        }
+                        if !breaker_skipped_rules.is_empty() {
+                            release_nanostore_breaker_skipped_rules(
+                                &rule_repo,
+                                &node_id,
+                                phase_cap_secs,
+                                default_lookback_minutes,
+                                pool_max_conns,
+                                breaker_skipped_rules,
+                            )
+                            .await;
+                        }
+                        if !invalid_rules.is_empty() {
+                            release_nanostore_completed_rules(
+                                &rule_repo,
+                                &rule_breaker,
+                                &health_repo,
+                                &node_id,
+                                phase_cap_secs,
+                                storm_threshold,
+                                pool_max_conns,
+                                invalid_rules,
+                            )
+                            .await;
+                        }
+                    };
+
+                    let log_track_fut = async {
+                        // Pass 1 (Fast track): evaluate ALL lightweight shared-scan rules together
+                        // in ONE pass and IMMEDIATELY release their PG claims.
+                        if !fast_log_rules.is_empty() {
+                            let fast_completed = evaluate_log_rule_group_and_collect(
+                                &nano_ocsf,
+                                &signal_processor,
+                                fast_log_rules,
+                                batch_window_end,
+                                max_catchup_secs,
+                            )
+                            .await;
+                            release_nanostore_completed_rules(
+                                &rule_repo,
+                                &rule_breaker,
+                                &health_repo,
+                                &node_id,
+                                phase_cap_secs,
+                                storm_threshold,
+                                pool_max_conns,
+                                fast_completed,
+                            )
+                            .await;
+                        }
+
+                        // Pass 2 (Heavy track): dynamic pressure-aware progressive chunks,
+                        // releasing each chunk's claims immediately.
+                        let mut heavy_pending = heavy_log_rules;
+                        while !heavy_pending.is_empty() {
+                            if shutdown.is_cancelled() {
+                                break;
+                            }
+                            let chunk_limit = resolve_dynamic_heavy_chunk_size(
+                                container_mem_mib,
+                                container_cpus,
+                                nano_ocsf.workload_monitor().pressure_state(),
+                                nano_ocsf.lane_controller().is_interactive_idle(),
+                            );
+                            let take = chunk_limit.min(heavy_pending.len());
+                            let chunk: Vec<_> = heavy_pending.drain(..take).collect();
+                            let chunk_completed = evaluate_log_rule_group_and_collect(
+                                &nano_ocsf,
+                                &signal_processor,
+                                chunk,
+                                batch_window_end,
+                                max_catchup_secs,
+                            )
+                            .await;
+                            release_nanostore_completed_rules(
+                                &rule_repo,
+                                &rule_breaker,
+                                &health_repo,
+                                &node_id,
+                                phase_cap_secs,
+                                storm_threshold,
+                                pool_max_conns,
+                                chunk_completed,
+                            )
+                            .await;
+                        }
+                    };
+
+                    let dataset_track_fut = async {
+                        if dataset_rules.is_empty() {
+                            return;
+                        }
+                        let dataset_concurrency =
+                            resolve_nanostore_dataset_rule_concurrency(pool_max_conns);
+                        let completed_datasets: Vec<CompletedNanoRule> = stream::iter(dataset_rules)
+                            .map(
+                                |(rule, resolved_query, resolved_dataset, window_plan, rule_tenant)| {
+                                    let nano_ref = &nano_ocsf;
+                                    let sp_ref = &signal_processor;
+                                    async move {
+                                        let res = match crate::handlers::evaluate_nano_dataset_rule(
+                                            nano_ref,
+                                            &rule,
+                                            &resolved_query,
+                                            resolved_dataset.as_deref(),
+                                            window_plan.window_start,
+                                            window_plan.window_end,
+                                            &ScopeSet::unrestricted(),
+                                            &rule_tenant,
+                                        )
+                                        .await
+                                        {
+                                            Ok(alerts) => {
+                                                let count = alerts.len();
+                                                let mut rules_by_id = HashMap::with_capacity(1);
+                                                rules_by_id.insert(rule.id.to_string(), &rule);
+                                                let tier1_rep = sp_ref
+                                                    .process_tier1_alerts(&rules_by_id, &alerts)
+                                                    .await;
+                                                if tier1_rep.failed_alerts > 0 {
+                                                    Err(format!(
+                                                        "failed to persist {} alert(s) to PostgreSQL (transient_errors={}); holding last_run_at for retry",
+                                                        tier1_rep.failed_alerts,
+                                                        tier1_rep.transient_errors
+                                                    ))
+                                                } else {
+                                                    Ok(count)
+                                                }
+                                            }
+                                            Err(err) => Err(err.to_string()),
+                                        };
+                                        (
+                                            rule,
+                                            window_plan.window_end,
+                                            res,
+                                            window_plan.coverage_gap,
+                                            None,
+                                        )
+                                    }
+                                },
+                            )
+                            .buffer_unordered(dataset_concurrency)
+                            .collect()
+                            .await;
+                        release_nanostore_completed_rules(
+                            &rule_repo,
+                            &rule_breaker,
+                            &health_repo,
+                            &node_id,
+                            phase_cap_secs,
+                            storm_threshold,
+                            pool_max_conns,
+                            completed_datasets,
+                        )
+                        .await;
+                    };
+
+                    tokio::join!(admin_release_fut, log_track_fut, dataset_track_fut);
+
+                    if !should_continue_nanostore_drain(
+                        claimed_count,
+                        effective_batch_size,
+                        batches_run,
+                        MAX_NANOSTORE_DRAIN_BATCHES_PER_TICK,
+                        drain_started.elapsed(),
+                        std::time::Duration::from_secs(MAX_NANOSTORE_DRAIN_SECS),
+                    ) {
+                        break;
+                    }
+                } // end bounded drain-while-due loop
             }
+
+            // Abort any still-running background retro-hunt tasks before releasing all PG claims.
+            retro_tasks.abort_all();
+            while retro_tasks.join_next().await.is_some() {}
 
             if let Err(err) = rule_repo.release_all_claims(&node_id).await {
                 tracing::warn!(error = %err, "Failed to release nanostore detection claims on shutdown");
             }
-        })
+        });
+
+        vec![scheduled_handle, backcheck_handle]
     }
 
     fn start_distributed_ingest_scheduler(&self) -> Vec<tokio::task::JoinHandle<()>> {
@@ -2019,6 +1696,75 @@ impl AppState {
         let state = self.clone();
         let shutdown = self.shutdown_token();
         tokio::spawn(async move {
+            if state.nano_ocsf.is_some() {
+                // Wave 2 #9 (`nano/spool` only): batch-claim up to 500 pending runtime-sync rows,
+                // execute ONE atomic Tier-0 ruleset snapshot broadcast, and bulk-complete/fail.
+                loop {
+                    if shutdown.is_cancelled() {
+                        break;
+                    }
+                    let owner = format!("{}:{}", state.node_id, uuid::Uuid::now_v7());
+                    match reconcile_nanostore_runtime_sync_batch_with(
+                        &state.pool,
+                        &owner,
+                        NANOSTORE_RUNTIME_SYNC_BATCH_LIMIT,
+                        || state.sync_nano_tier0_rules_now(),
+                    )
+                    .await
+                    {
+                        Ok(NanoRuntimeSyncBatchOutcome::Idle) => {
+                            tokio::select! {
+                                _ = shutdown.cancelled() => break,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                            }
+                        }
+                        Ok(NanoRuntimeSyncBatchOutcome::Synced {
+                            claimed,
+                            completed,
+                            released_for_recheck,
+                        }) => {
+                            tracing::info!(
+                                claimed,
+                                completed,
+                                released_for_recheck,
+                                "Reconciled batched nanostore Tier-0 rule runtime sync"
+                            );
+                            if completed == 0 && released_for_recheck > 0 {
+                                // Bounded backoff when every row changed mid-sync so rapid rule
+                                // edits never spin a tight zero-delay busy loop (`Wave 2 P1 #4`).
+                                tokio::select! {
+                                    _ = shutdown.cancelled() => break,
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                                }
+                            }
+                        }
+                        Ok(NanoRuntimeSyncBatchOutcome::Failed { claimed, error }) => {
+                            tracing::warn!(
+                                claimed,
+                                %error,
+                                "Batched nanostore Tier-0 rule runtime reconciliation failed; will retry"
+                            );
+                            tokio::select! {
+                                _ = shutdown.cancelled() => break,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "Failed to claim batched nanostore runtime reconciliation jobs"
+                            );
+                            tokio::select! {
+                                _ = shutdown.cancelled() => break,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            // ClickHouse mode: 100% untouched per-rule MV DDL reconciliation loop.
             let manager = RuleVersionManager::new(state.pool.clone());
             loop {
                 if shutdown.is_cancelled() {
@@ -2982,44 +2728,19 @@ impl AppState {
                         }
                     }
                 }
-                for base in &endpoints {
-                    let trimmed = base.trim_end_matches('/');
-                    let health_url = format!("{trimmed}/health");
-                    match client.get(&health_url).send().await {
-                        Ok(resp) if resp.status().is_success() => {}
-                        Ok(resp) => {
-                            all_ok = false;
-                            degraded_reasons.push(format!("{health_url} -> HTTP {}", resp.status()));
-                        }
-                        Err(e) => {
-                            all_ok = false;
-                            degraded_reasons.push(format!("{health_url} -> {e}"));
-                        }
-                    }
-                    let metrics_url = format!("{trimmed}/metrics");
-                    let mut metrics_req = client.get(&metrics_url);
-                    if let Ok(tok) = std::env::var("NANO_INTERNAL_CONTROL_TOKEN") {
-                        let tok = tok.trim();
-                        if !tok.is_empty() {
-                            // Carbon-08 P1-3: `/metrics` authenticates via `X-Nano-Internal-Token`
-                            // (sending `Authorization: Bearer` caused permanent HTTP 401).
-                            metrics_req = metrics_req.header(
-                                crate::handlers::parsers_forge::INTERNAL_CONTROL_TOKEN_HEADER,
-                                tok,
-                            );
-                        }
-                    }
-                    match metrics_req.send().await {
-                        Ok(resp) if resp.status().is_success() => {}
-                        Ok(resp) => {
-                            all_ok = false;
-                            degraded_reasons.push(format!("{metrics_url} -> HTTP {}", resp.status()));
-                        }
-                        Err(e) => {
-                            all_ok = false;
-                            degraded_reasons.push(format!("{metrics_url} -> {e}"));
-                        }
-                    }
+                let metrics_token = std::env::var("NANO_INTERNAL_CONTROL_TOKEN")
+                    .ok()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty());
+                let probe_failures = probe_nanostore_ingest_endpoints(
+                    &client,
+                    &endpoints,
+                    metrics_token.as_deref(),
+                )
+                .await;
+                if !probe_failures.is_empty() {
+                    all_ok = false;
+                    degraded_reasons.extend(probe_failures);
                 }
 
                 // Round 3 #13: keep every node's per-source timezones in line with log_sources.
@@ -4741,6 +4462,7 @@ impl AppState {
         let pool = self.pool.clone();
         let search_service = self.search_service.clone();
         let nano_ocsf = self.nano_ocsf.clone();
+        let obs_eval_sem = Arc::clone(&self.nanostore_obs_eval_sem);
         // NAN-1741 A1: forward metric-monitor breach alerts to
         // observability-subscribed webhooks (kind "metric_monitor" → obs_alert
         // stream, migration 217). Same wiring pattern as the synthetics runner.
@@ -4785,45 +4507,105 @@ impl AppState {
                 last_eval.retain(|id, _| live.contains(id));
 
                 let now = Instant::now();
-                for monitor in monitors {
-                    // Per-monitor due gate: skip until eval_interval_secs elapsed.
-                    let interval_secs = monitor.eval_interval_secs.max(1) as u64;
-                    if let Some(last) = last_eval.get(&monitor.id) {
-                        if now.duration_since(*last).as_secs() < interval_secs {
-                            continue;
-                        }
+                if nano_ocsf.is_some() {
+                    // Wave 4 + Fable R1 P1-5 (`nano/spool` only): evaluate due metric monitors
+                    // concurrently through the shared `obs_eval_sem` (`(pool_max / 5).clamp(1, 4)`
+                    // combined across monitors + SLOs) while keeping ClickHouse strictly sequential.
+                    use futures::{stream, StreamExt};
+                    let due_monitors: Vec<_> = monitors
+                        .into_iter()
+                        .filter(|monitor| {
+                            let interval_secs = monitor.eval_interval_secs.max(1) as u64;
+                            last_eval
+                                .get(&monitor.id)
+                                .is_none_or(|last| now.duration_since(*last).as_secs() >= interval_secs)
+                        })
+                        .collect();
+                    let obs_concurrency =
+                        resolve_nanostore_obs_concurrency(pool.options().get_max_connections());
+                    let succeeded_ids: Vec<Option<Uuid>> = stream::iter(due_monitors)
+                        .map(|monitor| {
+                            let search_ref = &search_service;
+                            let nano_ref = nano_ocsf.as_ref();
+                            let pool_ref = &pool;
+                            let webhook_ref = &webhook_service;
+                            let obs_sem = Arc::clone(&obs_eval_sem);
+                            async move {
+                                let _permit = obs_sem.acquire_owned().await.ok();
+                                let fut = super::AppState::evaluate_one_metric_monitor(
+                                    search_ref,
+                                    nano_ref,
+                                    pool_ref,
+                                    &monitor,
+                                    webhook_ref,
+                                );
+                                match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+                                    Ok(Ok(())) => Some(monitor.id),
+                                    Ok(Err(e)) => {
+                                        tracing::warn!(
+                                            monitor = %monitor.name,
+                                            error = %e,
+                                            "Metric-monitor evaluation failed"
+                                        );
+                                        None
+                                    }
+                                    Err(_) => {
+                                        tracing::error!(
+                                            monitor = %monitor.name,
+                                            "Metric-monitor evaluation PANICKED (isolated)"
+                                        );
+                                        None
+                                    }
+                                }
+                            }
+                        })
+                        .buffer_unordered(obs_concurrency)
+                        .collect()
+                        .await;
+                    for id in succeeded_ids.into_iter().flatten() {
+                        last_eval.insert(id, now);
                     }
+                } else {
+                    for monitor in monitors {
+                        // Per-monitor due gate: skip until eval_interval_secs elapsed.
+                        let interval_secs = monitor.eval_interval_secs.max(1) as u64;
+                        if let Some(last) = last_eval.get(&monitor.id) {
+                            if now.duration_since(*last).as_secs() < interval_secs {
+                                continue;
+                            }
+                        }
 
-                    // Isolate each monitor's evaluation so a panic cannot abort
-                    // the evaluator (NAN-1102).
-                    let fut = super::AppState::evaluate_one_metric_monitor(
-                        &search_service,
-                        nano_ocsf.as_ref(),
-                        &pool,
-                        &monitor,
-                        &webhook_service,
-                    );
-                    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
-                        // O4: advance the due gate ONLY on success. On error or
-                        // panic we deliberately do NOT advance `last_eval`, so the
-                        // failed window is re-evaluated on the next tick instead of
-                        // being marked evaluated and silently skipped (mirrors the
-                        // SLO scheduler's skip-tick-on-failure behavior).
-                        Ok(Ok(())) => {
-                            last_eval.insert(monitor.id, now);
-                        }
-                        Ok(Err(e)) => {
-                            tracing::warn!(
-                                monitor = %monitor.name,
-                                error = %e,
-                                "Metric-monitor evaluation failed"
-                            );
-                        }
-                        Err(_) => {
-                            tracing::error!(
-                                monitor = %monitor.name,
-                                "Metric-monitor evaluation PANICKED (isolated)"
-                            );
+                        // Isolate each monitor's evaluation so a panic cannot abort
+                        // the evaluator (NAN-1102).
+                        let fut = super::AppState::evaluate_one_metric_monitor(
+                            &search_service,
+                            nano_ocsf.as_ref(),
+                            &pool,
+                            &monitor,
+                            &webhook_service,
+                        );
+                        match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+                            // O4: advance the due gate ONLY on success. On error or
+                            // panic we deliberately do NOT advance `last_eval`, so the
+                            // failed window is re-evaluated on the next tick instead of
+                            // being marked evaluated and silently skipped (mirrors the
+                            // SLO scheduler's skip-tick-on-failure behavior).
+                            Ok(Ok(())) => {
+                                last_eval.insert(monitor.id, now);
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!(
+                                    monitor = %monitor.name,
+                                    error = %e,
+                                    "Metric-monitor evaluation failed"
+                                );
+                            }
+                            Err(_) => {
+                                tracing::error!(
+                                    monitor = %monitor.name,
+                                    "Metric-monitor evaluation PANICKED (isolated)"
+                                );
+                            }
                         }
                     }
                 }
@@ -4985,6 +4767,7 @@ impl AppState {
         let pool = self.pool.clone();
         let search_service = self.search_service.clone();
         let nano_ocsf = self.nano_ocsf.clone();
+        let obs_eval_sem = Arc::clone(&self.nanostore_obs_eval_sem);
         // NAN-1741 A1: forward SLO breach alerts to observability-subscribed
         // webhooks (kind "slo" → obs_alert stream, migration 217). Same wiring
         // pattern as the synthetics runner / metric-monitor scheduler.
@@ -5039,88 +4822,178 @@ impl AppState {
                 last_alerted.retain(|id, _| live.contains(id));
 
                 let now = Instant::now();
-                for slo in slos {
-                    // Isolate each SLO's evaluation (NAN-1102).
-                    let fut = super::AppState::evaluate_one_slo(
-                        &search_service,
-                        nano_ocsf.as_ref(),
-                        &pool,
-                        &slo,
-                    );
-                    let breaching = match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
-                        Ok(Ok(b)) => b,
-                        Ok(Err(e)) => {
-                            tracing::warn!(slo = %slo.name, error = %e, "SLO evaluation failed");
-                            continue;
-                        }
-                        Err(_) => {
-                            tracing::error!(slo = %slo.name, "SLO evaluation PANICKED (isolated)");
-                            continue;
-                        }
-                    };
+                if nano_ocsf.is_some() {
+                    // Wave 4 + Fable R1 P1-5 (`nano/spool` only): evaluate SLOs concurrently
+                    // through the shared `obs_eval_sem` (`(pool_max / 5).clamp(1, 4)` combined
+                    // across monitors + SLOs) while keeping ClickHouse strictly sequential.
+                    use futures::{stream, StreamExt};
+                    let recently_alerted: std::collections::HashSet<Uuid> = last_alerted
+                        .iter()
+                        .filter(|(_, last)| now.duration_since(**last).as_secs() < rearm_secs)
+                        .map(|(id, _)| *id)
+                        .collect();
+                    let obs_concurrency =
+                        resolve_nanostore_obs_concurrency(pool.options().get_max_connections());
+                    let alerted_ids: Vec<Option<Uuid>> = stream::iter(slos)
+                        .map(|slo| {
+                            let search_ref = &search_service;
+                            let nano_ref = nano_ocsf.as_ref();
+                            let pool_ref = &pool;
+                            let webhook_ref = &webhook_service;
+                            let obs_sem = Arc::clone(&obs_eval_sem);
+                            let within_rearm = recently_alerted.contains(&slo.id);
+                            async move {
+                                let _permit = obs_sem.acquire_owned().await.ok();
+                                let fut = super::AppState::evaluate_one_slo(
+                                    search_ref,
+                                    nano_ref,
+                                    pool_ref,
+                                    &slo,
+                                );
+                                let breaching =
+                                    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+                                        Ok(Ok(b)) => b,
+                                        Ok(Err(e)) => {
+                                            tracing::warn!(slo = %slo.name, error = %e, "SLO evaluation failed");
+                                            return None;
+                                        }
+                                        Err(_) => {
+                                            tracing::error!(slo = %slo.name, "SLO evaluation PANICKED (isolated)");
+                                            return None;
+                                        }
+                                    };
 
-                    let (payload, evaluated_at) = match breaching {
-                        Some(found) => found,
-                        // Not breaching: do nothing. Deliberately do NOT clear
-                        // the in-memory guard — re-arm is time-based off the
-                        // durable alerts table, so a momentary recovery must not
-                        // reset the window (NAN-1563: fixes the flap storm).
-                        None => continue,
-                    };
+                                let (payload, evaluated_at) = breaching?;
+                                if within_rearm {
+                                    return None;
+                                }
 
-                    // Currently breaching. Cheap pre-filter: if this process
-                    // already raised within the window, skip the DB round-trip.
-                    if let Some(last) = last_alerted.get(&slo.id) {
-                        if now.duration_since(*last).as_secs() < rearm_secs {
-                            continue;
-                        }
-                    }
-
-                    // Durable, atomic admission (NAN-3894 review): one
-                    // transaction re-checks that THIS evaluation is still the
-                    // current persisted `breaching` result, applies the
-                    // durable re-arm check (survives restart / leader
-                    // failover, holds the window across momentary
-                    // recoveries) and inserts the alert. A result superseded
-                    // by a newer evaluation raises nothing.
-                    match nanosiem_core::observability::evaluation_state::admit_slo_alert(
-                        &pool,
-                        &slo,
-                        evaluated_at,
-                        rearm_secs,
-                        &payload,
-                    )
-                    .await
-                    {
-                        Ok(Some(alert)) => {
-                            last_alerted.insert(slo.id, now);
-                            tracing::info!(slo = %slo.name, "SLO breach — alert raised");
-
-                            // NAN-1741 A1: forward to obs_alert-subscribed
-                            // webhooks. kind "slo" maps to the obs_alert stream
-                            // (migration 217); the SLO's tracked service is the
-                            // entity. Fire only after the row is durably created.
-                            let severity_str =
-                                format!("{:?}", nanosiem_core::Severity::High).to_lowercase();
-                            webhook_service
-                                .fire_alert(
-                                    alert.id,
-                                    "slo",
-                                    None,
-                                    &slo.name,
-                                    &severity_str,
-                                    Some(slo.service.clone()),
+                                match nanosiem_core::observability::evaluation_state::admit_slo_alert(
+                                    pool_ref,
+                                    &slo,
+                                    evaluated_at,
+                                    rearm_secs,
                                     &payload,
-                                    alert.created_at,
                                 )
-                                .await;
+                                .await
+                                {
+                                    Ok(Some(alert)) => {
+                                        tracing::info!(slo = %slo.name, "SLO breach — alert raised");
+                                        let severity_str =
+                                            format!("{:?}", nanosiem_core::Severity::High)
+                                                .to_lowercase();
+                                        webhook_ref
+                                            .fire_alert(
+                                                alert.id,
+                                                "slo",
+                                                None,
+                                                &slo.name,
+                                                &severity_str,
+                                                Some(slo.service.clone()),
+                                                &payload,
+                                                alert.created_at,
+                                            )
+                                            .await;
+                                        Some(slo.id)
+                                    }
+                                    Ok(None) => None,
+                                    Err(e) => {
+                                        tracing::warn!(slo = %slo.name, error = %e, "SLO: failed to raise alert");
+                                        None
+                                    }
+                                }
+                            }
+                        })
+                        .buffer_unordered(obs_concurrency)
+                        .collect()
+                        .await;
+                    for id in alerted_ids.into_iter().flatten() {
+                        last_alerted.insert(id, now);
+                    }
+                } else {
+                    for slo in slos {
+                        // Isolate each SLO's evaluation (NAN-1102).
+                        let fut = super::AppState::evaluate_one_slo(
+                            &search_service,
+                            nano_ocsf.as_ref(),
+                            &pool,
+                            &slo,
+                        );
+                        let breaching = match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+                            Ok(Ok(b)) => b,
+                            Ok(Err(e)) => {
+                                tracing::warn!(slo = %slo.name, error = %e, "SLO evaluation failed");
+                                continue;
+                            }
+                            Err(_) => {
+                                tracing::error!(slo = %slo.name, "SLO evaluation PANICKED (isolated)");
+                                continue;
+                            }
+                        };
+
+                        let (payload, evaluated_at) = match breaching {
+                            Some(found) => found,
+                            // Not breaching: do nothing. Deliberately do NOT clear
+                            // the in-memory guard — re-arm is time-based off the
+                            // durable alerts table, so a momentary recovery must not
+                            // reset the window (NAN-1563: fixes the flap storm).
+                            None => continue,
+                        };
+
+                        // Currently breaching. Cheap pre-filter: if this process
+                        // already raised within the window, skip the DB round-trip.
+                        if let Some(last) = last_alerted.get(&slo.id) {
+                            if now.duration_since(*last).as_secs() < rearm_secs {
+                                continue;
+                            }
                         }
-                        // Superseded result or within the re-arm window.
-                        Ok(None) => {}
-                        Err(e) => {
-                            tracing::warn!(slo = %slo.name, error = %e, "SLO: failed to raise alert");
-                            // Leave the in-memory guard unset so we retry next tick;
-                            // the durable check will also see no new row.
+
+                        // Durable, atomic admission (NAN-3894 review): one
+                        // transaction re-checks that THIS evaluation is still the
+                        // current persisted `breaching` result, applies the
+                        // durable re-arm check (survives restart / leader
+                        // failover, holds the window across momentary
+                        // recoveries) and inserts the alert. A result superseded
+                        // by a newer evaluation raises nothing.
+                        match nanosiem_core::observability::evaluation_state::admit_slo_alert(
+                            &pool,
+                            &slo,
+                            evaluated_at,
+                            rearm_secs,
+                            &payload,
+                        )
+                        .await
+                        {
+                            Ok(Some(alert)) => {
+                                last_alerted.insert(slo.id, now);
+                                tracing::info!(slo = %slo.name, "SLO breach — alert raised");
+
+                                // NAN-1741 A1: forward to obs_alert-subscribed
+                                // webhooks. kind "slo" maps to the obs_alert stream
+                                // (migration 217); the SLO's tracked service is the
+                                // entity. Fire only after the row is durably created.
+                                let severity_str =
+                                    format!("{:?}", nanosiem_core::Severity::High).to_lowercase();
+                                webhook_service
+                                    .fire_alert(
+                                        alert.id,
+                                        "slo",
+                                        None,
+                                        &slo.name,
+                                        &severity_str,
+                                        Some(slo.service.clone()),
+                                        &payload,
+                                        alert.created_at,
+                                    )
+                                    .await;
+                            }
+                            // Superseded result or within the re-arm window.
+                            Ok(None) => {}
+                            Err(e) => {
+                                tracing::warn!(slo = %slo.name, error = %e, "SLO: failed to raise alert");
+                                // Leave the in-memory guard unset so we retry next tick;
+                                // the durable check will also see no new row.
+                            }
                         }
                     }
                 }
@@ -7565,7 +7438,7 @@ pub(crate) fn evaluate_scheduled_log_rules_shared_with_windows(
         })
         .collect();
 
-    let cfg = LateArrivalBackcheckConfig::default()
+    let cfg = LateArrivalBackcheckConfig::from_env()
         .with_max_late_arrival_hours(0)
         .with_dedup_cache_capacity(0);
     let batch_runner = NanoOcsfDetectionRunner::with_config(Arc::clone(nano), cfg);
@@ -8280,7 +8153,7 @@ fn evaluate_backcheck_bucket_shared(
         })
         .collect();
 
-    let cfg = LateArrivalBackcheckConfig::default()
+    let cfg = LateArrivalBackcheckConfig::from_env()
         .with_max_late_arrival_hours(0)
         .with_dedup_cache_capacity(0);
     let batch_runner = NanoOcsfDetectionRunner::with_config(Arc::clone(nano), cfg);
@@ -9146,6 +9019,1809 @@ fn poll_interval_secs(raw: Option<&str>, default_secs: u64) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(default_secs)
         .max(1)
+}
+
+/// Completed execution record for one claimed `nano/spool` Tier-1 scheduled rule, ready for
+/// circuit-breaker accounting and PostgreSQL claim release.
+type CompletedNanoRule = (
+    nanosiem_core::models::DetectionRule,
+    chrono::DateTime<chrono::Utc>,
+    Result<usize, String>,
+    Option<nanosiem_core::db::repository::detection_rules::DetectionCoverageGap>,
+    Option<String>,
+);
+
+/// Default phase jitter cap (seconds) for `nano/spool` Tier-1 scheduled rules (`0` = cohort
+/// alignment on `:00`). Legacy ClickHouse uses `NRT_PHASE_MAX_SECS=300` to avoid stampeding
+/// ClickHouse with independent SQL queries, whereas `nano/spool` evaluates all co-due rules in
+/// ONE shared columnar stripe scan — keeping co-due rules aligned cuts scan work by 7.5x-15x and
+/// removes up to 5m of artificial phase-offset latency. Override with
+/// `NANO_OCSF_DETECTION_PHASE_MAX_SECS` if staggering is desired.
+const DEFAULT_NANOSTORE_DETECTION_PHASE_MAX_SECS: u64 = 0;
+
+/// Resolve the `nano/spool` Tier-1 phase cap independently from ClickHouse's `NRT_PHASE_MAX_SECS`.
+pub(crate) fn resolve_nanostore_phase_cap_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_NANOSTORE_DETECTION_PHASE_MAX_SECS)
+        .min(300)
+}
+
+/// Default Tier-1 scheduled detection poll cadence for `nano/spool` (`5s`, matching sub-5s cron
+/// precision so `*/1`..`*/5` rules fire promptly without 15s polling jitter).
+const DEFAULT_NANOSTORE_DETECTION_POLL_SECS: u64 = 5;
+
+/// Baseline shared-scan claim batch size for `nano/spool` Tier-1 scheduled rules when healthy.
+const DEFAULT_NANOSTORE_DETECTION_BATCH_SIZE: i64 = 50;
+
+/// Upper bound on a single `SKIP LOCKED` claim batch so multi-replica jobs nodes still share work
+/// evenly and individual batches finish well inside `stale_claim_timeout_secs`.
+const MAX_NANOSTORE_DETECTION_BATCH_SIZE: i64 = 200;
+
+/// Minimum cadence for the leader-fenced 72h late-arrival back-check & RealTime fallback pass so
+/// lowering the scheduled poll cadence to 5s does not triple `list_active()` back-check scans.
+const DEFAULT_NANOSTORE_BACKCHECK_INTERVAL_SECS: u64 = 15;
+
+/// Upper bound on non-log dataset scheduled rules (`dataset=risk|spans|metrics`, `Fable R1 P1-5`).
+const NANOSTORE_DATASET_RULE_CONCURRENCY: usize = 4;
+
+/// Bounded concurrency for off-loop retro-hunt rules (`kind=retro_hunt`, Wave 2 #8).
+const NANOSTORE_RETRO_HUNT_CONCURRENCY: usize = 2;
+
+/// Upper bound on fallback/gap PG claim releases (`<= 8`, pool-proportioned, `Fable R1 P1-5`).
+const NANOSTORE_CLAIM_RELEASE_CONCURRENCY: usize = 8;
+
+/// Upper bound on combined `nano/spool` metric-monitor + SLO evaluations (`<= 4`, shared semaphore,
+/// `Fable R1 P1-5`).
+const NANOSTORE_OBS_EVAL_CONCURRENCY: usize = 4;
+
+/// Resolve PG-pool-safe concurrency for non-log dataset scheduled rules (`(pool_max / 5).clamp(1, 4)`,
+/// `Fable R1 P1-5`).
+pub(crate) fn resolve_nanostore_dataset_rule_concurrency(pool_max_connections: u32) -> usize {
+    ((pool_max_connections / 5) as usize).clamp(1, NANOSTORE_DATASET_RULE_CONCURRENCY)
+}
+
+/// Resolve PG-pool-safe concurrency for fallback/gap claim releases (`(pool_max / 4).clamp(1, 8)`,
+/// `Fable R1 P1-5`).
+pub(crate) fn resolve_nanostore_claim_release_concurrency(pool_max_connections: u32) -> usize {
+    ((pool_max_connections / 4) as usize).clamp(1, NANOSTORE_CLAIM_RELEASE_CONCURRENCY)
+}
+
+/// Resolve PG-pool-safe combined concurrency for `nano/spool` metric-monitor + SLO evaluators
+/// (`(pool_max / 5).clamp(1, 4)`, shared via `AppState::nanostore_obs_eval_sem`, `Fable R1 P1-5`).
+pub(crate) fn resolve_nanostore_obs_concurrency(pool_max_connections: u32) -> usize {
+    ((pool_max_connections / 5) as usize).clamp(1, NANOSTORE_OBS_EVAL_CONCURRENCY)
+}
+
+/// Resolve the periodic `claimed_at` heartbeat cadence (seconds) for an in-flight
+/// off-loop retro-hunt task (`Fable R1 P1-3`). Defaults to 120s for a 360s stale timeout.
+pub(crate) fn resolve_retro_claim_heartbeat_secs(stale_claim_timeout_secs: i64) -> u64 {
+    let third = stale_claim_timeout_secs.max(1) as u64 / 3;
+    third.clamp(15, 120)
+}
+
+/// RAII guard removing a retro-hunt rule ID from `in_flight` on normal completion,
+/// cancellation, or panic (`Fable R1 P1-3`).
+pub(crate) struct RetroHuntInFlightGuard {
+    rule_id: uuid::Uuid,
+    in_flight: Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
+}
+
+impl Drop for RetroHuntInFlightGuard {
+    fn drop(&mut self) {
+        let mut set = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.remove(&self.rule_id);
+    }
+}
+
+/// Admission decision for a claimed retro-hunt rule (`Fable R1 P1-3`).
+pub(crate) enum RetroHuntClaimDecision {
+    /// Already queued or running on this node: skip without spawning a duplicate
+    /// copy and without calling overflow `release_claims_batch` (which would clear
+    /// `claimed_by` on the still-running hunt).
+    AlreadyInFlight,
+    /// Admitted to the off-loop `JoinSet` with an RAII drop guard.
+    Admitted(RetroHuntInFlightGuard),
+    /// Queue is at capacity for a NOT-in-flight rule: release with short defer.
+    Overflow,
+}
+
+/// Atomically decide whether a claimed retro-hunt should be skipped (already in-flight),
+/// admitted into `retro_tasks` with an RAII guard, or deferred via overflow release.
+pub(crate) fn admit_retro_hunt_claim(
+    in_flight: &Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
+    rule_id: uuid::Uuid,
+    active_task_count: usize,
+    max_queued_retro: usize,
+) -> RetroHuntClaimDecision {
+    let mut set = in_flight
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if set.contains(&rule_id) {
+        return RetroHuntClaimDecision::AlreadyInFlight;
+    }
+    if active_task_count >= max_queued_retro {
+        return RetroHuntClaimDecision::Overflow;
+    }
+    set.insert(rule_id);
+    RetroHuntClaimDecision::Admitted(RetroHuntInFlightGuard {
+        rule_id,
+        in_flight: Arc::clone(in_flight),
+    })
+}
+
+/// Max pending `detection_rule_runtime_sync_jobs` claimed and reconciled in ONE atomic Tier-0
+/// ruleset broadcast when `nano/spool` is active (Wave 2 #9).
+pub(crate) const NANOSTORE_RUNTIME_SYNC_BATCH_LIMIT: i64 = 500;
+
+/// Bounded concurrency for `start_nano_ingest_watchdog` endpoint probes (Wave 2 #21b).
+const NANO_WATCHDOG_PROBE_CONCURRENCY: usize = 16;
+
+/// Maximum consecutive full batches drained in one tick before yielding to Step 2 / next tick.
+const MAX_NANOSTORE_DRAIN_BATCHES_PER_TICK: usize = 8;
+
+/// Soft wall-clock budget for consecutive full-batch draining inside a single tick.
+const MAX_NANOSTORE_DRAIN_SECS: u64 = 30;
+
+/// Resolve the `nano/spool` Tier-1 scheduled detection claim batch size dynamically from live
+/// container RAM/CPU, memory pressure (`WorkloadMonitor`), and interactive query occupancy.
+///
+/// Precedence:
+/// 1. Explicit positive `NANO_OCSF_DETECTION_BATCH_SIZE` (clamped `1..=200`)
+/// 2. Explicit positive `NRT_CLAIM_BATCH_SIZE` (clamped `1..=200`)
+/// 3. Dynamic sizing:
+///    - `PressureState::Hot` -> `15` (small protective chunks under memory pressure)
+///    - `PressureState::Warm` -> `30`
+///    - `PressureState::Normal` + interactive busy -> `max(max_concurrent_rules, 50).clamp(25, 100)`
+///    - `PressureState::Normal` + interactive idle -> scales up with container RAM/CPU (`50..=150`,
+///      honoring higher `max_concurrent_rules` up to `200`) so lightweight rules coalesce maximally.
+pub(crate) fn resolve_dynamic_nanostore_batch_size(
+    explicit_nano_batch: Option<&str>,
+    explicit_nrt_batch: Option<&str>,
+    max_concurrent_rules: usize,
+    mem_mib: u64,
+    cpus: usize,
+    pressure: nanosiem_search::nano_ocsf::PressureState,
+    interactive_idle: bool,
+) -> i64 {
+    use nanosiem_search::nano_ocsf::PressureState;
+
+    for raw in [explicit_nano_batch, explicit_nrt_batch] {
+        if let Some(v) = raw
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|&n| n >= 1)
+        {
+            return v.clamp(1, MAX_NANOSTORE_DETECTION_BATCH_SIZE);
+        }
+    }
+
+    match pressure {
+        PressureState::Hot => 15,
+        PressureState::Warm => 30,
+        PressureState::Normal => {
+            let configured = i64::try_from(max_concurrent_rules)
+                .unwrap_or(DEFAULT_NANOSTORE_DETECTION_BATCH_SIZE);
+            if !interactive_idle {
+                return configured
+                    .max(DEFAULT_NANOSTORE_DETECTION_BATCH_SIZE)
+                    .clamp(25, 100);
+            }
+            let idle_ram_target: i64 = if mem_mib <= 2_560 {
+                50
+            } else if mem_mib <= 5_120 {
+                75
+            } else if mem_mib <= 12_288 {
+                120
+            } else {
+                150
+            };
+            let cpu_floor: i64 = if cpus >= 4 { idle_ram_target } else { 50 };
+            configured
+                .max(cpu_floor)
+                .clamp(DEFAULT_NANOSTORE_DETECTION_BATCH_SIZE, MAX_NANOSTORE_DETECTION_BATCH_SIZE)
+        }
+    }
+}
+
+/// Resolve the dynamic progressive chunk size for complex (`Heavy`) scheduled rules (DuckDB,
+/// subsearches, `unmapped.*`, cold Parquet, wide catch-up). Keeps heavy rules bounded under
+/// pressure while opening up when the container is healthy and interactive search is idle,
+/// releasing PostgreSQL claims progressively after each chunk.
+pub(crate) fn resolve_dynamic_heavy_chunk_size(
+    mem_mib: u64,
+    cpus: usize,
+    pressure: nanosiem_search::nano_ocsf::PressureState,
+    interactive_idle: bool,
+) -> usize {
+    use nanosiem_search::nano_ocsf::PressureState;
+
+    let eff_cpus = cpus.max(1);
+    match pressure {
+        PressureState::Hot => 2,
+        PressureState::Warm => 4,
+        PressureState::Normal => {
+            if !interactive_idle {
+                return if mem_mib <= 2_560 { 4 } else { 6 }.min(eff_cpus.max(2));
+            }
+            let ram_target = if mem_mib <= 2_560 {
+                4
+            } else if mem_mib <= 5_120 {
+                8
+            } else if mem_mib <= 12_288 {
+                12
+            } else {
+                16
+            };
+            ram_target.min(eff_cpus.saturating_mul(2).max(4))
+        }
+    }
+}
+
+/// Evaluate one group of claimed `Dataset::Logs` rules via shared-scan execution, persist alerts
+/// through [`NanoSignalProcessor::process_tier1_alerts`], and map every rule to a
+/// [`CompletedNanoRule`] ready for immediate claim release.
+async fn evaluate_log_rule_group_and_collect(
+    nano_ocsf: &Arc<nanosiem_search::NanoOcsfBackend>,
+    signal_processor: &Arc<nanosiem_search::nano_ocsf::signals::NanoSignalProcessor>,
+    log_rules: Vec<(
+        nanosiem_core::models::DetectionRule,
+        nanosiem_search::nano_ocsf::NanoOcsfRuleSpec,
+        NanoRuleWindowPlan,
+    )>,
+    batch_window_end: chrono::DateTime<chrono::Utc>,
+    max_catchup_secs: u64,
+) -> Vec<CompletedNanoRule> {
+    use std::collections::{HashMap, HashSet};
+
+    if log_rules.is_empty() {
+        return Vec::new();
+    }
+
+    let batch_specs: Vec<nanosiem_search::nano_ocsf::NanoOcsfRuleSpec> = log_rules
+        .iter()
+        .map(|(_, spec, _)| spec.clone())
+        .collect();
+    let last_run_ms_by_rule: HashMap<String, i64> = log_rules
+        .iter()
+        .filter_map(|(r, _, _)| {
+            r.last_run_at
+                .map(|ts| (r.id.to_string(), ts.timestamp_millis()))
+        })
+        .collect();
+    let planned_windows_by_rule: HashMap<String, (i64, i64)> = log_rules
+        .iter()
+        .map(|(r, _, plan)| {
+            (
+                r.id.to_string(),
+                (
+                    plan.window_start.timestamp_millis(),
+                    plan.window_end.timestamp_millis(),
+                ),
+            )
+        })
+        .collect();
+    let nano_batch = Arc::clone(nano_ocsf);
+    let batch_end_ms = batch_window_end.timestamp_millis();
+
+    let mut out: Vec<CompletedNanoRule> = Vec::with_capacity(log_rules.len());
+    match tokio::task::spawn_blocking(move || {
+        evaluate_scheduled_log_rules_shared_with_windows(
+            &nano_batch,
+            &batch_specs,
+            batch_end_ms,
+            &planned_windows_by_rule,
+            &last_run_ms_by_rule,
+            max_catchup_secs,
+        )
+    })
+    .await
+    {
+        Ok(Ok(mut batch_report)) => {
+            batch_report.alerts = filter_out_replay_alerts(batch_report.alerts);
+            let rules_by_id: HashMap<String, &nanosiem_core::models::DetectionRule> = log_rules
+                .iter()
+                .map(|(r, _, _)| (r.id.to_string(), r))
+                .collect();
+            // Always invoke `process_tier1_alerts` even when `alerts.is_empty()`
+            // so pending `2004` findings retry buffer / PG outbox drains on quiet ticks!
+            let tier1_rep = signal_processor
+                .process_tier1_alerts(&rules_by_id, &batch_report.alerts)
+                .await;
+            if batch_report.truncated {
+                tracing::warn!(
+                    truncated_alerts = batch_report.truncated_alerts,
+                    truncated_rules = ?batch_report.truncated_rules,
+                    scan_cap_truncated_rules = ?batch_report.scan_cap_truncated_rules,
+                    "Nanostore scheduled detection batch reported alert or scan-cap truncation"
+                );
+            }
+            let mut err_by_rule: HashMap<String, String> = HashMap::new();
+            for err in batch_report.errors {
+                err_by_rule.entry(err.rule_id).or_insert(err.error);
+            }
+            let mut alert_counts: HashMap<String, usize> = HashMap::new();
+            for alert in &batch_report.alerts {
+                *alert_counts.entry(alert.rule_id.clone()).or_insert(0) += 1;
+            }
+            let storm_truncated_set: HashSet<String> =
+                batch_report.truncated_rules.into_iter().collect();
+            let scan_truncated_set: HashSet<String> =
+                batch_report.scan_cap_truncated_rules.into_iter().collect();
+            let alert_cap_resume_ms = batch_report.alert_cap_resume_ms;
+            for (rule, _, batch_plan) in log_rules {
+                let rid = rule.id.to_string();
+                let eval_err = err_by_rule.remove(&rid);
+                let alert_cnt = alert_counts.get(&rid).copied().unwrap_or(0);
+                let res = evaluate_tier1_batch_rule_outcome(&rid, eval_err, alert_cnt, &tier1_rep);
+                let partial_note = build_partial_truncation_warning(
+                    storm_truncated_set.contains(&rid),
+                    scan_truncated_set.contains(&rid),
+                    batch_report.truncated_alerts,
+                );
+                // R2 G2 (A4.1, A4.3, A4.5): a capped run must not advance the
+                // watermark past what it covered.
+                let advance_to = capped_run_advance_point(
+                    batch_plan.window_start,
+                    batch_plan.window_end,
+                    storm_truncated_set.contains(&rid),
+                    alert_cap_resume_ms.get(&rid).copied(),
+                    scan_truncated_set.contains(&rid),
+                );
+                out.push((rule, advance_to, res, batch_plan.coverage_gap, partial_note));
+            }
+        }
+        Ok(Err(err)) => {
+            let err_msg = err.to_string();
+            for (rule, _, batch_plan) in log_rules {
+                out.push((rule, batch_plan.window_end, Err(err_msg.clone()), None, None));
+            }
+        }
+        Err(err) => {
+            let err_msg = format!("detection batch worker panicked: {err}");
+            for (rule, _, batch_plan) in log_rules {
+                out.push((rule, batch_plan.window_end, Err(err_msg.clone()), None, None));
+            }
+        }
+    }
+    out
+}
+
+struct BreakerSkippedNanoRule {
+    rule: nanosiem_core::models::DetectionRule,
+    until: chrono::DateTime<chrono::Utc>,
+    reason: nanosiem_core::detection::service::circuit_breaker::BreakerTripReason,
+    consecutive_failures: u32,
+    consecutive_storms: u32,
+}
+
+/// Batch-fetch current `schedule_cron` values and concurrently release PG claims for rules skipped
+/// by the per-rule circuit breaker (Wave 2 #8).
+async fn release_nanostore_breaker_skipped_rules(
+    rule_repo: &nanosiem_core::db::repository::DetectionRuleRepository,
+    node_id: &str,
+    phase_cap_secs: u64,
+    default_lookback_minutes: i64,
+    pool_max_connections: u32,
+    skipped_rules: Vec<BreakerSkippedNanoRule>,
+) {
+    use futures::{stream, StreamExt};
+    use nanosiem_core::db::repository::detection_rules::{BatchClaimReleaseItem, ClaimRelease};
+    use nanosiem_core::detection::scheduler::calculate_next_run_phased;
+
+    if skipped_rules.is_empty() {
+        return;
+    }
+    let release_concurrency = resolve_nanostore_claim_release_concurrency(pool_max_connections);
+
+    let ids: Vec<uuid::Uuid> = skipped_rules.iter().map(|s| s.rule.id).collect();
+    let cron_map = rule_repo.get_schedule_crons(&ids).await.unwrap_or_default();
+
+    let mut batch_without_gap: Vec<BatchClaimReleaseItem> = Vec::new();
+    let mut with_gap = Vec::new();
+    let release_now = chrono::Utc::now();
+
+    for skipped in skipped_rules {
+        let current_cron = cron_map
+            .get(&skipped.rule.id)
+            .cloned()
+            .flatten()
+            .or_else(|| skipped.rule.schedule_cron.clone());
+        let phased_next = match current_cron.as_deref() {
+            Some(cron) => {
+                calculate_next_run_phased(cron, release_now, skipped.rule.id, phase_cap_secs)
+            }
+            None => release_now + chrono::Duration::minutes(5),
+        };
+        let breaker_gap = build_breaker_skip_coverage_gap(
+            &skipped.rule,
+            release_now,
+            skipped.until,
+            skipped.reason,
+            skipped.consecutive_failures,
+            skipped.consecutive_storms,
+            default_lookback_minutes,
+        );
+        let next_run_at = phased_next.max(skipped.until);
+        if let Some(gap) = breaker_gap {
+            metrics::counter!(
+                "nanosiem_detection_coverage_gaps_total",
+                "class" => "circuit_breaker"
+            )
+            .increment(1);
+            with_gap.push((skipped.rule, next_run_at, gap));
+        } else {
+            batch_without_gap.push(BatchClaimReleaseItem {
+                rule_id: skipped.rule.id,
+                next_run_at,
+                advance_last_run_to: None,
+                catchup_size_failures: 0,
+                consecutive_failures: skipped.rule.consecutive_failures,
+                failing_since: skipped.rule.failing_since,
+                failure_class: None,
+                error: None,
+            });
+        }
+    }
+
+    if !batch_without_gap.is_empty() {
+        if let Err(err) = rule_repo.release_claims_batch(node_id, &batch_without_gap).await {
+            tracing::warn!(
+                count = batch_without_gap.len(),
+                error = %err,
+                "Batched breaker-skip claim release failed; falling back to concurrent per-rule release"
+            );
+            stream::iter(batch_without_gap)
+                .map(|item| async move {
+                    let release = ClaimRelease {
+                        next_run_at: item.next_run_at,
+                        advance_last_run_to: item.advance_last_run_to,
+                        catchup_size_failures: item.catchup_size_failures,
+                        consecutive_failures: item.consecutive_failures,
+                        failing_since: item.failing_since,
+                        failure_class: item.failure_class.as_deref(),
+                        error: item.error.as_deref(),
+                        coverage_gap: None,
+                    };
+                    if let Err(row_err) = rule_repo.release_claim(item.rule_id, node_id, &release).await {
+                        tracing::warn!(
+                            rule_id = %item.rule_id,
+                            error = %row_err,
+                            "Failed to release claim for circuit-breaker-skipped nanostore detection rule"
+                        );
+                    }
+                })
+                .buffer_unordered(release_concurrency)
+                .for_each(|()| async {})
+                .await;
+        }
+    }
+
+    if !with_gap.is_empty() {
+        stream::iter(with_gap)
+            .map(|(rule, next_run_at, gap)| async move {
+                let release = ClaimRelease {
+                    next_run_at,
+                    advance_last_run_to: None,
+                    catchup_size_failures: 0,
+                    consecutive_failures: rule.consecutive_failures,
+                    failing_since: rule.failing_since,
+                    failure_class: None,
+                    error: None,
+                    coverage_gap: Some(&gap),
+                };
+                if let Err(err) = rule_repo.release_claim(rule.id, node_id, &release).await {
+                    tracing::warn!(
+                        rule_id = %rule.id,
+                        error = %err,
+                        "Failed to release claim for circuit-breaker-skipped nanostore detection rule"
+                    );
+                }
+            })
+            .buffer_unordered(release_concurrency)
+            .for_each(|()| async {})
+            .await;
+    }
+}
+
+/// Record circuit-breaker outcomes and batch-release PostgreSQL `SKIP LOCKED` claims for completed
+/// `nano/spool` Tier-1 scheduled rules (`Wave 2 #8`: 1 `get_schedule_crons` query + 1 `UNNEST`
+/// `release_claims_batch` query instead of `2N` serial PG queries, with pool-capped
+/// `buffer_unordered` fallback for rules carrying coverage gaps or on batch error).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn release_nanostore_completed_rules(
+    rule_repo: &nanosiem_core::db::repository::DetectionRuleRepository,
+    rule_breaker: &nanosiem_core::detection::service::circuit_breaker::RuleCircuitBreaker,
+    health_repo: &nanosiem_core::system_health::SystemHealthRepository,
+    node_id: &str,
+    phase_cap_secs: u64,
+    storm_threshold: usize,
+    pool_max_connections: u32,
+    completed_rules: Vec<CompletedNanoRule>,
+) {
+    use futures::{stream, StreamExt};
+    use nanosiem_core::db::repository::detection_rules::{BatchClaimReleaseItem, ClaimRelease};
+    use nanosiem_core::detection::scheduler::calculate_next_run_phased;
+
+    if completed_rules.is_empty() {
+        return;
+    }
+    let release_concurrency = resolve_nanostore_claim_release_concurrency(pool_max_connections);
+
+    // Batch-fetch current `schedule_cron` values in ONE query (`WHERE id = ANY($1)`) to honor any
+    // mid-execution cron edit without N serial PG round-trips.
+    let rule_ids: Vec<uuid::Uuid> = completed_rules.iter().map(|(r, _, _, _, _)| r.id).collect();
+    let cron_map = rule_repo
+        .get_schedule_crons(&rule_ids)
+        .await
+        .unwrap_or_default();
+
+    let mut batch_without_gap: Vec<BatchClaimReleaseItem> =
+        Vec::with_capacity(completed_rules.len());
+    let mut with_gap: Vec<(
+        BatchClaimReleaseItem,
+        nanosiem_core::db::repository::detection_rules::DetectionCoverageGap,
+    )> = Vec::new();
+
+    for (rule, window_end, eval_result, rule_coverage_gap, partial_warning) in completed_rules {
+        let current_cron = cron_map
+            .get(&rule.id)
+            .cloned()
+            .flatten()
+            .or_else(|| rule.schedule_cron.clone());
+        let release_now = chrono::Utc::now();
+        let breaker_transition = record_nano_rule_breaker_outcome(
+            rule_breaker,
+            Some(health_repo),
+            &rule,
+            &eval_result,
+            storm_threshold,
+            release_now,
+        )
+        .await;
+        let mut next_run_at = match current_cron.as_deref() {
+            Some(cron) => calculate_next_run_phased(cron, release_now, rule.id, phase_cap_secs),
+            None => release_now + chrono::Duration::minutes(5),
+        };
+        if let nanosiem_core::detection::service::circuit_breaker::BreakerTransition::Tripped {
+            until,
+            ..
+        } = breaker_transition
+        {
+            next_run_at = next_run_at.max(until);
+        }
+
+        match eval_result {
+            Ok(_) => {
+                if let Some(ref gap) = rule_coverage_gap {
+                    metrics::counter!(
+                        "nanosiem_detection_coverage_gaps_total",
+                        "class" => "catchup_horizon"
+                    )
+                    .increment(1);
+                    tracing::warn!(
+                        rule_id = %rule.id,
+                        rule_name = %rule.name,
+                        gap_start = %gap.window_start,
+                        gap_end = %gap.window_end,
+                        reason = %gap.error_message,
+                        "Nanostore scheduled rule catch-up exceeded max horizon; recorded coverage gap"
+                    );
+                }
+                if let Some(ref warn_msg) = partial_warning {
+                    metrics::counter!("nanosiem_detection_partial_runs_total").increment(1);
+                    tracing::warn!(
+                        rule_id = %rule.id,
+                        rule_name = %rule.name,
+                        partial = %warn_msg,
+                        "Nanostore scheduled rule run completed with partial coverage warning"
+                    );
+                }
+                let item = BatchClaimReleaseItem {
+                    rule_id: rule.id,
+                    next_run_at,
+                    advance_last_run_to: Some(window_end),
+                    catchup_size_failures: 0,
+                    consecutive_failures: 0,
+                    failing_since: None,
+                    failure_class: None,
+                    error: partial_warning,
+                };
+                if let Some(gap) = rule_coverage_gap {
+                    with_gap.push((item, gap));
+                } else {
+                    batch_without_gap.push(item);
+                }
+            }
+            Err(err_msg) => {
+                tracing::warn!(
+                    rule_id = %rule.id,
+                    rule_name = %rule.name,
+                    error = %err_msg,
+                    "Nanostore scheduled rule evaluation failed"
+                );
+                batch_without_gap.push(BatchClaimReleaseItem {
+                    rule_id: rule.id,
+                    next_run_at,
+                    advance_last_run_to: None,
+                    catchup_size_failures: 0,
+                    consecutive_failures: rule.consecutive_failures.saturating_add(1),
+                    failing_since: rule.failing_since.or(Some(window_end)),
+                    failure_class: Some("query".to_string()),
+                    error: Some(err_msg),
+                });
+            }
+        }
+    }
+
+    // 1. Batch-release all rules without coverage gaps in ONE PG `UNNEST` statement (falling back
+    //    to bounded `buffer_unordered(16)` per-rule release if the batch update errors).
+    if !batch_without_gap.is_empty() {
+        if let Err(err) = rule_repo.release_claims_batch(node_id, &batch_without_gap).await {
+            tracing::warn!(
+                count = batch_without_gap.len(),
+                error = %err,
+                "Batched nanostore claim release failed; falling back to concurrent per-rule release"
+            );
+            stream::iter(batch_without_gap)
+                .map(|item| async move {
+                    let release = ClaimRelease {
+                        next_run_at: item.next_run_at,
+                        advance_last_run_to: item.advance_last_run_to,
+                        catchup_size_failures: item.catchup_size_failures,
+                        consecutive_failures: item.consecutive_failures,
+                        failing_since: item.failing_since,
+                        failure_class: item.failure_class.as_deref(),
+                        error: item.error.as_deref(),
+                        coverage_gap: None,
+                    };
+                    if let Err(row_err) =
+                        rule_repo.release_claim(item.rule_id, node_id, &release).await
+                    {
+                        tracing::warn!(
+                            rule_id = %item.rule_id,
+                            error = %row_err,
+                            "Failed to release nanostore detection rule claim"
+                        );
+                    }
+                })
+                .buffer_unordered(release_concurrency)
+                .for_each(|()| async {})
+                .await;
+        }
+    }
+
+    // 2. Release rules carrying `coverage_gap` concurrently via pool-capped `buffer_unordered`
+    //    (atomic `WITH released ... INSERT INTO detection_coverage_gaps`).
+    if !with_gap.is_empty() {
+        stream::iter(with_gap)
+            .map(|(item, gap)| async move {
+                let release = ClaimRelease {
+                    next_run_at: item.next_run_at,
+                    advance_last_run_to: item.advance_last_run_to,
+                    catchup_size_failures: item.catchup_size_failures,
+                    consecutive_failures: item.consecutive_failures,
+                    failing_since: item.failing_since,
+                    failure_class: item.failure_class.as_deref(),
+                    error: item.error.as_deref(),
+                    coverage_gap: Some(&gap),
+                };
+                if let Err(err) = rule_repo.release_claim(item.rule_id, node_id, &release).await {
+                    tracing::warn!(
+                        rule_id = %item.rule_id,
+                        error = %err,
+                        "Failed to release nanostore detection rule claim with coverage gap"
+                    );
+                }
+            })
+            .buffer_unordered(release_concurrency)
+            .for_each(|()| async {})
+            .await;
+    }
+}
+
+/// Leader-fenced commit helper for RealTime gap reconciliation (`Wave 2 P0 #2`).
+///
+/// Fails closed if leadership is lost BEFORE or AFTER `process_tier1_alerts`, guaranteeing we
+/// NEVER compute or apply `GapReconcileDecision` / clear `pending_gap_snapshot` unless alerts
+/// were actually committed while holding leadership.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_realtime_gap_sweep_as_leader(
+    fence: &nanosiem_core::leader::LeaderFence,
+    pool: &sqlx::PgPool,
+    signal_processor: &nanosiem_search::nano_ocsf::signals::NanoSignalProcessor,
+    rules_by_id: &std::collections::HashMap<String, &nanosiem_core::models::DetectionRule>,
+    report: &nanosiem_search::nano_ocsf::detections::DetectionTickReport,
+    pending_gap_snapshot: Option<&nanosiem_search::nano_ocsf::signals::PendingTier0Gap>,
+    reason: &str,
+    gap_start_ms: i64,
+    sweep_end_ms: i64,
+    now_ms: i64,
+    rt_rule_count: usize,
+    last_tier0_safety_reconcile_ms: &mut i64,
+) -> bool {
+    if !fence.still_leader(pool).await {
+        return false;
+    }
+    let sweep_truncated =
+        !report.truncated_rules.is_empty() || !report.scan_cap_truncated_rules.is_empty();
+    let rep = signal_processor
+        .process_tier1_alerts(rules_by_id, &report.alerts)
+        .await;
+    let alerts_created = rep.alerts_created;
+    let failed_alerts = rep.failed_alerts;
+
+    if !fence.still_leader(pool).await {
+        return false;
+    }
+    let decision =
+        decide_realtime_gap_reconciliation(gap_start_ms, sweep_end_ms, report, failed_alerts);
+    match decision {
+        GapReconcileDecision::FullClear {
+            scanned_from_ms,
+            scanned_to_ms,
+        } => {
+            if sweep_end_ms >= now_ms {
+                *last_tier0_safety_reconcile_ms = now_ms;
+            }
+            let cleared_all = if let Some(gap_snap) = pending_gap_snapshot {
+                signal_processor
+                    .mark_tier0_gap_interval_reconciled(gap_snap, scanned_from_ms, scanned_to_ms)
+                    .await
+            } else {
+                true
+            };
+            tracing::info!(
+                reason = %reason,
+                gap_start_ms,
+                window_end_ms = sweep_end_ms,
+                realtime_rules = rt_rule_count,
+                alerts_recovered = alerts_created,
+                gap_fully_cleared = cleared_all,
+                "Completed Tier-1 RealTime gap catch-up reconciliation sweep"
+            );
+        }
+        GapReconcileDecision::NarrowUncoveredPrefix {
+            scanned_from_ms,
+            scanned_to_ms,
+        } => {
+            if let Some(gap_snap) = pending_gap_snapshot {
+                let _ = signal_processor
+                    .mark_tier0_gap_interval_reconciled(gap_snap, scanned_from_ms, scanned_to_ms)
+                    .await;
+            }
+            tracing::warn!(
+                reason = %reason,
+                gap_start_ms,
+                scanned_from_ms,
+                window_end_ms = scanned_to_ms,
+                coverage_gaps = report.coverage_gaps.len(),
+                alerts_recovered = alerts_created,
+                "Tier-1 RealTime gap catch-up hit max_catchup_secs horizon; reconciled newer suffix and retained uncovered earlier prefix for next bounded pass"
+            );
+        }
+        GapReconcileDecision::RetainUnchanged => {
+            tracing::warn!(
+                reason = %reason,
+                gap_start_ms,
+                window_end_ms = sweep_end_ms,
+                eval_errors = report.errors.len(),
+                coverage_gaps = report.coverage_gaps.len(),
+                failed_alerts,
+                sweep_truncated,
+                "Tier-1 RealTime gap catch-up reconciliation had errors, non-horizon coverage gaps, or truncation; retaining gap for retry"
+            );
+        }
+    }
+    true
+}
+
+/// Leader-fenced commit helper for 72h late-arrival backchecks (`Wave 2 P0 #2`).
+///
+/// Fails closed immediately if `fence.still_leader(pool)` is `false` BEFORE or AFTER
+/// `process_tier1_alerts`, guaranteeing `leader_backcheck_state` and `backcheck_watermark_dirty`
+/// are NEVER mutated unless alerts actually ran and succeeded while still leader!
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_late_arrival_backcheck_as_leader(
+    fence: &nanosiem_core::leader::LeaderFence,
+    pool: &sqlx::PgPool,
+    signal_processor: &nanosiem_search::nano_ocsf::signals::NanoSignalProcessor,
+    scheduled_log_rules: &[nanosiem_core::models::DetectionRule],
+    updated_state: ScheduledBackcheckState,
+    bc_alerts: &[nanosiem_search::nano_ocsf::detections::NanoDetectionAlert],
+    bc_windows: usize,
+    leader_backcheck_state: &mut ScheduledBackcheckState,
+    backcheck_watermark_dirty: &mut bool,
+    last_persisted_backcheck_tick_ms: &mut Option<i64>,
+) -> bool {
+    if !fence.still_leader(pool).await {
+        return false;
+    }
+    let rules_by_id: std::collections::HashMap<String, &nanosiem_core::models::DetectionRule> =
+        scheduled_log_rules
+            .iter()
+            .map(|r| (r.id.to_string(), r))
+            .collect();
+    let rep = signal_processor
+        .process_tier1_alerts(&rules_by_id, bc_alerts)
+        .await;
+    if rep.failed_alerts > 0 {
+        tracing::warn!(
+            backcheck_windows = bc_windows,
+            failed_alerts = rep.failed_alerts,
+            transient_errors = rep.transient_errors,
+            "Nanostore 72h late-arrival back-check had PG alert commit failures; holding back-check watermarks for retry"
+        );
+        return true;
+    }
+    if !bc_alerts.is_empty() {
+        tracing::info!(
+            backcheck_windows = bc_windows,
+            pending_segments = updated_state.pending_segment_evaluated.len(),
+            alerts_persisted = rep.alerts_created,
+            live_matches = rep.live_matches_recorded,
+            findings_2004 = rep.findings_emitted,
+            "Nanostore 72h late-arrival back-check pass completed"
+        );
+    }
+
+    if !fence.still_leader(pool).await {
+        return false;
+    }
+    let watermarks_changed = !updated_state.watermarks_equal(leader_backcheck_state);
+    *leader_backcheck_state = updated_state;
+    if watermarks_changed {
+        *backcheck_watermark_dirty = true;
+    }
+
+    if *backcheck_watermark_dirty {
+        match persist_tier1_backcheck_state(pool, leader_backcheck_state).await {
+            Ok(()) => {
+                *backcheck_watermark_dirty = false;
+                *last_persisted_backcheck_tick_ms = leader_backcheck_state.last_tick_ms;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    seen_segments = leader_backcheck_state.seen_segment_ids.len(),
+                    pending_segments = leader_backcheck_state.pending_segment_evaluated.len(),
+                    "Failed to persist nanostore Tier-1 back-check watermarks; will retry next tick"
+                );
+            }
+        }
+    } else if let Some(tick_ms) = leader_backcheck_state.last_tick_ms {
+        if should_persist_tier1_backcheck_heartbeat(*last_persisted_backcheck_tick_ms, tick_ms) {
+            match persist_tier1_backcheck_heartbeat(pool, tick_ms).await {
+                Ok(()) => {
+                    *last_persisted_backcheck_tick_ms = Some(tick_ms);
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "Failed to persist Tier-1 back-check heartbeat; will retry later"
+                    );
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Decoupled leader-fenced 72h late-arrival back-check & 15m RealTime safety-net task
+/// (`nano/spool` Wave 2 #7). Runs independently of the 5s Tier-1 scheduled rule loop so heavy
+/// multi-window backchecks or RT catch-up sweeps NEVER freeze Tier-1 scheduled claims.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_nano_ocsf_backcheck_scheduler(
+    pool: sqlx::PgPool,
+    nano_ocsf: Arc<nanosiem_search::NanoOcsfBackend>,
+    signal_processor: Arc<nanosiem_search::nano_ocsf::signals::NanoSignalProcessor>,
+    node_id: String,
+    fence: nanosiem_core::leader::LeaderFence,
+    shutdown: nanosiem_core::shutdown::ShutdownToken,
+    backcheck_config: nanosiem_search::nano_ocsf::detections::LateArrivalBackcheckConfig,
+    backcheck_interval: std::time::Duration,
+    default_lookback_minutes: i64,
+    max_catchup_secs: u64,
+    tier0_safety_reconcile_secs: u64,
+) -> tokio::task::JoinHandle<()> {
+    use nanosiem_core::db::repository::DetectionRuleRepository;
+    use nanosiem_core::settings::DeveloperSettingsRepository;
+    use nanosiem_search::nano_ocsf::detections::{NanoOcsfDetectionRunner, NanoOcsfRuleSpec};
+    use nanosiem_search::nano_ocsf::signals::is_tier0_realtime_eligible;
+    use std::collections::{HashMap, HashSet};
+
+    let runner = Arc::new(NanoOcsfDetectionRunner::with_config(
+        Arc::clone(&nano_ocsf),
+        backcheck_config.clone(),
+    ));
+    let effective_interval =
+        backcheck_interval.max(std::time::Duration::from_secs(DEFAULT_NANOSTORE_BACKCHECK_INTERVAL_SECS));
+
+    tokio::spawn(async move {
+        let rule_repo = DetectionRuleRepository::new(pool.clone());
+        let dev_settings = DeveloperSettingsRepository::new(pool.clone());
+
+        // P1-10 / NEW-P0-4 / W10-P1-5: Seed `runner`'s internal seen segments on startup inside
+        // this decoupled task so seeding never delays Tier-1 scheduled claims either.
+        if !shutdown.is_cancelled() {
+            let runner_seed = Arc::clone(&runner);
+            match tokio::task::spawn_blocking(move || runner_seed.seed_seen_segments()).await {
+                Ok(Ok(count)) => {
+                    tracing::info!(
+                        node_id = %node_id,
+                        seeded_segments = count,
+                        "Seeded nanostore decoupled backcheck runner seen segments on startup"
+                    );
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "Failed to seed nanostore backcheck runner seen segments on startup");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Seed seen segments blocking worker failed");
+                }
+            }
+        }
+
+        let mut leader_backcheck_state = ScheduledBackcheckState::default();
+        let mut was_backcheck_leader = false;
+        let mut backcheck_watermark_dirty = false;
+        let mut last_persisted_backcheck_tick_ms: Option<i64> = None;
+        let mut last_tier0_safety_reconcile_ms: i64 = chrono::Utc::now().timestamp_millis();
+
+        let mut interval = tokio::time::interval(effective_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        tracing::info!(
+            node_id = %node_id,
+            backcheck_interval_secs = effective_interval.as_secs(),
+            tier0_safety_reconcile_secs,
+            max_late_arrival_hours = backcheck_config.max_late_arrival_hours,
+            max_backcheck_windows_per_tick = backcheck_config.max_backcheck_windows_per_tick,
+            "Decoupled nanostore leader late-arrival backcheck & RT safety-net loop running"
+        );
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                _ = interval.tick() => {}
+            }
+
+            match dev_settings.is_detection_scheduler_enabled().await {
+                Ok(false) => {
+                    tracing::debug!(
+                        "Detection scheduler disabled via developer settings; skipping nanostore backcheck pass"
+                    );
+                    continue;
+                }
+                Ok(true) => {}
+                Err(error) => {
+                    tracing::debug!(%error, "Could not read detection scheduler toggle in backcheck loop; proceeding");
+                }
+            }
+
+            if !fence.still_leader(&pool).await {
+                was_backcheck_leader = false;
+                continue;
+            }
+
+            let tenant_id = crate::handlers::parsers_forge::resolve_deployment_tenant_id();
+
+            // NAN-6063 / W10-P1-5: Reload durable Tier-1 back-check watermarks from PostgreSQL
+            // whenever this replica acquires leadership (initial boot OR failover).
+            if !was_backcheck_leader {
+                let nano_seed = Arc::clone(&nano_ocsf);
+                let horizon_cutoff_ms = chrono::Utc::now().timestamp_millis().saturating_sub(
+                    (backcheck_config.max_late_arrival_hours as i64).saturating_mul(3_600_000),
+                );
+                let live_segment_ids = match tokio::task::spawn_blocking(move || {
+                    collect_live_segment_ids_for_backcheck_within_horizon(
+                        &nano_seed,
+                        horizon_cutoff_ms,
+                    )
+                })
+                .await
+                {
+                    Ok(ids) => ids,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "Collect live segments blocking worker failed on leadership acquisition"
+                        );
+                        HashSet::new()
+                    }
+                };
+                match load_or_seed_tier1_backcheck_state(&pool, &live_segment_ids).await {
+                    Ok((state, bootstrapped)) => {
+                        tracing::info!(
+                            node_id = %node_id,
+                            bootstrapped,
+                            seen_segments = state.seen_segment_ids.len(),
+                            pending_segments = state.pending_segment_evaluated.len(),
+                            "Hydrated nanostore Tier-1 back-check watermarks on leadership acquisition"
+                        );
+                        last_persisted_backcheck_tick_ms = state.last_tick_ms;
+                        leader_backcheck_state = state;
+                        was_backcheck_leader = true;
+                        backcheck_watermark_dirty = false;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "Failed to hydrate nanostore Tier-1 back-check watermarks from PostgreSQL; will retry next tick before running backchecks"
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            if shutdown.is_cancelled() {
+                break;
+            }
+
+            let tier0_active = !crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(&pool)
+                .await
+                .is_empty()
+                || nanosiem_core::nanostore_control_plane::has_active_pg_ingest_nodes(&pool).await;
+            let active_rules = match rule_repo.list_active().await {
+                Ok(rules) => rules,
+                Err(error) => {
+                    tracing::debug!(%error, "Failed to load active rules for leader back-check pass");
+                    continue;
+                }
+            };
+
+            // (a) RealTime fallback when no Tier-0 ingest endpoint is configured, OR Tier-1 gap
+            //     reconciliation / 15m safety-net sweep when Tier-0 is active (`A4.2`).
+            let rt_rules: Vec<nanosiem_core::models::DetectionRule> = active_rules
+                .iter()
+                .filter(|rule| is_tier0_realtime_eligible(rule))
+                .cloned()
+                .collect();
+            if !rt_rules.is_empty() {
+                let default_suppression_secs =
+                    signal_processor.config().default_suppression_window_secs;
+                if !tier0_active {
+                    let specs: Vec<NanoOcsfRuleSpec> = rt_rules
+                        .iter()
+                        .map(|r| {
+                            let mut spec = detection_rule_to_nano_spec_with_suppression(
+                                r,
+                                default_lookback_minutes,
+                                &tenant_id,
+                                default_suppression_secs,
+                            );
+                            spec.npl_query = append_exclude_nano_replay_filter(&spec.npl_query);
+                            spec
+                        })
+                        .collect();
+                    let rules_by_id: HashMap<String, &nanosiem_core::models::DetectionRule> =
+                        rt_rules.iter().map(|r| (r.id.to_string(), r)).collect();
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let runner_clone = Arc::clone(&runner);
+                    if let Ok(Ok(mut report)) =
+                        tokio::task::spawn_blocking(move || runner_clone.tick(&specs, now_ms)).await
+                    {
+                        report.alerts = filter_out_replay_alerts(report.alerts);
+                        if fence.still_leader(&pool).await {
+                            let rep = signal_processor
+                                .process_tier1_alerts(&rules_by_id, &report.alerts)
+                                .await;
+                            if rep.failed_alerts > 0 {
+                                let forgotten = runner.forget_dedup_hashes(
+                                    report
+                                        .alerts
+                                        .iter()
+                                        .filter(|a| rep.failed_rule_ids.contains(&a.rule_id))
+                                        .map(|a| a.dedup_hash.as_str()),
+                                );
+                                tracing::warn!(
+                                    failed_alerts = rep.failed_alerts,
+                                    transient_errors = rep.transient_errors,
+                                    requeued_alerts = forgotten,
+                                    "Tier-1 RealTime fallback had transient PG alert persistence failures; failed alerts will be emitted again next tick"
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let pending_gap = signal_processor.load_pending_tier0_gap_state().await;
+                    let safety_due = tier0_safety_reconcile_secs > 0
+                        && now_ms.saturating_sub(last_tier0_safety_reconcile_ms)
+                            >= (tier0_safety_reconcile_secs as i64).saturating_mul(1_000);
+                    let catchup_window: Option<(
+                        i64,
+                        i64,
+                        String,
+                        Option<nanosiem_search::nano_ocsf::signals::PendingTier0Gap>,
+                    )> = if let Some(gap) = pending_gap {
+                        let sweep_end_ms = gap
+                            .gap_end_ms
+                            .map_or(now_ms, |e| e.min(now_ms))
+                            .max(gap.gap_start_ms);
+                        Some((gap.gap_start_ms, sweep_end_ms, gap.reason.clone(), Some(gap)))
+                    } else if safety_due {
+                        Some((
+                            last_tier0_safety_reconcile_ms.saturating_sub(5_000),
+                            now_ms,
+                            "periodic_safety_net".to_string(),
+                            None,
+                        ))
+                    } else {
+                        None
+                    };
+
+                    if let Some((gap_start_ms, sweep_end_ms, reason, pending_gap_snapshot)) =
+                        catchup_window
+                    {
+                        let specs: Vec<NanoOcsfRuleSpec> = rt_rules
+                            .iter()
+                            .map(|r| {
+                                let mut spec = detection_rule_to_nano_spec_with_suppression(
+                                    r,
+                                    default_lookback_minutes,
+                                    &tenant_id,
+                                    default_suppression_secs,
+                                );
+                                spec.npl_query =
+                                    append_exclude_nano_replay_filter(&spec.npl_query);
+                                spec
+                            })
+                            .collect();
+                        let rules_by_id: HashMap<String, &nanosiem_core::models::DetectionRule> =
+                            rt_rules.iter().map(|r| (r.id.to_string(), r)).collect();
+                        let nano_rt = Arc::clone(&nano_ocsf);
+                        let catchup_res = tokio::task::spawn_blocking(move || {
+                            evaluate_realtime_gap_catchup_shared(
+                                &nano_rt,
+                                &specs,
+                                gap_start_ms,
+                                sweep_end_ms,
+                                max_catchup_secs,
+                            )
+                        })
+                        .await;
+                        match catchup_res {
+                            Ok(Ok(mut report)) => {
+                                report.alerts = filter_out_replay_alerts(report.alerts);
+                                report.alerts = filter_already_matched_realtime_catchup_alerts(
+                                    &pool,
+                                    gap_start_ms,
+                                    report.alerts,
+                                )
+                                .await;
+                                if !commit_realtime_gap_sweep_as_leader(
+                                    &fence,
+                                    &pool,
+                                    &signal_processor,
+                                    &rules_by_id,
+                                    &report,
+                                    pending_gap_snapshot.as_ref(),
+                                    &reason,
+                                    gap_start_ms,
+                                    sweep_end_ms,
+                                    now_ms,
+                                    rt_rules.len(),
+                                    &mut last_tier0_safety_reconcile_ms,
+                                )
+                                .await
+                                {
+                                    was_backcheck_leader = false;
+                                    continue;
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    reason = %reason,
+                                    gap_start_ms,
+                                    error = %err,
+                                    "Tier-1 RealTime gap catch-up reconciliation failed; retaining gap for retry"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    reason = %reason,
+                                    error = %err,
+                                    "Tier-1 RealTime gap catch-up worker panicked; retaining gap for retry"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            if shutdown.is_cancelled() {
+                break;
+            }
+
+            // (b) 72h late-arrival back-checks for newly arrived late segments on scheduled log rules.
+            let scheduled_log_rules: Vec<nanosiem_core::models::DetectionRule> = active_rules
+                .into_iter()
+                .filter(|rule| {
+                    !rule.is_retro_hunt()
+                        && rule.detection_mode == DetectionMode::Scheduled
+                        && rule
+                            .dataset
+                            .as_deref()
+                            .is_none_or(|d| d.is_empty() || d.eq_ignore_ascii_case("logs"))
+                })
+                .collect();
+
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let default_suppression_secs =
+                signal_processor.config().default_suppression_window_secs;
+            let specs_for_backcheck: Vec<NanoOcsfRuleSpec> = scheduled_log_rules
+                .iter()
+                .map(|r| {
+                    let mut spec = detection_rule_to_nano_spec_with_suppression(
+                        r,
+                        default_lookback_minutes,
+                        &tenant_id,
+                        default_suppression_secs,
+                    );
+                    spec.npl_query = append_exclude_nano_replay_filter(&spec.npl_query);
+                    spec
+                })
+                .collect();
+            let state_snapshot = leader_backcheck_state.clone();
+            let runner_bc = Arc::clone(&runner);
+            let nano_bc = Arc::clone(&nano_ocsf);
+            let bc_cfg = backcheck_config.clone();
+
+            match tokio::task::spawn_blocking(move || {
+                run_late_arrival_backchecks_for_scheduled_rules(
+                    &nano_bc,
+                    &runner_bc,
+                    &specs_for_backcheck,
+                    &state_snapshot,
+                    &bc_cfg,
+                    now_ms,
+                )
+            })
+            .await
+            {
+                Ok(Ok((updated_state, bc_alerts, bc_windows))) => {
+                    let bc_alerts = filter_out_replay_alerts(bc_alerts);
+                    if !commit_late_arrival_backcheck_as_leader(
+                        &fence,
+                        &pool,
+                        &signal_processor,
+                        &scheduled_log_rules,
+                        updated_state,
+                        &bc_alerts,
+                        bc_windows,
+                        &mut leader_backcheck_state,
+                        &mut backcheck_watermark_dirty,
+                        &mut last_persisted_backcheck_tick_ms,
+                    )
+                    .await
+                    {
+                        was_backcheck_leader = false;
+                        continue;
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "Nanostore late-arrival back-check scan failed");
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Nanostore late-arrival back-check worker panicked");
+                }
+            }
+        }
+    })
+}
+
+/// Outcome of one batched `nano/spool` `rule_runtime_sync` reconciliation pass (`Wave 2 #9`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NanoRuntimeSyncBatchOutcome {
+    Idle,
+    Synced {
+        claimed: usize,
+        completed: usize,
+        released_for_recheck: usize,
+    },
+    Failed {
+        claimed: usize,
+        error: String,
+    },
+}
+
+/// Batch-claim up to `limit` pending `detection_rule_runtime_sync_jobs` rows atomically using
+/// `FOR UPDATE SKIP LOCKED` (`nano/spool` Wave 2 #9).
+pub(crate) async fn claim_pending_runtime_sync_batch(
+    pool: &sqlx::PgPool,
+    owner: &str,
+    limit: i64,
+) -> Result<Vec<PendingRuntimeSync>, String> {
+    use nanosiem_core::tuning::versions::MAX_RUNTIME_SYNC_ATTEMPTS;
+
+    let rows = sqlx::query_as::<_, (uuid::Uuid, i32)>(
+        r#"
+        WITH to_claim AS (
+            SELECT rule_id, desired_version_id
+            FROM detection_rule_runtime_sync_jobs
+            WHERE NOT (attempts >= $1 AND COALESCE(last_error, '') LIKE '[poison]%')
+              AND (status = 'pending'
+                   OR updated_at <= NOW() - (
+                       CASE
+                           WHEN attempts >= $1 THEN INTERVAL '15 minutes'
+                           ELSE INTERVAL '5 seconds' * LEAST(attempts, 60)
+                       END
+                   ))
+              AND (claimed_by IS NULL OR claimed_at < NOW() - INTERVAL '5 minutes')
+            ORDER BY updated_at
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE detection_rule_runtime_sync_jobs job
+        SET claimed_by = $3, claimed_at = NOW(), updated_at = NOW()
+        FROM to_claim c
+        WHERE job.rule_id = c.rule_id
+          AND job.desired_version_id = c.desired_version_id
+        RETURNING job.rule_id, job.desired_version_id
+        "#,
+    )
+    .bind(MAX_RUNTIME_SYNC_ATTEMPTS)
+    .bind(limit.max(1))
+    .bind(owner)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    Ok(rows
+        .into_iter()
+        .map(|(rule_id, desired_version_id)| PendingRuntimeSync {
+            rule_id,
+            desired_version_id,
+        })
+        .collect())
+}
+
+/// Execute ONE batched `nano/spool` runtime-sync pass (`Wave 2 #9` / `P1 #4`):
+/// 1. Batch-claims up to `limit` pending rows (`LIMIT 500`, `FOR UPDATE SKIP LOCKED`) and sorts
+///    them deterministically by `rule_id`.
+/// 2. Snapshots a deterministic content fingerprint over rule-definition columns (`query`, `mode`,
+///    `detection_mode`, `archived`, `severity`, `alert_mode`, `tags`, `dataset`) in 1 query BEFORE
+///    sync — immune to `updated_at` trigger noise from `match_count` / `last_run_at` / claim writes!
+/// 3. Invokes `sync_fn` ONCE (broadcasting one atomic Tier-0 snapshot to all ingest nodes).
+/// 4. On `Ok(())`: bulk-deletes all claimed rows whose definition fingerprint still matches (or
+///    whose rule was hard-deleted), immediately releases mid-sync-edited rows back to `status =
+///    'pending'` (zero 15m stranding!), releases leases on bulk-DELETE error, and resolves any
+///    active dead-letter system-health alerts.
+/// 5. On `Err(msg)`: bulk-fails all claimed rows in 1 sorted `UNNEST` update (only classifying as
+///    `[poison]` when `claimed_count == 1`, never poisoning a multi-rule snapshot batch, and
+///    handling update errors cleanly without stranding leases).
+pub(crate) async fn reconcile_nanostore_runtime_sync_batch_with<F, Fut>(
+    pool: &sqlx::PgPool,
+    owner: &str,
+    limit: i64,
+    sync_fn: F,
+) -> Result<NanoRuntimeSyncBatchOutcome, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    use nanosiem_core::tuning::versions::{
+        is_deterministic_runtime_sync_poison, is_runtime_sync_dead_letter,
+        MAX_RUNTIME_SYNC_ATTEMPTS, RUNTIME_SYNC_POISON_PREFIX,
+    };
+    use std::collections::HashMap;
+
+    let mut claimed = claim_pending_runtime_sync_batch(pool, owner, limit).await?;
+    if claimed.is_empty() {
+        return Ok(NanoRuntimeSyncBatchOutcome::Idle);
+    }
+    // Sort deterministically by `rule_id` for deadlock-free lock ordering on bulk DELETE / UPDATE.
+    claimed.sort_by_key(|p| p.rule_id);
+    let claimed_count = claimed.len();
+    let claimed_rule_ids: Vec<uuid::Uuid> = claimed.iter().map(|p| p.rule_id).collect();
+    let claimed_versions: Vec<i32> = claimed.iter().map(|p| p.desired_version_id).collect();
+
+    // Snapshot pre-sync rule-definition fingerprints in ONE query (immune to `updated_at` trigger
+    // mutations from stats/claim updates, while catching every concurrent definition edit!).
+    let pre_sync_fps: HashMap<uuid::Uuid, String> = match sqlx::query_as::<_, (uuid::Uuid, String)>(
+        r#"
+        SELECT r.id,
+               md5(concat_ws(
+                   E'\x1f',
+                   COALESCE(r.query, ''),
+                   COALESCE(r.mode::text, ''),
+                   COALESCE(r.detection_mode::text, ''),
+                   r.archived::text,
+                   COALESCE(r.severity::text, ''),
+                   COALESCE(r.alert_mode::text, ''),
+                   COALESCE(array_to_string(r.tags, E'\x1e'), ''),
+                   COALESCE(r.dataset, '')
+               )) AS def_fp
+        FROM detection_rules r
+        WHERE r.id = ANY($1)
+        "#,
+    )
+    .bind(&claimed_rule_ids)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(err) => {
+            // Release our leases immediately so rows are never stranded for 5 minutes.
+            let _ = sqlx::query(
+                "UPDATE detection_rule_runtime_sync_jobs \
+                 SET claimed_by = NULL, claimed_at = NULL \
+                 WHERE rule_id = ANY($1) AND claimed_by = $2",
+            )
+            .bind(&claimed_rule_ids)
+            .bind(owner)
+            .execute(pool)
+            .await;
+            return Err(format!(
+                "snapshot rule definition fingerprints before Tier-0 batch sync: {err}"
+            ));
+        }
+    };
+
+    match sync_fn().await {
+        Ok(()) => {
+            let mut has_rule_flags: Vec<bool> = Vec::with_capacity(claimed_count);
+            let mut expected_fps: Vec<Option<String>> = Vec::with_capacity(claimed_count);
+            for rid in &claimed_rule_ids {
+                match pre_sync_fps.get(rid) {
+                    Some(fp) => {
+                        has_rule_flags.push(true);
+                        expected_fps.push(Some(fp.clone()));
+                    }
+                    None => {
+                        has_rule_flags.push(false);
+                        expected_fps.push(None);
+                    }
+                }
+            }
+
+            let completed_ids: Vec<uuid::Uuid> = match sqlx::query_scalar(
+                r#"
+                WITH locked AS MATERIALIZED (
+                    SELECT rule_id FROM detection_rule_runtime_sync_jobs
+                    WHERE rule_id = ANY($1::uuid[])
+                    ORDER BY rule_id
+                    FOR UPDATE
+                ),
+                expected AS (
+                    SELECT rule_id, desired_version_id, has_rule, expected_def_fp
+                    FROM UNNEST($1::uuid[], $2::int[], $3::bool[], $4::text[])
+                         AS v(rule_id, desired_version_id, has_rule, expected_def_fp)
+                ),
+                eligible AS (
+                    SELECT e.rule_id, e.desired_version_id
+                    FROM expected e
+                    LEFT JOIN detection_rules r ON r.id = e.rule_id
+                    WHERE (
+                        e.has_rule
+                        AND r.id IS NOT NULL
+                        AND md5(concat_ws(
+                            E'\x1f',
+                            COALESCE(r.query, ''),
+                            COALESCE(r.mode::text, ''),
+                            COALESCE(r.detection_mode::text, ''),
+                            r.archived::text,
+                            COALESCE(r.severity::text, ''),
+                            COALESCE(r.alert_mode::text, ''),
+                            COALESCE(array_to_string(r.tags, E'\x1e'), ''),
+                            COALESCE(r.dataset, '')
+                        )) = e.expected_def_fp
+                    ) OR (NOT e.has_rule AND r.id IS NULL)
+                )
+                DELETE FROM detection_rule_runtime_sync_jobs job
+                USING locked, eligible el
+                WHERE job.rule_id = locked.rule_id
+                  AND job.rule_id = el.rule_id
+                  AND job.desired_version_id = el.desired_version_id
+                  AND job.claimed_by = $5
+                RETURNING job.rule_id
+                "#,
+            )
+            .bind(&claimed_rule_ids)
+            .bind(&claimed_versions)
+            .bind(&has_rule_flags)
+            .bind(&expected_fps)
+            .bind(owner)
+            .fetch_all(pool)
+            .await
+            {
+                Ok(ids) => ids,
+                Err(e) => {
+                    // Release our leases immediately so rows are never stranded for 5 minutes.
+                    let _ = sqlx::query(
+                        "UPDATE detection_rule_runtime_sync_jobs \
+                         SET claimed_by = NULL, claimed_at = NULL \
+                         WHERE rule_id = ANY($1) AND claimed_by = $2",
+                    )
+                    .bind(&claimed_rule_ids)
+                    .bind(owner)
+                    .execute(pool)
+                    .await;
+                    return Err(format!("bulk-complete nanostore runtime sync batch: {e}"));
+                }
+            };
+
+            let completed_count = completed_ids.len();
+            let mut released_for_recheck = 0usize;
+            if completed_count < claimed_count {
+                // Immediately release any row still owned by us whose definition changed mid-sync
+                // and reset `status = 'pending'` so previously-failed rows are re-synced on the
+                // next pass instead of waiting 15 minutes (`Wave 2 P1 #4`)!
+                match sqlx::query(
+                    "UPDATE detection_rule_runtime_sync_jobs \
+                     SET status = 'pending', claimed_by = NULL, claimed_at = NULL, updated_at = NOW() \
+                     WHERE rule_id = ANY($1) AND claimed_by = $2",
+                )
+                .bind(&claimed_rule_ids)
+                .bind(owner)
+                .execute(pool)
+                .await
+                {
+                    Ok(res) => {
+                        released_for_recheck = usize::try_from(res.rows_affected()).unwrap_or(0);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            claimed = claimed_count,
+                            completed = completed_count,
+                            error = %err,
+                            "Failed releasing mid-sync-edited nanostore runtime sync rows"
+                        );
+                    }
+                }
+            }
+
+            // Resolve any active dead-letter system health alerts for completed rules in 1 indexed
+            // check (0 follow-up writes in the common healthy case).
+            if !completed_ids.is_empty() {
+                let dedup_keys: Vec<String> = completed_ids
+                    .iter()
+                    .map(|rid| format!("detection:runtime_sync:dead_letter:{rid}"))
+                    .collect();
+                if let Ok(active_keys) = sqlx::query_scalar::<_, String>(
+                    "SELECT dedup_key FROM system_health_events \
+                     WHERE tenant_id = 'default' AND status = 'active' AND dedup_key = ANY($1)",
+                )
+                .bind(&dedup_keys)
+                .fetch_all(pool)
+                .await
+                {
+                    if !active_keys.is_empty() {
+                        let health =
+                            nanosiem_core::system_health::SystemHealthRepository::new(pool.clone());
+                        for key in active_keys {
+                            let _ = health.resolve_by_dedup_key(&key).await;
+                        }
+                    }
+                }
+            }
+
+            Ok(NanoRuntimeSyncBatchOutcome::Synced {
+                claimed: claimed_count,
+                completed: completed_count,
+                released_for_recheck,
+            })
+        }
+        Err(message) => {
+            // Wave 2 P1 #4: NEVER stamp `[poison]` across a multi-rule snapshot batch — only
+            // quarantine deterministic poison errors when a single rule was claimed!
+            let is_poison = claimed_count == 1 && is_deterministic_runtime_sync_poison(&message);
+            let stored_error = if is_poison && !message.starts_with(RUNTIME_SYNC_POISON_PREFIX) {
+                format!("{RUNTIME_SYNC_POISON_PREFIX}{message}")
+            } else {
+                message.clone()
+            };
+
+            let failed_rows: Vec<(uuid::Uuid, i32, i32)> = match sqlx::query_as(
+                r#"
+                WITH locked AS MATERIALIZED (
+                    SELECT rule_id FROM detection_rule_runtime_sync_jobs
+                    WHERE rule_id = ANY($1::uuid[])
+                    ORDER BY rule_id
+                    FOR UPDATE
+                )
+                UPDATE detection_rule_runtime_sync_jobs job
+                SET status = 'failed',
+                    attempts = job.attempts + 1,
+                    claimed_by = NULL,
+                    claimed_at = NULL,
+                    last_error = LEFT($4, 2000),
+                    updated_at = NOW()
+                FROM locked,
+                     UNNEST($1::uuid[], $2::int[]) AS v(rule_id, desired_version_id)
+                WHERE job.rule_id = locked.rule_id
+                  AND job.rule_id = v.rule_id
+                  AND job.desired_version_id = v.desired_version_id
+                  AND job.claimed_by = $3
+                RETURNING job.rule_id, job.desired_version_id, job.attempts
+                "#,
+            )
+            .bind(&claimed_rule_ids)
+            .bind(&claimed_versions)
+            .bind(owner)
+            .bind(&stored_error)
+            .fetch_all(pool)
+            .await
+            {
+                Ok(rows) => rows,
+                Err(update_err) => {
+                    tracing::warn!(
+                        claimed = claimed_count,
+                        sync_error = %message,
+                        update_error = %update_err,
+                        "Failed marking nanostore runtime sync batch failed; releasing claim leases"
+                    );
+                    let _ = sqlx::query(
+                        "UPDATE detection_rule_runtime_sync_jobs \
+                         SET claimed_by = NULL, claimed_at = NULL \
+                         WHERE rule_id = ANY($1) AND claimed_by = $2",
+                    )
+                    .bind(&claimed_rule_ids)
+                    .bind(owner)
+                    .execute(pool)
+                    .await;
+                    return Err(format!(
+                        "mark nanostore runtime sync batch failed ({message}): {update_err}"
+                    ));
+                }
+            };
+
+            let health = nanosiem_core::system_health::SystemHealthRepository::new(pool.clone());
+            for (rule_id, desired_version_id, attempts) in failed_rows {
+                if is_runtime_sync_dead_letter(attempts) {
+                    if is_poison {
+                        tracing::error!(
+                            rule_id = %rule_id,
+                            desired_version_id,
+                            attempts,
+                            max_attempts = MAX_RUNTIME_SYNC_ATTEMPTS,
+                            "Detection rule runtime sync job quarantined after deterministic poison error; update or revert rule to re-trigger"
+                        );
+                        metrics::counter!(
+                            "nano_poison_batch_dead_letter_total",
+                            "queue" => "rule_runtime_sync",
+                        )
+                        .increment(1);
+                    } else {
+                        tracing::error!(
+                            rule_id = %rule_id,
+                            desired_version_id,
+                            attempts,
+                            "Detection rule runtime sync failing repeatedly on transient error; continuing at 15m capped backoff until storage recovers"
+                        );
+                    }
+                    let (title, summary) = if is_poison {
+                        (
+                            "Detection rule runtime sync quarantined after repeated poison failures",
+                            format!(
+                                "Real-time detection rule {} (version {}) hit a deterministic runtime error {} time(s) \
+                                 and was quarantined at the {} attempt cap. Last error: {}",
+                                rule_id,
+                                desired_version_id,
+                                attempts,
+                                MAX_RUNTIME_SYNC_ATTEMPTS,
+                                nanosiem_core::db::pg_text::pg_safe_error_text(&stored_error),
+                            ),
+                        )
+                    } else {
+                        (
+                            "Detection rule runtime sync stalled on repeated transient failures",
+                            format!(
+                                "Real-time detection rule {} (version {}) has failed runtime reconciliation {} time(s) \
+                                 and is retrying at 15-minute capped backoff until storage recovers. Last error: {}",
+                                rule_id,
+                                desired_version_id,
+                                attempts,
+                                nanosiem_core::db::pg_text::pg_safe_error_text(&stored_error),
+                            ),
+                        )
+                    };
+                    let mut event = nanosiem_core::system_health::PublishHealthEvent::new(
+                        format!("detection:runtime_sync:dead_letter:{rule_id}"),
+                        nanosiem_core::system_health::HealthCategory::Integration,
+                        nanosiem_core::system_health::HealthSeverity::Critical,
+                        title,
+                        summary,
+                        "rule_runtime_sync",
+                        "rule_version_manager",
+                    );
+                    event.resource_type = "detection_rule".to_string();
+                    event.resource_id = Some(rule_id.to_string());
+                    let _ = health.publish(&event).await;
+                }
+            }
+
+            Ok(NanoRuntimeSyncBatchOutcome::Failed {
+                claimed: claimed_count,
+                error: message,
+            })
+        }
+    }
+}
+
+/// Concurrently probe `/health` and `/metrics` across all configured `nanostore` ingest endpoints
+/// (`Wave 2 #21b`) using bounded `buffer_unordered` + per-endpoint `tokio::join!` so one hung
+/// ingest pod never stalls watchdog checks for sibling nodes. Returns deterministically ordered
+/// degraded reasons.
+pub(crate) async fn probe_nanostore_ingest_endpoints(
+    client: &reqwest::Client,
+    endpoints: &[String],
+    internal_token: Option<&str>,
+) -> Vec<String> {
+    use futures::{stream, StreamExt};
+
+    if endpoints.is_empty() {
+        return Vec::new();
+    }
+
+    let owned_endpoints: Vec<(usize, String)> = endpoints.iter().cloned().enumerate().collect();
+    let mut per_endpoint: Vec<(usize, Vec<String>)> = stream::iter(owned_endpoints)
+        .map(|(idx, base)| async move {
+            let trimmed = base.trim_end_matches('/');
+            let health_url = format!("{trimmed}/health");
+            let metrics_url = format!("{trimmed}/metrics");
+
+            let health_fut = async {
+                match client.get(&health_url).send().await {
+                    Ok(resp) if resp.status().is_success() => None,
+                    Ok(resp) => Some(format!("{health_url} -> HTTP {}", resp.status())),
+                    Err(e) => Some(format!("{health_url} -> {e}")),
+                }
+            };
+            let metrics_fut = async {
+                let mut metrics_req = client.get(&metrics_url);
+                if let Some(tok) = internal_token.map(str::trim).filter(|t| !t.is_empty()) {
+                    // Carbon-08 P1-3: `/metrics` authenticates via `X-Nano-Internal-Token`.
+                    metrics_req = metrics_req.header(
+                        crate::handlers::parsers_forge::INTERNAL_CONTROL_TOKEN_HEADER,
+                        tok,
+                    );
+                }
+                match metrics_req.send().await {
+                    Ok(resp) if resp.status().is_success() => None,
+                    Ok(resp) => Some(format!("{metrics_url} -> HTTP {}", resp.status())),
+                    Err(e) => Some(format!("{metrics_url} -> {e}")),
+                }
+            };
+
+            let (health_err, metrics_err) = tokio::join!(health_fut, metrics_fut);
+            let mut reasons = Vec::new();
+            if let Some(reason) = health_err {
+                reasons.push(reason);
+            }
+            if let Some(reason) = metrics_err {
+                reasons.push(reason);
+            }
+            (idx, reasons)
+        })
+        .buffer_unordered(NANO_WATCHDOG_PROBE_CONCURRENCY)
+        .collect()
+        .await;
+
+    per_endpoint.sort_by_key(|(idx, _)| *idx);
+    per_endpoint
+        .into_iter()
+        .flat_map(|(_, reasons)| reasons)
+        .collect()
+}
+
+/// Returns `true` when the `nano/spool` Tier-1 loop just processed a full batch of due rules and
+/// still has both batch-count and wall-clock headroom to immediately drain the next backlog batch.
+pub(crate) fn should_continue_nanostore_drain(
+    claimed_count: usize,
+    batch_size: i64,
+    batches_run: usize,
+    max_drain_batches: usize,
+    elapsed: std::time::Duration,
+    max_drain_duration: std::time::Duration,
+) -> bool {
+    let target = usize::try_from(batch_size.max(1)).unwrap_or(1);
+    claimed_count >= target
+        && batches_run < max_drain_batches
+        && elapsed < max_drain_duration
 }
 
 
@@ -13713,6 +15389,641 @@ mod r3_13_source_timezone_tests {
             "unexpected gap reason: {gap_reason}"
         );
         assert!(gap_reconciled.is_none());
+    }
+
+    #[test]
+    fn nanostore_detection_batch_size_and_poll_defaults_prevent_20_per_min_choke() {
+        use nanosiem_search::nano_ocsf::PressureState;
+
+        // Dynamic idle sizing opens up with RAM/CPUs while staying strictly bounded under load/pressure.
+        assert_eq!(
+            super::resolve_dynamic_nanostore_batch_size(
+                None,
+                None,
+                10,
+                2_048,
+                4,
+                PressureState::Normal,
+                true
+            ),
+            50
+        );
+        assert_eq!(
+            super::resolve_dynamic_nanostore_batch_size(
+                None,
+                None,
+                50,
+                4_096,
+                8,
+                PressureState::Normal,
+                true
+            ),
+            75
+        );
+        assert_eq!(
+            super::resolve_dynamic_nanostore_batch_size(
+                None,
+                None,
+                50,
+                8_192,
+                8,
+                PressureState::Normal,
+                true
+            ),
+            120
+        );
+        assert_eq!(
+            super::resolve_dynamic_nanostore_batch_size(
+                None,
+                None,
+                50,
+                16_384,
+                16,
+                PressureState::Normal,
+                true
+            ),
+            150
+        );
+        // Active interactive traffic backs off to baseline; Warm/Hot pressure shrinks cleanly.
+        assert_eq!(
+            super::resolve_dynamic_nanostore_batch_size(
+                None,
+                None,
+                50,
+                16_384,
+                16,
+                PressureState::Normal,
+                false
+            ),
+            50
+        );
+        assert_eq!(
+            super::resolve_dynamic_nanostore_batch_size(
+                None,
+                None,
+                50,
+                16_384,
+                16,
+                PressureState::Warm,
+                true
+            ),
+            30
+        );
+        assert_eq!(
+            super::resolve_dynamic_nanostore_batch_size(
+                None,
+                None,
+                50,
+                16_384,
+                16,
+                PressureState::Hot,
+                true
+            ),
+            15
+        );
+
+        // Explicit env precedence: NANO_OCSF_DETECTION_BATCH_SIZE > NRT_CLAIM_BATCH_SIZE > dynamic.
+        assert_eq!(
+            super::resolve_dynamic_nanostore_batch_size(
+                Some("80"),
+                Some("12"),
+                50,
+                4_096,
+                8,
+                PressureState::Hot,
+                false
+            ),
+            80
+        );
+        assert_eq!(
+            super::resolve_dynamic_nanostore_batch_size(
+                None,
+                Some("25"),
+                50,
+                4_096,
+                8,
+                PressureState::Normal,
+                true
+            ),
+            25
+        );
+        assert_eq!(
+            super::resolve_dynamic_nanostore_batch_size(
+                Some("999"),
+                None,
+                50,
+                4_096,
+                8,
+                PressureState::Normal,
+                true
+            ),
+            200
+        );
+        assert_eq!(
+            super::resolve_dynamic_nanostore_batch_size(
+                Some("0"),
+                Some("30"),
+                50,
+                4_096,
+                8,
+                PressureState::Normal,
+                true
+            ),
+            30
+        );
+        assert_eq!(
+            super::resolve_dynamic_nanostore_batch_size(
+                Some("abc"),
+                Some("0"),
+                50,
+                4_096,
+                8,
+                PressureState::Normal,
+                true
+            ),
+            75
+        );
+
+        // Dynamic heavy chunk sizing scales cleanly with RAM/CPU/idle/pressure.
+        assert_eq!(
+            super::resolve_dynamic_heavy_chunk_size(4_096, 8, PressureState::Normal, true),
+            8
+        );
+        assert_eq!(
+            super::resolve_dynamic_heavy_chunk_size(4_096, 8, PressureState::Normal, false),
+            6
+        );
+        assert_eq!(
+            super::resolve_dynamic_heavy_chunk_size(16_384, 16, PressureState::Normal, true),
+            16
+        );
+        assert_eq!(
+            super::resolve_dynamic_heavy_chunk_size(4_096, 8, PressureState::Warm, true),
+            4
+        );
+        assert_eq!(
+            super::resolve_dynamic_heavy_chunk_size(4_096, 8, PressureState::Hot, true),
+            2
+        );
+
+        // Poll cadence defaults to 5s while still honoring explicit overrides.
+        assert_eq!(
+            super::poll_interval_secs(None, super::DEFAULT_NANOSTORE_DETECTION_POLL_SECS),
+            5
+        );
+        assert_eq!(
+            super::poll_interval_secs(Some("2"), super::DEFAULT_NANOSTORE_DETECTION_POLL_SECS),
+            2
+        );
+
+        // Phase jitter defaults to 0 on nano/spool (ignoring ClickHouse's NRT_PHASE_MAX_SECS=300)
+        // so co-due rules coalesce into one shared stripe scan; explicit override is clamped <= 300.
+        assert_eq!(super::resolve_nanostore_phase_cap_secs(None), 0);
+        assert_eq!(super::resolve_nanostore_phase_cap_secs(Some("30")), 30);
+        assert_eq!(super::resolve_nanostore_phase_cap_secs(Some("999")), 300);
+        assert_eq!(super::resolve_nanostore_phase_cap_secs(Some("bad")), 0);
+    }
+
+    #[test]
+    fn nanostore_drain_continues_only_on_full_batch_within_bounds() {
+        use std::time::Duration;
+        let budget = Duration::from_secs(30);
+
+        // Partial batch -> queue is empty; stop draining immediately.
+        assert!(!super::should_continue_nanostore_drain(
+            49,
+            50,
+            1,
+            8,
+            Duration::from_secs(1),
+            budget
+        ));
+        assert!(!super::should_continue_nanostore_drain(
+            0,
+            50,
+            1,
+            8,
+            Duration::from_secs(0),
+            budget
+        ));
+
+        // Full batch within both batch-count and wall-clock budgets -> keep draining.
+        assert!(super::should_continue_nanostore_drain(
+            50,
+            50,
+            1,
+            8,
+            Duration::from_secs(2),
+            budget
+        ));
+
+        // Stop once max_drain_batches or max_drain_duration is reached so Step 2 is never starved.
+        assert!(!super::should_continue_nanostore_drain(
+            50,
+            50,
+            8,
+            8,
+            Duration::from_secs(2),
+            budget
+        ));
+        assert!(!super::should_continue_nanostore_drain(
+            50,
+            50,
+            2,
+            8,
+            Duration::from_secs(30),
+            budget
+        ));
+    }
+
+    #[tokio::test]
+    async fn wave2_decoupled_backcheck_scheduler_exits_promptly_on_shutdown() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nano = Arc::new(nanosiem_search::NanoOcsfBackend::open(dir.path()).unwrap());
+        let dead_pg = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(80))
+            .connect_lazy("postgres://unused@127.0.0.1:1/nanosiem")
+            .unwrap();
+        let signal_processor = Arc::new(
+            nanosiem_search::nano_ocsf::signals::NanoSignalProcessor::new(
+                dead_pg.clone(),
+                nanosiem_search::nano_ocsf::signals::NanoSignalProcessorConfig::default(),
+            ),
+        );
+        let shutdown = nanosiem_core::shutdown::ShutdownToken::new();
+        let handle = super::spawn_nano_ocsf_backcheck_scheduler(
+            dead_pg,
+            nano,
+            signal_processor,
+            "test-node-w2".to_string(),
+            nanosiem_core::leader::LeaderFence::disabled(),
+            shutdown.clone(),
+            nanosiem_search::nano_ocsf::detections::LateArrivalBackcheckConfig::default(),
+            Duration::from_secs(1), // floor enforces >= 15s, must not block shutdown
+            15,
+            3600,
+            900,
+        );
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        shutdown.cancel();
+
+        tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("decoupled backcheck scheduler must exit promptly on shutdown")
+            .expect("decoupled backcheck scheduler task should not panic");
+    }
+
+    #[tokio::test]
+    async fn wave2_batch_claim_release_and_runtime_sync_contracts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        assert_eq!(super::NANOSTORE_DATASET_RULE_CONCURRENCY, 4);
+        assert_eq!(super::NANOSTORE_CLAIM_RELEASE_CONCURRENCY, 8);
+        assert_eq!(super::NANOSTORE_OBS_EVAL_CONCURRENCY, 4);
+        assert_eq!(super::NANOSTORE_RUNTIME_SYNC_BATCH_LIMIT, 500);
+        assert_eq!(super::DEFAULT_NANOSTORE_BACKCHECK_INTERVAL_SECS, 15);
+        assert_eq!(super::NANO_WATCHDOG_PROBE_CONCURRENCY, 16);
+        assert_eq!(super::resolve_nanostore_dataset_rule_concurrency(1), 1);
+        assert_eq!(super::resolve_nanostore_dataset_rule_concurrency(10), 2);
+        assert_eq!(super::resolve_nanostore_dataset_rule_concurrency(20), 4);
+        assert_eq!(super::resolve_nanostore_dataset_rule_concurrency(25), 4);
+        assert_eq!(super::resolve_nanostore_dataset_rule_concurrency(100), 4);
+        assert_eq!(super::resolve_nanostore_claim_release_concurrency(1), 1);
+        assert_eq!(super::resolve_nanostore_claim_release_concurrency(8), 2);
+        assert_eq!(super::resolve_nanostore_claim_release_concurrency(20), 5);
+        assert_eq!(super::resolve_nanostore_claim_release_concurrency(25), 6);
+        assert_eq!(super::resolve_nanostore_claim_release_concurrency(32), 8);
+        assert_eq!(super::resolve_nanostore_claim_release_concurrency(100), 8);
+        assert_eq!(super::resolve_nanostore_obs_concurrency(1), 1);
+        assert_eq!(super::resolve_nanostore_obs_concurrency(10), 2);
+        assert_eq!(super::resolve_nanostore_obs_concurrency(20), 4);
+        assert_eq!(super::resolve_nanostore_obs_concurrency(25), 4);
+        assert_eq!(super::resolve_nanostore_obs_concurrency(100), 4);
+        // Combined steady budget on 20-conn Compose and 25-conn Helm leaves headroom for API/leader.
+        for pool_max in [20u32, 25u32] {
+            let dataset = super::resolve_nanostore_dataset_rule_concurrency(pool_max);
+            let obs_shared = super::resolve_nanostore_obs_concurrency(pool_max);
+            let claim_rel = super::resolve_nanostore_claim_release_concurrency(pool_max);
+            assert!(
+                dataset + obs_shared + claim_rel <= (pool_max as usize) - 4,
+                "pool_max={pool_max}: dataset({dataset}) + obs({obs_shared}) + release({claim_rel}) must leave headroom"
+            );
+        }
+
+        // Empty batch release must be a zero-RTT no-op even against an unreachable pool.
+        let dead_pg = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(80))
+            .connect_lazy("postgres://unused@127.0.0.1:1/nanosiem")
+            .unwrap();
+        let rule_repo = nanosiem_core::db::repository::DetectionRuleRepository::new(dead_pg.clone());
+        let rule_breaker =
+            nanosiem_core::detection::service::circuit_breaker::RuleCircuitBreaker::default();
+        let health_repo =
+            nanosiem_core::system_health::SystemHealthRepository::new(dead_pg.clone());
+
+        super::release_nanostore_completed_rules(
+            &rule_repo,
+            &rule_breaker,
+            &health_repo,
+            "test-node-w2",
+            0,
+            100,
+            dead_pg.options().get_max_connections(),
+            Vec::new(),
+        )
+        .await;
+        super::release_nanostore_breaker_skipped_rules(
+            &rule_repo,
+            "test-node-w2",
+            0,
+            15,
+            dead_pg.options().get_max_connections(),
+            Vec::new(),
+        )
+        .await;
+
+        // Batch runtime sync reconciler MUST NOT fire Tier-0 sync when claim fails.
+        let sync_calls = Arc::new(AtomicUsize::new(0));
+        let sync_calls_c = Arc::clone(&sync_calls);
+        let err = super::reconcile_nanostore_runtime_sync_batch_with(
+            &dead_pg,
+            "test-node-w2",
+            super::NANOSTORE_RUNTIME_SYNC_BATCH_LIMIT,
+            move || async move {
+                sync_calls_c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(err.is_err());
+        assert_eq!(
+            sync_calls.load(Ordering::SeqCst),
+            0,
+            "Tier-0 sync broadcast must not execute when batch claim fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave2_watchdog_probes_run_concurrently_without_hol_blocking() {
+        use axum::{http::HeaderMap, http::StatusCode, routing::get, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let saw_metrics_token = Arc::new(AtomicBool::new(false));
+        let saw_metrics_token_c = Arc::clone(&saw_metrics_token);
+
+        // Node 0: slow (350ms on BOTH /health and /metrics) -> sequential would take >=700ms!
+        // Returns 500 on /health so we also verify deterministic endpoint-index ordering even
+        // though Node 2 fails ~345ms earlier.
+        let app0 = Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }),
+            )
+            .route(
+                "/metrics",
+                get(move |headers: HeaderMap| {
+                    let saw = Arc::clone(&saw_metrics_token_c);
+                    async move {
+                        if headers
+                            .get(crate::handlers::parsers_forge::INTERNAL_CONTROL_TOKEN_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            == Some("tok-w2")
+                        {
+                            saw.store(true, Ordering::SeqCst);
+                        }
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        StatusCode::OK
+                    }
+                }),
+            );
+        // Node 1: fast healthy.
+        let app1 = Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route("/metrics", get(|| async { StatusCode::OK }));
+        // Node 2: healthy /health, failing /metrics (503).
+        let app2 = Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .route(
+                "/metrics",
+                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            );
+
+        let spawn = |app: Router| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), handle)
+        };
+
+        let (ep0, h0) = spawn(app0).await;
+        let (ep1, h1) = spawn(app1).await;
+        let (ep2, h2) = spawn(app2).await;
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let endpoints = vec![ep0.clone(), ep1.clone(), ep2.clone()];
+
+        let start = Instant::now();
+        let failures =
+            super::probe_nanostore_ingest_endpoints(&client, &endpoints, Some("tok-w2")).await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            saw_metrics_token.load(Ordering::SeqCst),
+            "watchdog /metrics probe must pass X-Nano-Internal-Token"
+        );
+        assert_eq!(
+            failures.len(),
+            2,
+            "expected deterministic [node0 /health, node2 /metrics] failures: {failures:?}"
+        );
+        assert!(
+            failures[0].contains(&format!("{ep0}/health")) && failures[0].contains("500"),
+            "slow node 0 failure must still sort first: {}",
+            failures[0]
+        );
+        assert!(
+            failures[1].contains(&format!("{ep2}/metrics")) && failures[1].contains("503"),
+            "fast node 2 failure must sort second: {}",
+            failures[1]
+        );
+        assert!(
+            elapsed < Duration::from_millis(650),
+            "concurrent watchdog probes should complete in ~350ms, not sequential >=700ms (took {elapsed:?})"
+        );
+
+        h0.abort();
+        h1.abort();
+        h2.abort();
+    }
+
+    #[tokio::test]
+    async fn wave2_backcheck_and_rt_gap_fail_closed_when_not_leader() {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        // A pinned LeaderFence against an unreachable PG pool always fails closed (`still_leader == false`).
+        let dead_pg = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(80))
+            .connect_lazy("postgres://unused@127.0.0.1:1/nanosiem")
+            .unwrap();
+        let fenced_out = nanosiem_core::leader::LeaderFence::pinned(999_001, 42);
+        assert!(
+            !fenced_out.still_leader(&dead_pg).await,
+            "pinned fence on dead PG must fail closed"
+        );
+
+        let signal_processor = nanosiem_search::nano_ocsf::signals::NanoSignalProcessor::new(
+            dead_pg.clone(),
+            nanosiem_search::nano_ocsf::signals::NanoSignalProcessorConfig::default(),
+        );
+
+        // 1. 72h backcheck MUST NOT mutate `leader_backcheck_state` or `backcheck_watermark_dirty`.
+        let mut leader_state = super::ScheduledBackcheckState::default();
+        let mut updated_state = super::ScheduledBackcheckState::default();
+        updated_state.seen_segment_ids.insert("seg-late-1".to_string());
+        updated_state.last_tick_ms = Some(1_700_000_000_000);
+        let mut dirty = false;
+        let mut last_persisted_ms = None;
+
+        let committed_bc = super::commit_late_arrival_backcheck_as_leader(
+            &fenced_out,
+            &dead_pg,
+            &signal_processor,
+            &[],
+            updated_state,
+            &[],
+            1,
+            &mut leader_state,
+            &mut dirty,
+            &mut last_persisted_ms,
+        )
+        .await;
+        assert!(
+            !committed_bc,
+            "lost leadership must fail closed before mutating backcheck watermarks"
+        );
+        assert!(
+            leader_state.seen_segment_ids.is_empty(),
+            "seen_segment_ids must NOT advance when still_leader == false"
+        );
+        assert_eq!(leader_state.last_tick_ms, None);
+        assert!(!dirty, "backcheck_watermark_dirty must stay false");
+
+        // 2. RT gap reconciliation MUST NOT clear the pending Tier-0 gap or advance reconcile_ms.
+        let gap_start_ms = 1_700_000_000_000i64;
+        let now_ms = gap_start_ms + 60_000;
+        signal_processor.record_tier0_gap_in_memory(gap_start_ms, "test_outage");
+        let gap_snap = signal_processor
+            .pending_tier0_gap_state_in_memory()
+            .expect("pending gap should be recorded");
+        let report = nanosiem_search::nano_ocsf::detections::DetectionTickReport::default();
+        let empty_rules: HashMap<String, &nanosiem_core::models::DetectionRule> = HashMap::new();
+        let mut last_reconcile_ms = gap_start_ms - 10_000;
+
+        let committed_rt = super::commit_realtime_gap_sweep_as_leader(
+            &fenced_out,
+            &dead_pg,
+            &signal_processor,
+            &empty_rules,
+            &report,
+            Some(&gap_snap),
+            "test_outage",
+            gap_start_ms,
+            now_ms,
+            now_ms,
+            1,
+            &mut last_reconcile_ms,
+        )
+        .await;
+        assert!(
+            !committed_rt,
+            "lost leadership must fail closed before clearing Tier-0 reconciliation gap"
+        );
+        assert_eq!(
+            last_reconcile_ms,
+            gap_start_ms - 10_000,
+            "last_tier0_safety_reconcile_ms must NOT advance"
+        );
+        assert!(
+            signal_processor.pending_tier0_gap_in_memory().is_some(),
+            "pending Tier-0 gap must NOT be cleared when still_leader == false"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave2_p1_3_retro_hunt_inflight_guard_prevents_duplicate_claim_and_overflow_release() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex};
+        use uuid::Uuid;
+
+        assert_eq!(super::resolve_retro_claim_heartbeat_secs(360), 120);
+        assert_eq!(super::resolve_retro_claim_heartbeat_secs(90), 30);
+        assert_eq!(super::resolve_retro_claim_heartbeat_secs(10), 15);
+        assert_eq!(super::resolve_retro_claim_heartbeat_secs(900), 120);
+
+        let in_flight: Arc<Mutex<HashSet<Uuid>>> = Arc::new(Mutex::new(HashSet::new()));
+        let rule_a = Uuid::new_v4();
+        let rule_b = Uuid::new_v4();
+        let max_queued = 2;
+
+        // First claim for rule_a is admitted and recorded in-flight.
+        let guard_a = match super::admit_retro_hunt_claim(&in_flight, rule_a, 0, max_queued) {
+            super::RetroHuntClaimDecision::Admitted(g) => g,
+            _ => panic!("first claim for rule_a must be admitted"),
+        };
+        assert!(in_flight.lock().unwrap().contains(&rule_a));
+
+        // Re-claiming rule_a while queue has room MUST return AlreadyInFlight (no double-run).
+        assert!(matches!(
+            super::admit_retro_hunt_claim(&in_flight, rule_a, 1, max_queued),
+            super::RetroHuntClaimDecision::AlreadyInFlight
+        ));
+
+        // Re-claiming rule_a while queue is FULL MUST STILL return AlreadyInFlight —
+        // NEVER Overflow (which would release `claimed_by` on the still-running hunt!).
+        assert!(matches!(
+            super::admit_retro_hunt_claim(&in_flight, rule_a, max_queued, max_queued),
+            super::RetroHuntClaimDecision::AlreadyInFlight
+        ));
+
+        // A distinct NOT-in-flight rule_b when queue is full cleanly returns Overflow.
+        assert!(matches!(
+            super::admit_retro_hunt_claim(&in_flight, rule_b, max_queued, max_queued),
+            super::RetroHuntClaimDecision::Overflow
+        ));
+        assert!(!in_flight.lock().unwrap().contains(&rule_b));
+
+        // Dropping the RAII guard (e.g. task finishes, cancels, or panics) removes rule_a
+        // so a future scheduled cycle can run it again.
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _moved_guard = guard_a;
+            panic!("simulated task panic");
+        }));
+        assert!(panic_res.is_err());
+        assert!(
+            !in_flight.lock().unwrap().contains(&rule_a),
+            "RAII guard must remove rule_a on panic/unwind"
+        );
+        assert!(matches!(
+            super::admit_retro_hunt_claim(&in_flight, rule_a, 0, max_queued),
+            super::RetroHuntClaimDecision::Admitted(_)
+        ));
     }
 }
 

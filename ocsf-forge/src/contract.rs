@@ -316,6 +316,9 @@ pub struct ObjectContractRule {
 pub struct OcsfContract {
     contract: ContractFile,
     class_by_uid: HashMap<u32, String>,
+    /// Union of top-level attribute names across every class in this contract
+    /// (O(1) collision oracle for bare `unmapped.*` vendor field resolution).
+    top_level_attrs: HashSet<String>,
     profiles: HashSet<String>,
     regexes: HashMap<String, Regex>,
     bindable_leaves_cache: RwLock<HashMap<(u32, usize), Arc<Vec<BindableLeafPath>>>>,
@@ -374,6 +377,12 @@ impl OcsfContract {
             .iter()
             .filter_map(|(name, class)| class.uid.map(|uid| (uid, name.clone())))
             .collect();
+        let mut top_level_attrs = HashSet::new();
+        for class in contract.classes.values() {
+            for attr in class.attributes.keys() {
+                top_level_attrs.insert(attr.clone());
+            }
+        }
         let profiles = contract.profiles.iter().cloned().collect();
         let mut regexes = HashMap::new();
         for (name, data_type) in &contract.types {
@@ -386,6 +395,7 @@ impl OcsfContract {
         Ok(Self {
             contract,
             class_by_uid,
+            top_level_attrs,
             profiles,
             regexes,
             bindable_leaves_cache: RwLock::new(HashMap::new()),
@@ -395,6 +405,12 @@ impl OcsfContract {
     /// Embedded OCSF schema version string (e.g. `"1.9.0"`).
     pub fn version(&self) -> &str {
         &self.contract.version
+    }
+
+    /// Returns `true` when `name` is a defined top-level attribute or object
+    /// root on ANY class of this OCSF contract (O(1) lookup).
+    pub fn has_top_level_attribute(&self, name: &str) -> bool {
+        self.top_level_attrs.contains(name)
     }
 
     /// Whether `class_uid` is defined in the embedded OCSF 1.9.0 contract.

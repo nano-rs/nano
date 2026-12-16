@@ -1013,8 +1013,10 @@ mod tests {
         // Enterprise custom HTTP SOAR packs + atomic egress allowlist entry upsert (SoarApiDoc):
         // /api/soar/custom-packs, /validate, /draft, /{name}, /api/soar/egress-allowlist/entries:
         // +5 -> enterprise 847.
+        // Batch dashboard panel query endpoint (DashboardsApiDoc, both editions):
+        // POST /api/dashboards/panels/batch-query: +1 -> enterprise 848 / open 462.
         #[cfg(feature = "enterprise")]
-        let min_paths = 847;
+        let min_paths = 848;
         #[cfg(not(feature = "enterprise"))]
         // Open core excludes the hunts, playbooks and AI tuning surfaces along
         // with their enterprise-only relations (481 -> 415), plus NAN-5044's
@@ -1041,7 +1043,8 @@ mod tests {
         // Proactive 85% headroom report adds GET /api/system/headroom (+1): 452.
         // POST /api/admin/storage-migration/dismiss (+1): 453.
         // EtchImpactApiDoc registers 8 /api/parsers/forge/proposals* paths in both editions (+8): 461.
-        let min_paths = 461;
+        // DashboardsApiDoc adds POST /api/dashboards/panels/batch-query in both editions (+1): 462.
+        let min_paths = 462;
 
         assert!(
             path_count >= min_paths,

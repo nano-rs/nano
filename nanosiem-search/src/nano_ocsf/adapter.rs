@@ -7877,7 +7877,7 @@ const PRIVATE_IPV4_REGEX: &str =
 /// `class_uid=4003`, `slack_access` -> `slack_access_log`, `*_ocsf` -> base slug) when filtering
 /// `source_type` / `_source_type` / `metadata.log_source` (`FP-10`), because ingest canonicalizes
 /// multi-alias parsers via `canonical_log_source_slug`.
-fn expand_source_type_alias_positive(field: &str, raw_val: &str) -> Option<FilterExpr> {
+pub fn expand_source_type_alias_positive(field: &str, raw_val: &str) -> Option<FilterExpr> {
     if !matches!(
         field,
         "source_type" | "_source_type" | "metadata.log_source"

@@ -7,6 +7,9 @@ import { cn } from '@/lib/utils';
 import { copyText } from '@/lib/clipboard';
 import { CHART_AXIS_LINE, CHART_AXIS_TEXT } from '@/lib/chart-colors';
 import { FieldValueMenu } from './SearchResults';
+import { FieldName } from '@/components/ui/field-label';
+import { formatVendorField } from '@/lib/vendor-fields';
+import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
 import { completeColumnOrder } from './column-order';
 import { formatResultCell, isHiddenResultColumn, isTimeColumn, parseTimeValue } from './result-cell-format';
 
@@ -124,6 +127,8 @@ export function StatsView({
   totalCount,
   onLoadAll,
 }: StatsViewProps) {
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
   const parsed = React.useMemo(() => parseStatsCommand(query), [query]);
 
   // Derive columns from results: by-fields first (preserving query order, then columnOrder),
@@ -262,7 +267,25 @@ export function StatsView({
     });
   }, [canRenderChart, rows, byCols, primaryAgg]);
 
-  const headerLabel = parsed?.headerLabel ?? (byCols.length ? `${aggCols.join(', ')} by ${byCols.join(', ')}` : aggCols.join(', '));
+  const formatField = (field: string) =>
+    formatVendorField(field, { knownSchemaFields, isOcsf }).displayName;
+  const formatAggArg = (raw: string) => {
+    const commaIdx = raw.indexOf(',');
+    if (commaIdx === -1) return formatField(raw);
+    return `${formatField(raw.slice(0, commaIdx).trim())}${raw.slice(commaIdx)}`;
+  };
+  const headerLabel = parsed
+    ? (() => {
+        const aggText = parsed.aggField
+          ? `${parsed.agg}(${formatAggArg(parsed.aggField)})`
+          : parsed.agg;
+        return parsed.by.length
+          ? `${aggText} by ${parsed.by.map(formatField).join(', ')}`
+          : aggText;
+      })()
+    : byCols.length
+      ? `${aggCols.map(formatField).join(', ')} by ${byCols.map(formatField).join(', ')}`
+      : aggCols.map(formatField).join(', ');
 
   return (
     <div className="flex flex-col min-h-0 min-w-0 overflow-hidden">
@@ -407,7 +430,7 @@ export function StatsView({
                     <div className="bg-popover border border-border rounded-md px-2.5 py-1.5 shadow-md font-mono text-[11px]">
                       <div className="text-muted-foreground">{item.fullLabel}</div>
                       <div className="text-primary font-semibold tabular-nums mt-0.5">
-                        {primaryAgg}: {item.value.toLocaleString()}
+                        {formatField(primaryAgg)}: {item.value.toLocaleString()}
                       </div>
                     </div>
                   );
@@ -436,6 +459,8 @@ export function StatsView({
                   active={sortCol === col}
                   dir={sortDir}
                   onClick={() => toggleSort(col)}
+                  isOcsf={isOcsf}
+                  knownSchemaFields={knownSchemaFields}
                 />
               ))}
               {aggCols.map((col) => (
@@ -446,6 +471,8 @@ export function StatsView({
                   active={sortCol === col}
                   dir={sortDir}
                   onClick={() => toggleSort(col)}
+                  isOcsf={isOcsf}
+                  knownSchemaFields={knownSchemaFields}
                 />
               ))}
             </tr>
@@ -594,12 +621,16 @@ function StatsHeaderCell({
   active,
   dir,
   onClick,
+  isOcsf,
+  knownSchemaFields,
 }: {
   col: string;
   numeric?: boolean;
   active: boolean;
   dir: SortDir;
   onClick: () => void;
+  isOcsf: boolean;
+  knownSchemaFields?: ReadonlySet<string>;
 }) {
   return (
     <th
@@ -611,7 +642,7 @@ function StatsHeaderCell({
       onClick={onClick}
     >
       <span className={cn('inline-flex items-center gap-1', numeric && 'pl-1.5')}>
-        <span>{col}</span>
+        <FieldName name={col} isOcsf={isOcsf} knownSchemaFields={knownSchemaFields} />
         <SortIcon active={active} dir={dir} />
       </span>
     </th>

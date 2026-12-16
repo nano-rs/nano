@@ -42,7 +42,7 @@ use nanosiem_core::detection::service::circuit_breaker::{
     AUDIT_RULE_BREAKER_TRIPPED,
 };
 use nanosiem_core::models::AlertMode;
-use nanosiem_core::query::Command;
+use nanosiem_core::query::{Aggregation, Command, RexMode};
 use nanosiem_core::schema::{OcsfProfile, SchemaProfile};
 use nanosiem_core::search::DisplayType;
 use nanosiem_core::TimeRangeInput;
@@ -65,7 +65,7 @@ use super::duckdb_pushdown::{
 use super::fields::map_udm_to_ocsf_field_for_class;
 use super::lanes::{with_active_search_lane, QueryLane};
 use super::pipes::{
-    collect_post_stage_required_fields, execute_post_pipeline,
+    apply_post_stage_required_columns, execute_post_pipeline, extract_named_capture_groups,
     prepare_row_for_post_pipeline_owned, query_contains_in_subsearch,
     resolve_non_duckdb_in_subsearches, PostPipeContext, PostPipeStage,
 };
@@ -85,8 +85,11 @@ pub const DEFAULT_MAX_BACKCHECK_WINDOWS_PER_TICK: usize = 64;
 pub const DEFAULT_DEDUP_CACHE_CAPACITY: usize = 100_000;
 /// Default maximum entries retained in the bounded `seen_segment_ids` watermark map.
 pub const DEFAULT_MAX_SEEN_SEGMENTS: usize = 100_000;
-/// Default per-rule per-tick alert cap above which a rule evaluation counts as a storm.
+/// Default per-rule per-tick alert cap above which a rule evaluation counts as a storm (4 GiB floor).
 pub const DEFAULT_MAX_ALERTS_PER_RULE_PER_TICK: usize = 100;
+/// Hard upper ceiling for RAM-scaled per-rule per-tick alert cap (`nano/spool` Wave 2 #17) so a
+/// misconfigured rule still trips the storm breaker without flooding PG or the alerts UI.
+pub const MAX_SCALED_ALERTS_PER_RULE_PER_TICK: usize = 500;
 /// Env override for late-arrival back-check horizon in hours.
 pub const LATE_ARRIVAL_HOURS_ENV: &str = "NANO_OCSF_DETECTION_LATE_HOURS";
 /// Env override for max back-check windows evaluated per tick.
@@ -224,8 +227,21 @@ fn default_max_seen_segments() -> usize {
         .max(DEFAULT_MAX_SEEN_SEGMENTS)
 }
 
-fn default_max_alerts_per_rule_per_tick() -> usize {
+/// Scale the `nano/spool` per-rule per-tick alert cap from `post_pipeline_scan_cap`
+/// (`50k -> 100`, `100k -> 200`, `200k -> 400`, `400k -> 500`), bounded by
+/// [`MAX_SCALED_ALERTS_PER_RULE_PER_TICK`] so runaway rules still trip the storm breaker.
+pub fn resolve_scaled_max_alerts_per_rule_per_tick(post_pipeline_scan_cap: usize) -> usize {
+    let scale = (post_pipeline_scan_cap / POST_PIPELINE_SCAN_CAP.max(1)).clamp(1, 8);
     DEFAULT_MAX_ALERTS_PER_RULE_PER_TICK
+        .saturating_mul(scale)
+        .clamp(
+            DEFAULT_MAX_ALERTS_PER_RULE_PER_TICK,
+            MAX_SCALED_ALERTS_PER_RULE_PER_TICK,
+        )
+}
+
+fn default_max_alerts_per_rule_per_tick() -> usize {
+    resolve_scaled_max_alerts_per_rule_per_tick(default_post_pipeline_scan_cap())
 }
 
 fn default_post_pipeline_scan_cap() -> usize {
@@ -266,13 +282,16 @@ pub struct LateArrivalBackcheckConfig {
 
 impl Default for LateArrivalBackcheckConfig {
     fn default() -> Self {
+        let post_pipeline_scan_cap = default_post_pipeline_scan_cap();
         Self {
             max_late_arrival_hours: DEFAULT_MAX_LATE_ARRIVAL_HOURS,
             max_backcheck_windows_per_tick: DEFAULT_MAX_BACKCHECK_WINDOWS_PER_TICK,
             dedup_cache_capacity: default_dedup_cache_capacity(),
             max_seen_segments: default_max_seen_segments(),
-            max_alerts_per_rule_per_tick: DEFAULT_MAX_ALERTS_PER_RULE_PER_TICK,
-            post_pipeline_scan_cap: default_post_pipeline_scan_cap(),
+            max_alerts_per_rule_per_tick: resolve_scaled_max_alerts_per_rule_per_tick(
+                post_pipeline_scan_cap,
+            ),
+            post_pipeline_scan_cap,
         }
     }
 }
@@ -324,7 +343,7 @@ impl LateArrivalBackcheckConfig {
             .filter(|v| !nano_budget::is_auto_or_empty(v))
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MAX_ALERTS_PER_RULE_PER_TICK);
+            .unwrap_or_else(|| resolve_scaled_max_alerts_per_rule_per_tick(post_pipeline_scan_cap));
         Self {
             max_late_arrival_hours,
             max_backcheck_windows_per_tick,
@@ -787,6 +806,31 @@ impl NanoOcsfDetectionRunner {
                 .lane_controller()
                 .acquire_blocking(query_lane, None)
         }
+    }
+
+    /// Acquire a lane permit for a detection job, allowing `Priority0` workers to burst past the
+    /// reserved P0 slot count when the system is healthy (`PressureState::Normal`) and zero
+    /// interactive user queries are active (`is_interactive_idle()`). The moment a human runs a
+    /// query or memory pressure rises to `Warm`/`Hot`, workers stop bursting and wait fairly on
+    /// the reserved `Priority0` FIFO lane.
+    fn acquire_lane_permit_for(
+        &self,
+        allow_idle_burst: bool,
+    ) -> std::result::Result<Option<super::lanes::QueryLanePermit>, crate::error::SearchError> {
+        if self.lane == SearchLane::Priority0 && allow_idle_burst {
+            let lanes = self.backend.lane_controller();
+            if let Some(permit) = lanes.try_acquire(QueryLane::Priority0) {
+                return Ok(Some(permit));
+            }
+            let pressure = self.backend.workload_monitor().pressure_state();
+            if pressure == super::workload_monitor::PressureState::Normal
+                && lanes.is_interactive_idle()
+            {
+                metrics::counter!("nano_search_priority0_idle_burst_total").increment(1);
+                return Ok(None);
+            }
+        }
+        self.acquire_lane_permit().map(Some)
     }
 
     /// Override the per-rule failure/storm circuit breaker instance (NAN-6091).
@@ -1438,8 +1482,10 @@ impl NanoOcsfDetectionRunner {
             }
         }
 
-        let run_job = |job: &GroupEvalJob| -> Vec<(usize, Result<RuleWindowEvalOutput>)> {
-            let _lane_permit = match self.acquire_lane_permit() {
+        let run_job = |job: &GroupEvalJob,
+                       allow_idle_burst: bool|
+         -> Vec<(usize, Result<RuleWindowEvalOutput>)> {
+            let _lane_permit = match self.acquire_lane_permit_for(allow_idle_burst) {
                 Ok(permit) => permit,
                 Err(err) => {
                     let is_admission_denied =
@@ -1523,24 +1569,26 @@ impl NanoOcsfDetectionRunner {
             })
         };
 
-        let max_workers = detection_max_concurrency();
-        let mut normal_outcomes: Vec<(usize, Result<RuleWindowEvalOutput>)> =
-            if group_jobs.is_empty() {
+        let execute_job_slice = |jobs: &[GroupEvalJob],
+                                 max_workers: usize,
+                                 allow_idle_burst: bool|
+         -> Vec<(usize, Result<RuleWindowEvalOutput>)> {
+            if jobs.is_empty() {
                 Vec::new()
-            } else if group_jobs.len() == 1 || max_workers <= 1 {
+            } else if jobs.len() == 1 || max_workers <= 1 {
                 let mut out = Vec::new();
-                for job in &group_jobs {
-                    out.extend(run_job(job));
+                for job in jobs {
+                    out.extend(run_job(job, allow_idle_burst));
                 }
                 out
             } else {
                 let next_job = AtomicUsize::new(0);
-                let worker_count = max_workers.min(group_jobs.len());
+                let worker_count = max_workers.min(jobs.len());
                 let collected: Mutex<Vec<(usize, Result<RuleWindowEvalOutput>)>> =
                     Mutex::new(Vec::new());
                 std::thread::scope(|s| {
                     for _ in 0..worker_count {
-                        let jobs_ref = &group_jobs;
+                        let jobs_ref = jobs;
                         let run_ref = &run_job;
                         let next_ref = &next_job;
                         let out_ref = &collected;
@@ -1551,7 +1599,7 @@ impl NanoOcsfDetectionRunner {
                                 if idx >= jobs_ref.len() {
                                     break;
                                 }
-                                local.extend(run_ref(&jobs_ref[idx]));
+                                local.extend(run_ref(&jobs_ref[idx], allow_idle_burst));
                             }
                             if !local.is_empty() {
                                 out_ref
@@ -1563,7 +1611,38 @@ impl NanoOcsfDetectionRunner {
                     }
                 });
                 collected.into_inner().unwrap_or_else(|e| e.into_inner())
-            };
+            }
+        };
+
+        // Partition jobs into lightweight shared-scan buckets vs heavy fallback rules so
+        // lightweight scans run first at high idle-aware concurrency while heavy DuckDB/cold
+        // rules run under their own pressure-bounded concurrency budget.
+        let (lightweight_jobs, heavy_jobs): (Vec<GroupEvalJob>, Vec<GroupEvalJob>) = group_jobs
+            .into_iter()
+            .partition(|job| matches!(job, GroupEvalJob::SharedBucket { .. }));
+        let pressure = self.backend.workload_monitor().pressure_state();
+        let interactive_idle = self.backend.lane_controller().is_interactive_idle();
+        let allow_idle_burst = self.lane == SearchLane::Priority0
+            && pressure == super::workload_monitor::PressureState::Normal
+            && interactive_idle;
+        let lightweight_workers = detection_dynamic_concurrency(
+            pressure,
+            interactive_idle,
+            DetectionJobWeight::Lightweight,
+        );
+        let heavy_workers = detection_dynamic_concurrency(
+            pressure,
+            interactive_idle,
+            DetectionJobWeight::Heavy,
+        );
+
+        let mut normal_outcomes =
+            execute_job_slice(&lightweight_jobs, lightweight_workers, allow_idle_burst);
+        normal_outcomes.extend(execute_job_slice(
+            &heavy_jobs,
+            heavy_workers,
+            allow_idle_burst,
+        ));
         normal_outcomes.extend(pre_outcomes);
         normal_outcomes.sort_by_key(|(rule_idx, _)| *rule_idx);
 
@@ -1910,7 +1989,7 @@ impl NanoOcsfDetectionRunner {
         let backcheck_outcomes: Vec<(usize, i64, i64, Option<Result<RuleWindowEvalOutput>>)> =
             if planned_vec.is_empty() {
                 Vec::new()
-            } else if planned_vec.len() == 1 || max_workers <= 1 {
+            } else if planned_vec.len() == 1 || heavy_workers <= 1 {
                 planned_vec
                     .iter()
                     .map(|&(rule_idx, b_start, b_end)| {
@@ -1969,7 +2048,7 @@ impl NanoOcsfDetectionRunner {
                     .collect()
             } else {
                 let next_win = AtomicUsize::new(0);
-                let worker_count = max_workers.min(planned_vec.len());
+                let worker_count = heavy_workers.min(planned_vec.len());
                 let collected: Mutex<
                     Vec<(usize, i64, i64, Option<Result<RuleWindowEvalOutput>>)>,
                 > = Mutex::new(Vec::with_capacity(planned_vec.len()));
@@ -2764,13 +2843,17 @@ impl NanoOcsfDetectionRunner {
             compiled.plan.scan_filter = exclude_nano_replay_filter(compiled.plan.scan_filter);
         }
 
+        let pipeline_derived = collect_pipeline_derived_fields(
+            &compiled.plan.stages,
+            &compiled.duckdb_stages,
+            &compiled.post_stages,
+        );
         let resolved_group_by: Vec<String> = rule
             .group_by_fields
             .iter()
             .filter(|f| !f.trim().is_empty())
             .map(|f| {
-                map_udm_to_ocsf_field_for_class(f.trim(), prepared.effective_class_uid)
-                    .into_owned()
+                resolve_pipeline_group_field(f, &pipeline_derived, prepared.effective_class_uid)
             })
             .collect();
 
@@ -3338,10 +3421,7 @@ impl NanoOcsfDetectionRunner {
                                 exec_plan.pre_join_columns.insert(col.to_string());
                             }
                         }
-                        for col in collect_post_stage_required_fields(&compiled.post_stages) {
-                            exec_plan.required_columns.insert(col.clone());
-                            exec_plan.pre_join_columns.insert(col);
-                        }
+                        apply_post_stage_required_columns(&mut exec_plan, &compiled.post_stages);
                         exec_plan
                     } else {
                         compiled.plan.clone()
@@ -3609,6 +3689,67 @@ fn is_transient_backpressure_error(err: &anyhow::Error) -> bool {
         || (msg.contains("query lane") && msg.contains("saturated"))
 }
 
+/// Execution weight class for a Tier-1 scheduled detection rule (`Fast` vs `Heavy`).
+///
+/// - `Fast`: hot-segment shared-scan candidate (pure structured scalar filter or simple
+///   `stats count by ...` over a <= 60m window) that coalesces into shared stripe scans.
+/// - `Heavy`: DuckDB pipeline, `IN [...]` subsearch, unresolved IOC feed/lookup, `unmapped.*`
+///   / full-text / array scan, complex post-pipeline, or wide > 60m catch-up window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduledRuleWeight {
+    Fast,
+    Heavy,
+}
+
+/// Classify a scheduled Tier-1 rule using the exact same shared-scan eligibility rules as
+/// [`NanoOcsfDetectionRunner::tick_inner`] so the scheduler can evaluate & release lightweight
+/// rules immediately without head-of-line blocking behind heavy rules.
+pub fn classify_scheduled_rule_weight(
+    spec: &NanoOcsfRuleSpec,
+    window_start_ms: i64,
+    window_end_ms: i64,
+    now_ms: i64,
+    scan_cap: usize,
+) -> ScheduledRuleWeight {
+    const FAST_WINDOW_MAX_SPAN_MS: i64 = 60 * 60 * 1_000;
+    if window_end_ms.saturating_sub(window_start_ms) > FAST_WINDOW_MAX_SPAN_MS {
+        return ScheduledRuleWeight::Heavy;
+    }
+    let lookback_ms = (spec.lookback_secs.max(1) as i64).saturating_mul(1_000);
+    let effective_class_uid = spec
+        .class_uid_hint
+        .or_else(|| infer_class_uid_hint_from_npl(&spec.npl_query));
+    let prepared = PreparedRule {
+        spec,
+        lookback_ms,
+        current_window_start: window_start_ms,
+        current_window_end: window_end_ms,
+        effective_class_uid,
+    };
+    match classify_rule_for_shared_scan(
+        0,
+        &prepared,
+        effective_class_uid,
+        window_start_ms,
+        window_end_ms,
+        now_ms,
+        scan_cap.max(1),
+    ) {
+        // CompileError stays on the Fast track so invalid rules fail fast in microseconds
+        // without occupying a heavy chunk slot.
+        SharedRuleClassification::Eligible(_) | SharedRuleClassification::CompileError(_) => {
+            ScheduledRuleWeight::Fast
+        }
+        SharedRuleClassification::Fallback => ScheduledRuleWeight::Heavy,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetectionJobWeight {
+    Lightweight,
+    Heavy,
+}
+
 /// Pure cgroup-bounded default detection worker concurrency (`#480 #6`):
 /// honors effective cgroup CPUs AND container RAM / Priority 0 admission concurrency
 /// (`<= 2` on `<= 2 GiB` pods even on 60-vCPU hosts, preventing 8-thread OOM storms).
@@ -3621,18 +3762,98 @@ pub(crate) fn detection_max_concurrency_for(mem_mib: u64, cpus: usize) -> usize 
     cpus.clamp(1, 8).min(p0_cap).max(1)
 }
 
-fn detection_max_concurrency() -> usize {
-    std::env::var(MAX_DETECTION_CONCURRENCY_ENV)
+/// Dynamic pressure-, idle-, and query-weight-aware detection worker concurrency:
+///
+/// - Under `PressureState::Hot`: drops immediately to `1` worker to protect the container.
+/// - Under `PressureState::Warm`: throttles gently (`<= 2` lightweight, `1` heavy on <= 6 GiB
+///   or `2` on larger hosts).
+/// - Under `PressureState::Normal` with active interactive traffic (`!interactive_idle`):
+///   sticks strictly to the reserved Priority 0 baseline (`detection_max_concurrency_for`).
+/// - Under `PressureState::Normal` when interactive search is idle (`interactive_idle`):
+///   bursts safely on unused CPU/RAM — up to `4..=16` for lightweight shared-scan jobs (zero
+///   DuckDB, pure Rust columnar scan) and `2..=12` for heavy jobs (DuckDB still strictly gated
+///   by `priority0_duckdb_concurrency_gate`).
+pub(crate) fn detection_dynamic_concurrency_for(
+    mem_mib: u64,
+    cpus: usize,
+    pressure: super::workload_monitor::PressureState,
+    interactive_idle: bool,
+    weight: DetectionJobWeight,
+) -> usize {
+    use super::workload_monitor::PressureState;
+
+    let eff_cpus = cpus.max(1);
+    let base = detection_max_concurrency_for(mem_mib, eff_cpus);
+
+    match pressure {
+        PressureState::Hot => 1,
+        PressureState::Warm => match weight {
+            DetectionJobWeight::Lightweight => base.min(2).max(1),
+            DetectionJobWeight::Heavy => {
+                if mem_mib >= 8_192 {
+                    base.min(2).max(1)
+                } else {
+                    1
+                }
+            }
+        },
+        PressureState::Normal => {
+            if !interactive_idle {
+                return base;
+            }
+            match weight {
+                DetectionJobWeight::Lightweight => {
+                    let ram_cap = if mem_mib <= 2_560 {
+                        4
+                    } else if mem_mib <= 5_120 {
+                        8
+                    } else if mem_mib <= 12_288 {
+                        12
+                    } else {
+                        16
+                    };
+                    eff_cpus.min(ram_cap).max(base).clamp(1, 16)
+                }
+                DetectionJobWeight::Heavy => {
+                    let ram_cap = if mem_mib <= 2_560 {
+                        2
+                    } else if mem_mib <= 5_120 {
+                        4
+                    } else if mem_mib <= 12_288 {
+                        8
+                    } else {
+                        12
+                    };
+                    base.saturating_mul(2)
+                        .min(eff_cpus)
+                        .min(ram_cap)
+                        .max(base)
+                        .clamp(1, 12)
+                }
+            }
+        }
+    }
+}
+
+fn detection_dynamic_concurrency(
+    pressure: super::workload_monitor::PressureState,
+    interactive_idle: bool,
+    weight: DetectionJobWeight,
+) -> usize {
+    if let Some(explicit) = std::env::var(MAX_DETECTION_CONCURRENCY_ENV)
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .map(|n| n.clamp(1, 16))
-        .unwrap_or_else(|| {
-            detection_max_concurrency_for(
-                nano_spool::sizing::effective_container_memory_mib(),
-                nano_spool::sizing::effective_container_cpus(),
-            )
-        })
+    {
+        return explicit.clamp(1, 16);
+    }
+    detection_dynamic_concurrency_for(
+        nano_spool::sizing::effective_container_memory_mib(),
+        nano_spool::sizing::effective_container_cpus(),
+        pressure,
+        interactive_idle,
+        weight,
+    )
 }
 
 static SHARED_STRIPE_SCANS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -3696,11 +3917,16 @@ fn classify_rule_for_shared_scan(
     if effective_class_uid != Some(OCSF_CLASS_DETECTION_FINDING) {
         compiled.plan.scan_filter = exclude_detection_findings_filter(compiled.plan.scan_filter);
     }
+    let pipeline_derived = collect_pipeline_derived_fields(
+        &compiled.plan.stages,
+        &compiled.duckdb_stages,
+        &compiled.post_stages,
+    );
     let resolved_group_by: Vec<String> = rule
         .group_by_fields
         .iter()
         .filter(|f| !f.trim().is_empty())
-        .map(|f| map_udm_to_ocsf_field_for_class(f.trim(), effective_class_uid).into_owned())
+        .map(|f| resolve_pipeline_group_field(f, &pipeline_derived, effective_class_uid))
         .collect();
     let (exec_plan, group_keys, aggregated) = prepare_execution_plan(
         compiled.plan,
@@ -5673,10 +5899,15 @@ fn prepare_execution_plan(
     // synthesize a streaming Gear-1 `| stats count, max(event_time_ms) by <group_by>` stage!
     // Never collapse `AlertMode::PerEvent` into `stats` — each matched event must survive 1:1.
     if alert_mode != AlertMode::PerEvent && (!explicit_group_by.is_empty() || threshold > 1) {
+        let native_derived = collect_pipeline_derived_fields(&plan.stages, &[], &[]);
         let by_fields: Vec<String> = if !explicit_group_by.is_empty() {
             explicit_group_by.to_vec()
         } else if let Some(rf) = risk_entity_field.map(str::trim).filter(|s| !s.is_empty()) {
-            vec![map_udm_to_ocsf_field_for_class(rf, effective_class_uid).into_owned()]
+            vec![resolve_pipeline_group_field(
+                rf,
+                &native_derived,
+                effective_class_uid,
+            )]
         } else {
             Vec::new()
         };
@@ -5854,6 +6085,325 @@ fn infer_pipeline_count_aliases(
     out
 }
 
+fn record_native_stage_derived_fields(stage: &PipeStage, derived: &mut HashSet<String>) {
+    match stage {
+        PipeStage::Eval { target, .. } => {
+            let t = target.trim();
+            if !t.is_empty() {
+                derived.insert(t.to_string());
+            }
+        }
+        PipeStage::Rename(pairs) => {
+            for (_, to) in pairs {
+                let t = to.trim();
+                if !t.is_empty() {
+                    derived.insert(t.to_string());
+                }
+            }
+        }
+        PipeStage::Bin { field, span, alias } => {
+            let out_col = alias.clone().unwrap_or_else(|| match span {
+                nano_spool::query::BinSpec::TimeMs(_)
+                    if matches!(
+                        field.as_str(),
+                        "event_time_ms" | "time" | "_time" | "timestamp"
+                    ) =>
+                {
+                    "time_bucket".to_string()
+                }
+                _ => field.clone(),
+            });
+            if !out_col.trim().is_empty() {
+                derived.insert(out_col.trim().to_string());
+            }
+        }
+        PipeStage::Rex {
+            pattern,
+            sed_replacement: None,
+            ..
+        } => {
+            let names = nano_spool::query::extract_rex_capture_names(pattern);
+            if names.is_empty() {
+                derived.insert("rex_matches".to_string());
+            } else {
+                for n in names {
+                    derived.insert(n);
+                }
+            }
+        }
+        PipeStage::Stats { aggs, .. } | PipeStage::Eventstats { aggs, .. } => {
+            for a in aggs {
+                let t = a.alias.trim();
+                if !t.is_empty() {
+                    derived.insert(t.to_string());
+                }
+            }
+        }
+        PipeStage::Timechart { aggs, .. } => {
+            for a in aggs {
+                let t = a.alias.trim();
+                if !t.is_empty() {
+                    derived.insert(t.to_string());
+                }
+            }
+            for col in ["time_bucket", "_time", "_time_bucket_ms"] {
+                derived.insert(col.to_string());
+            }
+        }
+        PipeStage::Top { .. } | PipeStage::Rare { .. } => {
+            derived.insert("count".to_string());
+            derived.insert("percent".to_string());
+        }
+        _ => {}
+    }
+}
+
+fn record_command_agg_outputs(aggs: &[Aggregation], derived: &mut HashSet<String>) {
+    for agg in aggs {
+        if let Some(ref alias) = agg.alias {
+            let t = alias.trim();
+            if !t.is_empty() {
+                derived.insert(t.to_string());
+            }
+        } else {
+            let out_alias = agg.output_alias();
+            if !out_alias.trim().is_empty() {
+                derived.insert(out_alias);
+            }
+            let func_name = agg.func.as_str();
+            derived.insert(func_name.to_string());
+            if let Some(ref f) = agg.field {
+                if f != "*" {
+                    derived.insert(format!("{func_name}_{f}"));
+                    derived.insert(format!("{func_name}({f})"));
+                }
+            }
+        }
+    }
+}
+
+fn record_command_derived_fields(cmd: &Command, derived: &mut HashSet<String>) {
+    match cmd {
+        Command::Eval { assignments } => {
+            for a in assignments {
+                let t = a.field.trim();
+                if !t.is_empty() {
+                    derived.insert(t.to_string());
+                }
+            }
+        }
+        Command::Rex { pattern, mode, .. } => {
+            if !matches!(mode, RexMode::Sed { .. }) {
+                let caps = extract_named_capture_groups(pattern);
+                if caps.is_empty() {
+                    derived.insert("rex_matches".to_string());
+                } else {
+                    for g in caps {
+                        derived.insert(g);
+                    }
+                }
+            }
+        }
+        Command::Spath { output, path, .. } => {
+            if let Some(out_col) = output.as_deref().or(path.as_deref()) {
+                let t = out_col.trim();
+                if !t.is_empty() {
+                    derived.insert(t.to_string());
+                }
+            }
+        }
+        Command::Rename { mappings } => {
+            for m in mappings {
+                let t = m.to.trim();
+                if !t.is_empty() {
+                    derived.insert(t.to_string());
+                }
+            }
+        }
+        Command::Lookup {
+            output_fields,
+            output_renames,
+            ..
+        } => {
+            if let Some(ofs) = output_fields {
+                for f in ofs {
+                    let t = f.trim();
+                    if !t.is_empty() {
+                        derived.insert(t.to_string());
+                    }
+                }
+            }
+            for r in output_renames {
+                let t = r.to.trim();
+                if !t.is_empty() {
+                    derived.insert(t.to_string());
+                }
+            }
+        }
+        Command::Bin { field, alias, .. } => {
+            let out_col = alias
+                .as_deref()
+                .or(field.as_deref())
+                .unwrap_or("time_bucket")
+                .trim();
+            if !out_col.is_empty() {
+                derived.insert(out_col.to_string());
+            }
+        }
+        Command::Stats { aggregations, .. }
+        | Command::Chart { aggregations, .. }
+        | Command::StreamStats { aggregations, .. }
+        | Command::EventStats { aggregations, .. } => {
+            record_command_agg_outputs(aggregations, derived);
+        }
+        Command::Timechart { aggregations, .. } => {
+            record_command_agg_outputs(aggregations, derived);
+            for col in ["time_bucket", "_time", "_time_bucket_ms"] {
+                derived.insert(col.to_string());
+            }
+        }
+        Command::Table { fields } => {
+            for tf in fields {
+                if let Some(ref alias) = tf.alias {
+                    let t = alias.trim();
+                    if !t.is_empty() {
+                        derived.insert(t.to_string());
+                    }
+                }
+            }
+        }
+        Command::Top { .. } | Command::Rare { .. } => {
+            derived.insert("count".to_string());
+            derived.insert("percent".to_string());
+        }
+        Command::Transaction { .. } => {
+            for col in ["duration", "eventcount", "closed_txn"] {
+                derived.insert(col.to_string());
+            }
+        }
+        Command::Anomaly { .. } => {
+            for col in [
+                "anomaly_score",
+                "is_anomaly",
+                "avg_val",
+                "stddev_val",
+                "median_val",
+                "mad_val",
+            ] {
+                derived.insert(col.to_string());
+            }
+        }
+        Command::Prevalence { .. } => {
+            for col in [
+                "host_count",
+                "is_rare",
+                "prevalence_score",
+                "prevalence_type",
+                "first_seen",
+                "last_seen",
+            ] {
+                derived.insert(col.to_string());
+            }
+        }
+        Command::Risk { .. } => {
+            for col in ["risk_score", "raw_risk_score", "risk_entity", "risk_factor"] {
+                derived.insert(col.to_string());
+            }
+        }
+        Command::ResolveIdentity { .. } => {
+            for col in [
+                "identity_confidence",
+                "identity_observed_at",
+                "identity_source",
+                "identity_fqdn",
+                "identity_ip",
+            ] {
+                derived.insert(col.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn record_post_stage_derived_fields(stage: &PostPipeStage, derived: &mut HashSet<String>) {
+    match stage {
+        PostPipeStage::Command(cmd) => record_command_derived_fields(cmd, derived),
+        PostPipeStage::Rex { pattern, mode, .. } => {
+            if !matches!(mode, RexMode::Sed { .. }) {
+                let caps = extract_named_capture_groups(pattern);
+                if caps.is_empty() {
+                    derived.insert("rex_matches".to_string());
+                } else {
+                    for g in caps {
+                        derived.insert(g);
+                    }
+                }
+            }
+        }
+        PostPipeStage::Transaction { .. } => {
+            for col in ["duration", "eventcount", "closed_txn"] {
+                derived.insert(col.to_string());
+            }
+        }
+        PostPipeStage::Prevalence { .. } => {
+            for col in [
+                "host_count",
+                "is_rare",
+                "prevalence_score",
+                "prevalence_type",
+                "first_seen",
+                "last_seen",
+            ] {
+                derived.insert(col.to_string());
+            }
+        }
+    }
+}
+
+fn is_derived_pipeline_field(field: &str, derived: &HashSet<String>) -> bool {
+    let trimmed = field.trim();
+    if derived.contains(trimmed) {
+        return true;
+    }
+    if let Some((root, _)) = trimmed.split_once('.') {
+        if !root.is_empty() && !root.eq_ignore_ascii_case("unmapped") && derived.contains(root) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_pipeline_group_field(
+    field: &str,
+    derived: &HashSet<String>,
+    class_uid_hint: Option<u32>,
+) -> String {
+    let trimmed = field.trim();
+    if is_derived_pipeline_field(trimmed, derived) {
+        trimmed.to_string()
+    } else {
+        map_udm_to_ocsf_field_for_class(trimmed, class_uid_hint).into_owned()
+    }
+}
+
+fn collect_pipeline_derived_fields(
+    native_stages: &[PipeStage],
+    duckdb_stages: &[Command],
+    post_stages: &[PostPipeStage],
+) -> HashSet<String> {
+    let mut derived = HashSet::new();
+    for stage in native_stages {
+        record_native_stage_derived_fields(stage, &mut derived);
+    }
+    for cmd in duckdb_stages {
+        record_command_derived_fields(cmd, &mut derived);
+    }
+    for stage in post_stages {
+        record_post_stage_derived_fields(stage, &mut derived);
+    }
+    derived
+}
+
 fn infer_pipeline_group_keys(
     explicit_group_by: &[String],
     native_stages: &[PipeStage],
@@ -5864,8 +6414,8 @@ fn infer_pipeline_group_keys(
     if !explicit_group_by.is_empty() {
         return explicit_group_by.to_vec();
     }
-    let map_field = |f: &str| map_udm_to_ocsf_field_for_class(f.trim(), class_uid_hint).into_owned();
-    let extract_cmd_keys = |cmd: &Command| -> Option<Vec<String>> {
+    let extract_cmd_keys = |cmd: &Command, derived: &HashSet<String>| -> Option<Vec<String>> {
+        let map_field = |f: &str| resolve_pipeline_group_field(f, derived, class_uid_hint);
         match cmd {
             Command::Stats { group_by, .. } | Command::Chart { group_by, .. } => {
                 group_by.as_ref().map(|g| g.iter().map(|f| map_field(f)).collect())
@@ -5896,43 +6446,60 @@ fn infer_pipeline_group_keys(
         }
     };
 
-    // Inspect stages from last to first so downstream aggregations override earlier ones.
-    for stage in post_stages.iter().rev() {
-        match stage {
-            PostPipeStage::Command(cmd) => {
-                if let Some(keys) = extract_cmd_keys(cmd) {
-                    if !keys.is_empty() {
-                        return keys;
-                    }
-                }
-            }
-            PostPipeStage::Transaction { fields, .. } if !fields.is_empty() => {
-                return fields.iter().map(|f| map_field(f)).collect();
-            }
-            _ => {}
-        }
-    }
-    for cmd in duckdb_stages.iter().rev() {
-        if let Some(keys) = extract_cmd_keys(cmd) {
-            if !keys.is_empty() {
-                return keys;
-            }
-        }
-    }
-    for stage in native_stages.iter().rev() {
+    // Walk stages forward so we track every field derived by earlier stages (`eval`,
+    // `rex`, `spath`, `rename`, `lookup`, `bin`, `stats`, `streamstats`, `eventstats`,
+    // `timechart`) and never rewrite a derived `by` key to `unmapped.<name>`
+    // (`Fable R2 P0-1`), while still letting downstream aggregations override earlier ones.
+    let mut derived: HashSet<String> = HashSet::new();
+    let mut last_keys: Option<Vec<String>> = None;
+
+    for stage in native_stages {
         match stage {
             PipeStage::Stats { by, .. } | PipeStage::Timechart { by, .. } if !by.is_empty() => {
-                return by.clone();
+                last_keys = Some(by.clone());
             }
             PipeStage::Top { fields, .. } | PipeStage::Rare { fields, .. }
                 if !fields.is_empty() =>
             {
-                return fields.clone();
+                last_keys = Some(fields.clone());
             }
             _ => {}
         }
+        record_native_stage_derived_fields(stage, &mut derived);
     }
-    Vec::new()
+
+    for cmd in duckdb_stages {
+        if let Some(keys) = extract_cmd_keys(cmd, &derived) {
+            if !keys.is_empty() {
+                last_keys = Some(keys);
+            }
+        }
+        record_command_derived_fields(cmd, &mut derived);
+    }
+
+    for stage in post_stages {
+        match stage {
+            PostPipeStage::Command(cmd) => {
+                if let Some(keys) = extract_cmd_keys(cmd, &derived) {
+                    if !keys.is_empty() {
+                        last_keys = Some(keys);
+                    }
+                }
+            }
+            PostPipeStage::Transaction { fields, .. } if !fields.is_empty() => {
+                last_keys = Some(
+                    fields
+                        .iter()
+                        .map(|f| resolve_pipeline_group_field(f, &derived, class_uid_hint))
+                        .collect(),
+                );
+            }
+            _ => {}
+        }
+        record_post_stage_derived_fields(stage, &mut derived);
+    }
+
+    last_keys.unwrap_or_default()
 }
 
 /// Stamp RFC 3339 `_first_seen` / `_last_seen` on an aggregate row when the
@@ -6251,10 +6818,7 @@ pub fn infer_row_entity_key(
     "__global__".to_string()
 }
 
-fn lookup_row_field<'a>(row: &'a BTreeMap<String, Value>, field: &str) -> Option<&'a Value> {
-    if let Some(v) = row.get(field) {
-        return Some(v);
-    }
+fn lookup_nested_row_field<'a>(row: &'a BTreeMap<String, Value>, field: &str) -> Option<&'a Value> {
     let mut parts = field.split('.');
     let first = parts.next()?;
     let mut cur = row.get(first)?;
@@ -6262,6 +6826,41 @@ fn lookup_row_field<'a>(row: &'a BTreeMap<String, Value>, field: &str) -> Option
         cur = cur.as_object()?.get(seg)?;
     }
     Some(cur)
+}
+
+fn lookup_row_field_with_label<'r, 'f>(
+    row: &'r BTreeMap<String, Value>,
+    field: &'f str,
+) -> Option<(&'f str, &'r Value)> {
+    if let Some(v) = row.get(field).or_else(|| lookup_nested_row_field(row, field)) {
+        return Some((field, v));
+    }
+    // Fable R2 P0-1: Resolve cleanly across both `unmapped.<name>` and bare `<name>`
+    // row keys (e.g. post-pipeline `stats` rows keyed by raw typed name vs DuckDB/native
+    // rows keyed by `unmapped.<name>`), while guarding BOTH directions with
+    // `!OcsfProfile::bare_unmapped_collides` so neither `unmapped.source_type` reads
+    // `row["source_type"]` nor `source_type` reads `row["unmapped.source_type"]`.
+    if let Some(bare) = field
+        .strip_prefix("unmapped.")
+        .filter(|b| !b.is_empty() && !OcsfProfile::bare_unmapped_collides(b))
+    {
+        if let Some(v) = row.get(bare).or_else(|| lookup_nested_row_field(row, bare)) {
+            return Some((bare, v));
+        }
+    } else if !field.is_empty() && !OcsfProfile::bare_unmapped_collides(field) {
+        let prefixed = format!("unmapped.{field}");
+        if let Some(v) = row
+            .get(&prefixed)
+            .or_else(|| lookup_nested_row_field(row, &prefixed))
+        {
+            return Some((field, v));
+        }
+    }
+    None
+}
+
+fn lookup_row_field<'a>(row: &'a BTreeMap<String, Value>, field: &str) -> Option<&'a Value> {
+    lookup_row_field_with_label(row, field).map(|(_, v)| v)
 }
 
 fn extract_row_timestamp_ms(row: &BTreeMap<String, Value>) -> Option<i64> {
@@ -6337,7 +6936,13 @@ pub fn extract_row_match_count_for_rule(
     for (k, v) in row {
         if k.starts_with('_')
             || IGNORED_META_KEYS.contains(&k.as_str())
-            || group_keys.iter().any(|g| g == k)
+            || group_keys.iter().any(|g| {
+                g == k
+                    || (!OcsfProfile::bare_unmapped_collides(k)
+                        && g.strip_prefix("unmapped.") == Some(k.as_str()))
+                    || (!OcsfProfile::bare_unmapped_collides(g)
+                        && k.strip_prefix("unmapped.") == Some(g.as_str()))
+            })
         {
             continue;
         }
@@ -6398,10 +7003,11 @@ fn build_entity_key(row: &BTreeMap<String, Value>, group_keys: &[String]) -> Str
     }
     let mut parts = Vec::with_capacity(group_keys.len());
     for field in group_keys {
-        let val = lookup_row_field(row, field)
-            .map(json_value_to_key_str)
-            .unwrap_or_default();
-        parts.push(format!("{field}={val}"));
+        let (key_label, val) = match lookup_row_field_with_label(row, field) {
+            Some((label, v)) => (label, json_value_to_key_str(v)),
+            None => (field.as_str(), String::new()),
+        };
+        parts.push(format!("{key_label}={val}"));
     }
     parts.join("|")
 }
@@ -10067,6 +10673,476 @@ mod tests {
                 .any(|g| g.reason.contains("degraded_rhs_segment_open:")),
             "expected degraded_rhs_segment_open coverage gap, got {:?}",
             rep.coverage_gaps
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn dynamic_detection_concurrency_bursts_when_idle_and_throttles_under_load_or_pressure() {
+        use crate::nano_ocsf::workload_monitor::PressureState;
+
+        // 4 GiB / 8 vCPU node (e.g. path.nano.rs nano-jobs):
+        // - Interactive busy -> stays on strict P0 baseline (2)
+        assert_eq!(
+            detection_dynamic_concurrency_for(
+                4_096,
+                8,
+                PressureState::Normal,
+                false,
+                DetectionJobWeight::Lightweight
+            ),
+            2
+        );
+        assert_eq!(
+            detection_dynamic_concurrency_for(
+                4_096,
+                8,
+                PressureState::Normal,
+                false,
+                DetectionJobWeight::Heavy
+            ),
+            2
+        );
+        // - Interactive idle -> lightweight bursts to 8, heavy bursts safely to 4
+        assert_eq!(
+            detection_dynamic_concurrency_for(
+                4_096,
+                8,
+                PressureState::Normal,
+                true,
+                DetectionJobWeight::Lightweight
+            ),
+            8
+        );
+        assert_eq!(
+            detection_dynamic_concurrency_for(
+                4_096,
+                8,
+                PressureState::Normal,
+                true,
+                DetectionJobWeight::Heavy
+            ),
+            4
+        );
+        // - Warm pressure throttles back immediately; Hot drops to 1
+        assert_eq!(
+            detection_dynamic_concurrency_for(
+                4_096,
+                8,
+                PressureState::Warm,
+                true,
+                DetectionJobWeight::Heavy
+            ),
+            1
+        );
+        assert_eq!(
+            detection_dynamic_concurrency_for(
+                4_096,
+                8,
+                PressureState::Hot,
+                true,
+                DetectionJobWeight::Lightweight
+            ),
+            1
+        );
+
+        // 16 GiB / 16 vCPU node when idle: lightweight reaches 16, heavy reaches 12
+        assert_eq!(
+            detection_dynamic_concurrency_for(
+                16_384,
+                16,
+                PressureState::Normal,
+                true,
+                DetectionJobWeight::Lightweight
+            ),
+            16
+        );
+        assert_eq!(
+            detection_dynamic_concurrency_for(
+                16_384,
+                16,
+                PressureState::Normal,
+                true,
+                DetectionJobWeight::Heavy
+            ),
+            12
+        );
+
+        // Tiny 2 GiB pod stays strictly memory-bounded even on 60-vCPU host
+        assert_eq!(
+            detection_dynamic_concurrency_for(
+                2_048,
+                60,
+                PressureState::Normal,
+                true,
+                DetectionJobWeight::Heavy
+            ),
+            2
+        );
+        assert_eq!(
+            detection_dynamic_concurrency_for(
+                2_048,
+                60,
+                PressureState::Normal,
+                true,
+                DetectionJobWeight::Lightweight
+            ),
+            4
+        );
+    }
+
+    #[test]
+    fn classify_scheduled_rule_weight_separates_fast_shared_rules_from_heavy_rules() {
+        let now_ms = 1_797_360_000_000_i64;
+        let start_15m = now_ms - 15 * 60 * 1_000;
+        let start_3h = now_ms - 3 * 60 * 60 * 1_000;
+
+        let make_spec = |q: &str| NanoOcsfRuleSpec {
+            id: "r1".to_string(),
+            name: "test".to_string(),
+            npl_query: q.to_string(),
+            lookback_secs: 900,
+            threshold: 1,
+            severity: "high".to_string(),
+            enabled: true,
+            tenant_id: Some("default".to_string()),
+            alert_mode: AlertMode::PerEvent,
+            ..Default::default()
+        };
+
+        // Pure structured filter & simple stats count -> Fast
+        assert_eq!(
+            classify_scheduled_rule_weight(
+                &make_spec("class_uid=1007 process.name=\"powershell.exe\""),
+                start_15m,
+                now_ms,
+                now_ms,
+                50_000
+            ),
+            ScheduledRuleWeight::Fast
+        );
+        assert_eq!(
+            classify_scheduled_rule_weight(
+                &make_spec("class_uid=3002 status_id=2 | stats count by src_endpoint.ip"),
+                start_15m,
+                now_ms,
+                now_ms,
+                50_000
+            ),
+            ScheduledRuleWeight::Fast
+        );
+
+        // Wide >60m catch-up window -> Heavy
+        assert_eq!(
+            classify_scheduled_rule_weight(
+                &make_spec("class_uid=1007 process.name=\"powershell.exe\""),
+                start_3h,
+                now_ms,
+                now_ms,
+                50_000
+            ),
+            ScheduledRuleWeight::Heavy
+        );
+
+        // Complex post-pipeline / dc() / unmapped.* -> Heavy
+        assert_eq!(
+            classify_scheduled_rule_weight(
+                &make_spec(
+                    "class_uid=3002 status_id=1 | stats dc(device.hostname) as hosts by user.name | where hosts >= 5"
+                ),
+                start_15m,
+                now_ms,
+                now_ms,
+                50_000
+            ),
+            ScheduledRuleWeight::Heavy
+        );
+        assert_eq!(
+            classify_scheduled_rule_weight(
+                &make_spec("class_uid=1007 unmapped.custom_flag=\"suspicious\""),
+                start_15m,
+                now_ms,
+                now_ms,
+                50_000
+            ),
+            ScheduledRuleWeight::Heavy
+        );
+    }
+
+    #[test]
+    fn wave2_scaled_max_alerts_per_rule_per_tick_tracks_scan_cap_with_safe_bounds() {
+        assert_eq!(resolve_scaled_max_alerts_per_rule_per_tick(10_000), 100);
+        assert_eq!(resolve_scaled_max_alerts_per_rule_per_tick(50_000), 100);
+        assert_eq!(resolve_scaled_max_alerts_per_rule_per_tick(100_000), 200);
+        assert_eq!(resolve_scaled_max_alerts_per_rule_per_tick(200_000), 400);
+        assert_eq!(
+            resolve_scaled_max_alerts_per_rule_per_tick(400_000),
+            MAX_SCALED_ALERTS_PER_RULE_PER_TICK
+        );
+        assert_eq!(
+            resolve_scaled_max_alerts_per_rule_per_tick(10_000_000),
+            MAX_SCALED_ALERTS_PER_RULE_PER_TICK
+        );
+    }
+
+    /// Fable R2 P0-1: Derived `by` fields, configured `group_by_fields` naming derived
+    /// fields, and bare vendor `by` fields must extract distinct entity keys per group
+    /// and NEVER collapse distinct entities into 1 alert via `"unmapped.<name>="`.
+    #[test]
+    fn fable_r2_p0_1_derived_and_bare_vendor_group_keys_do_not_collapse_alerts() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nano_det_fable_r2_p0_1_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let now_ms = 1_797_360_000_000_i64;
+        let base_event_ms = now_ms - 60_000;
+        let st_auth = deterministic_source_type_id("okta");
+
+        let make_auth = |seq: u64, user: &str, ip: &str, cluster: &str| {
+            let ts = base_event_ms + (seq as i64) * 1_000;
+            let payload = json!({
+                "class_uid": 3002,
+                "status_id": 2,
+                "user": { "name": user },
+                "src_endpoint": { "ip": ip },
+                "unmapped": { "vendor_cluster": cluster }
+            });
+            OcsfRecord {
+                id: mint_uuidv8(ts, 3002, 1, seq),
+                event_time_ms: ts,
+                ingest_time_ms: ts + 50,
+                class_uid: 3002,
+                source_type_id: st_auth,
+                source_type: "okta".into(),
+                ocsf_version: OcsfVersion::V1_10,
+                wire_bytes: payload.to_string().len(),
+                payload,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+
+        let records = vec![
+            make_auth(1, "alice", "1.1.1.1", "east"),
+            make_auth(2, "alice", "1.1.1.1", "east"),
+            make_auth(3, "bob", "2.2.2.2", "west"),
+            make_auth(4, "bob", "2.2.2.2", "west"),
+        ];
+
+        let coord = ManifestCoordinator::open(&tmp_dir).unwrap();
+        let seg_path = tmp_dir.join("seg_auth_p0_1.seg");
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &seg_path,
+            records,
+            WriterConfig {
+                segment_id: "seg_auth_p0_1".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_auth_p0_1.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&tmp_dir).unwrap());
+        let runner = NanoOcsfDetectionRunner::new(Arc::clone(&backend));
+        runner.seed_seen_segments().unwrap();
+
+        // 1. Exact P0-1 repro (DuckDB pushdown path): eval-derived `pair` grouped by `stats count by pair | where count>=2`.
+        let rule_eval_by = NanoOcsfRuleSpec {
+            id: "r-p0-1-eval-by".to_string(),
+            name: "Auth failures by eval pair".to_string(),
+            tenant_id: None,
+            npl_query: r#"class_uid=3002 status_id=2 | eval pair=concat(user.name, "|", src_endpoint.ip) | stats count by pair | where count>=2"#
+                .to_string(),
+            class_uid_hint: Some(3002),
+            lookback_secs: 300,
+            threshold: 1,
+            severity: "high".to_string(),
+            group_by_fields: Vec::new(),
+            enabled: true,
+            ..Default::default()
+        };
+
+        // 1b. Post-pipeline path (`streamstats` forces `post_stages` execution before final `stats by pair`).
+        let rule_post_eval_by = NanoOcsfRuleSpec {
+            id: "r-p0-1-post-eval-by".to_string(),
+            name: "Auth failures by post-pipeline eval pair".to_string(),
+            tenant_id: None,
+            npl_query: r#"class_uid=3002 status_id=2 | eval pair=concat(user.name, "|", src_endpoint.ip) | streamstats count as seq by pair | stats count by pair | where count>=2"#
+                .to_string(),
+            class_uid_hint: Some(3002),
+            lookback_secs: 300,
+            threshold: 1,
+            severity: "high".to_string(),
+            group_by_fields: Vec::new(),
+            enabled: true,
+            ..Default::default()
+        };
+
+        // 2. Configured `group_by_fields: ["pair"]` on an eval-derived `pair`.
+        let rule_cfg_group_by = NanoOcsfRuleSpec {
+            id: "r-p0-1-cfg-group-by".to_string(),
+            name: "Auth failures with configured group_by_fields pair".to_string(),
+            tenant_id: None,
+            npl_query: r#"class_uid=3002 status_id=2 | eval pair=concat(user.name, "|", src_endpoint.ip)"#
+                .to_string(),
+            class_uid_hint: Some(3002),
+            lookback_secs: 300,
+            threshold: 2,
+            severity: "high".to_string(),
+            group_by_fields: vec!["pair".to_string()],
+            alert_mode: AlertMode::Grouped,
+            enabled: true,
+            ..Default::default()
+        };
+
+        // 3. Bare vendor `by` field (`vendor_cluster` stored in `unmapped.vendor_cluster`).
+        let rule_bare_vendor_by = NanoOcsfRuleSpec {
+            id: "r-p0-1-bare-vendor-by".to_string(),
+            name: "Auth failures by bare vendor field".to_string(),
+            tenant_id: None,
+            npl_query: "class_uid=3002 status_id=2 | stats count by vendor_cluster | where count>=2"
+                .to_string(),
+            class_uid_hint: Some(3002),
+            lookback_secs: 300,
+            threshold: 1,
+            severity: "high".to_string(),
+            group_by_fields: Vec::new(),
+            enabled: true,
+            ..Default::default()
+        };
+
+        let rep = runner
+            .tick(
+                &[
+                    rule_eval_by,
+                    rule_post_eval_by,
+                    rule_cfg_group_by,
+                    rule_bare_vendor_by,
+                ],
+                now_ms,
+            )
+            .unwrap();
+        assert!(rep.errors.is_empty(), "unexpected rule errors: {:?}", rep.errors);
+        assert_eq!(
+            rep.deduplicated_alerts, 0,
+            "distinct entities must NEVER collapse into dedup: {:?}",
+            rep.alerts
+        );
+
+        let keys_for = |rule_id: &str| -> BTreeSet<String> {
+            rep.alerts
+                .iter()
+                .filter(|a| a.rule_id == rule_id)
+                .map(|a| a.entity_key.clone())
+                .collect()
+        };
+
+        let eval_keys = keys_for("r-p0-1-eval-by");
+        assert_eq!(
+            eval_keys,
+            BTreeSet::from([
+                "pair=alice|1.1.1.1".to_string(),
+                "pair=bob|2.2.2.2".to_string(),
+            ]),
+            "eval-derived `by pair` must emit 2 distinct alerts with distinct entity keys"
+        );
+
+        let post_eval_keys = keys_for("r-p0-1-post-eval-by");
+        assert_eq!(
+            post_eval_keys,
+            BTreeSet::from([
+                "pair=alice|1.1.1.1".to_string(),
+                "pair=bob|2.2.2.2".to_string(),
+            ]),
+            "post-pipeline eval-derived `by pair` must emit 2 distinct alerts with distinct entity keys"
+        );
+
+        let cfg_keys = keys_for("r-p0-1-cfg-group-by");
+        assert_eq!(
+            cfg_keys,
+            BTreeSet::from([
+                "pair=alice|1.1.1.1".to_string(),
+                "pair=bob|2.2.2.2".to_string(),
+            ]),
+            "configured `group_by_fields: [\"pair\"]` must emit 2 distinct alerts with distinct entity keys"
+        );
+
+        let vendor_keys = keys_for("r-p0-1-bare-vendor-by");
+        assert_eq!(
+            vendor_keys.len(),
+            2,
+            "bare vendor `by vendor_cluster` must emit 2 distinct alerts, got {vendor_keys:?}"
+        );
+        assert!(
+            vendor_keys.iter().any(|k| k.ends_with("=east"))
+                && vendor_keys.iter().any(|k| k.ends_with("=west")),
+            "bare vendor `by vendor_cluster` entity keys must carry east/west values: {vendor_keys:?}"
+        );
+
+        // 4. Direct unit verification of `lookup_row_field` and `build_entity_key` fallback
+        //    across `unmapped.<name>` <-> `<name>` AND OCSF collision safety (`source_type`).
+        let bare_row: BTreeMap<String, Value> = BTreeMap::from([
+            ("pair".to_string(), json!("alice|1.1.1.1")),
+            ("unmapped.vendor_tag".to_string(), json!("prod")),
+            ("unmapped".to_string(), json!({ "source_type": "spoofed", "nested_tag": "ok" })),
+        ]);
+        assert_eq!(
+            lookup_row_field(&bare_row, "unmapped.pair"),
+            Some(&json!("alice|1.1.1.1"))
+        );
+        assert_eq!(
+            lookup_row_field(&bare_row, "vendor_tag"),
+            Some(&json!("prod"))
+        );
+        assert_eq!(
+            lookup_row_field(&bare_row, "nested_tag"),
+            Some(&json!("ok"))
+        );
+        assert_eq!(
+            lookup_row_field(&bare_row, "source_type"),
+            None,
+            "colliding OCSF/operational field must never fall back to unmapped.source_type"
+        );
+        assert_eq!(
+            build_entity_key(&bare_row, &["unmapped.pair".to_string()]),
+            "pair=alice|1.1.1.1"
+        );
+        assert_eq!(
+            build_entity_key(&bare_row, &["vendor_tag".to_string()]),
+            "vendor_tag=prod"
+        );
+
+        // Explicit `unmapped.<colliding>` must NEVER fall back to the colliding OCSF/operational
+        // column on the row (`unmapped.source_type` != `source_type`, `unmapped.status` != `status`).
+        let row_with_ocsf_cols: BTreeMap<String, Value> = BTreeMap::from([
+            ("source_type".to_string(), json!("okta")),
+            ("status".to_string(), json!("Failure")),
+        ]);
+        assert_eq!(
+            lookup_row_field(&row_with_ocsf_cols, "unmapped.source_type"),
+            None,
+            "explicit unmapped.source_type must never fall back to operational source_type"
+        );
+        assert_eq!(
+            build_entity_key(&row_with_ocsf_cols, &["unmapped.source_type".to_string()]),
+            "unmapped.source_type="
+        );
+        assert_eq!(
+            lookup_row_field(&row_with_ocsf_cols, "unmapped.status"),
+            None,
+            "explicit unmapped.status must never fall back to OCSF status"
+        );
+        assert_eq!(
+            build_entity_key(&row_with_ocsf_cols, &["unmapped.status".to_string()]),
+            "unmapped.status="
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

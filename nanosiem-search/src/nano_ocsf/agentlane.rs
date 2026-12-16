@@ -1045,18 +1045,31 @@ impl AgentLaneQuota {
     ///
     /// Environment variables:
     /// - `NANO_AGENTLANE_QUOTA_TIER`: `low|standard|elevated|high` (default `standard`)
-    /// - `NANO_AGENTLANE_MAX_CONCURRENT`: override `max_concurrent_queries`
+    /// - `NANO_AGENTLANE_MAX_CONCURRENT`: override `max_concurrent_queries` (`auto` = cgroup-scaled)
     /// - `NANO_AGENTLANE_MAX_QPM`: override `max_queries_per_minute`
     /// - `NANO_AGENTLANE_MAX_ROWS`: override `max_rows`
     /// - `NANO_AGENTLANE_TIMEOUT_SECS`: override `timeout_secs`
-    /// - `NANO_AGENTLANE_MAX_MEMORY_MB`: override `max_memory_mb`
-    /// - `NANO_AGENTLANE_DUCKDB_THREADS`: override `duckdb_threads`
-    /// - `NANO_AGENTLANE_MAX_SCAN_ROWS`: override `max_scan_rows`
+    /// - `NANO_AGENTLANE_MAX_MEMORY_MB`: override `max_memory_mb` (`auto` = cgroup-scaled)
+    /// - `NANO_AGENTLANE_DUCKDB_THREADS`: override `duckdb_threads` (`auto` = cgroup-scaled)
+    /// - `NANO_AGENTLANE_MAX_SCAN_ROWS`: override `max_scan_rows` (`auto` = cgroup-scaled)
     pub fn from_env() -> Self {
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
     pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let sizing = nano_spool::sizing::resolve_current_auto_sized_config();
+        Self::from_lookup_with_sizing(lookup, &sizing)
+    }
+
+    /// Pure env-lookup constructor with explicit hardware `sizing` so `"auto"` resolves
+    /// deterministically in unit tests without reading host cgroups.
+    pub fn from_lookup_with_sizing<F>(
+        lookup: F,
+        sizing: &nano_spool::sizing::AutoSizedOcsfConfig,
+    ) -> Self
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -1067,12 +1080,16 @@ impl AgentLaneQuota {
         let mut q = base_tier.quota();
         let mut customized = false;
 
-        if let Some(v) = lookup("NANO_AGENTLANE_MAX_CONCURRENT")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-        {
-            q.max_concurrent_queries = v.clamp(1, 32);
-            customized = true;
+        let is_auto = |s: &str| s.trim().eq_ignore_ascii_case("auto");
+
+        if let Some(raw) = lookup("NANO_AGENTLANE_MAX_CONCURRENT") {
+            if is_auto(&raw) {
+                q.max_concurrent_queries = sizing.max_concurrent_duckdb.clamp(1, 32);
+                customized = true;
+            } else if let Some(v) = raw.trim().parse::<usize>().ok().filter(|&n| n > 0) {
+                q.max_concurrent_queries = v.clamp(1, 32);
+                customized = true;
+            }
         }
         if let Some(v) = lookup("NANO_AGENTLANE_MAX_QPM")
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -1095,31 +1112,69 @@ impl AgentLaneQuota {
             q.timeout_secs = v.clamp(1, 300);
             customized = true;
         }
-        if let Some(v) = lookup("NANO_AGENTLANE_MAX_MEMORY_MB")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-        {
-            q.max_memory_mb = v.clamp(32, 8192);
-            customized = true;
+        if let Some(raw) = lookup("NANO_AGENTLANE_MAX_MEMORY_MB") {
+            if is_auto(&raw) {
+                q.max_memory_mb = (sizing.duckdb_memory_limit_mib as usize).clamp(128, 8192);
+                customized = true;
+            } else if let Some(v) = raw.trim().parse::<usize>().ok().filter(|&n| n > 0) {
+                q.max_memory_mb = v.clamp(32, 8192);
+                customized = true;
+            }
         }
-        if let Some(v) = lookup("NANO_AGENTLANE_DUCKDB_THREADS")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-        {
-            q.duckdb_threads = v.clamp(1, 8);
-            customized = true;
+        if let Some(raw) = lookup("NANO_AGENTLANE_DUCKDB_THREADS") {
+            if is_auto(&raw) {
+                q.duckdb_threads = sizing.duckdb_threads.clamp(1, 8);
+                customized = true;
+            } else if let Some(v) = raw.trim().parse::<usize>().ok().filter(|&n| n > 0) {
+                q.duckdb_threads = v.clamp(1, 8);
+                customized = true;
+            }
         }
-        if let Some(v) = lookup("NANO_AGENTLANE_MAX_SCAN_ROWS")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-        {
-            q.max_scan_rows = v.clamp(1_000, 2_000_000);
-            customized = true;
+        if let Some(raw) = lookup("NANO_AGENTLANE_MAX_SCAN_ROWS") {
+            if is_auto(&raw) {
+                q.max_scan_rows = Self::max_scan_rows_for_mem_mib(sizing.profile.memory_mib());
+                customized = true;
+            } else if let Some(v) = raw.trim().parse::<usize>().ok().filter(|&n| n > 0) {
+                q.max_scan_rows = v.clamp(1_000, 2_000_000);
+                customized = true;
+            }
         }
         if customized {
             q.tier_name = "custom".to_string();
         }
         q
+    }
+
+    /// Resolve an interactive SQL quota (`POST /api/search/sql`) on `nano/spool`:
+    /// honors any explicit numeric `NANO_AGENTLANE_*` env overrides while defaulting unset or
+    /// `"auto"` sizing knobs (`MAX_CONCURRENT`, `MAX_MEMORY_MB`, `DUCKDB_THREADS`, `MAX_SCAN_ROWS`)
+    /// to container cgroup auto-sizing instead of the hardcoded 256 MiB / 100k-row `standard` tier.
+    pub fn for_interactive_sql_from_lookup_with_sizing<F>(
+        lookup: F,
+        sizing: &nano_spool::sizing::AutoSizedOcsfConfig,
+    ) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::from_lookup_with_sizing(
+            |k| match k {
+                "NANO_AGENTLANE_MAX_CONCURRENT"
+                | "NANO_AGENTLANE_MAX_MEMORY_MB"
+                | "NANO_AGENTLANE_DUCKDB_THREADS"
+                | "NANO_AGENTLANE_MAX_SCAN_ROWS" => match lookup(k) {
+                    Some(v) if !v.trim().is_empty() => Some(v),
+                    _ => Some("auto".to_string()),
+                },
+                _ => lookup(k),
+            },
+            sizing,
+        )
+    }
+
+    /// Resolve interactive SQL quota from process env + detected container cgroup sizing.
+    pub fn for_interactive_sql_from_env() -> Self {
+        let sizing = nano_spool::sizing::resolve_current_auto_sized_config();
+        Self::for_interactive_sql_from_lookup_with_sizing(|k| std::env::var(k).ok(), &sizing)
     }
 }
 
@@ -5795,6 +5850,59 @@ mod tests {
         assert_eq!(custom.max_concurrent_queries, 4);
         assert_eq!(custom.max_rows, 750);
         assert_eq!(custom.max_memory_mb, 384);
+
+        // `"auto"` scales concurrency, DuckDB RAM, threads, and scan rows from cgroup sizing.
+        let profile_16g = nano_spool::sizing::ContainerResourceProfile {
+            memory_bytes: 16 * 1024 * 1024 * 1024,
+            memory_from_cgroup: true,
+            effective_cpus: 8,
+            cpus_from_cgroup: true,
+        };
+        let sizing_16g = nano_spool::sizing::resolve_auto_sized_config(profile_16g, |_| None);
+        let auto_q = AgentLaneQuota::from_lookup_with_sizing(
+            |k| match k {
+                "NANO_AGENTLANE_QUOTA_TIER" => Some("standard".to_string()),
+                "NANO_AGENTLANE_MAX_CONCURRENT" => Some("auto".to_string()),
+                "NANO_AGENTLANE_MAX_MEMORY_MB" => Some("auto".to_string()),
+                "NANO_AGENTLANE_DUCKDB_THREADS" => Some("auto".to_string()),
+                "NANO_AGENTLANE_MAX_SCAN_ROWS" => Some("auto".to_string()),
+                _ => None,
+            },
+            &sizing_16g,
+        );
+        assert_eq!(
+            auto_q.max_concurrent_queries,
+            sizing_16g.max_concurrent_duckdb.clamp(1, 32)
+        );
+        assert_eq!(
+            auto_q.max_memory_mb,
+            (sizing_16g.duckdb_memory_limit_mib as usize).clamp(128, 8192)
+        );
+        assert!(
+            auto_q.max_memory_mb > 256,
+            "16 GiB auto Agent Lane memory must unlock past 256MB cap, got {}",
+            auto_q.max_memory_mb
+        );
+        assert_eq!(auto_q.duckdb_threads, sizing_16g.duckdb_threads.clamp(1, 8));
+        assert_eq!(auto_q.max_scan_rows, 500_000);
+
+        // Multi-VM `POST /api/search/sql` auto-sizes when `NANO_AGENTLANE_*` vars are unset,
+        // while preserving any explicit numeric override.
+        let sql_auto = AgentLaneQuota::for_interactive_sql_from_lookup_with_sizing(
+            |_| None,
+            &sizing_16g,
+        );
+        assert_eq!(sql_auto.max_concurrent_queries, auto_q.max_concurrent_queries);
+        assert_eq!(sql_auto.max_memory_mb, auto_q.max_memory_mb);
+        assert_eq!(sql_auto.duckdb_threads, auto_q.duckdb_threads);
+        assert_eq!(sql_auto.max_scan_rows, 500_000);
+
+        let sql_pinned = AgentLaneQuota::for_interactive_sql_from_lookup_with_sizing(
+            |k| (k == "NANO_AGENTLANE_MAX_MEMORY_MB").then(|| "384".to_string()),
+            &sizing_16g,
+        );
+        assert_eq!(sql_pinned.max_memory_mb, 384);
+        assert_eq!(sql_pinned.max_scan_rows, 500_000);
     }
 
     #[test]

@@ -93,7 +93,7 @@ it('expands nested OCSF event and unmapped leaves into dotted fields on expand',
           },
         },
       },
-      unmapped: { rule_name: 'ImageLoad' },
+      unmapped: { rule_name: 'ImageLoad', gcp_resource_type: 'gce_instance', origin_source_types: ['sysmon'] },
     },
   });
   view();
@@ -105,6 +105,11 @@ it('expands nested OCSF event and unmapped leaves into dotted fields on expand',
   expect(screen.getByText('BGInfo.bmp')).toBeTruthy();
   expect(screen.getByText('module.file.hashes.value:')).toBeTruthy();
   expect(screen.getByText('377af9baa5d75688')).toBeTruthy();
+  // Colliding UDM key `rule_name` keeps `unmapped.` prefix; non-colliding `gcp_resource_type` renders bare.
   expect(screen.getByText('unmapped.rule_name:')).toBeTruthy();
   expect(screen.getByText('ImageLoad')).toBeTruthy();
+  expect(screen.getByText('gcp_resource_type:')).toBeTruthy();
+  expect(screen.getByText('gce_instance')).toBeTruthy();
+  expect(screen.getAllByTestId('vendor-field-badge')).toHaveLength(2);
+  expect(screen.queryByText(/origin_source_types/)).toBeNull();
 });

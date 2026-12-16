@@ -12,7 +12,7 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { api } from '@/lib/api';
 import { toastDeployResult } from '@/lib/deploy-delivery';
 import { useToast } from '@/hooks/use-toast';
-import { useDeployLogSource } from '@/hooks/use-api';
+import { usePublishLogSource } from '@/hooks/use-api';
 import { VrlLine } from '@/components/editor/VrlHighlight';
 import { useVrlHighlight } from '@/components/editor/use-vrl-highlight';
 import { PermissionAction } from './PermissionAction';
@@ -145,7 +145,7 @@ export function ParserUpstreamDiffModal({
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const { mutate: deployLogSource, loading: deploying } = useDeployLogSource();
+  const { mutate: publishLogSource, loading: publishing } = usePublishLogSource();
   const [appliedNeedsDeploy, setAppliedNeedsDeploy] = useState(false);
 
   const { data: diff, isLoading } = useQuery({
@@ -189,19 +189,35 @@ export function ParserUpstreamDiffModal({
     },
   });
 
-  const handleDeployNow = async () => {
+  const handlePublishNow = async () => {
     try {
-      const result = await deployLogSource({ id: logSourceId });
+      // Publish (not deploy): publish creates a new active version from the
+      // updated working copy and deploys it. Plain deploy re-pushes the prior
+      // active version and leaves the upstream update stuck as an unpublished draft.
+      const result = await publishLogSource({ id: logSourceId });
+      // POST /api/log-sources/{id}/publish returns HTTP 200 with success=false
+      // on VRL/deploy validation failure; never toast success or close on failure.
+      if (!result?.success) {
+        throw new Error(result?.message || 'Failed to publish parser update');
+      }
       queryClient.invalidateQueries({ queryKey: ['log-sources'] });
       queryClient.invalidateQueries({ queryKey: ['log-source-deployments', logSourceId] });
+      queryClient.invalidateQueries({ queryKey: ['log-source-draft-status', logSourceId] });
+      queryClient.invalidateQueries({ queryKey: ['log-source-versions', logSourceId] });
+      queryClient.invalidateQueries({ queryKey: ['parser-repository-parsers'] });
+      queryClient.invalidateQueries({ queryKey: ['parser-upstream-updates'] });
       toastDeployResult(toast, (generation) => api.getDeliveryStatus(generation), result, {
-        title: 'Deployed',
-        description: 'Parser updated and deployed to the ingest pipeline.',
+        title: 'Published & deployed',
+        description: 'Upstream parser update published and deployed to the ingest pipeline.',
       });
       setAppliedNeedsDeploy(false);
       onOpenChange(false);
     } catch (err) {
-      toast({ title: 'Deploy failed', description: err instanceof Error ? err.message : 'Failed to deploy', variant: 'destructive' });
+      toast({
+        title: 'Publish failed',
+        description: err instanceof Error ? err.message : 'Failed to publish parser update',
+        variant: 'destructive',
+      });
     }
   };
 
@@ -235,15 +251,15 @@ export function ParserUpstreamDiffModal({
         <Button
           size="sm"
           className={btn}
-          onClick={handleDeployNow}
-          disabled={deploying || !deployAccess.allowed}
+          onClick={handlePublishNow}
+          disabled={publishing || !deployAccess.allowed}
         >
-          {deploying ? (
+          {publishing ? (
             <LoadingIcon className="h-3.5 w-3.5" />
           ) : (
             <Rocket className="h-3.5 w-3.5" />
           )}
-          Deploy Now
+          Publish Now
         </Button>
       </PermissionAction>
     </>
@@ -320,9 +336,9 @@ export function ParserUpstreamDiffModal({
         <div className="flex items-start gap-3 rounded-md border border-amber-500/30 bg-amber-500/10 p-3">
           <Rocket className="mt-0.5 h-4 w-4 flex-shrink-0 text-amber-500" />
           <div className="text-[12px]">
-            <p className="font-medium text-amber-700 dark:text-amber-400">Parser updated. Deploy it to apply the changes.</p>
+            <p className="font-medium text-amber-700 dark:text-amber-400">Parser draft updated. Publish to apply the changes.</p>
             <p className="mt-1 text-amber-600/90 dark:text-amber-400/80">
-              Saved. The ingest pipeline still runs the previous version until you deploy.
+              Saved as a draft. The ingest pipeline still runs the previous version until you publish.
             </p>
           </div>
         </div>

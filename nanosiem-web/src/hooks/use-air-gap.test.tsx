@@ -39,8 +39,25 @@ afterEach(() => {
 describe('useDeploymentFlags / useAirGap (NAN-5724)', () => {
   it('reads /api/system/deployment, not /api/system/config', async () => {
     const { result } = renderHook(() => useDeploymentFlags(), { wrapper });
-    await waitFor(() => expect(result.current).toEqual({ airGap: false, managed: true, aiGateway: undefined }));
+    await waitFor(() =>
+      expect(result.current).toEqual({
+        airGap: false,
+        managed: true,
+        aiGateway: undefined,
+        storageEngine: undefined,
+      }),
+    );
     expect(getSystemConfig).not.toHaveBeenCalled();
+  });
+
+  it('exposes storage_engine when provided by /api/system/deployment', async () => {
+    getDeploymentFlags.mockResolvedValueOnce({
+      air_gap: false,
+      managed: false,
+      storage_engine: 'nanostore',
+    } as { air_gap: boolean; managed: boolean; storage_engine?: string });
+    const { result } = renderHook(() => useDeploymentFlags(), { wrapper });
+    await waitFor(() => expect(result.current.storageEngine).toBe('nanostore'));
   });
 
   it('withholds egress controls until the flag is known to be false', async () => {

@@ -29,6 +29,7 @@ import {
   Legend,
 } from 'recharts';
 import { Button } from '@/components/ui/button';
+import { FieldName } from '@/components/ui/field-label';
 import { ChevronUp, ChevronDown, ChevronLeft, ChevronRight, TrendingUp, TrendingDown, Minus } from 'lucide-react';
 import type { VisualizationType, VisualizationConfig, TableColumnConfig } from '@/lib/api';
 import type { DrilldownPayload } from './drilldown';
@@ -36,6 +37,8 @@ import { TreeVisualization, type TreeNode } from '@/components/search/TreeVisual
 import { RankedBarChart } from '@/components/search/RankedBarChart';
 import { TransactionCards } from '@/components/search/TransactionCards';
 import { FlowVisualization } from '@/components/search/FlowVisualization';
+import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
+import { formatVendorField, type FormatVendorFieldOptions } from '@/lib/vendor-fields';
 import {
   CHART_AXIS_LINE,
   CHART_AXIS_TEXT,
@@ -131,6 +134,19 @@ function isMeasureKey(key: string): boolean {
  */
 export function seriesNeedLegend(valueKeys: string[], splitSeries: boolean): boolean {
   return valueKeys.length > 1 || (splitSeries && valueKeys.length === 1);
+}
+
+/**
+ * Display name for a chart series key. When `splitSeries` is true, keys are
+ * data values from the split-by column (e.g. `ext.partner.io`) rather than
+ * field names, so they must never be rewritten by `formatVendorField`.
+ */
+export function seriesDisplayName(
+  key: string,
+  splitSeries: boolean,
+  opts: FormatVendorFieldOptions = {},
+): string {
+  return splitSeries ? key : formatVendorField(key, opts).displayName;
 }
 
 function isTimeLikeKey(key: string): boolean {
@@ -517,6 +533,8 @@ interface ChartVisualizationProps {
 }
 
 function BarVisualization({ data, config, onDrilldown, columnOrder }: ChartVisualizationProps) {
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
   // Pivot split-by data if needed (e.g., timechart count by action)
   const { data: pivotedData, labelKey, valueKeys, isTimeSeries, timeKey, spanMs, splitSeries } = useMemo(
     () => pivotSplitByData(data, columnOrder),
@@ -605,6 +623,7 @@ function BarVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
               <Bar
                 key={key}
                 dataKey={key}
+                name={seriesDisplayName(key, splitSeries, { knownSchemaFields, isOcsf })}
                 fill={CHART_COLORS[i % CHART_COLORS.length]}
                 radius={isHorizontal ? [0, 4, 4, 0] : [4, 4, 0, 0]}
                 stackId={config?.stacked ? 'stack' : undefined}
@@ -632,6 +651,8 @@ function BarVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
 
 // Line Chart Visualization
 function LineVisualization({ data, config, onDrilldown, columnOrder }: ChartVisualizationProps) {
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
   // Pivot split-by data if needed (e.g., timechart count by action)
   const { data: chartData, labelKey, valueKeys, isTimeSeries, timeKey, spanMs, splitSeries } = useMemo(
     () => pivotSplitByData(data, columnOrder),
@@ -671,6 +692,7 @@ function LineVisualization({ data, config, onDrilldown, columnOrder }: ChartVisu
             key={key}
             type={config?.smooth ? 'monotone' : 'linear'}
             dataKey={key}
+            name={seriesDisplayName(key, splitSeries, { knownSchemaFields, isOcsf })}
             stroke={CHART_COLORS[i % CHART_COLORS.length]}
             strokeWidth={2}
             dot={config?.showPoints !== false}
@@ -702,6 +724,8 @@ function LineVisualization({ data, config, onDrilldown, columnOrder }: ChartVisu
 
 // Area Chart Visualization
 function AreaVisualization({ data, config, onDrilldown, columnOrder }: ChartVisualizationProps) {
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
   // Pivot split-by data if needed (e.g., timechart count by action)
   const { data: chartData, labelKey, valueKeys, isTimeSeries, timeKey, spanMs, splitSeries } = useMemo(
     () => pivotSplitByData(data, columnOrder),
@@ -741,6 +765,7 @@ function AreaVisualization({ data, config, onDrilldown, columnOrder }: ChartVisu
             key={key}
             type={config?.smooth ? 'monotone' : 'linear'}
             dataKey={key}
+            name={seriesDisplayName(key, splitSeries, { knownSchemaFields, isOcsf })}
             stroke={CHART_COLORS[i % CHART_COLORS.length]}
             fill={CHART_COLORS[i % CHART_COLORS.length]}
             fillOpacity={config?.fillOpacity ?? 0.3}
@@ -886,6 +911,8 @@ function PieVisualization({ data, config, onDrilldown, columnOrder }: ChartVisua
 
 // Table Visualization with sorting and pagination
 function TableVisualization({ data, config, onDrilldown, columnOrder }: ChartVisualizationProps) {
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
   const [sortField, setSortField] = useState<string | null>(null);
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
   const [currentPage, setCurrentPage] = useState(0);
@@ -982,12 +1009,22 @@ function TableVisualization({ data, config, onDrilldown, columnOrder }: ChartVis
                   style={col.width ? { width: col.width } : undefined}
                   onClick={() => col.sortable && handleSort(col.field)}
                 >
-                  <div className="flex items-center gap-1">
-                    {col.label}
+                  <div className="flex items-center gap-1 min-w-0">
+                    {!col.label?.trim() || col.label === col.field ? (
+                      <FieldName
+                        name={col.field}
+                        knownSchemaFields={knownSchemaFields}
+                        isOcsf={isOcsf}
+                        truncate
+                        className="min-w-0"
+                      />
+                    ) : (
+                      col.label
+                    )}
                     {col.sortable && sortField === col.field && (
                       sortDirection === 'asc' 
-                        ? <ChevronUp className="w-3 h-3" />
-                        : <ChevronDown className="w-3 h-3" />
+                        ? <ChevronUp className="w-3 h-3 shrink-0" />
+                        : <ChevronDown className="w-3 h-3 shrink-0" />
                     )}
                   </div>
                 </th>

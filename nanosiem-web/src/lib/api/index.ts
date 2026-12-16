@@ -2416,6 +2416,10 @@ class ApiClient {
     return this._dashboards.panelQuery(request);
   }
 
+  async batchPanelQuery(request: import('./types').BatchPanelQueryRequest): Promise<import('./types').BatchPanelQueryResponse> {
+    return this._dashboards.batchPanelQuery(request);
+  }
+
   async exportDashboard(id: string): Promise<import('./types').DashboardExport> {
     return this._dashboards.exportDashboard(id);
   }

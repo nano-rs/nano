@@ -13,12 +13,15 @@ import {
 import { parseIdentityCandidates } from './identity-confidence';
 import type { IdentityConfidenceLevel } from '@/lib/api/types';
 import { useSchemaEntityMap } from '@/hooks/useSchemaEntityMap';
+import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSchemaFieldMap';
 import { SEMANTIC_FIELDS, semanticFieldsFor } from '@/lib/schema-fields';
 import { cn, isClickHouseDefault } from '@/lib/utils';
 import { copyText } from '@/lib/clipboard';
 import { isPrevalenceSentinelField, prevalenceSentinelLabel } from '@/lib/prevalence-sentinels';
 import { completeColumnOrder } from './column-order';
 import { formatResultCell, isHiddenResultColumn, isTimeColumn } from './result-cell-format';
+import { FieldName } from '@/components/ui/field-label';
+import { vendorFieldQueryName } from '@/lib/vendor-fields';
 
 /** Try to coerce a value into a numeric array for sparkline rendering.
  *  Handles: native arrays, JSON-encoded strings like "[1,2,3]", and
@@ -525,6 +528,8 @@ export function PaginatedTable({
     })
   );
 
+  const isOcsf = useIsOcsfOptional();
+  const knownSchemaFields = useKnownSchemaFieldsOptional();
   // Get grouping fields (non-aggregate columns)
   const groupingFields = columns.filter(col => !aggregateColumns.has(col));
 
@@ -534,7 +539,7 @@ export function PaginatedTable({
     // Only filter on the specific column that was clicked
     const filters: Record<string, unknown> = {};
     if (value !== null && value !== undefined) {
-      filters[columnKey] = value;
+      filters[vendorFieldQueryName(columnKey, { knownSchemaFields, isOcsf })] = value;
     }
 
     onDrilldown(filters);
@@ -676,7 +681,7 @@ export function PaginatedTable({
                       }}
                     >
                       <div className="flex items-center gap-1.5 pr-3">
-                        <span className="truncate">{key}</span>
+                        <FieldName name={key} isOcsf={isOcsf} knownSchemaFields={knownSchemaFields} truncate className="min-w-0" />
                         {columnTooltips?.[key] && (
                           <InfoTip label={`About ${key}`} side="bottom">
                             {columnTooltips[key]}
