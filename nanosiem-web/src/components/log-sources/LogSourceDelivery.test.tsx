@@ -2,7 +2,7 @@
 
 // @vitest-environment jsdom
 /** NAN-4922 (main's NAN-3661 tests, re-backed): push tokens, the pull source config, accepted counts and collector errors. */
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -26,7 +26,7 @@ const health = { events_last_hour: 12, events_last_24h: 3400, last_event_at: new
     error_type: 'request_failed', stage: 'receiving', component_type: 'aws_s3' }],
   collector_errors_24h: 4, collector_error_hint: 'Grant sqs:ReceiveMessage to the role.' } as unknown as LogSourceHealth;
 
-function renderPanel(dispatch?: string, matchValues?: string[]) {
+function renderPanel(dispatch?: string, matchValues?: string[] | null) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
@@ -34,7 +34,20 @@ function renderPanel(dispatch?: string, matchValues?: string[]) {
     </QueryClientProvider>,
   );
 }
+beforeEach(() => {
+  calls.getStatus.mockClear();
+  calls.getSourceConfig.mockClear();
+  calls.listSourceConfigs.mockClear();
+  calls.listRoutingRules.mockClear();
+});
 afterEach(cleanup);
+
+it('renders cleanly when matchValues is null (custom log source without match_values)', async () => {
+  calls.getStatus.mockResolvedValue({ source_id: 'lsrc_1', route_key: 'custom_auth', state: 'idle', push_capable: true, events_24h: 0, active_tokens: 0, tokens: [] });
+  renderPanel(undefined, null);
+  expect(await screen.findByTestId('delivery-row-push')).toBeTruthy();
+  expect(calls.listSourceConfigs).not.toHaveBeenCalled();
+});
 
 it('shows the push path with its tokens, accepted counts and the collector error with its hint', async () => {
   calls.getStatus.mockResolvedValue({ source_id: 'lsrc_1', route_key: 'acme', state: 'receiving', push_capable: true, events_24h: 3400, active_tokens: 1,

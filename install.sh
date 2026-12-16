@@ -3788,34 +3788,56 @@ fetch_release_lock() {
 }
 
 # Echo the manifest digest recorded in RepoDigests for the local image $1,
-# picking the entry for repo $2 — a bare sha256:… or empty. Purely local: no
-# network, no tag re-resolution.
+# picking the exact repo $2 prefix — a bare sha256:… or empty. When $3
+# (expected sha256:…) is given, returns $3 if any matching RepoDigests entry
+# for repo $2 carries it, else the first matching digest for mismatch reporting.
+# Purely local: no network, no tag re-resolution.
 repo_digest_of() {
-    local line
-    line=$(docker image inspect "$1" \
-        --format '{{range .RepoDigests}}{{println .}}{{end}}' </dev/null 2>/dev/null \
-        | grep -F "${2}@" | awk 'NR == 1')
-    printf '%s' "${line##*@}"
+    local ref="$1" repo="$2" expected="${3:-}" line first="" digest
+    while IFS= read -r line; do
+        [[ "$line" == "${repo}@"* ]] || continue
+        digest="${line#"${repo}@"}"
+        [[ -z "$first" ]] && first="$digest"
+        if [[ -n "$expected" && "$digest" == "$expected" ]]; then
+            printf '%s' "$digest"
+            return 0
+        fi
+    done < <(docker image inspect "$ref" \
+        --format '{{range .RepoDigests}}{{println .}}{{end}}' </dev/null 2>/dev/null || true)
+    printf '%s' "$first"
 }
 
 # Compare one lock line's expected digest against the pulled image. $1=image
-# reference (tag included for third-party, bare repo for first-party), $2=repo
-# without tag (for matching RepoDigests), $3=expected sha256. Echoes "ok",
-# "mismatch", or "missing".
+# reference (repo:tag, repo:tag@sha256:..., or repo@sha256:... when Compose
+# pins by digest), $2=repo without tag (for matching RepoDigests), $3=expected
+# sha256. Echoes "ok", "mismatch", or "missing".
 verify_one_digest() {
     local inspect_ref="$1" repo_notag="$2" expected="$3" actual
-    # RepoDigests records the manifest digest the reference resolved to on pull —
-    # the same value recorded in images.lock. Pick this repo's entry.
-    actual=$(repo_digest_of "$inspect_ref" "$repo_notag")
-    # Compose v5 (Docker 29+, what `curl get.docker.com | sh` installs today)
-    # pulls third-party images as repo:tag@sha256 and creates no local repo:tag,
-    # so the inspect above finds nothing even though the image is present
-    # (NAN-1328). It IS present under its pinned digest, so probe by
-    # repo@<expected>: that resolves iff the deployed digest equals the lock —
-    # exactly the check we want — without re-resolving the floating tag, so an
-    # upstream tag that later drifts past the pin can't cause a false mismatch.
-    if [[ -z "$actual" ]]; then
-        actual=$(repo_digest_of "${repo_notag}@${expected}" "$repo_notag")
+    # When Compose pins a service by digest (repo:tag@sha256:... or
+    # repo@sha256:...), Docker runs that exact digest and ignores any stale
+    # local repo:tag (such as an older postgres:17 tag left over from a prior
+    # release). Verify the Compose pin matches the lock, then inspect
+    # repo@<expected> (falling back to the full pinned ref) without ever
+    # consulting the floating repo:tag.
+    if [[ "$inspect_ref" == *"@sha256:"* ]]; then
+        local active_digest="${inspect_ref#*@}"
+        if [[ "$active_digest" != "$expected" ]]; then
+            warn "DIGEST MISMATCH for $repo_notag" >&2
+            warn "  expected (images.lock): $expected" >&2
+            warn "  actual   (compose pin): $active_digest" >&2
+            echo "mismatch"
+            return
+        fi
+        actual=$(repo_digest_of "${repo_notag}@${expected}" "$repo_notag" "$expected")
+        if [[ -z "$actual" ]]; then
+            actual=$(repo_digest_of "$inspect_ref" "$repo_notag" "$expected")
+        fi
+    else
+        # Tag-referenced service (e.g. first-party repo:NANO_VERSION): Compose
+        # runs whatever repo:tag resolves to locally, so the tag itself must
+        # exist and match the locked digest (falling back to an untagged
+        # repo@digest would let Compose pull an unverified floating tag).
+        actual=$(repo_digest_of "$inspect_ref" "$repo_notag" "$expected")
     fi
     if [[ -z "$actual" ]]; then echo "missing"; return; fi
     if [[ "$actual" == "$expected" ]]; then echo "ok"; else
@@ -3837,12 +3859,31 @@ lock_release() {
 verify_image_digests() {
     local lockfile="$IMAGES_LOCK"
 
-    image_is_active() {
-        local ref="$1" active
+    active_image_refs() {
+        local ref="$1" repo="$2" active
         while IFS= read -r active; do
-            [[ "$active" == "$ref" || "$active" == "$ref@sha256:"* ]] && return 0
-        done <<< "${ACTIVE_IMAGES:-}"
-        return 1
+            if [[ "$active" == "$ref" || "$active" == "$ref@sha256:"* || "$active" == "$repo@sha256:"* ]]; then
+                printf '%s\n' "$active"
+            fi
+        done <<< "${ACTIVE_IMAGES:-}" | awk '!seen[$0]++'
+    }
+
+    verify_active_lock_entry() {
+        local inspect_ref="$1" repo_notag="$2" expected="$3"
+        local active_refs active_ref result entry_ok=1
+        active_refs=$(active_image_refs "$inspect_ref" "$repo_notag")
+        [[ -n "$active_refs" ]] || return 1
+        while IFS= read -r active_ref; do
+            [[ -z "$active_ref" ]] && continue
+            result=$(verify_one_digest "$active_ref" "$repo_notag" "$expected")
+            case "$result" in
+                ok) ;;
+                missing)
+                    fail "No registry digest found for ${active_ref} — cannot verify an active role image against $lockfile. Refusing to start with unverifiable images." ;;
+                *) mismatch=1; entry_ok=0 ;;
+            esac
+        done <<< "$active_refs"
+        (( entry_ok ))
     }
 
     # Escape hatch (NAN-1328): let an operator opt out of the supply-chain check
@@ -3876,7 +3917,7 @@ verify_image_digests() {
     fi
 
     log "Verifying pulled image digests against images.lock"
-    local ref expected basename repo_notag inspect_ref result
+    local ref expected basename repo_notag inspect_ref
     local mismatch=0 verified_fp=0 verified_tp=0
 
     # First-party lines (no tag): inspect repo:NANO_VERSION, from fp_lockfile.
@@ -3888,14 +3929,9 @@ verify_image_digests() {
             # Only a Compose-selected image can affect this host. Inspecting a
             # cached same-tag image from an inactive role turns harmless stale
             # cache state into a false supply-chain failure.
-            image_is_active "$inspect_ref" || continue
-            result=$(verify_one_digest "$inspect_ref" "$repo_notag" "$expected")
-            case "$result" in
-                ok) verified_fp=$((verified_fp + 1)) ;;
-                missing)
-                    fail "No registry digest found for ${inspect_ref} — cannot verify an active role image against $lockfile. Refusing to start with unverifiable images." ;;
-                *) mismatch=1 ;;
-            esac
+            if verify_active_lock_entry "$inspect_ref" "$repo_notag" "$expected"; then
+                verified_fp=$((verified_fp + 1))
+            fi
         done < "$fp_lockfile"
     fi
 
@@ -3904,14 +3940,9 @@ verify_image_digests() {
         [[ -z "$ref" || "$ref" == \#* ]] && continue
         basename="${ref##*/}"; [[ "$basename" == *:* ]] || continue
         inspect_ref="$ref"; repo_notag="${ref%:*}"
-        image_is_active "$inspect_ref" || continue
-        result=$(verify_one_digest "$inspect_ref" "$repo_notag" "$expected")
-        case "$result" in
-            ok) verified_tp=$((verified_tp + 1)) ;;
-            missing)
-                fail "No registry digest found for ${inspect_ref} — cannot verify an active role image against $lockfile. Refusing to start with unverifiable images." ;;
-            *) mismatch=1 ;;
-        esac
+        if verify_active_lock_entry "$inspect_ref" "$repo_notag" "$expected"; then
+            verified_tp=$((verified_tp + 1))
+        fi
     done < "$lockfile"
 
     [[ -n "$fetched" ]] && rm -f "$fetched"

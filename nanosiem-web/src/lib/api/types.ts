@@ -5898,7 +5898,7 @@ export interface LogSource {
   color?: string;
   match_field?: string;
   match_pattern?: string;
-  match_values?: string[];
+  match_values?: string[] | null;
   validated: boolean;
   validation_error?: string;
   deployed: boolean;

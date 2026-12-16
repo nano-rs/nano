@@ -78,19 +78,22 @@ const LISTENER_LABEL: Record<string, string> = {
   splunk_hec: 'HEC listener',
 };
 
+const EMPTY_MATCH_VALUES: readonly string[] = [];
+
 export function LogSourceDelivery({
   logSourceId,
   dispatchSourceConfigId,
-  matchValues = [],
+  matchValues,
   health,
 }: {
   logSourceId: string;
   /** The source's routing keys; a listener rule targeting one of them feeds it. */
-  matchValues?: string[];
+  matchValues?: string[] | null;
   /** The source configuration the source is dispatched from (pull transports), if any. */
   dispatchSourceConfigId?: string | null;
   health: LogSourceHealth | null | undefined;
 }) {
+  const routingMatchValues = matchValues ?? EMPTY_MATCH_VALUES;
   const connect = useQuery({
     queryKey: connectDetailQueryKey(logSourceId),
     queryFn: () => api.logSourceConnect.getStatus(logSourceId),
@@ -106,17 +109,17 @@ export function LogSourceDelivery({
   });
   const { hasPermission } = useAuth();
   const listeners = useQuery({
-    queryKey: ['source-configs', 'listener-routes', logSourceId, matchValues],
+    queryKey: ['source-configs', 'listener-routes', logSourceId, routingMatchValues],
     queryFn: async () => {
       const configs = (await api.listSourceConfigs()).filter((c) => isListenerConfigType(c.config_type));
       const withRules = await Promise.all(
         configs.map(async (config) => ({ config, rules: await api.listRoutingRules(config.id).catch(() => []) })),
       );
       return withRules
-        .filter(({ rules }) => rules.some((r) => matchValues.includes(r.target_source_type)))
+        .filter(({ rules }) => rules.some((r) => routingMatchValues.includes(r.target_source_type)))
         .map(({ config }) => config);
     },
-    enabled: hasPermission('source_configs:view') && matchValues.length > 0,
+    enabled: hasPermission('source_configs:view') && routingMatchValues.length > 0,
     staleTime: 30_000,
     retry: 1,
   });

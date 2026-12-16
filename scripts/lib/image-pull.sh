@@ -73,31 +73,50 @@ nano_pinned_digest() {
     done < "$NANO_PULL_LOCK"
 }
 
-# True only when the pinned digest is in the local store: an inspected image
-# whose RepoDigests holds exactly repo@<pin>, or whose image ID is the pin.
-# Compose v5 stores a repo:tag@sha256 ref under repo@sha256 only, so that form
-# is probed too. An unpinned ref falls back to plain presence.
+_nano_probe_matches() {
+    local probe="$1" repo="$2" pinned="$3" line first=1
+    while IFS= read -r line; do
+        if [[ "$line" == "${repo}@${pinned}" ]] || { (( first )) && [[ "$line" == "$pinned" ]]; }; then
+            return 0
+        fi
+        first=0
+    done < <(docker image inspect "$probe" \
+        --format '{{.Id}}{{println}}{{range .RepoDigests}}{{println .}}{{end}}' </dev/null 2>/dev/null || true)
+    return 1
+}
+
+# True only when the pinned digest is in the local store and addressable by the
+# reference Compose will actually run:
+#   - repo:tag@sha256:... (Compose pins by digest): repo@<pin> or the full ref
+#     (ignoring any unrelated stale repo:tag).
+#   - repo:tag (lock-pinned first-party tag): repo:tag itself must exist and
+#     resolve to <pin>, otherwise Compose would pull or run a stale tag.
+# An unpinned ref falls back to plain presence.
 nano_image_present() {
-    local ref="$1" pinned repo probe line first
+    local ref="$1" pinned repo
     pinned=$(nano_pinned_digest "$ref")
     if [[ -z "$pinned" || "${NANO_PULL_TRUST_TAGS:-0}" == "1" ]]; then
         docker image inspect "$ref" </dev/null >/dev/null 2>&1
         return
     fi
     repo=$(nano_image_repo "$ref")
-    for probe in "$ref" "${repo}@${pinned}"; do
-        # Line 1 is the image ID, then one RepoDigests entry per line (the
-        # same readback install.sh's verify_image_digests uses).
-        first=1
-        while IFS= read -r line; do
-            if [[ "$line" == "${repo}@${pinned}" ]] || { (( first )) && [[ "$line" == "$pinned" ]]; }; then
-                return 0
-            fi
-            first=0
-        done < <(docker image inspect "$probe" \
-            --format '{{.Id}}{{println}}{{range .RepoDigests}}{{println .}}{{end}}' </dev/null 2>/dev/null || true)
-    done
-    return 1
+    if [[ "$ref" == *"@sha256:"* ]]; then
+        _nano_probe_matches "${repo}@${pinned}" "$repo" "$pinned" \
+            || _nano_probe_matches "$ref" "$repo" "$pinned"
+        return
+    fi
+    _nano_probe_matches "$ref" "$repo" "$pinned"
+}
+
+# True when a lock-pinned tag ref (repo:tag, no @sha256:) already has its
+# exact locked digest cached locally under repo@<pin> and only needs `docker tag`.
+_nano_cached_by_digest() {
+    local ref="$1" pinned repo
+    [[ "$ref" != *"@"* && "${NANO_PULL_TRUST_TAGS:-0}" != "1" ]] || return 1
+    pinned=$(nano_pinned_digest "$ref")
+    [[ -n "$pinned" ]] || return 1
+    repo=$(nano_image_repo "$ref")
+    _nano_probe_matches "${repo}@${pinned}" "$repo" "$pinned"
 }
 
 nano_missing_images() {
@@ -105,7 +124,7 @@ nano_missing_images() {
     while IFS= read -r ref; do
         [[ -z "$ref" ]] && continue
         nano_image_present "$ref" || printf '%s\n' "$ref"
-    done <<< "$1"
+    done <<< "$1" | awk '!seen[$0]++'
 }
 
 # Run a command, killing it after $1 seconds. Portable to macOS, which has no
@@ -144,12 +163,23 @@ nano_run_with_timeout() {
 # Pull one ref (by its pin when it has one, so a tag is never re-resolved)
 # with the timeout and retries. Returns 0 once the pinned digest is local.
 _nano_pull_one() {
-    local ref="$1" timeout="$2" max="$3" delay="$4" pinned target attempt=0 rc
+    local ref="$1" timeout="$2" max="$3" delay="$4" pinned repo target attempt=0 rc
     pinned=$(nano_pinned_digest "$ref")
+    repo=$(nano_image_repo "$ref")
     target="$ref"
     # A lock-pinned tag is pulled by digest and then tagged, so the tag the
     # Compose file names points at exactly the locked image.
-    [[ -n "$pinned" && "$ref" != *"@"* ]] && target="$(nano_image_repo "$ref")@${pinned}"
+    if [[ -n "$pinned" && "$ref" != *"@"* ]]; then
+        target="${repo}@${pinned}"
+        # If the locked digest is already cached locally (e.g. untagged or
+        # alongside a stale tag), re-tag it locally without hitting the registry.
+        if _nano_cached_by_digest "$ref"; then
+            _nano_pull_say log "Tagging $ref from already-present digest $pinned"
+            if docker tag "$target" "$ref" </dev/null >/dev/null 2>&1 && nano_image_present "$ref"; then
+                return 0
+            fi
+        fi
+    fi
     while (( attempt < max )); do
         attempt=$((attempt + 1))
         # NAN-5505: lets nano_pull_pre_hook (below) replace a pull credential this run
@@ -542,14 +572,25 @@ nano_registry_fetch_and_login() {
 
 # See the header. $1: newline-separated image refs this run starts.
 nano_registry_login_if_needed() {
-    local images="$1" private missing first
+    local images="$1" private missing need_pull="" ref first
     private=$(nano_private_images "$images")
     [[ -n "$private" ]] || return 0
     missing=$(nano_missing_images "$private")
     if [[ -z "$missing" ]]; then
         return 0
     fi
-    first=$(printf '%s\n' "$missing" | awk 'NR == 1')
+    # Exclude lock-pinned tags whose exact digest is already cached locally:
+    # _nano_pull_one re-tags them offline without contacting the registry.
+    while IFS= read -r ref; do
+        [[ -z "$ref" ]] && continue
+        if ! _nano_cached_by_digest "$ref"; then
+            need_pull+="$ref"$'\n'
+        fi
+    done <<< "$missing"
+    if [[ -z "$need_pull" ]]; then
+        return 0
+    fi
+    first=$(printf '%s' "$need_pull" | awk 'NR == 1')
     if nano_registry_probe "$first"; then
         _nano_reg_say ok "This host's docker login already reads $(nano_image_registry "$first"); using it"
         return 0
