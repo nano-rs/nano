@@ -37,10 +37,12 @@ import type { TestDetectionResult, TimeRange } from '@/lib/api/types';
 import { toApiTimeRange, type TimeRangeValue } from '@/hooks/use-api';
 import { QueryEditor } from '@/components/editor';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { FieldName } from '@/components/ui/field-label';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { eventDetailEntries } from '@/components/search/event-row-line';
 import {
   buildPreviewKeys,
+  expandTestDetailEntries,
   extractTestEventTime,
   formatTestValue,
   formatUtc,
@@ -974,14 +976,16 @@ function EventRow({
 
   // Same PREVIEW_KEYS walk the Matches EventViewer does — picks the first N
   // non-empty UDM fields so rows read the same across log sources.
-  const standardPairs: Array<[string, string]> = [];
-  for (const k of previewKeys) {
-    if (standardPairs.length >= PREVIEW_MAX) break;
-    const v = getFieldValue(event, k);
-    if (v) standardPairs.push([k, v]);
-  }
   // Aggregates carry mostly aliased columns: fill the empty slots with those.
-  const previewPairs = topUpPreviewPairs(event, standardPairs, PREVIEW_MAX);
+  const previewPairs = useMemo(() => {
+    const standardPairs: Array<[string, string]> = [];
+    for (const k of previewKeys) {
+      if (standardPairs.length >= PREVIEW_MAX) break;
+      const v = getFieldValue(event, k);
+      if (v) standardPairs.push([k, v]);
+    }
+    return topUpPreviewPairs(event, standardPairs, PREVIEW_MAX);
+  }, [event, previewKeys]);
 
   return (
     <button
@@ -1012,7 +1016,12 @@ function EventRow({
             ) : (
               previewPairs.map(([k, v]) => (
                 <span key={k} className="inline-flex items-baseline gap-1 min-w-0">
-                  <span className="text-muted-foreground/80 shrink-0">{k}:</span>
+                  <FieldName
+                    name={k}
+                    suffix=":"
+                    isOcsf={fieldMap.isOcsf}
+                    className="text-muted-foreground/80 shrink-0"
+                  />
                   <span className="text-foreground truncate max-w-[220px]">{v}</span>
                 </span>
               ))
@@ -1048,12 +1057,13 @@ function EventDetail({ event }: { event: Record<string, unknown> }) {
     ['region', region],
   ].filter((pair): pair is [string, string] => typeof pair[1] === 'string' && pair[1].length > 0);
 
-  // Split keys into "top" vs "nested" for a readable layout. Drop ClickHouse
-  // defaults (zero ports, prevalence sentinels) and internal helper columns
-  // (`*_unified`) with the same rules as the search Event Inspector.
-  const entries = eventDetailEntries(event, fieldMap.isOcsf);
-  const flat = entries.filter(([, v]) => typeof v !== 'object' || v === null);
-  const nested = entries.filter(([, v]) => typeof v === 'object' && v !== null);
+  // Expand `unmapped` (and `ext` / raw `event` under OCSF) into leaf entries,
+  // drop empty containers (`{}` / `"{}"` / `[]`) and internal bookkeeping keys,
+  // and split into top-level vs nested lists.
+  const { flat, nested } = useMemo(
+    () => expandTestDetailEntries(eventDetailEntries(event, fieldMap.isOcsf), fieldMap.isOcsf),
+    [event, fieldMap.isOcsf],
+  );
 
   return (
     <div className="p-3 space-y-3">
@@ -1089,7 +1099,14 @@ function EventDetail({ event }: { event: Record<string, unknown> }) {
       <dl className="space-y-1 font-mono text-[11px]">
         {flat.map(([k, v]) => (
           <div key={k} className="flex items-baseline gap-2">
-            <dt className="text-muted-foreground shrink-0 min-w-[120px] truncate">{k}</dt>
+            <dt className="flex items-center shrink-0 min-w-[120px] max-w-[200px] overflow-hidden">
+              <FieldName
+                name={k}
+                isOcsf={fieldMap.isOcsf}
+                truncate
+                className="text-muted-foreground min-w-0 max-w-full"
+              />
+            </dt>
             <dd className="text-foreground break-all">{formatTestValue(v, k)}</dd>
           </div>
         ))}
@@ -1104,7 +1121,9 @@ function EventDetail({ event }: { event: Record<string, unknown> }) {
           </div>
           {nested.map(([k, v]) => (
             <div key={k}>
-              <div className="text-[10.5px] font-mono text-muted-foreground mb-1">{k}</div>
+              <div className="text-[10.5px] font-mono text-muted-foreground mb-1">
+                <FieldName name={k} isOcsf={fieldMap.isOcsf} className="text-muted-foreground" />
+              </div>
               <pre className="font-mono text-[10.5px] leading-[1.5] bg-[color-mix(in_srgb,var(--foreground)_3%,transparent)] border border-border rounded p-2 whitespace-pre-wrap break-all max-h-[240px] overflow-auto">
                 {JSON.stringify(v, null, 2)}
               </pre>

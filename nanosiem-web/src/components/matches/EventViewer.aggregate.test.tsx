@@ -98,6 +98,9 @@ describe('EventViewer aggregate rows', () => {
     expect(g.getByText('2026-12-05 18:43:20 UTC')).toBeTruthy();
     expect(grid.textContent).not.toContain('1796496112000');
 
+    // Raw JSON is stringified lazily only once toggled open.
+    expect(container.querySelector('pre')).toBeNull();
+    fireEvent.click(screen.getByText('Raw JSON'));
     const raw = container.querySelector('pre')?.textContent ?? '';
     expect(raw).toContain('"_match_kind": "aggregate"');
     expect(raw).toContain('"_nano_window_bucket_start_ms": 1796496000000');

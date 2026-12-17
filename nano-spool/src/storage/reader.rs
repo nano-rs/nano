@@ -5249,45 +5249,19 @@ impl SegmentReader {
         // Cold misses already probed RAM & NVMe disk cache above: fetch via singleflight
         // `read_range_uncached` and populate cache via `cache_range_hint` (instant RAM insert +
         // bounded background NVMe write-behind) so disk writes never stall the query hot path!
-        let fetch_span = |rdr: &dyn ByteRangeReader, sp: &CoalescedSpan| -> Result<Vec<u8>> {
+        //
+        // CRITICAL: Execute disjoint cold spans via cooperative Rayon work-stealing
+        // (`io_pool_par_map` -> `IO_POOL.install`), NEVER `pool.spawn(...)` + blocking
+        // `std::sync::mpsc::Receiver`! Callers such as `find_first_in_live_segments` already run
+        // on `IO_POOL` (`ocsf-seg-io-*`) workers; blocking an `IO_POOL` worker on an `mpsc`
+        // channel waiting for tasks queued onto the same `IO_POOL` permanently self-deadlocks the
+        // entire pool whenever all workers enter concurrently.
+        let fetch_span = |sp: &CoalescedSpan| -> Result<Vec<u8>> {
             let len = (sp.end - sp.start) as usize;
-            rdr.read_range_uncached(sp.start, len)
+            self.reader.read_range_uncached(sp.start, len)
         };
 
-        let span_bufs: Vec<Result<Vec<u8>>> = if spans.len() == 1 {
-            vec![fetch_span(self.reader.as_ref(), &spans[0])]
-        } else {
-            let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<Vec<u8>>)>();
-            let pool = io_thread_pool();
-            for (idx, sp) in spans.iter().enumerate().skip(1) {
-                let rdr = Arc::clone(&self.reader);
-                let start = sp.start;
-                let len = (sp.end - sp.start) as usize;
-                let tx_i = tx.clone();
-                pool.spawn(move || {
-                    let res = rdr.read_range_uncached(start, len);
-                    let _ = tx_i.send((idx, res));
-                });
-            }
-            drop(tx);
-            let mut results: Vec<Option<Result<Vec<u8>>>> =
-                (0..spans.len()).map(|_| None).collect();
-            results[0] = Some(fetch_span(self.reader.as_ref(), &spans[0]));
-            for (idx, res) in rx {
-                results[idx] = Some(res);
-            }
-            results
-                .into_iter()
-                .map(|o| {
-                    o.unwrap_or_else(|| {
-                        Err(StorageError::Corrupt {
-                            kind: "IO_POOL",
-                            detail: "missing range-read result".into(),
-                        })
-                    })
-                })
-                .collect()
-        };
+        let span_bufs: Vec<Result<Vec<u8>>> = io_pool_par_map(&spans, fetch_span);
 
         for (sp, buf_res) in spans.into_iter().zip(span_bufs.into_iter()) {
             let buf = buf_res?;
@@ -9598,5 +9572,226 @@ mod tests {
             !legacy_reader.is_segment_raw_token_filter_cached(),
             "unverified legacy filter must NEVER enter global_raw_token_filter_cache"
         );
+    }
+
+    #[test]
+    fn io_pool_reentrant_read_ranges_coalesced_parallel_never_deadlocks() {
+        use crate::storage::writer::{SegmentWriter, WriterConfig};
+        use crate::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use rayon::prelude::*;
+        use serde_json::json;
+        use std::sync::Condvar;
+
+        /// Always-cold `ByteRangeReader` (mirrors `PooledLocalFileReader` / cold remote reads)
+        /// that forces `read_ranges_coalesced_parallel` into its multi-span `IO_POOL` path and
+        /// counts `read_range_uncached` calls so the test proves the cold path actually ran.
+        struct ColdCountingReader {
+            bytes: Vec<u8>,
+            uncached_calls: AtomicUsize,
+        }
+
+        impl ByteRangeReader for ColdCountingReader {
+            fn len(&self) -> Result<u64> {
+                Ok(self.bytes.len() as u64)
+            }
+
+            fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+                let start = offset as usize;
+                let end = start + len;
+                Ok(self.bytes[start..end].to_vec())
+            }
+
+            fn try_read_range_in_ram(&self, _offset: u64, _len: usize) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn try_read_range_cached(&self, _offset: u64, _len: usize) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+
+            fn read_range_uncached(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+                self.uncached_calls.fetch_add(1, Ordering::Relaxed);
+                self.read_range(offset, len)
+            }
+        }
+
+        // Build a high-entropy stripe (> SINGLE_GET_STRIPE_FASTPATH_BYTES = 48 KiB compressed)
+        // so both direct multi-span reads AND `fetch_raw_event_by_id` mini-block reads issue
+        // multiple disjoint cold spans on `IO_POOL` (the exact production trigger from
+        // `find_first_in_live_segments` -> `fetch_raw_event_by_id`).
+        let base_ms: i64 = 1_766_600_000_000;
+        let mut prng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_hex = |words: usize| -> String {
+            let mut s = String::with_capacity(words * 16);
+            for _ in 0..words {
+                prng ^= prng << 13;
+                prng ^= prng >> 7;
+                prng ^= prng << 17;
+                use std::fmt::Write;
+                let _ = write!(&mut s, "{prng:016x}");
+            }
+            s
+        };
+        let recs: Vec<OcsfRecord> = (0..1024u64)
+            .map(|i| {
+                let ts = base_ms + (i as i64) * 10;
+                let blob = next_hex(12);
+                OcsfRecord {
+                    id: mint_uuidv8(ts, 1007, 1, i + 1),
+                    event_time_ms: ts,
+                    ingest_time_ms: ts + 1,
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "sysmon".into(),
+                    payload: json!({
+                        "class_uid": 1007,
+                        "device": { "hostname": format!("host-{i:04}") },
+                        "process": {
+                            "name": format!("proc-{i}.exe"),
+                            "cmd_line": format!("proc-{i}.exe --token {blob}")
+                        },
+                        "raw_data": format!("raw-{i}-{blob}")
+                    }),
+                    wire_bytes: 512,
+                    matched_rule_ids: Vec::new(),
+                }
+            })
+            .collect();
+        let target_ids: Vec<[u8; 16]> = recs.iter().map(|r| r.id).collect();
+        let (seg_bytes, _) = SegmentWriter::write_to_vec(
+            recs,
+            WriterConfig {
+                segment_id: "io_pool_reentrant_deadlock_regression".into(),
+                tenant_id: "default".into(),
+                stripe_rows: 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let cold_rdr = Arc::new(ColdCountingReader {
+            bytes: seg_bytes.clone(),
+            uncached_calls: AtomicUsize::new(0),
+        });
+        let seg = Arc::new(
+            SegmentReader::open_header(Arc::clone(&cold_rdr) as Arc<dyn ByteRangeReader>).unwrap(),
+        );
+        assert!(
+            seg.footer().stripes[0].data_len > SINGLE_GET_STRIPE_FASTPATH_BYTES,
+            "test segment stripe must exceed 48 KiB fast path so fetch_raw_event_by_id uses multi-span mini-block reads"
+        );
+
+        let threads = io_thread_pool().current_num_threads();
+        let disjoint_ranges: Vec<(u64, usize)> = vec![(0, 8), (32, 8), (64, 8)];
+        let expected_slices: Vec<Vec<u8>> = disjoint_ranges
+            .iter()
+            .map(|&(off, len)| seg_bytes[off as usize..off as usize + len].to_vec())
+            .collect();
+
+        fn wait_at_gate(gate: &(Mutex<usize>, Condvar), target: usize) {
+            let (lock, cv) = gate;
+            let mut arrived = lock.lock().unwrap();
+            *arrived += 1;
+            if *arrived >= target {
+                cv.notify_all();
+            } else {
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while *arrived < target {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (g, _) = cv.wait_timeout(arrived, rem).unwrap();
+                    arrived = g;
+                }
+            }
+        }
+
+        // Run under a watchdog thread so any regression back to `pool.spawn` + blocking `mpsc`
+        // fails fast with a clear assertion instead of hanging CI indefinitely.
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        let seg_c = Arc::clone(&seg);
+        let cold_c = Arc::clone(&cold_rdr);
+        let expected_c = expected_slices.clone();
+        let worker = std::thread::spawn(move || {
+            let res: Result<()> = (|| {
+                // Phase 1: All `IO_POOL` workers enter `read_ranges_coalesced_parallel`
+                // simultaneously across 4 rounds with 3 disjoint cold spans each.
+                for _round in 0..4 {
+                    let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+                    let calls_before = cold_c.uncached_calls.load(Ordering::Relaxed);
+                    let results: Vec<Result<Vec<Vec<u8>>>> = io_pool_install(|| {
+                        (0..threads)
+                            .into_par_iter()
+                            .map(|_| {
+                                wait_at_gate(&gate, threads);
+                                seg_c.read_ranges_coalesced_parallel(&disjoint_ranges)
+                            })
+                            .collect()
+                    });
+                    assert_eq!(results.len(), threads);
+                    for r in results {
+                        assert_eq!(r?, expected_c);
+                    }
+                    let calls_delta = cold_c.uncached_calls.load(Ordering::Relaxed) - calls_before;
+                    assert_eq!(
+                        calls_delta,
+                        threads * disjoint_ranges.len(),
+                        "every worker must execute all 3 disjoint cold spans"
+                    );
+                }
+
+                // Phase 2: Mirrors the production path (`find_first_in_live_segments` ->
+                // `io_pool_install` -> `fetch_raw_event_by_id` -> multi-span mini-block read),
+                // spreading workers across distinct 256-row mini-blocks.
+                let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+                let calls_before = cold_c.uncached_calls.load(Ordering::Relaxed);
+                let hits: Vec<Result<Option<(u16, Value)>>> = io_pool_install(|| {
+                    (0..threads)
+                        .into_par_iter()
+                        .map(|i| {
+                            wait_at_gate(&gate, threads);
+                            let idx = (i * 257) % target_ids.len();
+                            seg_c.fetch_raw_event_by_id(&target_ids[idx])
+                        })
+                        .collect()
+                });
+                for (i, hit) in hits.into_iter().enumerate() {
+                    let idx = (i * 257) % target_ids.len();
+                    let (st_id, ev) = hit?.expect("target event must be found");
+                    assert_eq!(st_id, 1);
+                    assert_eq!(
+                        ev.pointer("/device/hostname").and_then(Value::as_str),
+                        Some(format!("host-{idx:04}").as_str())
+                    );
+                }
+                let calls_delta = cold_c.uncached_calls.load(Ordering::Relaxed) - calls_before;
+                assert!(
+                    calls_delta >= threads * 2,
+                    "fetch_raw_event_by_id must exercise multi-span cold reads on IO_POOL (got {calls_delta} calls for {threads} workers)"
+                );
+                Ok(())
+            })();
+            let _ = done_tx.send(res);
+        });
+
+        match done_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => {
+                worker.join().expect("re-entrant IO_POOL worker panicked");
+            }
+            Ok(Err(err)) => {
+                let _ = worker.join();
+                panic!("re-entrant IO_POOL coalesced read returned error: {err:?}");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match worker.join() {
+                Err(payload) => std::panic::resume_unwind(payload),
+                Ok(()) => panic!("re-entrant IO_POOL worker exited without sending result"),
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!(
+                    "DEADLOCK: re-entrant IO_POOL coalesced range read did not complete within 10s"
+                );
+            }
+        }
     }
 }

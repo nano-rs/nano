@@ -146,4 +146,51 @@ describe('TestDrawer rows', () => {
     // Engine plumbing stays out of the field list.
     expect(text).not.toContain('_match_entity');
   });
+
+  it('expands unmapped vendor fields with FieldName raw badges, formats preview keys, and hides empty unmapped: "{}"', async () => {
+    const run = vi.fn().mockResolvedValue(
+      result([
+        {
+          time: 1764892800000,
+          'unmapped.gcp_resource_type': 'gce_firewall_rule',
+          unmapped: {
+            authorization_info: [
+              { granted: true, permission: 'compute.firewalls.delete' },
+              { granted: true, permission: 'compute.networks.updatePolicy' },
+            ],
+            user: 'shadow-vendor-user',
+            origin_source_types: ['gcp_audit'],
+          },
+          ext: '{}',
+        },
+        {
+          time: 1764892860000,
+          'actor.user.name': 'alice',
+          unmapped: '{}',
+        },
+      ]),
+    );
+    renderDrawer(run);
+    await clickRun();
+
+    const drawer = screen.getByRole('dialog', { name: 'Test rule drawer' });
+    // EventRow preview strips `unmapped.` via FieldName and renders raw badge.
+    expect(screen.getByText('gcp_resource_type:')).toBeTruthy();
+
+    // Selected event #1 detail expands unmapped object + multi-element array without [0]/[1].
+    expect(screen.getByText('authorization_info.permission')).toBeTruthy();
+    expect(screen.getByText('compute.firewalls.delete, compute.networks.updatePolicy')).toBeTruthy();
+    // Colliding vendor key stays prefixed.
+    expect(screen.getByText('unmapped.user')).toBeTruthy();
+    // Internal bookkeeping and empty `ext: "{}"` stay hidden.
+    expect(drawer.textContent).not.toContain('origin_source_types');
+    expect(drawer.textContent).not.toContain('authorization_info[0]');
+    expect(screen.queryByText(/^ext$/)).toBeNull();
+    expect(screen.getAllByTestId('vendor-field-badge').length).toBeGreaterThanOrEqual(4);
+
+    // Selecting event #2 verifies empty `unmapped: "{}"` never shows in detail or Nested.
+    fireEvent.click(screen.getByText('#2').closest('button') as HTMLElement);
+    expect(screen.queryByText(/^unmapped$/)).toBeNull();
+    expect(screen.queryByText('Nested')).toBeNull();
+  });
 });

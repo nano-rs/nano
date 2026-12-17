@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildPreviewKeys,
+  expandTestDetailEntries,
   extractTestEventTime,
   formatTestValue,
   formatUtc,
@@ -48,8 +49,11 @@ describe('formatTestValue', () => {
     expect(formatTestValue(1764892800000, 'traffic.bytes_in')).toBe('1764892800000');
     expect(formatTestValue(42, 'count')).toBe('42');
   });
-  it('renders null as a dash', () => {
+  it('renders null as a dash and filters empty scalar array items', () => {
     expect(formatTestValue(null)).toBe('—');
+    expect(formatTestValue([null, undefined, '', '  ', 'ok'])).toBe('ok');
+    expect(formatTestValue([null, ''])).toBe('—');
+    expect(formatTestValue(new Date('2025-12-05T00:00:00Z'))).toBe('2025-12-05 00:00:00 UTC');
   });
 });
 
@@ -58,8 +62,13 @@ describe('getFieldValue', () => {
     expect(getFieldValue({ 'src_endpoint.ip': '10.0.0.1' }, 'src_endpoint.ip')).toBe('10.0.0.1');
     expect(getFieldValue({ actor: { user: { name: 'jdoe' } } }, 'actor.user.name')).toBe('jdoe');
   });
-  it('treats empty arrays as empty', () => {
+  it('treats empty arrays, objects, blank strings, and empty JSON containers as empty while keeping literal raw message', () => {
     expect(getFieldValue({ 'user.name': [] }, 'user.name')).toBe('');
+    expect(getFieldValue({ 'user.name': {} }, 'user.name')).toBe('');
+    expect(getFieldValue({ 'user.name': '{}' }, 'user.name')).toBe('');
+    expect(getFieldValue({ 'user.name': '[]' }, 'user.name')).toBe('');
+    expect(getFieldValue({ 'user.name': '   ' }, 'user.name')).toBe('');
+    expect(getFieldValue({ message: '{}' }, 'message')).toBe('{}');
   });
 });
 
@@ -81,5 +90,100 @@ describe('extractTestEventTime', () => {
 describe('formatUtc', () => {
   it('prints an explicit date and zone', () => {
     expect(formatUtc(new Date('2026-12-05T16:45:03.120Z'))).toBe('2026-12-05 16:45:03 UTC');
+  });
+});
+
+describe('expandTestDetailEntries', () => {
+  it('expands unmapped and OCSF ext containers, groups object arrays, drops empty containers and bookkeeping keys', () => {
+    const { flat, nested } = expandTestDetailEntries(
+      [
+        ['actor.user.name', 'alice'],
+        ['empty_obj', {}],
+        ['empty_str', '{}'],
+        ['empty_arr', []],
+        ['message', '{}'],
+        [
+          'unmapped',
+          JSON.stringify({
+            authorization_info: [
+              { granted: true, permission: 'compute.firewalls.delete' },
+              { granted: true, permission: 'compute.networks.updatePolicy' },
+            ],
+            origin_source_types: ['gcp_audit'],
+            empty_leaf: '{}',
+          }),
+        ],
+        ['ext', { custom_ext: 'v1' }],
+        ['enrichments', [{ provider: 'threatfox' }]],
+      ],
+      true,
+    );
+
+    expect(flat).toEqual([
+      ['actor.user.name', 'alice'],
+      ['message', '{}'],
+      ['unmapped.authorization_info.granted', [true, true]],
+      [
+        'unmapped.authorization_info.permission',
+        ['compute.firewalls.delete', 'compute.networks.updatePolicy'],
+      ],
+      ['ext.custom_ext', 'v1'],
+    ]);
+    expect(nested).toEqual([['enrichments', [{ provider: 'threatfox' }]]]);
+  });
+
+  it('drops empty unmapped: "{}" cleanly from both flat and nested', () => {
+    const { flat, nested } = expandTestDetailEntries(
+      [
+        ['actor.user.name', 'alice'],
+        ['unmapped', '{}'],
+      ],
+      true,
+    );
+    expect(flat).toEqual([['actor.user.name', 'alice']]);
+    expect(nested).toEqual([]);
+  });
+
+  it('unwraps OCSF event blobs, canonically dedupes ext.foo vs unmapped.foo, and keeps Date flat', () => {
+    const dt = new Date('2026-12-16T00:00:00Z');
+    const { flat, nested } = expandTestDetailEntries(
+      [
+        ['actor.user.name', 'promoted_alice'],
+        ['created', dt],
+        ['ext', { shared: 'from_ext', only_ext: 'ext_val' }],
+        ['unmapped', { shared: 'from_unmapped' }],
+        [
+          'event',
+          JSON.stringify({
+            actor: { user: { name: 'nested_alice', uid: 'u-1' } },
+            unmapped: { from_event: 'v' },
+          }),
+        ],
+      ],
+      true,
+    );
+    expect(flat).toEqual([
+      ['actor.user.name', 'promoted_alice'],
+      ['actor.user.uid', 'u-1'],
+      ['created', dt],
+      ['unmapped.from_event', 'v'],
+      ['ext.only_ext', 'ext_val'],
+      ['unmapped.shared', 'from_unmapped'],
+    ]);
+    expect(nested).toEqual([]);
+
+    // Under UDM (isOcsf=false), `event` and `ext` stay intact.
+    const udm = expandTestDetailEntries(
+      [
+        ['event', { code: 1 }],
+        ['ext', { raw: 'x' }],
+      ],
+      false,
+    );
+    expect(udm.flat).toEqual([]);
+    expect(udm.nested).toEqual([
+      ['event', { code: 1 }],
+      ['ext', { raw: 'x' }],
+    ]);
   });
 });

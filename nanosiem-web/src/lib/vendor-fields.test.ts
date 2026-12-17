@@ -3,8 +3,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   bareVendorFieldCollides,
+  flattenVendorValue,
   formatVendorField,
+  isEmptyJsonContainerString,
   isInternalBookkeepingField,
+  isPlainObject,
+  MAX_FLATTENED_LEAVES,
+  MAX_JSON_PARSE_CHARS,
+  tryParseJsonStructured,
   vendorFieldQueryName,
 } from './vendor-fields';
 import { nplFieldRef, nplFilterFieldRef } from './npl-pipeline';
@@ -280,5 +286,148 @@ describe('formatVendorField', () => {
     const crafted = vendorFieldQueryName('unmapped.foo="x" OR class_uid');
     expect(crafted).toBe('unmapped.foo="x" OR class_uid');
     expect(nplFilterFieldRef(crafted)).toBe('unmapped."foo=\\"x\\" OR class_uid"');
+  });
+
+  it('gives accurate special-character tooltip guidance for @type and hyphenated vendor keys', () => {
+    for (const key of [
+      'unmapped.request_details.@type',
+      'unmapped.jsonPayload.@type',
+      'unmapped.x-forwarded-for',
+    ]) {
+      const info = formatVendorField(key);
+      const bare = key.slice('unmapped.'.length);
+      expect(info.isVendorField).toBe(true);
+      expect(info.collides).toBe(true);
+      expect(info.displayName).toBe(key);
+      expect(info.queryName).toBe(key);
+      expect(info.canonicalPath).toBe(key);
+      expect(info.tooltip).toBe(
+        `Vendor field (${key}): contains special characters; query using unmapped."${bare}" (or full-text search).`,
+      );
+      expect(info.tooltip).not.toContain('collides with a standard OCSF field');
+      expect(info.tooltip).not.toContain('—');
+      expect(nplFilterFieldRef(info.queryName)).toBe(`unmapped."${bare}"`);
+    }
+  });
+
+  it('guards whitespace-padded, numeric, RFC-6901, empty, leading-underscore, and ext.unmapped special-char keys accurately', () => {
+    // Leading/trailing whitespace must collide and emit glued-quoted guidance.
+    expect(bareVendorFieldCollides(' gcp_resource_type ')).toBe(true);
+    const padded = formatVendorField('unmapped. gcp_resource_type ');
+    expect(padded.collides).toBe(true);
+    expect(padded.displayName).toBe('unmapped. gcp_resource_type ');
+    expect(padded.tooltip).toBe(
+      'Vendor field (unmapped. gcp_resource_type ): contains special characters; query using unmapped." gcp_resource_type " (or full-text search).',
+    );
+
+    // Numeric and leading RFC-6901 keys require `unmapped.` prefix without false quoting or OCSF collision claim.
+    for (const key of ['unmapped.200', 'unmapped.~1hidden']) {
+      const info = formatVendorField(key);
+      expect(info.collides).toBe(true);
+      expect(info.displayName).toBe(key);
+      expect(info.tooltip).toBe(
+        `Vendor field (${key}): requires the unmapped. prefix; query using ${key}.`,
+      );
+      expect(nplFilterFieldRef(info.queryName)).toBe(key);
+    }
+
+    // Empty / whitespace-only vendor keys explain they are invalid instead of blaming OCSF.
+    for (const key of ['unmapped.', 'unmapped.   ']) {
+      const info = formatVendorField(key);
+      expect(info.collides).toBe(true);
+      expect(info.tooltip).toBe(
+        `Vendor field (${key}): invalid or empty field name; use full-text search instead.`,
+      );
+    }
+
+    // Leading underscore vendor keys get reserved-prefix guidance.
+    const underscored = formatVendorField('unmapped._custom');
+    expect(underscored.collides).toBe(true);
+    expect(underscored.tooltip).toBe(
+      'Vendor field (unmapped._custom): uses a reserved leading underscore; query using unmapped._custom.',
+    );
+
+    // Special-character ext.unmapped.* and unmapped.unmapped.* quote via nplFilterFieldRef.
+    const extSpecial = formatVendorField('ext.unmapped.@type');
+    expect(extSpecial.tooltip).toBe(
+      'Vendor field (ext.unmapped.@type): contains special characters; query using "ext.unmapped.@type" (or full-text search).',
+    );
+    const nestedSpecial = formatVendorField('unmapped.unmapped.@type');
+    expect(nestedSpecial.displayName).toBe('ext.unmapped.@type');
+    expect(nestedSpecial.tooltip).toBe(
+      'Vendor field (ext.unmapped.@type): contains special characters; query using "ext.unmapped.@type" (or full-text search).',
+    );
+  });
+});
+
+describe('flattenVendorValue', () => {
+  it('distinguishes plain objects from Date, RegExp, Map, and Set', () => {
+    expect(isPlainObject({})).toBe(true);
+    expect(isPlainObject(Object.create(null))).toBe(true);
+    expect(isPlainObject(new Date())).toBe(false);
+    expect(isPlainObject(/abc/)).toBe(false);
+    expect(isPlainObject(new Map())).toBe(false);
+    expect(isPlainObject(new Set())).toBe(false);
+    expect(isPlainObject([])).toBe(false);
+    expect(isPlainObject(null)).toBe(false);
+  });
+
+  it('detects empty JSON container strings', () => {
+    expect(isEmptyJsonContainerString('{}')).toBe(true);
+    expect(isEmptyJsonContainerString(' { } ')).toBe(true);
+    expect(isEmptyJsonContainerString('[]')).toBe(true);
+    expect(isEmptyJsonContainerString(' [ ] ')).toBe(true);
+    expect(isEmptyJsonContainerString('{"a":1}')).toBe(false);
+    expect(isEmptyJsonContainerString('plain')).toBe(false);
+  });
+
+  it('groups multi-element object arrays without [0]/[1] brackets and drops empty containers, blank strings, and bookkeeping keys', () => {
+    const dt = new Date('2026-12-16T00:00:00Z');
+    const entries = flattenVendorValue(
+      {
+        authorization_info: JSON.stringify([
+          { granted: true, permission: 'compute.firewalls.delete', roles: ['admin', 'net'] },
+          { granted: false, permission: 'compute.networks.updatePolicy', roles: ['sec'] },
+        ]),
+        empty_obj: {},
+        empty_str_obj: '{}',
+        empty_arr: [],
+        empty_str_arr: '[]',
+        blank_str: '   ',
+        created_date: dt,
+        origin_source_types: ['gcp_audit'],
+        _nano_replay: true,
+        gcp_resource_type: 'project',
+      },
+      'unmapped',
+    );
+    expect(entries).toEqual([
+      ['unmapped.authorization_info.granted', [true, false]],
+      [
+        'unmapped.authorization_info.permission',
+        ['compute.firewalls.delete', 'compute.networks.updatePolicy'],
+      ],
+      ['unmapped.authorization_info.roles', ['admin', 'net', 'sec']],
+      ['unmapped.created_date', dt],
+      ['unmapped.gcp_resource_type', 'project'],
+    ]);
+    expect(flattenVendorValue('   ', 'unmapped')).toEqual([]);
+  });
+
+  it('drops empty containers at max depth and enforces JSON size and leaf budgets', () => {
+    // Empty `{}` / `[]` at depth === 10 must still be dropped, never emitted.
+    expect(flattenVendorValue({}, 'unmapped.deep', 10)).toEqual([]);
+    expect(flattenVendorValue([], 'unmapped.deep', 10)).toEqual([]);
+
+    // Oversized JSON string (> MAX_JSON_PARSE_CHARS) skips JSON.parse safely.
+    const huge = `{"k":"${'x'.repeat(MAX_JSON_PARSE_CHARS + 10)}"}`;
+    expect(tryParseJsonStructured(huge)).toBeNull();
+    expect(flattenVendorValue(huge, 'unmapped.huge')).toEqual([['unmapped.huge', huge]]);
+
+    // Wide object is capped at MAX_FLATTENED_LEAVES.
+    const wide: Record<string, number> = {};
+    for (let i = 0; i < MAX_FLATTENED_LEAVES + 100; i++) wide[`k${i}`] = i;
+    const flattened = flattenVendorValue(wide, 'unmapped');
+    expect(flattened).toHaveLength(MAX_FLATTENED_LEAVES);
   });
 });

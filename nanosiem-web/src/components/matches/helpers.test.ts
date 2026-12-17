@@ -271,3 +271,96 @@ test('eventWindowLabel and hourlyTodayCounts', () => {
   assert.equal(fallback[20], 2);
   assert.equal(fallback.reduce((a, b) => a + b, 0), 2);
 });
+
+test('aggregatePreviewPairs skips empty JSON strings, raw spill containers, and bookkeeping keys while keeping scalar vendor columns', () => {
+  assert.deepEqual(
+    aggregatePreviewPairs(
+      {
+        unmapped: '{}',
+        ext: { nested: 'blob' },
+        event: '{"class_uid":6003}',
+        empty_obj_str: ' { } ',
+        empty_arr_str: '[]',
+        'unmapped.origin_source_types': ['gcp_audit'],
+        'unmapped.gcp_resource_type': 'project',
+        count: 5,
+      },
+      5,
+    ),
+    [
+      ['unmapped.gcp_resource_type', 'project'],
+      ['count', '5'],
+    ],
+  );
+  // Raw unmapped object and JSON-encoded unmapped string are also skipped.
+  assert.deepEqual(
+    aggregatePreviewPairs(
+      {
+        unmapped: { permission: 'compute.firewalls.delete' },
+        count: 2,
+      },
+      5,
+    ),
+    [['count', '2']],
+  );
+  assert.deepEqual(
+    aggregatePreviewPairs(
+      {
+        unmapped: '{"permission":"compute.firewalls.delete"}',
+        count: 3,
+      },
+      5,
+    ),
+    [['count', '3']],
+  );
+  // Raw object-array containers (native or JSON string) are skipped; Date values
+  // and cleaned array items are preserved.
+  const dt = new Date('2026-12-16T00:00:00Z');
+  assert.deepEqual(
+    aggregatePreviewPairs(
+      {
+        unmapped: [{ permission: 'a' }, { permission: 'b' }],
+        event: '[{"k":"v"}]',
+        noisy_arr: ['', '  ', '{}', '[]', {}, null, 'real_item'],
+        all_empty_arr: ['', '  ', '{}', {}],
+        created: dt,
+      },
+      5,
+    ),
+    [
+      ['created', '2026-12-16T00:00:00.000Z'],
+      ['noisy_arr', 'real_item'],
+    ],
+  );
+});
+
+test('buildMatchView aggregateHighlight strips non-colliding unmapped. prefixes on OCSF and preserves UDM ext.', () => {
+  const vendorAgg = match([
+    {
+      _match_kind: 'aggregate',
+      'unmapped.gcp_resource_type': 'project',
+      'unmapped.user': 'shadow-admin',
+      unmapped: '{}',
+      count: 7,
+    },
+  ]);
+  assert.equal(
+    vendorAgg.aggregateHighlight,
+    'gcp_resource_type project · unmapped.user shadow-admin · count 7',
+  );
+
+  // Under UDM (isOcsf=false), `ext.*` keeps its `ext.` prefix.
+  const udmAgg = buildMatchView(
+    {
+      id: 'm_udm',
+      detected_at: '2026-12-05T20:41:53.093Z',
+      severity: 'high',
+      status: 'open',
+      event_count: 1,
+      events: [{ _match_kind: 'aggregate', 'ext.custom_key': 'val', count: 4 }],
+    },
+    undefined,
+    false,
+  );
+  assert.equal(udmAgg.aggregateHighlight, 'ext.custom_key val · count 4');
+});

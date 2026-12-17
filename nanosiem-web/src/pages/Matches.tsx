@@ -105,6 +105,7 @@ export function Matches() {
   // NAN-1296: schema-aware entity classification for match entities, so any
   // promoted entity field (UDM or OCSF) resolves without a hardcoded list.
   const { resolveEntityType, schema } = useSchemaEntityMap();
+  const isOcsf = schema !== 'udm';
   const views: MatchView[] = useMemo(() => {
     const seen = new Set<string>();
     const out: MatchView[] = [];
@@ -112,10 +113,10 @@ export function Matches() {
       if (seen.has(m.id)) continue;
       seen.add(m.id);
       const patched = overrides[m.id] ? { ...m, ...overrides[m.id] } : m;
-      out.push(buildMatchView(patched, resolveEntityType));
+      out.push(buildMatchView(patched, resolveEntityType, isOcsf));
     }
     return out;
-  }, [matchesData, extraMatches, overrides, resolveEntityType]);
+  }, [matchesData, extraMatches, overrides, resolveEntityType, isOcsf]);
   const totalMatches = matchesData?.total ?? views.length;
   const hasMore = views.length < totalMatches;
 

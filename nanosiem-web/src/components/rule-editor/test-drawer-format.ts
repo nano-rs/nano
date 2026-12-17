@@ -7,6 +7,16 @@
 
 import { SEMANTIC_FIELDS, type SemanticField } from '@/lib/schema-fields';
 import { isClickHouseDefault } from '@/lib/utils';
+import {
+  flattenVendorValue,
+  formatVendorField,
+  isEmptyJsonContainerString,
+  isInternalBookkeepingField,
+  isPlainObject,
+  MAX_FLATTENED_LEAVES,
+  RAW_TEXT_FIELDS,
+  tryParseJsonStructured,
+} from '@/lib/vendor-fields';
 
 const PREVIEW_CONCEPTS: readonly SemanticField[] = [
   'user', 'srcIp', 'destIp', 'srcHost', 'destHost', 'httpMethod', 'httpStatus',
@@ -92,14 +102,18 @@ function isEpochMs(v: unknown): v is number {
  */
 export function formatTestValue(v: unknown, key = ''): string {
   if (v === null || v === undefined) return '—';
+  if (v instanceof Date) return formatUtc(v) || '—';
   if (typeof v === 'number') {
     if (key && TIME_KEY.test(key) && isEpochMs(v)) return formatUtc(new Date(v));
     return String(v);
   }
   if (typeof v === 'boolean') return String(v);
   if (typeof v === 'string') return v;
-  if (Array.isArray(v) && v.every((x) => x === null || typeof x !== 'object')) {
-    return v.map((x) => (x === null ? '—' : String(x))).join(', ');
+  if (Array.isArray(v) && v.every((x) => x === null || x === undefined || typeof x !== 'object')) {
+    const items = v
+      .filter((x) => x !== null && x !== undefined && (typeof x !== 'string' || x.trim() !== ''))
+      .map((x) => String(x));
+    return items.length > 0 ? items.join(', ') : '—';
   }
   return JSON.stringify(v);
 }
@@ -117,9 +131,15 @@ export function getFieldValue(event: Record<string, unknown>, field: string): st
     }
   }
   if (v === null || v === undefined) return '';
+  if (typeof v === 'string') {
+    if (v.trim() === '') return '';
+    if (!RAW_TEXT_FIELDS.has(field) && isEmptyJsonContainerString(v)) return '';
+  }
+  if (isPlainObject(v) && Object.keys(v).length === 0) return '';
   if (Array.isArray(v) && v.length === 0) return '';
   if (isClickHouseDefault(v, field)) return '';
   const s = formatTestValue(v, field);
+  if (s === '—') return '';
   return s.length > FIELD_PREVIEW_MAX ? `${s.slice(0, FIELD_PREVIEW_MAX)}…` : s;
 }
 
@@ -161,4 +181,202 @@ export function extractTestEventTime(event: Record<string, unknown>): Date | und
 
 function isClickHouseZero(d: Date): boolean {
   return d.getTime() <= 0;
+}
+
+function isScalarArray(v: unknown): boolean {
+  return Array.isArray(v) && v.every((x) => x === null || x === undefined || typeof x !== 'object');
+}
+
+function hasAnyScalarItem(arr: unknown[]): boolean {
+  return arr.some((x) => x !== null && x !== undefined && (typeof x !== 'string' || x.trim() !== ''));
+}
+
+function isVendorContainerKey(key: string, isOcsf: boolean): boolean {
+  return key === 'unmapped' || (isOcsf && key === 'ext');
+}
+
+function isVendorPrefixedKey(key: string, isOcsf: boolean): boolean {
+  return key.startsWith('unmapped.') || (isOcsf && key.startsWith('ext.'));
+}
+
+function canonicalDetailKey(key: string, isOcsf: boolean): string {
+  if (isVendorPrefixedKey(key, isOcsf)) {
+    return formatVendorField(key, { isOcsf }).canonicalPath;
+  }
+  return key;
+}
+
+function tryParseEventObject(v: unknown): Record<string, unknown> | null {
+  if (isPlainObject(v)) return v;
+  const parsed = tryParseJsonStructured(v);
+  return parsed?.kind === 'object' ? parsed.value : null;
+}
+
+const MAX_EVENT_UNWRAP_DEPTH = 8;
+
+function unwrapOcsfEventInto(
+  obj: Record<string, unknown>,
+  prefix: string,
+  depth: number,
+  out: [string, unknown][],
+  maxLeaves: number,
+): void {
+  if (out.length >= maxLeaves) return;
+  if (depth > MAX_EVENT_UNWRAP_DEPTH) {
+    if (prefix && Object.keys(obj).length > 0) out.push([prefix, obj]);
+    return;
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (out.length >= maxLeaves) return;
+    if (prefix === '' && k.startsWith('_')) continue;
+    const key = prefix ? `${prefix}.${k}` : k;
+    if (isInternalBookkeepingField(key)) continue;
+    if (v === null || v === undefined) continue;
+    if (typeof v === 'string') {
+      if (v.trim() === '') continue;
+      if (!RAW_TEXT_FIELDS.has(key) && isEmptyJsonContainerString(v)) continue;
+    }
+    if (isVendorContainerKey(key, true) || isVendorPrefixedKey(key, true)) {
+      const remaining = maxLeaves - out.length;
+      if (remaining > 0) {
+        for (const entry of flattenVendorValue(v, key, depth, remaining)) {
+          out.push(entry);
+        }
+      }
+      continue;
+    }
+    if (isPlainObject(v)) {
+      if (Object.keys(v).length > 0) {
+        unwrapOcsfEventInto(v, key, depth + 1, out, maxLeaves);
+      }
+      continue;
+    }
+    if (Array.isArray(v)) {
+      if (v.length === 0) continue;
+      if (isScalarArray(v) && !hasAnyScalarItem(v)) continue;
+      out.push([key, v]);
+      continue;
+    }
+    out.push([key, v]);
+  }
+}
+
+/**
+ * Expand `unmapped` (and `ext` / raw `event` under OCSF) containers and dotted
+ * vendor entries for the rule TestDrawer detail pane, drop empty containers
+ * (`{}`, `[]`, `"{}"`, `"[]"`) and internal bookkeeping keys, canonically
+ * deduplicate OCSF vendor keys (`ext.foo` vs `unmapped.foo`), and partition
+ * into flat vs nested lists. Scalar arrays format inline via `formatTestValue`,
+ * so they stay in `flat`.
+ */
+export function expandTestDetailEntries(
+  entries: [string, unknown][],
+  isOcsf: boolean,
+): { flat: [string, unknown][]; nested: [string, unknown][] } {
+  const expanded: [string, unknown][] = [];
+  const seen = new Set<string>();
+  let deferredUnmapped: unknown;
+  let hasDeferredUnmapped = false;
+  let deferredExt: unknown;
+  let hasDeferredExt = false;
+  let deferredEventObj: Record<string, unknown> | null = null;
+
+  const pushUnique = (k: string, v: unknown) => {
+    if (expanded.length >= MAX_FLATTENED_LEAVES) return;
+    if (isInternalBookkeepingField(k)) return;
+    if (Array.isArray(v) && isScalarArray(v) && !hasAnyScalarItem(v)) return;
+    const dedupeKey = canonicalDetailKey(k, isOcsf);
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    expanded.push([k, v]);
+  };
+
+  for (const [k, v] of entries) {
+    if (isInternalBookkeepingField(k)) continue;
+    if (k === 'unmapped') {
+      deferredUnmapped = v;
+      hasDeferredUnmapped = true;
+      continue;
+    }
+    if (isOcsf && k === 'ext') {
+      deferredExt = v;
+      hasDeferredExt = true;
+      continue;
+    }
+    if (isOcsf && k === 'event') {
+      const eventObj = tryParseEventObject(v);
+      if (eventObj) {
+        deferredEventObj = eventObj;
+        continue;
+      }
+    }
+    if (isVendorPrefixedKey(k, isOcsf)) {
+      const remaining = MAX_FLATTENED_LEAVES - expanded.length;
+      if (remaining > 0) {
+        for (const [vk, vv] of flattenVendorValue(v, k, 0, remaining)) {
+          pushUnique(vk, vv);
+        }
+      }
+      continue;
+    }
+    if (isPlainObject(v) && Object.keys(v).length === 0) continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    if (typeof v === 'string' && v.trim() === '') continue;
+    if (!RAW_TEXT_FIELDS.has(k) && isEmptyJsonContainerString(v)) continue;
+    pushUnique(k, v);
+  }
+
+  // Expand `unmapped` before OCSF `ext` so canonical `unmapped.*` wins.
+  if (hasDeferredUnmapped && expanded.length < MAX_FLATTENED_LEAVES) {
+    for (const [vk, vv] of flattenVendorValue(
+      deferredUnmapped,
+      'unmapped',
+      0,
+      MAX_FLATTENED_LEAVES - expanded.length,
+    )) {
+      pushUnique(vk, vv);
+    }
+  }
+  if (hasDeferredExt && expanded.length < MAX_FLATTENED_LEAVES) {
+    for (const [vk, vv] of flattenVendorValue(
+      deferredExt,
+      'ext',
+      0,
+      MAX_FLATTENED_LEAVES - expanded.length,
+    )) {
+      pushUnique(vk, vv);
+    }
+  }
+  if (deferredEventObj && expanded.length < MAX_FLATTENED_LEAVES) {
+    const eventEntries: [string, unknown][] = [];
+    unwrapOcsfEventInto(
+      deferredEventObj,
+      '',
+      0,
+      eventEntries,
+      MAX_FLATTENED_LEAVES - expanded.length,
+    );
+    for (const [ek, ev] of eventEntries) {
+      pushUnique(ek, ev);
+    }
+  }
+
+  expanded.sort(([a], [b]) => {
+    const aVendor = isVendorPrefixedKey(a, isOcsf) || isVendorContainerKey(a, isOcsf) ? 1 : 0;
+    const bVendor = isVendorPrefixedKey(b, isOcsf) || isVendorContainerKey(b, isOcsf) ? 1 : 0;
+    if (aVendor !== bVendor) return aVendor - bVendor;
+    return canonicalDetailKey(a, isOcsf).localeCompare(canonicalDetailKey(b, isOcsf));
+  });
+
+  const flat: [string, unknown][] = [];
+  const nested: [string, unknown][] = [];
+  for (const entry of expanded) {
+    const [, v] = entry;
+    if (v === null || typeof v !== 'object' || v instanceof Date || isScalarArray(v)) {
+      flat.push(entry);
+    } else {
+      nested.push(entry);
+    }
+  }
+  return { flat, nested };
 }

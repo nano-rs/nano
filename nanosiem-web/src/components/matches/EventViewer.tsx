@@ -7,8 +7,16 @@
 
 import { Term } from '@/components/ui/term';
 import { FieldName } from '@/components/ui/field-label';
-import { formatVendorField, isInternalBookkeepingField } from '@/lib/vendor-fields';
-import { useMemo, useState } from 'react';
+import {
+  flattenVendorValue,
+  formatVendorField,
+  isInternalBookkeepingField,
+  isPlainObject,
+  MAX_FLATTENED_LEAVES,
+  RAW_TEXT_FIELDS,
+  tryParseJsonStructured,
+} from '@/lib/vendor-fields';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, ChevronLeft, Copy, History } from 'lucide-react';
 import { cn, isClickHouseDefault } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
@@ -57,62 +65,143 @@ function previewKeys(profile: SchemaProfileId): string[] {
 }
 const PREVIEW_MAX = 5;
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
+const MAX_EVENT_FLATTEN_DEPTH = 8;
+
+function isVendorSubtree(key: string, isOcsf: boolean): boolean {
+  if (key === 'unmapped' || key.startsWith('unmapped.')) return true;
+  return isOcsf && (key === 'ext' || key.startsWith('ext.'));
 }
 
-function tryParseJsonStructured(v: unknown): Record<string, unknown> | Record<string, unknown>[] | null {
-  if (typeof v !== 'string') return null;
-  const trimmed = v.trim();
-  const isObjStr = trimmed.startsWith('{') && trimmed.endsWith('}');
-  const isArrStr = trimmed.startsWith('[{') && trimmed.endsWith(']');
-  if (!isObjStr && !isArrStr) return null;
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (isPlainObject(parsed) && Object.keys(parsed).length > 0) {
-      return parsed;
+function tryParseJsonObject(v: unknown): Record<string, unknown> | null {
+  if (isPlainObject(v)) return v;
+  const parsed = tryParseJsonStructured(v);
+  return parsed?.kind === 'object' ? parsed.value : null;
+}
+
+function flattenObjectInto(
+  obj: Record<string, unknown>,
+  prefix: string,
+  depth: number,
+  isOcsf: boolean,
+  allowEventUnwrap: boolean,
+  out: Array<{ key: string; value: unknown }>,
+  maxLeaves: number,
+): void {
+  if (out.length >= maxLeaves) return;
+  if (depth > MAX_EVENT_FLATTEN_DEPTH) {
+    if (prefix && Object.keys(obj).length > 0) {
+      out.push({ key: prefix, value: obj });
     }
-    if (Array.isArray(parsed) && parsed.length > 0 && parsed.every(isPlainObject)) {
-      return parsed;
-    }
-  } catch {
-    // Keep original string when not valid JSON.
+    return;
   }
-  return null;
-}
 
-function flattenObject(obj: Record<string, unknown>, prefix = '', depth = 0): Array<{ key: string; value: unknown }> {
-  if (depth > 8) return prefix ? [{ key: prefix, value: obj }] : [];
-  return Object.entries(obj).flatMap(([k, v]) => {
+  let topLevelEventObj: Record<string, unknown> | null = null;
+  let deferredUnmapped: unknown;
+  let hasDeferredUnmapped = false;
+  let deferredExt: unknown;
+  let hasDeferredExt = false;
+
+  for (const [k, v] of Object.entries(obj)) {
+    if (out.length >= maxLeaves) return;
+
+    if (depth === 0 && prefix === '') {
+      // Unwrap a top-level raw OCSF `event` object / JSON string at root after
+      // promoted top-level keys (OCSF raw events only, never UDM or aggregates).
+      if (allowEventUnwrap && k === 'event') {
+        const parsedEvent = tryParseJsonObject(v);
+        if (parsedEvent) {
+          topLevelEventObj = parsedEvent;
+          continue;
+        }
+      }
+      // Defer top-level vendor container blobs so flat dotted keys win on
+      // dedupe and canonical `unmapped` wins over legacy `ext`.
+      if (k === 'unmapped') {
+        deferredUnmapped = v;
+        hasDeferredUnmapped = true;
+        continue;
+      }
+      if (isOcsf && k === 'ext') {
+        deferredExt = v;
+        hasDeferredExt = true;
+        continue;
+      }
+    }
+
     const key = prefix ? `${prefix}.${k}` : k;
+
+    // Inside `unmapped` (and `ext` under OCSF) subtrees, group multi-element
+    // object arrays without `[0]`/`[1]` brackets (matching Search's
+    // `flattenUnmapped`) and drop empty containers (`{}`, `[]`, `"{}"`, `"[]"`).
+    if (isVendorSubtree(key, isOcsf)) {
+      const remaining = maxLeaves - out.length;
+      if (remaining > 0) {
+        for (const [vk, vv] of flattenVendorValue(v, key, depth, remaining)) {
+          out.push({ key: vk, value: vv });
+        }
+      }
+      continue;
+    }
+
     if (isPlainObject(v)) {
-      return flattenObject(v, key, depth + 1);
+      if (Object.keys(v).length > 0) {
+        flattenObjectInto(v, key, depth + 1, isOcsf, false, out, maxLeaves);
+      }
+      continue;
     }
     if (Array.isArray(v) && v.length > 0 && v.every(isPlainObject)) {
       if (v.length === 1) {
-        return flattenObject(v[0], key, depth + 1);
+        flattenObjectInto(v[0], key, depth + 1, isOcsf, false, out, maxLeaves);
+      } else {
+        for (let idx = 0; idx < v.length && out.length < maxLeaves; idx++) {
+          flattenObjectInto(v[idx], `${key}[${idx}]`, depth + 1, isOcsf, false, out, maxLeaves);
+        }
       }
-      return v.flatMap((elem, idx) => flattenObject(elem, `${key}[${idx}]`, depth + 1));
+      continue;
     }
     // Avoid expanding raw log message payloads into fake schema keys.
-    if (key !== 'message' && key !== 'raw_data' && key !== 'raw_log') {
+    if (!RAW_TEXT_FIELDS.has(key)) {
       const parsed = tryParseJsonStructured(v);
       if (parsed) {
-        if (Array.isArray(parsed)) {
-          if (parsed.length === 1) {
-            return flattenObject(parsed[0], key, depth + 1);
-          }
-          return parsed.flatMap((elem, idx) => flattenObject(elem, `${key}[${idx}]`, depth + 1));
+        if (parsed.kind === 'empty-array') {
+          continue;
         }
-        return flattenObject(parsed, key, depth + 1);
+        if (parsed.kind === 'object') {
+          if (Object.keys(parsed.value).length > 0) {
+            flattenObjectInto(parsed.value, key, depth + 1, isOcsf, false, out, maxLeaves);
+          }
+          continue;
+        }
+        if (parsed.value.length === 1) {
+          flattenObjectInto(parsed.value[0], key, depth + 1, isOcsf, false, out, maxLeaves);
+        } else {
+          for (let idx = 0; idx < parsed.value.length && out.length < maxLeaves; idx++) {
+            flattenObjectInto(parsed.value[idx], `${key}[${idx}]`, depth + 1, isOcsf, false, out, maxLeaves);
+          }
+        }
+        continue;
       }
     }
-    return [{ key, value: v }];
-  });
+    out.push({ key, value: v });
+  }
+
+  if (hasDeferredUnmapped && out.length < maxLeaves) {
+    for (const [vk, vv] of flattenVendorValue(deferredUnmapped, 'unmapped', depth, maxLeaves - out.length)) {
+      out.push({ key: vk, value: vv });
+    }
+  }
+  if (hasDeferredExt && out.length < maxLeaves) {
+    for (const [vk, vv] of flattenVendorValue(deferredExt, 'ext', depth, maxLeaves - out.length)) {
+      out.push({ key: vk, value: vv });
+    }
+  }
+  if (topLevelEventObj && out.length < maxLeaves) {
+    flattenObjectInto(topLevelEventObj, '', depth + 1, isOcsf, false, out, maxLeaves);
+  }
 }
 
 // Category numbers match the existing Search field ordering.
-function fieldCategory(name: string): number {
+function fieldCategory(name: string, isOcsf: boolean): number {
   if (name.startsWith('metadata.') || name === 'metadata') return 0;
   if (
     name.startsWith('_prevalence.') || name === '_prevalence' ||
@@ -132,12 +221,13 @@ function fieldCategory(name: string): number {
     isIocField(name)
   ) return 2;
   if (name.startsWith('lookup.') || name.startsWith('lookup_')) return 3;
-  if (name.startsWith('ext.')) return 4;
+  if (name.startsWith('ext.') || name === 'ext') return isOcsf ? 6 : 4;
+  if (name.startsWith('unmapped.') || name === 'unmapped') return 6;
   return 5;
 }
 
-function fieldKeyColor(name: string): string {
-  const c = fieldCategory(name);
+function fieldKeyColor(name: string, isOcsf: boolean): string {
+  const c = fieldCategory(name, isOcsf);
   if (c === 0) return 'text-amber-700 dark:text-amber-300/90';
   if (c === 1) return 'text-emerald-700 dark:text-emerald-400/90';
   if (name === 'risk_score' || name === 'risk_entity' || name === 'risk_factors') return 'text-orange-700 dark:text-orange-400/90';
@@ -152,20 +242,40 @@ function isInternalField(key: string): boolean {
   return key.startsWith('_match_') || key.startsWith('_nano_') || isInternalBookkeepingField(key);
 }
 
-function visibleFieldEntries(event: Record<string, unknown>): Array<{ key: string; value: unknown }> {
-  return flattenObject(event)
+function canonicalEntryKey(key: string, isOcsf: boolean): string {
+  if (isOcsf && (key.startsWith('unmapped.') || key.startsWith('ext.'))) {
+    return formatVendorField(key, { isOcsf }).canonicalPath;
+  }
+  return key;
+}
+
+function visibleFieldEntries(
+  event: Record<string, unknown>,
+  isOcsf: boolean,
+  isAggregate = false,
+): Array<{ key: string; value: unknown }> {
+  const allowEventUnwrap = isOcsf && !isAggregate && !isAggregateRow(event);
+  const rawEntries: Array<{ key: string; value: unknown }> = [];
+  flattenObjectInto(event, '', 0, isOcsf, allowEventUnwrap, rawEntries, MAX_FLATTENED_LEAVES);
+
+  const seen = new Set<string>();
+  return rawEntries
     .filter(({ key, value }) => {
       if (isInternalField(key)) return false;
       const isPrevalence = key.startsWith('_prevalence.') || key === '_prevalence' ||
         key === 'host_count' || key === 'is_rare' || key === 'prevalence_score' ||
         key === 'prevalence_type' || key === 'total_occurrences';
-      return isPrevalence || !isClickHouseDefault(value, key);
+      if (!isPrevalence && isClickHouseDefault(value, key)) return false;
+      const dedupeKey = canonicalEntryKey(key, isOcsf);
+      if (seen.has(dedupeKey)) return false;
+      seen.add(dedupeKey);
+      return true;
     })
     .sort((a, b) => {
-      const ca = fieldCategory(a.key);
-      const cb = fieldCategory(b.key);
+      const ca = fieldCategory(a.key, isOcsf);
+      const cb = fieldCategory(b.key, isOcsf);
       if (ca !== cb) return ca - cb;
-      return a.key.localeCompare(b.key);
+      return canonicalEntryKey(a.key, isOcsf).localeCompare(canonicalEntryKey(b.key, isOcsf));
     });
 }
 
@@ -249,6 +359,9 @@ function isPrimitive(x: unknown): x is string | number | boolean {
 }
 
 function formatFieldValue(v: unknown, field: string): string {
+  if (v instanceof Date) {
+    return Number.isNaN(v.getTime()) ? '' : `${v.toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+  }
   if (Array.isArray(v)) {
     if (v.length === 0) return '';
     const present = v.filter((x) => x !== null && x !== undefined);
@@ -285,6 +398,213 @@ function getFieldValue(event: Record<string, unknown>, field: string): string {
   return previewFormattedValue(v, field);
 }
 
+function LazyRawJson({ event }: { event: Record<string, unknown> }) {
+  const [open, setOpen] = useState(false);
+  const formatted = useMemo(() => (open ? JSON.stringify(event, null, 2) : ''), [event, open]);
+  return (
+    <details
+      className="mt-2.5"
+      open={open}
+      onToggle={(ev) => setOpen(ev.currentTarget.open)}
+    >
+      <summary
+        onClick={(ev) => {
+          ev.preventDefault();
+          setOpen((v) => !v);
+        }}
+        className="cursor-pointer text-[9.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground hover:text-foreground"
+      >
+        Raw JSON
+      </summary>
+      {open && (
+        <pre className="mt-1.5 max-h-48 overflow-auto rounded border border-border/50 bg-foreground/[0.03] p-2 text-[10.5px] font-mono leading-[1.55] text-foreground whitespace-pre">
+          {formatted}
+        </pre>
+      )}
+    </details>
+  );
+}
+
+interface EventViewerRowProps {
+  event: Record<string, unknown>;
+  id: string;
+  actualIdx: number;
+  isExpanded: boolean;
+  isHovered: boolean;
+  isOcsf: boolean;
+  isAggregate: boolean;
+  aggregateSummary: boolean;
+  hasAnyEventTime: boolean;
+  hasAnyLatencyOrBackcheck: boolean;
+  matchDetectedAt: Date;
+  previewKeyList: string[];
+  onHover: (id: string | null) => void;
+  onToggle: (actualIdx: number) => void;
+}
+
+const EventViewerRow = memo(function EventViewerRow({
+  event,
+  id,
+  actualIdx,
+  isExpanded,
+  isHovered,
+  isOcsf,
+  isAggregate,
+  aggregateSummary,
+  hasAnyEventTime,
+  hasAnyLatencyOrBackcheck,
+  matchDetectedAt,
+  previewKeyList,
+  onHover,
+  onToggle,
+}: EventViewerRowProps) {
+  const t = useMemo(() => extractEventTime(event), [event]);
+  const lat = useMemo(() => eventLatency(event, matchDetectedAt), [event, matchDetectedAt]);
+  const backcheck = event._nano_late_arrival_backcheck === true;
+  const rowSpan = useMemo(() => (isAggregateRow(event) ? rowWindow(event) : undefined), [event]);
+  const messageField = useMemo(() => getFieldValue(event, 'message'), [event]);
+  const previewPairs = useMemo(() => {
+    const standardPairs: Array<[string, string]> = [];
+    for (const k of previewKeyList) {
+      if (standardPairs.length >= PREVIEW_MAX) break;
+      const v = getFieldValue(event, k);
+      if (v) standardPairs.push([k, v]);
+    }
+    // Aggregates carry mostly aliased columns (`probe_hits`, …): fill
+    // the empty slots with those instead of stopping at the group key.
+    return topUpPreviewPairs(event, standardPairs, PREVIEW_MAX);
+  }, [event, previewKeyList]);
+
+  const fieldEntries = useMemo(
+    () => (isExpanded ? visibleFieldEntries(event, isOcsf, isAggregate) : []),
+    [event, isExpanded, isOcsf, isAggregate],
+  );
+
+  const latencyCell = backcheck ? <BackcheckBadge /> : <LatencyPill latency={lat} />;
+
+  return (
+    <div>
+      <button
+        type="button"
+        onMouseEnter={() => onHover(id)}
+        onMouseLeave={() => onHover(null)}
+        onClick={() => onToggle(actualIdx)}
+        className={cn(
+          'w-full flex items-start gap-2 px-2.5 py-1.5 cursor-pointer transition-colors text-left',
+          isHovered ? 'bg-destructive/[0.08]' : 'hover:bg-foreground/[0.03]',
+        )}
+      >
+        <span className="h-[16px] flex items-center shrink-0">
+          {isExpanded
+            ? <ChevronDown className="w-3 h-3 text-muted-foreground" strokeWidth={2} />
+            : <ChevronRight className="w-3 h-3 text-muted-foreground" strokeWidth={2} />}
+        </span>
+        {!aggregateSummary && (
+          <span className="h-[16px] leading-[16px] flex items-center font-mono text-[10px] text-muted-foreground/70 tabular-nums w-[30px] shrink-0">
+            #{actualIdx + 1}
+          </span>
+        )}
+        {aggregateSummary ? (
+          rowSpan && (
+            <span className="h-[16px] leading-[16px] flex items-center font-mono text-[10.5px] text-muted-foreground tabular-nums shrink-0">
+              {rowSpan}
+            </span>
+          )
+        ) : hasAnyEventTime ? (
+          <span className="h-[16px] leading-[16px] flex items-center font-mono text-[10.5px] text-muted-foreground tabular-nums w-[200px] shrink-0">
+            {t ? t.toISOString() : '—'}
+          </span>
+        ) : null}
+        {(backcheck || lat || (!aggregateSummary && hasAnyLatencyOrBackcheck)) && (
+          <div className="shrink-0 h-[16px] flex items-center">{latencyCell}</div>
+        )}
+        <div className="flex-1 min-w-0 flex flex-col gap-0.5">
+          <div className="min-h-[16px] flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10.5px] leading-[16px]">
+            {previewPairs.length === 0 ? (
+              <span className="text-muted-foreground/60">no key fields</span>
+            ) : (
+              previewPairs.map(([k, v]) => (
+                <span key={k} className="inline-flex items-baseline gap-1 min-w-0">
+                  <FieldName
+                    name={k}
+                    suffix=":"
+                    isOcsf={isOcsf}
+                    className="text-muted-foreground/80 shrink-0"
+                  />
+                  <span className="text-foreground truncate max-w-[260px]">{v}</span>
+                </span>
+              ))
+            )}
+          </div>
+          {messageField && (
+            <div className="font-mono text-[11px] text-foreground/90 leading-[1.45] line-clamp-2 [overflow-wrap:anywhere]">
+              {messageField}
+            </div>
+          )}
+        </div>
+      </button>
+
+      {isExpanded && (
+        <div className="border-t border-border/40 bg-muted/[0.15] px-3 py-2.5">
+          {/* Event/detection time strip */}
+          <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] leading-[16px]">
+            {(rowSpan || t) && (
+              <div className="h-[16px] flex items-center">
+                <span className="uppercase tracking-[0.12em] text-muted-foreground">{rowSpan ? 'Window' : 'Event'}</span>
+                <span className="ml-1.5 text-foreground tabular-nums">
+                  {rowSpan ?? (t ? t.toISOString().replace('T', ' ').slice(0, 19) + ' UTC' : '')}
+                </span>
+              </div>
+            )}
+            <div className="h-[16px] flex items-center">
+              <span className="uppercase tracking-[0.12em] text-muted-foreground">Detected</span>
+              <span className="ml-1.5 text-foreground tabular-nums">
+                {matchDetectedAt.toISOString().replace('T', ' ').slice(0, 19)} UTC
+              </span>
+            </div>
+            {(backcheck || lat) && (
+              <div className="h-[16px] flex items-center">
+                {backcheck ? <BackcheckBadge /> : <LatencyPill latency={lat} label />}
+              </div>
+            )}
+          </div>
+
+          {/* Full field grid */}
+          <div className="@container">
+            <div className="grid grid-cols-1 @min-[720px]:grid-cols-2 gap-x-5 gap-y-1">
+              {fieldEntries.map(({ key: f, value: rawVal }) => {
+                const v = previewFormattedValue(rawVal, f);
+                if (!v) return null;
+                const vendorInfo = formatVendorField(f, { isOcsf });
+                return (
+                  <div key={f} className="group flex items-start gap-2 border-b border-border/20 py-[3px] min-w-0">
+                    <div className="flex-1 min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                      <FieldName
+                        name={f}
+                        suffix=":"
+                        isOcsf={isOcsf}
+                        className={cn('min-w-[130px] max-w-full shrink-0 text-[10.5px] font-mono', fieldKeyColor(f, isOcsf))}
+                        nameClassName="[overflow-wrap:anywhere]"
+                      />
+                      <span className="flex-1 min-w-[160px] max-w-full text-[10.5px] font-mono text-foreground/90 [overflow-wrap:anywhere] leading-[1.5]">
+                        {v}
+                      </span>
+                    </div>
+                    <CopyValueButton field={vendorInfo.displayName} value={fullFormattedValue(rawVal, f)} />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Raw JSON — stringified lazily only when toggled open */}
+          <LazyRawJson event={event} />
+        </div>
+      )}
+    </div>
+  );
+});
+
 interface EventViewerProps {
   events: Record<string, unknown>[];
   matchDetectedAt: Date;
@@ -318,6 +638,7 @@ export function EventViewer({
   );
   const [page, setPage] = useState(0);
   const { profile } = useSchemaFieldMap();
+  const isOcsf = profile === 'ocsf';
   const previewKeyList = useMemo(() => previewKeys(profile), [profile]);
 
   const totalPages = Math.max(1, Math.ceil(events.length / pageSize));
@@ -333,15 +654,14 @@ export function EventViewer({
     [events, matchDetectedAt],
   );
 
-  const toggle = (localIdx: number) => {
-    const actualIdx = start + localIdx;
+  const toggle = useCallback((actualIdx: number) => {
     setExpanded((s) => {
       const n = new Set(s);
       if (n.has(actualIdx)) n.delete(actualIdx);
       else n.add(actualIdx);
       return n;
     });
-  };
+  }, []);
 
   const aggregateSummary = isAggregate && events.length === 1;
   const truncated = eventsTruncated
@@ -398,155 +718,25 @@ export function EventViewer({
         <div className="divide-y divide-border/30">
           {slice.map((e, i) => {
             const actualIdx = start + i;
-            const raw = e as Record<string, unknown>;
-            const id = typeof raw.id === 'string' ? raw.id : `ev_${actualIdx}`;
-            const t = extractEventTime(e);
-            const lat = eventLatency(e, matchDetectedAt);
-            const isExpanded = expanded.has(actualIdx);
-            const backcheck = raw._nano_late_arrival_backcheck === true;
-            const rowSpan = isAggregateRow(raw) ? rowWindow(raw) : undefined;
-            const latencyCell = backcheck ? <BackcheckBadge /> : <LatencyPill latency={lat} />;
-            const fieldEntries = isExpanded ? visibleFieldEntries(e) : [];
-            const messageField = getFieldValue(e, 'message');
-
-            const standardPairs: Array<[string, string]> = [];
-            for (const k of previewKeyList) {
-              if (standardPairs.length >= PREVIEW_MAX) break;
-              const v = getFieldValue(e, k);
-              if (v) standardPairs.push([k, v]);
-            }
-            // Aggregates carry mostly aliased columns (`probe_hits`, …): fill
-            // the empty slots with those instead of stopping at the group key.
-            const previewPairs = topUpPreviewPairs(e, standardPairs, PREVIEW_MAX);
-
+            const id = typeof e.id === 'string' ? e.id : `ev_${actualIdx}`;
             return (
-              <div key={id}>
-                <button
-                  type="button"
-                  onMouseEnter={() => onHover(id)}
-                  onMouseLeave={() => onHover(null)}
-                  onClick={() => toggle(i)}
-                  className={cn(
-                    'w-full flex items-start gap-2 px-2.5 py-1.5 cursor-pointer transition-colors text-left',
-                    hoveredId === id ? 'bg-destructive/[0.08]' : 'hover:bg-foreground/[0.03]',
-                  )}
-                >
-                  <span className="h-[16px] flex items-center shrink-0">
-                    {isExpanded
-                      ? <ChevronDown className="w-3 h-3 text-muted-foreground" strokeWidth={2} />
-                      : <ChevronRight className="w-3 h-3 text-muted-foreground" strokeWidth={2} />}
-                  </span>
-                  {!aggregateSummary && (
-                    <span className="h-[16px] leading-[16px] flex items-center font-mono text-[10px] text-muted-foreground/70 tabular-nums w-[30px] shrink-0">
-                      #{actualIdx + 1}
-                    </span>
-                  )}
-                  {aggregateSummary ? (
-                    rowSpan && (
-                      <span className="h-[16px] leading-[16px] flex items-center font-mono text-[10.5px] text-muted-foreground tabular-nums shrink-0">
-                        {rowSpan}
-                      </span>
-                    )
-                  ) : hasAnyEventTime ? (
-                    <span className="h-[16px] leading-[16px] flex items-center font-mono text-[10.5px] text-muted-foreground tabular-nums w-[200px] shrink-0">
-                      {t ? t.toISOString() : '—'}
-                    </span>
-                  ) : null}
-                  {(backcheck || lat || (!aggregateSummary && hasAnyLatencyOrBackcheck)) && (
-                    <div className="shrink-0 h-[16px] flex items-center">{latencyCell}</div>
-                  )}
-                  <div className="flex-1 min-w-0 flex flex-col gap-0.5">
-                    <div className="min-h-[16px] flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10.5px] leading-[16px]">
-                      {previewPairs.length === 0 ? (
-                        <span className="text-muted-foreground/60">no key fields</span>
-                      ) : (
-                        previewPairs.map(([k, v]) => (
-                          <span key={k} className="inline-flex items-baseline gap-1 min-w-0">
-                            <FieldName
-                              name={k}
-                              suffix=":"
-                              isOcsf={profile === 'ocsf'}
-                              className="text-muted-foreground/80 shrink-0"
-                            />
-                            <span className="text-foreground truncate max-w-[260px]">{v}</span>
-                          </span>
-                        ))
-                      )}
-                    </div>
-                    {messageField && (
-                      <div className="font-mono text-[11px] text-foreground/90 leading-[1.45] line-clamp-2 [overflow-wrap:anywhere]">
-                        {messageField}
-                      </div>
-                    )}
-                  </div>
-                </button>
-
-                {isExpanded && (
-                  <div className="border-t border-border/40 bg-muted/[0.15] px-3 py-2.5">
-                    {/* Event/detection time strip */}
-                    <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] leading-[16px]">
-                      {(rowSpan || t) && (
-                        <div className="h-[16px] flex items-center">
-                          <span className="uppercase tracking-[0.12em] text-muted-foreground">{rowSpan ? 'Window' : 'Event'}</span>
-                          <span className="ml-1.5 text-foreground tabular-nums">
-                            {rowSpan ?? (t ? t.toISOString().replace('T', ' ').slice(0, 19) + ' UTC' : '')}
-                          </span>
-                        </div>
-                      )}
-                      <div className="h-[16px] flex items-center">
-                        <span className="uppercase tracking-[0.12em] text-muted-foreground">Detected</span>
-                        <span className="ml-1.5 text-foreground tabular-nums">
-                          {matchDetectedAt.toISOString().replace('T', ' ').slice(0, 19)} UTC
-                        </span>
-                      </div>
-                      {(backcheck || lat) && (
-                        <div className="h-[16px] flex items-center">
-                          {backcheck ? <BackcheckBadge /> : <LatencyPill latency={lat} label />}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Full field grid */}
-                    <div className="@container">
-                      <div className="grid grid-cols-1 @min-[720px]:grid-cols-2 gap-x-5 gap-y-1">
-                        {fieldEntries.map(({ key: f, value: rawVal }) => {
-                          const v = previewFormattedValue(rawVal, f);
-                          if (!v) return null;
-                          const isOcsfProfile = profile === 'ocsf';
-                          const vendorInfo = formatVendorField(f, { isOcsf: isOcsfProfile });
-                          return (
-                            <div key={f} className="group flex items-start gap-2 border-b border-border/20 py-[3px] min-w-0">
-                              <div className="flex-1 min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                                <FieldName
-                                  name={f}
-                                  suffix=":"
-                                  isOcsf={isOcsfProfile}
-                                  className={cn('min-w-[130px] max-w-full shrink-0 text-[10.5px] font-mono', fieldKeyColor(f))}
-                                  nameClassName="[overflow-wrap:anywhere]"
-                                />
-                                <span className="flex-1 min-w-[160px] max-w-full text-[10.5px] font-mono text-foreground/90 [overflow-wrap:anywhere] leading-[1.5]">
-                                  {v}
-                                </span>
-                              </div>
-                              <CopyValueButton field={vendorInfo.displayName} value={fullFormattedValue(rawVal, f)} />
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    {/* Raw JSON */}
-                    <details className="mt-2.5">
-                      <summary className="cursor-pointer text-[9.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground hover:text-foreground">
-                        Raw JSON
-                      </summary>
-                      <pre className="mt-1.5 max-h-48 overflow-auto rounded border border-border/50 bg-foreground/[0.03] p-2 text-[10.5px] font-mono leading-[1.55] text-foreground whitespace-pre">
-                        {JSON.stringify(e, null, 2)}
-                      </pre>
-                    </details>
-                  </div>
-                )}
-              </div>
+              <EventViewerRow
+                key={id}
+                event={e}
+                id={id}
+                actualIdx={actualIdx}
+                isExpanded={expanded.has(actualIdx)}
+                isHovered={hoveredId === id}
+                isOcsf={isOcsf}
+                isAggregate={isAggregate}
+                aggregateSummary={aggregateSummary}
+                hasAnyEventTime={hasAnyEventTime}
+                hasAnyLatencyOrBackcheck={hasAnyLatencyOrBackcheck}
+                matchDetectedAt={matchDetectedAt}
+                previewKeyList={previewKeyList}
+                onHover={onHover}
+                onToggle={toggle}
+              />
             );
           })}
         </div>

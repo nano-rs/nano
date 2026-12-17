@@ -9,6 +9,13 @@
 import type { DetectionMatch, DetectionRule, DailyStat } from '@/lib/api/types';
 import { parseUTCTimestamp } from '@/lib/date-utils';
 import { schemaFieldCandidates, type SemanticField } from '@/lib/schema-fields';
+import {
+  formatVendorField,
+  isEmptyJsonContainerString,
+  isInternalBookkeepingField,
+  isPlainObject,
+  tryParseJsonStructured,
+} from '@/lib/vendor-fields';
 
 export type EntityType = 'user' | 'service' | 'role' | 'host' | 'ip' | 'other';
 
@@ -400,24 +407,60 @@ const PREVIEW_SKIP_KEYS = new Set([
   'first_seen', 'last_seen', 'timestamp', 'time', 'time_dt', 'event_time_ms', 'event_time',
   'eventTime', 'ingest_time', 'message',
 ]);
+// Raw spill/envelope container blobs that should never dump raw JSON into a
+// single-line row preview header (scalar dotted columns like
+// `unmapped.gcp_resource_type` still render via `<FieldName>`).
+const RAW_CONTAINER_KEYS = new Set(['unmapped', 'ext', 'event']);
 const PREVIEW_VALUE_MAX = 200;
+
+function isRawContainerBlob(v: unknown): boolean {
+  if (isPlainObject(v)) return true;
+  if (Array.isArray(v) && v.length > 0 && v.every(isPlainObject)) return true;
+  const parsed = tryParseJsonStructured(v);
+  return parsed?.kind === 'object' || parsed?.kind === 'object-array';
+}
 
 function compactPreviewValue(v: unknown): string | undefined {
   if (v === null || v === undefined) return undefined;
+  if (v instanceof Date) {
+    return Number.isNaN(v.getTime()) ? undefined : v.toISOString();
+  }
   if (Array.isArray(v)) {
-    const items = v
-      .filter((x) => x !== null && x !== undefined && x !== '')
-      .map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x)));
+    const items: string[] = [];
+    for (const x of v) {
+      if (x === null || x === undefined) continue;
+      if (x instanceof Date) {
+        if (!Number.isNaN(x.getTime())) items.push(x.toISOString());
+        continue;
+      }
+      if (isPlainObject(x)) {
+        if (Object.keys(x).length > 0) items.push(JSON.stringify(x));
+        continue;
+      }
+      if (typeof x === 'object') {
+        const s = String(x);
+        if (s.trim()) items.push(s);
+        continue;
+      }
+      const s = String(x);
+      if (!s.trim() || isEmptyJsonContainerString(s)) continue;
+      items.push(s);
+    }
     if (items.length === 0) return undefined;
     const head = items.slice(0, 2).join(', ');
     return items.length > 2 ? `${head} (+${items.length - 2})` : head;
   }
-  if (typeof v === 'object') {
-    if (Object.keys(v as object).length === 0) return undefined;
+  if (isPlainObject(v)) {
+    if (Object.keys(v).length === 0) return undefined;
     return JSON.stringify(v);
   }
+  if (typeof v === 'object') {
+    const s = String(v);
+    return s.trim() ? s : undefined;
+  }
   const s = String(v);
-  return s.trim() ? s : undefined;
+  if (!s.trim() || isEmptyJsonContainerString(s)) return undefined;
+  return s;
 }
 
 /**
@@ -441,10 +484,16 @@ export function aggregatePreviewPairs(
   if (max <= 0) return [];
   const tiers: Array<Array<[string, string]>> = [[], [], []];
   for (const [k, v] of Object.entries(e)) {
-    if (k.startsWith('_') || PREVIEW_SKIP_KEYS.has(k) || exclude.has(k)) continue;
+    if (
+      k.startsWith('_') ||
+      PREVIEW_SKIP_KEYS.has(k) ||
+      exclude.has(k) ||
+      isInternalBookkeepingField(k)
+    ) continue;
+    if (RAW_CONTAINER_KEYS.has(k) && isRawContainerBlob(v)) continue;
     const text = compactPreviewValue(v);
     if (!text) continue;
-    const tier = Array.isArray(v) ? 1 : typeof v === 'object' ? 2 : 0;
+    const tier = Array.isArray(v) ? 1 : isPlainObject(v) ? 2 : 0;
     const bounded = text.length > PREVIEW_VALUE_MAX ? `${text.slice(0, PREVIEW_VALUE_MAX)}…` : text;
     tiers[tier].push([k, bounded]);
   }
@@ -719,7 +768,11 @@ function collectValues(events: Record<string, unknown>[], keys: readonly string[
   return [...out];
 }
 
-function aggregateSummary(e: Record<string, unknown>, entity: MatchEntity): string | undefined {
+function aggregateSummary(
+  e: Record<string, unknown>,
+  entity: MatchEntity,
+  isOcsf = true,
+): string | undefined {
   const label = stringField(e, '_match_event_label');
   if (label) return label;
   const exclude = new Set<string>();
@@ -728,12 +781,15 @@ function aggregateSummary(e: Record<string, unknown>, entity: MatchEntity): stri
   }
   const pairs = aggregatePreviewPairs(e, 3, exclude);
   if (pairs.length === 0) return undefined;
-  return pairs.map(([k, v]) => `${k} ${v}`).join(' · ');
+  return pairs
+    .map(([k, v]) => `${formatVendorField(k, { isOcsf }).displayName} ${v}`)
+    .join(' · ');
 }
 
 export function buildMatchView(
   m: DetectionMatch,
   resolveEntityType?: (fieldName: string) => string | undefined,
+  isOcsf = true,
 ): MatchView {
   const detectedAt = parseUTCTimestamp(m.detected_at);
   const events = m.events || [];
@@ -784,7 +840,7 @@ export function buildMatchView(
     isBackcheck: events.some((e) => e._nano_late_arrival_backcheck === true),
     countries: collectValues(events, COUNTRY_KEYS),
     asns: collectValues(events, ASN_KEYS),
-    aggregateHighlight: isAggregate && events[0] ? aggregateSummary(events[0], entity) : undefined,
+    aggregateHighlight: isAggregate && events[0] ? aggregateSummary(events[0], entity, isOcsf) : undefined,
   };
 }
 

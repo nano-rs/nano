@@ -12,6 +12,7 @@
  */
 
 import { UDM_COLUMNS } from '@/lib/udm-fields';
+import { nplFilterFieldRef } from '@/lib/npl-pipeline';
 
 /** Safe nPL field identifier syntax (mirrors `validate_field_name_format`). */
 const VALID_FIELD_NAME_RE = /^[a-zA-Z_]([a-zA-Z0-9_.]|~[01])*$/;
@@ -496,6 +497,189 @@ export function isInternalBookkeepingField(rawKey: string): boolean {
   return false;
 }
 
+const EMPTY_JSON_CONTAINER_RE = /^\{\s*\}$|^\[\s*\]$/;
+const VENDOR_FLATTEN_MAX_DEPTH = 10;
+
+/** Max JSON string length parsed by UI event flatteners (256 KB). */
+export const MAX_JSON_PARSE_CHARS = 256 * 1024;
+
+/** Max flattened leaf entries emitted per event to keep DOM & memory bounded. */
+export const MAX_FLATTENED_LEAVES = 2000;
+
+/**
+ * Raw log text columns whose literal payloads (even `"{}"` / `"[]"`) must not
+ * be JSON-expanded or omitted as empty containers.
+ */
+export const RAW_TEXT_FIELDS: ReadonlySet<string> = new Set([
+  'message',
+  'raw_data',
+  'raw_log',
+]);
+
+/**
+ * True only for plain key/value records (`{}` or `Object.create(null)`).
+ * Returns `false` for `Date`, `RegExp`, `Map`, `Set`, arrays, and primitives.
+ */
+export function isPlainObject(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function isBlankString(v: unknown): boolean {
+  return typeof v === 'string' && v.trim() === '';
+}
+
+/** True when `v` is a JSON-encoded empty object (`"{}"`) or empty array (`"[]"`). */
+export function isEmptyJsonContainerString(v: unknown): boolean {
+  return typeof v === 'string' && EMPTY_JSON_CONTAINER_RE.test(v.trim());
+}
+
+export type ParsedJsonStructured =
+  | { kind: 'object'; value: Record<string, unknown> }
+  | { kind: 'object-array'; value: Record<string, unknown>[] }
+  | { kind: 'empty-array' };
+
+/**
+ * Parse a JSON-encoded plain object, array of plain objects, or empty array.
+ * Returns `null` for non-strings, oversized strings (> `MAX_JSON_PARSE_CHARS`),
+ * invalid JSON, or primitive/mixed arrays.
+ */
+export function tryParseJsonStructured(v: unknown): ParsedJsonStructured | null {
+  if (typeof v !== 'string' || v.length > MAX_JSON_PARSE_CHARS) return null;
+  const trimmed = v.trim();
+  const isObjStr = trimmed.startsWith('{') && trimmed.endsWith('}');
+  const isArrStr = trimmed.startsWith('[') && trimmed.endsWith(']');
+  if (!isObjStr && !isArrStr) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (isPlainObject(parsed)) {
+      return { kind: 'object', value: parsed };
+    }
+    if (Array.isArray(parsed)) {
+      if (parsed.length === 0) return { kind: 'empty-array' };
+      if (parsed.every(isPlainObject)) {
+        return { kind: 'object-array', value: parsed };
+      }
+    }
+  } catch {
+    // Keep original string when not valid JSON.
+  }
+  return null;
+}
+
+function flattenVendorObjectArrayInto(
+  arr: Record<string, unknown>[],
+  prefix: string,
+  depth: number,
+  out: [string, unknown][],
+  maxLeaves: number,
+): void {
+  const grouped = new Map<string, unknown[]>();
+  const append = (leafKey: string, val: unknown) => {
+    if (val === null || val === undefined || isBlankString(val)) return;
+    const list = grouped.get(leafKey);
+    if (list) list.push(val);
+    else if (out.length + grouped.size < maxLeaves) {
+      grouped.set(leafKey, [val]);
+    }
+  };
+  const elemBudget = Math.max(1, maxLeaves - out.length);
+  for (const elem of arr) {
+    const elemEntries: [string, unknown][] = [];
+    flattenVendorInto(elem, prefix, depth + 1, elemEntries, elemBudget);
+    for (const [ek, ev] of elemEntries) {
+      if (Array.isArray(ev)) {
+        for (const item of ev) append(ek, item);
+      } else {
+        append(ek, ev);
+      }
+    }
+  }
+  for (const [gk, gvals] of grouped.entries()) {
+    if (out.length >= maxLeaves) break;
+    out.push([gk, gvals.length === 1 ? gvals[0] : gvals]);
+  }
+}
+
+function flattenVendorInto(
+  value: unknown,
+  prefix: string,
+  depth: number,
+  out: [string, unknown][],
+  maxLeaves: number,
+): void {
+  if (out.length >= maxLeaves) return;
+  if (isInternalBookkeepingField(prefix)) return;
+  if (
+    value === null ||
+    value === undefined ||
+    isBlankString(value) ||
+    isEmptyJsonContainerString(value)
+  ) {
+    return;
+  }
+  // Drop empty `{}` / `[]` BEFORE the depth cap so max-depth empty containers
+  // never leak as raw `{}` or `[]` rows.
+  if (isPlainObject(value) && Object.keys(value).length === 0) return;
+  if (Array.isArray(value) && value.length === 0) return;
+
+  if (depth >= VENDOR_FLATTEN_MAX_DEPTH) {
+    out.push([prefix, value]);
+    return;
+  }
+  if (isPlainObject(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      if (out.length >= maxLeaves) return;
+      const childKey = prefix ? `${prefix}.${k}` : k;
+      flattenVendorInto(v, childKey, depth + 1, out, maxLeaves);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (value.every(isPlainObject)) {
+      flattenVendorObjectArrayInto(value, prefix, depth, out, maxLeaves);
+      return;
+    }
+    out.push([prefix, value]);
+    return;
+  }
+  const parsed = tryParseJsonStructured(value);
+  if (parsed) {
+    if (parsed.kind === 'empty-array') return;
+    if (parsed.kind === 'object') {
+      flattenVendorInto(parsed.value, prefix, depth + 1, out, maxLeaves);
+      return;
+    }
+    flattenVendorObjectArrayInto(parsed.value, prefix, depth, out, maxLeaves);
+    return;
+  }
+  out.push([prefix, value]);
+}
+
+/**
+ * Flatten an `unmapped` / `ext` spill value (plain object, object array, JSON
+ * string encoding either, or scalar) into dotted leaf entries.
+ *
+ * - Groups multi-element object arrays by leaf key WITHOUT `[0]`/`[1]` index
+ *   brackets, matching Search's `flattenUnmapped` semantics so non-colliding
+ *   vendor keys render bare with `raw` badges instead of tripping the
+ *   collision guard.
+ * - Drops empty containers (`{}`, `[]`, `"{}"`, `"[]"`), blank strings, and
+ *   internal engine bookkeeping keys (`origin_source_types`, `_nano_*`).
+ * - Bounds total emitted leaves to `maxLeaves` (default `MAX_FLATTENED_LEAVES`).
+ */
+export function flattenVendorValue(
+  value: unknown,
+  prefix: string,
+  depth = 0,
+  maxLeaves = MAX_FLATTENED_LEAVES,
+): [string, unknown][] {
+  const out: [string, unknown][] = [];
+  flattenVendorInto(value, prefix, depth, out, maxLeaves);
+  return out;
+}
+
 /**
  * True when a bare vendor field name (without `unmapped.`) collides with a
  * promoted OCSF column, OCSF 1.9/1.10 attribute/object root, UDM legacy alias,
@@ -510,6 +694,7 @@ export function bareVendorFieldCollides(
   const trimmed = bare.trim();
   if (
     !trimmed ||
+    bare !== trimmed ||
     trimmed.startsWith('_') ||
     trimmed.startsWith('.') ||
     trimmed.endsWith('.') ||
@@ -608,6 +793,48 @@ export interface FormatVendorFieldOptions {
   isVendorHint?: boolean;
 }
 
+function buildCollidingTooltip(canonicalPath: string, bare: string): string {
+  if (bare.trim().length === 0) {
+    return `Vendor field (${canonicalPath}): invalid or empty field name; use full-text search instead.`;
+  }
+  const filterRef = nplFilterFieldRef(canonicalPath);
+  if (filterRef !== canonicalPath) {
+    return `Vendor field (${canonicalPath}): contains special characters; query using ${filterRef} (or full-text search).`;
+  }
+  if (bare.startsWith('_')) {
+    return `Vendor field (${canonicalPath}): uses a reserved leading underscore; query using ${canonicalPath}.`;
+  }
+  if (!VALID_FIELD_NAME_RE.test(bare)) {
+    return `Vendor field (${canonicalPath}): requires the unmapped. prefix; query using ${canonicalPath}.`;
+  }
+  return `Vendor field (${canonicalPath}): collides with a standard OCSF field; query using ${canonicalPath}.`;
+}
+
+function buildOcsfVendorFieldInfo(
+  rawKey: string,
+  bare: string,
+  knownSchemaFields?: ReadonlySet<string>,
+): VendorFieldInfo {
+  const canonicalPath = `unmapped.${bare}`;
+  const collides = bareVendorFieldCollides(bare, knownSchemaFields);
+  const displayName = collides ? canonicalPath : bare;
+  const queryName = collides ? canonicalPath : bare;
+  const tooltip = collides
+    ? buildCollidingTooltip(canonicalPath, bare)
+    : `Vendor field (${canonicalPath}): searchable directly as ${bare} or ${canonicalPath}.`;
+
+  return {
+    rawKey,
+    isVendorField: true,
+    bareName: bare,
+    canonicalPath,
+    displayName,
+    queryName,
+    collides,
+    tooltip,
+  };
+}
+
 /**
  * Resolve display label, query token, canonical storage path, collision flag,
  * and tooltip copy for any field key.
@@ -620,15 +847,17 @@ export function formatVendorField(
 
   // Explicit `ext.unmapped.*` (nested key literally named `unmapped` inside the OCSF spill)
   if (rawKey.startsWith('ext.unmapped.')) {
+    const bare = rawKey.slice('ext.'.length);
+    const leaf = rawKey.slice('ext.unmapped.'.length);
     return {
       rawKey,
       isVendorField: true,
-      bareName: rawKey.slice('ext.'.length),
+      bareName: bare,
       canonicalPath: rawKey,
       displayName: rawKey,
       queryName: rawKey,
       collides: true,
-      tooltip: `Vendor field (${rawKey}): collides with a standard OCSF field; query using ${rawKey}.`,
+      tooltip: buildCollidingTooltip(rawKey, leaf.trim().length === 0 ? '' : bare),
     };
   }
 
@@ -638,6 +867,7 @@ export function formatVendorField(
     // Never emit `unmapped.unmapped.*` — route through the `ext.` spill alias.
     if (bare.startsWith('unmapped.')) {
       const safe = `ext.${bare}`;
+      const leaf = bare.slice('unmapped.'.length);
       return {
         rawKey,
         isVendorField: true,
@@ -646,28 +876,11 @@ export function formatVendorField(
         displayName: safe,
         queryName: safe,
         collides: true,
-        tooltip: `Vendor field (${safe}): collides with a standard OCSF field; query using ${safe}.`,
+        tooltip: buildCollidingTooltip(safe, leaf.trim().length === 0 ? '' : bare),
       };
     }
 
-    const canonicalPath = `unmapped.${bare}`;
-    const collides = bareVendorFieldCollides(bare, knownSchemaFields);
-    const displayName = collides ? canonicalPath : bare;
-    const queryName = collides ? canonicalPath : bare;
-    const tooltip = collides
-      ? `Vendor field (${canonicalPath}): collides with a standard OCSF field; query using ${canonicalPath}.`
-      : `Vendor field (${canonicalPath}): searchable directly as ${bare} or ${canonicalPath}.`;
-
-    return {
-      rawKey,
-      isVendorField: true,
-      bareName: bare,
-      canonicalPath,
-      displayName,
-      queryName,
-      collides,
-      tooltip,
-    };
+    return buildOcsfVendorFieldInfo(rawKey, bare, knownSchemaFields);
   }
 
   // `ext.*` spill field
@@ -685,23 +898,7 @@ export function formatVendorField(
         tooltip: `Vendor field (${rawKey}): stored in the ext payload.`,
       };
     }
-    const canonicalPath = `unmapped.${bare}`;
-    const collides = bareVendorFieldCollides(bare, knownSchemaFields);
-    const displayName = collides ? canonicalPath : bare;
-    const queryName = collides ? canonicalPath : bare;
-    const tooltip = collides
-      ? `Vendor field (${canonicalPath}): collides with a standard OCSF field; query using ${canonicalPath}.`
-      : `Vendor field (${canonicalPath}): searchable directly as ${bare} or ${canonicalPath}.`;
-    return {
-      rawKey,
-      isVendorField: true,
-      bareName: bare,
-      canonicalPath,
-      displayName,
-      queryName,
-      collides,
-      tooltip,
-    };
+    return buildOcsfVendorFieldInfo(rawKey, bare, knownSchemaFields);
   }
 
   // Standard non-vendor field
