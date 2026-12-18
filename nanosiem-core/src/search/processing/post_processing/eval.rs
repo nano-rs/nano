@@ -780,14 +780,23 @@ pub(super) const FUNCTIONS: &[FunctionSpec] = &[
     spec("is_public_ip", &["ispublicip"], 1, Some(1)),
     spec("is_loopback", &["isloopback"], 1, Some(1)),
     spec("cidr_match", &["cidrmatch"], 2, None),
-    // Pattern matching
+    // Pattern matching / array / multivalue
     spec("match", &["regex_match"], 2, Some(2)),
     spec("like", &[], 2, Some(2)),
     spec("array_contains", &["arraycontains", "has"], 2, Some(2)),
+    spec("array_length", &["arraylength"], 1, Some(1)),
+    spec("array_join", &["arrayjoin"], 1, Some(2)),
+    spec("mvindex", &[], 2, Some(3)),
+    spec("mvcount", &[], 1, Some(1)),
+    spec("mvjoin", &[], 2, Some(2)),
     // Domain / URL / security
     spec("extract_domain", &["extractdomain"], 1, Some(1)),
     spec("extract_tld", &["extracttld"], 1, Some(1)),
     spec("extract_path", &["extractpath"], 1, Some(1)),
+    spec("registered_domain", &["extract_root_domain", "extractrootdomain"], 1, Some(1)),
+    spec("extract_subdomain", &["extractsubdomain", "first_subdomain"], 1, Some(1)),
+    spec("domain_depth", &["subdomain_count"], 1, Some(1)),
+    spec("entropy", &["shannon_entropy"], 1, Some(1)),
     spec("defang", &[], 1, Some(1)),
     spec("refang", &[], 1, Some(1)),
     // Conditional / null
@@ -904,6 +913,203 @@ pub(super) fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> Option<bool> {
 /// Validate a literal CIDR argument up front (ClickHouse rejects a bad prefix).
 pub(super) fn is_valid_cidr(cidr: &str) -> bool {
     parse_cidr(cidr).is_some()
+}
+
+/// Slice the host component from a URL or hostname in original casing (zero-alloc),
+/// stripping RFC 3986 `scheme://`, path/query/fragment, `user@`, `:port`, and
+/// trailing DNS root dots. Returns `""` for empty inputs or IPv6 literals.
+fn extract_host_slice(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let rest = if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        let bytes = scheme.as_bytes();
+        if !bytes.is_empty()
+            && bytes[0].is_ascii_alphabetic()
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            &trimmed[idx + 3..]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.starts_with('[') || parse_ip(host_port).is_some() {
+        return "";
+    }
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    host.strip_suffix('.').unwrap_or(host)
+}
+
+/// Zero-alloc slice of the registrable domain (eTLD+1) using the Mozilla Public
+/// Suffix List, matching ClickHouse's `cutToFirstSignificantSubdomain()`:
+/// preserves input casing (so `parent_domain == query.hostname` identifies
+/// mixed-case apex queries), avoids allocating for already-lowercase hostnames,
+/// and returns `""` for IP addresses, malformed/consecutive-dot hosts,
+/// whitespace/control chars, single-label names, bare TLDs/public suffixes, or
+/// empty inputs.
+fn extract_registered_domain_slice(raw: &str) -> &str {
+    use std::borrow::Cow;
+    let host = extract_host_slice(raw);
+    if host.is_empty()
+        || !host.contains('.')
+        || parse_ip(host).is_some()
+        || host.split('.').any(str::is_empty)
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return "";
+    }
+    let lower: Cow<'_, str> = if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    };
+    match psl::domain_str(&lower) {
+        Some(reg) if !reg.is_empty() && reg.contains('.') && !reg.starts_with('.') => {
+            // `to_ascii_lowercase()` is 1:1 on UTF-8 byte lengths, so slicing the
+            // matching suffix from `host` preserves original casing safely.
+            let start = host.len().saturating_sub(reg.len());
+            &host[start..]
+        }
+        _ => "",
+    }
+}
+
+/// Zero-alloc slice of the first significant subdomain (the label immediately
+/// before the public suffix), matching ClickHouse's `firstSignificantSubdomain()`
+/// (preserving input casing).
+fn extract_first_subdomain_slice(raw: &str) -> &str {
+    let reg = extract_registered_domain_slice(raw);
+    if reg.is_empty() {
+        return "";
+    }
+    reg.split('.').next().unwrap_or("")
+}
+
+/// Count dot-separated domain labels after stripping a leading `www.`
+/// (case-insensitive). Empty inputs and IP literals return `0`.
+fn compute_domain_depth(raw: &str) -> usize {
+    let host = extract_host_slice(raw);
+    if host.is_empty()
+        || parse_ip(host).is_some()
+        || host.split('.').any(str::is_empty)
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return 0;
+    }
+    let stripped = if host.len() >= 4 && host.as_bytes()[..4].eq_ignore_ascii_case(b"www.") {
+        &host[4..]
+    } else {
+        host
+    };
+    if stripped.is_empty() {
+        return 0;
+    }
+    stripped.split('.').count()
+}
+
+/// Shannon entropy in bits over the Unicode scalar values of `s`, matching
+/// ClickHouse's `arrayReduce('entropy', extractAll(s, '.'))` and `nano-spool`.
+fn compute_shannon_entropy(s: &str) -> f64 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    if s.is_ascii() {
+        let mut counts = [0usize; 128];
+        for &b in s.as_bytes() {
+            counts[b as usize] += 1;
+        }
+        let total_f = s.len() as f64;
+        let mut h = 0.0f64;
+        for &cnt in &counts {
+            if cnt > 0 {
+                let p = (cnt as f64) / total_f;
+                h -= p * p.log2();
+            }
+        }
+        return if h == 0.0 { 0.0 } else { h };
+    }
+    let mut counts: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
+    let mut total = 0usize;
+    for ch in s.chars() {
+        *counts.entry(ch).or_insert(0) += 1;
+        total += 1;
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    let total_f = total as f64;
+    let mut h = 0.0f64;
+    for &cnt in counts.values() {
+        let p = (cnt as f64) / total_f;
+        h -= p * p.log2();
+    }
+    if h == 0.0 { 0.0 } else { h }
+}
+
+/// Join an array or scalar value with `sep`, charging `budget` BEFORE allocating
+/// the output buffer (and charging the scalar path too so `EvalStringBudget`
+/// cannot be bypassed).
+fn eval_join_multivalue(
+    val: serde_json::Value,
+    sep: &str,
+    budget: &mut EvalStringBudget,
+    op: &str,
+) -> Option<serde_json::Value> {
+    use std::borrow::Cow;
+    match val {
+        serde_json::Value::Array(items) => {
+            let mut total_items_len = 0usize;
+            let mut parts: Vec<Cow<'_, str>> = Vec::with_capacity(items.len());
+            for v in &items {
+                let piece: Cow<'_, str> = match v {
+                    serde_json::Value::String(s) => Cow::Borrowed(s.as_str()),
+                    serde_json::Value::Null => Cow::Borrowed(""),
+                    other => Cow::Owned(json_scalar_string(other).unwrap_or_default()),
+                };
+                total_items_len = total_items_len.saturating_add(piece.len());
+                parts.push(piece);
+            }
+            let sep_total = parts.len().saturating_sub(1).saturating_mul(sep.len());
+            let out_len = total_items_len.saturating_add(sep_total);
+            if !budget.charge(out_len, op) {
+                return None;
+            }
+            let mut out = String::with_capacity(out_len);
+            for (i, p) in parts.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(sep);
+                }
+                out.push_str(p);
+            }
+            Some(serde_json::Value::String(out))
+        }
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => {
+            if !budget.charge(s.len(), op) {
+                return None;
+            }
+            Some(serde_json::Value::String(s))
+        }
+        other => {
+            let s = json_scalar_string(&other)?;
+            if !budget.charge(s.len(), op) {
+                return None;
+            }
+            Some(serde_json::Value::String(s))
+        }
+    }
 }
 
 /// Evaluate a function call in an eval expression
@@ -1314,6 +1520,116 @@ fn evaluate_function_call(
                 other => contains(other),
             }))
         }
+        "array_length" => {
+            let val = args
+                .first()
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))
+                .unwrap_or(serde_json::Value::Null);
+            let n = match &val {
+                serde_json::Value::Array(items) => items.len(),
+                serde_json::Value::String(s) => s.len(),
+                _ => 0,
+            };
+            Some(serde_json::json!(n))
+        }
+        "array_join" => {
+            let val = args
+                .first()
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let sep = match args.get(1) {
+                Some(a) => {
+                    let s = evaluate_eval_expression_with_budget(a, row, budget)?;
+                    json_scalar_string(&s)?
+                }
+                None => ",".to_string(),
+            };
+            eval_join_multivalue(val, &sep, budget, "eval array_join")
+        }
+        "mvindex" => {
+            let raw = evaluate_eval_expression_with_budget(&args[0], row, budget)
+                .unwrap_or(serde_json::Value::Null);
+            if budget.is_exceeded() {
+                return None;
+            }
+            let start_num = evaluate_eval_expression_with_budget(&args[1], row, budget)?
+                .as_f64()?;
+            if !start_num.is_finite() {
+                return None;
+            }
+            let mut items: Vec<serde_json::Value> = match raw {
+                serde_json::Value::Array(v) => v,
+                serde_json::Value::Null => Vec::new(),
+                serde_json::Value::String(s) if s.is_empty() => Vec::new(),
+                other => vec![other],
+            };
+            let len = items.len() as isize;
+            let start_raw = start_num.trunc() as isize;
+            let start_idx = if start_raw < 0 {
+                len.saturating_add(start_raw)
+            } else {
+                start_raw
+            };
+            if let Some(end_arg) = args.get(2) {
+                let end_num = evaluate_eval_expression_with_budget(end_arg, row, budget)?
+                    .as_f64()?;
+                if !end_num.is_finite() {
+                    return None;
+                }
+                let end_raw = end_num.trunc() as isize;
+                let end_idx = if end_raw < 0 {
+                    len.saturating_add(end_raw)
+                } else {
+                    end_raw
+                };
+                if len == 0 || start_idx >= len || end_idx < 0 || start_idx > end_idx {
+                    return Some(serde_json::Value::Array(Vec::new()));
+                }
+                let lo = start_idx.max(0) as usize;
+                let hi = end_idx.min(len - 1) as usize;
+                // Charge budget BEFORE extracting/allocating the slice.
+                let slice_bytes: usize = items[lo..=hi]
+                    .iter()
+                    .map(|v| retained_json_value_bytes(v).saturating_add(EVAL_ARRAY_ELEMENT_OVERHEAD))
+                    .fold(0usize, usize::saturating_add);
+                if !budget.charge(slice_bytes, "eval mvindex") {
+                    return None;
+                }
+                let mut slice: Vec<serde_json::Value> = items.drain(lo..=hi).collect();
+                if slice.len() == 1 {
+                    Some(slice.pop().unwrap())
+                } else {
+                    Some(serde_json::Value::Array(slice))
+                }
+            } else if start_idx >= 0 && start_idx < len {
+                let idx = start_idx as usize;
+                let elem_bytes = retained_json_value_bytes(&items[idx]);
+                if !budget.charge(elem_bytes, "eval mvindex") {
+                    return None;
+                }
+                Some(items.swap_remove(idx))
+            } else {
+                Some(serde_json::Value::String(String::new()))
+            }
+        }
+        "mvcount" => {
+            let val = args
+                .first()
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))
+                .unwrap_or(serde_json::Value::Null);
+            let n = match &val {
+                serde_json::Value::Array(items) => items.len(),
+                serde_json::Value::Null => 0,
+                serde_json::Value::String(s) if s.is_empty() => 0,
+                _ => 1,
+            };
+            Some(serde_json::json!(n))
+        }
+        "mvjoin" => {
+            let val = evaluate_eval_expression_with_budget(&args[0], row, budget)?;
+            let sep_val = evaluate_eval_expression_with_budget(&args[1], row, budget)?;
+            let sep = json_scalar_string(&sep_val)?;
+            eval_join_multivalue(val, &sep, budget, "eval mvjoin")
+        }
 
         // ============================================================
         // Domain/URL Extraction Functions (Security Essential)
@@ -1367,10 +1683,47 @@ fn evaluate_function_call(
                 .unwrap_or("/");
             Some(serde_json::Value::String(path.to_string()))
         }
+        "registered_domain" => {
+            let arg = args
+                .first()
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let raw = arg.as_str()?;
+            let reg = extract_registered_domain_slice(raw);
+            if !budget.charge(reg.len(), "eval registered_domain") {
+                return None;
+            }
+            Some(serde_json::Value::String(reg.to_string()))
+        }
+        "extract_subdomain" => {
+            let arg = args
+                .first()
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let raw = arg.as_str()?;
+            let sub = extract_first_subdomain_slice(raw);
+            if !budget.charge(sub.len(), "eval extract_subdomain") {
+                return None;
+            }
+            Some(serde_json::Value::String(sub.to_string()))
+        }
+        "domain_depth" => {
+            let arg = args
+                .first()
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let raw = arg.as_str()?;
+            Some(serde_json::json!(compute_domain_depth(raw)))
+        }
 
         // ============================================================
         // Security-Specific Functions
         // ============================================================
+        "entropy" => {
+            let arg = args
+                .first()
+                .and_then(|a| evaluate_eval_expression_with_budget(a, row, budget))?;
+            let s = arg.as_str()?;
+            let h = compute_shannon_entropy(s);
+            serde_json::Number::from_f64(h).map(serde_json::Value::Number)
+        }
         "defang" => {
             let arg = args
                 .first()
@@ -2060,6 +2413,268 @@ mod nan2331_scalar_min_max_tests {
         .err()
         .expect("in-place exponential a = a + a bomb must still be rejected");
         assert!(matches!(err, SearchError::ResourceLimit(_)), "{err:?}");
+    }
+
+    #[test]
+    fn domain_entropy_and_multivalue_eval_functions_match_clickhouse_semantics() {
+        let eval_one = |name: &str, args: Vec<EvalExpression>, row: serde_json::Value| {
+            let expr = EvalExpression::FunctionCall {
+                name: name.to_string(),
+                args,
+            };
+            evaluate_eval_expression(&expr, row.as_object().unwrap())
+        };
+
+        // 1. registered_domain / extract_root_domain / extractrootdomain (PSL-aware + case-preserving)
+        for (input, expected) in [
+            ("www.mail.google.com", "google.com"),
+            ("Google.COM", "Google.COM"),
+            ("https://Sub.Evil.Co.UK:8443/a/b?q=1", "Evil.Co.UK"),
+            ("abcd1234.exfil-rc1-demo.example.", "exfil-rc1-demo.example"),
+            ("foo.corp.local", "corp.local"),
+            ("192.168.1.100", ""),
+            ("[2001:db8::1]:443", ""),
+            ("2001:db8::1", ""),
+            ("127.0.0.1://evil.com", ""),
+            ("foo..com", ""),
+            ("..com", ""),
+            ("example.com..", ""),
+            ("foo bar.com", ""),
+            ("localhost", ""),
+            ("co.uk", ""),
+            ("com", ""),
+            ("", ""),
+        ] {
+            let got = eval_one(
+                "registered_domain",
+                vec![EvalExpression::Literal(Value::String(input.to_string()))],
+                serde_json::json!({}),
+            );
+            assert_eq!(got, Some(serde_json::json!(expected)), "registered_domain({input})");
+        }
+
+        // 2. extract_subdomain / first_subdomain & domain_depth
+        assert_eq!(
+            eval_one(
+                "extract_subdomain",
+                vec![EvalExpression::Literal(Value::String("https://news.yandex.com.tr/".to_string()))],
+                serde_json::json!({}),
+            ),
+            Some(serde_json::json!("yandex"))
+        );
+        assert_eq!(
+            eval_one(
+                "domain_depth",
+                vec![EvalExpression::Literal(Value::String("www.mail.google.com".to_string()))],
+                serde_json::json!({}),
+            ),
+            Some(serde_json::json!(3))
+        );
+        assert_eq!(
+            eval_one(
+                "domain_depth",
+                vec![EvalExpression::Literal(Value::String("2001:db8::1".to_string()))],
+                serde_json::json!({}),
+            ),
+            Some(serde_json::json!(0))
+        );
+        assert_eq!(
+            eval_one(
+                "domain_depth",
+                vec![EvalExpression::Literal(Value::String("".to_string()))],
+                serde_json::json!({}),
+            ),
+            Some(serde_json::json!(0))
+        );
+
+        // 6. EvalStringBudget enforcement on mvindex 2-arg, mvindex 3-arg, mvjoin, registered_domain
+        let mut tight = EvalStringBudget::new(64, 64, 64);
+        let big_row = serde_json::json!({
+            "arr": ["x".repeat(80), "y".repeat(80)],
+            "host": format!("{}.example.com", "a".repeat(80)),
+        });
+        let big_map = big_row.as_object().unwrap();
+        assert!(
+            evaluate_eval_expression_with_budget(
+                &EvalExpression::FunctionCall {
+                    name: "mvindex".to_string(),
+                    args: vec![
+                        EvalExpression::Field("arr".to_string()),
+                        EvalExpression::Literal(Value::Number(0.0)),
+                    ],
+                },
+                big_map,
+                &mut tight,
+            )
+            .is_none()
+                && tight.is_exceeded(),
+            "mvindex 2-arg must charge EvalStringBudget"
+        );
+        let mut tight_join = EvalStringBudget::new(64, 64, 64);
+        assert!(
+            evaluate_eval_expression_with_budget(
+                &EvalExpression::FunctionCall {
+                    name: "mvjoin".to_string(),
+                    args: vec![
+                        EvalExpression::Field("arr".to_string()),
+                        EvalExpression::Literal(Value::String(",".to_string())),
+                    ],
+                },
+                big_map,
+                &mut tight_join,
+            )
+            .is_none()
+                && tight_join.is_exceeded(),
+            "mvjoin must charge EvalStringBudget before allocating"
+        );
+        let mut tight_dom = EvalStringBudget::new(8, 8, 8);
+        assert!(
+            evaluate_eval_expression_with_budget(
+                &EvalExpression::FunctionCall {
+                    name: "registered_domain".to_string(),
+                    args: vec![EvalExpression::Field("host".to_string())],
+                },
+                big_map,
+                &mut tight_dom,
+            )
+            .is_none()
+                && tight_dom.is_exceeded(),
+            "registered_domain must charge EvalStringBudget"
+        );
+        let mut tight_mv3 = EvalStringBudget::new(64, 64, 64);
+        assert!(
+            evaluate_eval_expression_with_budget(
+                &EvalExpression::FunctionCall {
+                    name: "mvindex".to_string(),
+                    args: vec![
+                        EvalExpression::Field("arr".to_string()),
+                        EvalExpression::Literal(Value::Number(0.0)),
+                        EvalExpression::Literal(Value::Number(1.0)),
+                    ],
+                },
+                big_map,
+                &mut tight_mv3,
+            )
+            .is_none()
+                && tight_mv3.is_exceeded(),
+            "mvindex 3-arg must charge EvalStringBudget before slicing"
+        );
+        let mut tight_scalar_join = EvalStringBudget::new(16, 16, 16);
+        assert!(
+            evaluate_eval_expression_with_budget(
+                &EvalExpression::FunctionCall {
+                    name: "mvjoin".to_string(),
+                    args: vec![
+                        EvalExpression::Field("host".to_string()),
+                        EvalExpression::Literal(Value::String(",".to_string())),
+                    ],
+                },
+                big_map,
+                &mut tight_scalar_join,
+            )
+            .is_none()
+                && tight_scalar_join.is_exceeded(),
+            "mvjoin scalar path must charge EvalStringBudget"
+        );
+        let mut tight_sub = EvalStringBudget::new(4, 4, 4);
+        assert!(
+            evaluate_eval_expression_with_budget(
+                &EvalExpression::FunctionCall {
+                    name: "extract_subdomain".to_string(),
+                    args: vec![EvalExpression::Field("host".to_string())],
+                },
+                big_map,
+                &mut tight_sub,
+            )
+            .is_none()
+                && tight_sub.is_exceeded(),
+            "extract_subdomain must charge EvalStringBudget before allocating"
+        );
+
+        // 3. Shannon entropy
+        assert_eq!(
+            eval_one(
+                "entropy",
+                vec![EvalExpression::Literal(Value::String(String::new()))],
+                serde_json::json!({}),
+            ),
+            Some(serde_json::json!(0.0))
+        );
+        assert_eq!(
+            eval_one(
+                "entropy",
+                vec![EvalExpression::Literal(Value::String("aaaa".to_string()))],
+                serde_json::json!({}),
+            ),
+            Some(serde_json::json!(0.0))
+        );
+        let h4 = eval_one(
+            "entropy",
+            vec![EvalExpression::Literal(Value::String("abcd".to_string()))],
+            serde_json::json!({}),
+        )
+        .and_then(|v| v.as_f64())
+        .unwrap();
+        assert!((h4 - 2.0).abs() < 1e-12, "entropy(abcd) = {h4}");
+
+        // 4. mvindex (nested split, 0-based, negative index, 3-arg slice, OOB -> "")
+        let split_host = EvalExpression::FunctionCall {
+            name: "split".to_string(),
+            args: vec![
+                EvalExpression::Field("q".to_string()),
+                EvalExpression::Literal(Value::String(".".to_string())),
+            ],
+        };
+        let row = serde_json::json!({ "q": "lbl0.exfil.example", "tags": ["a", "b", "c"] });
+        assert_eq!(
+            eval_one("mvindex", vec![split_host.clone(), EvalExpression::Literal(Value::Number(0.0))], row.clone()),
+            Some(serde_json::json!("lbl0"))
+        );
+        assert_eq!(
+            eval_one("mvindex", vec![split_host.clone(), EvalExpression::Literal(Value::Number(-1.0))], row.clone()),
+            Some(serde_json::json!("example"))
+        );
+        assert_eq!(
+            eval_one("mvindex", vec![split_host.clone(), EvalExpression::Literal(Value::Number(9.0))], row.clone()),
+            Some(serde_json::json!(""))
+        );
+        assert_eq!(
+            eval_one(
+                "mvindex",
+                vec![
+                    EvalExpression::Field("tags".to_string()),
+                    EvalExpression::Literal(Value::Number(0.0)),
+                    EvalExpression::Literal(Value::Number(1.0)),
+                ],
+                row.clone(),
+            ),
+            Some(serde_json::json!(["a", "b"]))
+        );
+
+        // 5. mvcount, array_length, mvjoin, array_join
+        assert_eq!(
+            eval_one("mvcount", vec![EvalExpression::Field("tags".to_string())], row.clone()),
+            Some(serde_json::json!(3))
+        );
+        assert_eq!(
+            eval_one("array_length", vec![EvalExpression::Field("tags".to_string())], row.clone()),
+            Some(serde_json::json!(3))
+        );
+        assert_eq!(
+            eval_one(
+                "mvjoin",
+                vec![
+                    EvalExpression::Field("tags".to_string()),
+                    EvalExpression::Literal(Value::String("|".to_string())),
+                ],
+                row.clone(),
+            ),
+            Some(serde_json::json!("a|b|c"))
+        );
+        assert_eq!(
+            eval_one("array_join", vec![EvalExpression::Field("tags".to_string())], row),
+            Some(serde_json::json!("a,b,c"))
+        );
     }
 }
 

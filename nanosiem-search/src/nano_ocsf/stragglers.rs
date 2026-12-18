@@ -137,6 +137,7 @@ const HUNTING_CONCEPTS: &[(&str, &str)] = &[
     ("command_line", "process.cmd_line"),
     ("file_path", "file.path"),
     ("url", "url.url_string"),
+    ("query", "query.hostname"),
     ("auth_result", "status"),
 ];
 
@@ -290,7 +291,17 @@ pub struct NanoReconCensusSnapshot {
     pub events_24h: HashMap<String, u64>,
     pub sparklines: HashMap<String, Vec<u64>>,
     pub deep: Option<HashMap<String, NanoReconDeepFacts>>,
+    /// Distinct OCSF `class_uid` values observed per source in the 7d window
+    /// (from segment headers and sampled rows, excluding `0` and `2004`). Kept
+    /// separate from `deep` so scan-capped sources never get fabricated `0.0%`
+    /// field population.
+    pub observed_class_uids: HashMap<String, Vec<u32>>,
     pub history: HashMap<String, DateTime<Utc>>,
+    /// True whenever catalog mirroring, Multi-VM segment opens, multi-source cold
+    /// counts, or the deep scan degraded (so callers stamp `source_types_complete = false`
+    /// and never treat partial data as a complete provenance manifest).
+    pub degraded: bool,
+    pub degraded_detail: Option<String>,
 }
 
 /// Open-core-safe 24h fingerprint aggregates mapped to `FingerprintAggregates` in `hunts/recon.rs`.
@@ -305,6 +316,8 @@ pub struct NanoReconFingerprintSnapshot {
     /// `(column, plane, top_values)`
     pub dimensions: Vec<(String, String, Vec<(String, u64)>)>,
     pub top_source_types: Vec<(String, u64)>,
+    pub degraded: bool,
+    pub degraded_detail: Option<String>,
 }
 
 // ============================================================================
@@ -4689,8 +4702,17 @@ impl NanoOcsfBackend {
         sparklines: HashMap<String, Vec<u64>>,
         scope: &ScopeSet,
     ) -> Result<NanoReconCensusSnapshot, SearchError> {
-        let snap = self.straggler_snapshot();
+        let (snap, pinned_mvm, diag) = self.straggler_pinned_snapshot_checked()?;
+        let mut degraded_reasons: Vec<String> = Vec::new();
+        if let Some(d) = diag {
+            degraded_reasons.push(d);
+        }
         let rbac = self.scope_set_to_rbac_for_snapshot(scope, &snap);
+        let mut seg_rbac = rbac.clone();
+        if let Some(tid) = self.tenant_filter() {
+            seg_rbac.tenant_id = Some(tid.to_string());
+        }
+        let effective_tenant = seg_rbac.tenant_id.as_deref().or(rbac.tenant_id.as_deref());
         let now_ms = observed_at.timestamp_millis();
         let cutoff_7d_ms =
             (observed_at - Duration::hours(RECON_CENSUS_WINDOW_HOURS)).timestamp_millis();
@@ -4700,46 +4722,393 @@ impl NanoOcsfBackend {
         let mut stats_7d: HashMap<String, SourceTypeStats> = HashMap::new();
         let mut events_24h: HashMap<String, u64> = HashMap::new();
         let mut history: HashMap<String, DateTime<Utc>> = HashMap::new();
+        let mut seg_class_uids: HashMap<String, BTreeSet<u32>> = HashMap::new();
+        let mut seen_segment_ids: HashSet<String> = HashSet::new();
+        let mut multi_source_cold_segments = 0usize;
+        let mut mixed_tenant_skipped = 0usize;
+        let mut multi_source_cold_meta: Vec<(i64, i64, u32, Vec<String>)> = Vec::new();
 
+        let mut record_segment_entries =
+            |min_event_time_ms: i64,
+             max_event_time_ms: i64,
+             class_uid: u32,
+             row_count: u64,
+             raw_wire_bytes: u64,
+             entries: Vec<(String, u64)>| {
+                if entries.is_empty() || min_event_time_ms > now_ms {
+                    return;
+                }
+                let seg_total_rows = row_count.max(1);
+                let frac_7d = overlap_ratio(
+                    min_event_time_ms,
+                    max_event_time_ms,
+                    cutoff_7d_ms,
+                    now_ms,
+                );
+                let frac_24h = overlap_ratio(
+                    min_event_time_ms,
+                    max_event_time_ms,
+                    cutoff_24h_ms,
+                    now_ms,
+                );
+                let seg_min_dt = DateTime::<Utc>::from_timestamp_millis(min_event_time_ms);
+                let seg_max_dt = DateTime::<Utc>::from_timestamp_millis(max_event_time_ms);
+
+                for (name, cnt) in entries {
+                    let key = name.to_ascii_lowercase();
+                    if let Some(min_dt) = seg_min_dt {
+                        history
+                            .entry(key.clone())
+                            .and_modify(|prev| {
+                                if min_dt < *prev {
+                                    *prev = min_dt;
+                                }
+                            })
+                            .or_insert(min_dt);
+                    }
+
+                    let c_7d = scale_u64(cnt, frac_7d);
+                    if c_7d > 0 {
+                        if class_uid > 0 && class_uid != OCSF_CLASS_DETECTION_FINDING {
+                            seg_class_uids
+                                .entry(key.clone())
+                                .or_default()
+                                .insert(class_uid);
+                        }
+                        let bytes_share = ((raw_wire_bytes as u128 * c_7d as u128)
+                            / seg_total_rows as u128)
+                            as u64;
+                        let entry = stats_7d.entry(key.clone()).or_insert_with(|| SourceTypeStats {
+                            source_type: key.clone(),
+                            events: 0,
+                            bytes: 0,
+                            last_event_at: None,
+                            first_event_at: None,
+                        });
+                        entry.events = entry.events.saturating_add(c_7d);
+                        entry.bytes = entry.bytes.saturating_add(bytes_share);
+                        if let Some(dt) = seg_min_dt {
+                            entry.first_event_at = Some(match entry.first_event_at {
+                                Some(prev) => prev.min(dt),
+                                None => dt,
+                            });
+                        }
+                        if let Some(dt) = seg_max_dt {
+                            let clamped = dt.min(observed_at);
+                            entry.last_event_at = Some(match entry.last_event_at {
+                                Some(prev) => prev.max(clamped),
+                                None => clamped,
+                            });
+                        }
+                    }
+
+                    let c_24h = scale_u64(cnt, frac_24h);
+                    if c_24h > 0 {
+                        let e = events_24h.entry(key).or_insert(0);
+                        *e = e.saturating_add(c_24h);
+                    }
+                }
+            };
+
+        if let Some(pinned) = pinned_mvm.as_ref() {
+            // Multi-VM NanoStore: `nano-api` has zero local hot segments (`snap.segments` is empty);
+            // read single-source hot segments directly from `pinned.hot_catalog` RAM (0 remote opens),
+            // and only open remote `.seg` files when multi-source non-2004 hot segments overlap 7d.
+            let mut has_multi_source_7d_hot = false;
+            for rec in pinned.hot_catalog.iter() {
+                if !rec.is_active()
+                    || rec.row_count == 0
+                    || rec.class_uid == OCSF_CLASS_DETECTION_FINDING
+                    || rec.min_event_time_ms > now_ms
+                {
+                    continue;
+                }
+                if !catalog_record_has_authorized_source(rec, &seg_rbac, &rbac, scope) {
+                    continue;
+                }
+                if effective_tenant.is_some() && rec.tenant_ids.len() > 1 {
+                    mixed_tenant_skipped += 1;
+                    seen_segment_ids.insert(rec.segment_id.clone());
+                    continue;
+                }
+                let single_source_entry = if rec.source_type_ids.len() == 1
+                    && rec.source_type_names.len() == 1
+                {
+                    rec.source_type_names
+                        .iter()
+                        .next()
+                        .filter(|(&stid, _)| rec.source_type_ids[0] == stid)
+                        .map(|(&stid, name)| (stid, name.trim()))
+                } else {
+                    None
+                };
+                if let Some((stid, trimmed)) = single_source_entry {
+                    let key = trimmed.to_ascii_lowercase();
+                    if !trimmed.is_empty()
+                        && rbac.allows(stid)
+                        && !super::adapter::scope_denies_source_name_for_class(
+                            scope,
+                            trimmed,
+                            rec.class_uid,
+                        )
+                        && !is_unambiguous_detection_finding_source_name(&key)
+                    {
+                        seen_segment_ids.insert(rec.segment_id.clone());
+                        let wire_bytes = if rec.raw_wire_bytes > 0 {
+                            rec.raw_wire_bytes
+                        } else {
+                            rec.bytes
+                        };
+                        record_segment_entries(
+                            rec.min_event_time_ms,
+                            rec.max_event_time_ms,
+                            rec.class_uid,
+                            rec.row_count,
+                            wire_bytes,
+                            vec![(trimmed.to_string(), rec.row_count)],
+                        );
+                    }
+                } else if rec.max_event_time_ms >= cutoff_7d_ms {
+                    has_multi_source_7d_hot = true;
+                }
+            }
+
+            if has_multi_source_7d_hot {
+                let open_outcome = self.resolve_segments_for_query_from_pinned_view(
+                    Some(pinned),
+                    &snap,
+                    &seg_rbac,
+                    None,
+                    None,
+                    Some(cutoff_7d_ms),
+                    Some(now_ms),
+                    &[],
+                    None,
+                )?;
+                if open_outcome.skipped_corrupt_segments > 0 {
+                    degraded_reasons.push(format!(
+                        "{} multi-VM hot segment(s) could not be opened during recon census",
+                        open_outcome.skipped_corrupt_segments
+                    ));
+                    for failed_id in open_outcome.failed_segment_ids {
+                        seen_segment_ids.insert(failed_id);
+                    }
+                }
+                for seg in &open_outcome.segments {
+                    let meta = seg.meta();
+                    if seen_segment_ids.contains(&meta.segment_id)
+                        || meta.class_uid == OCSF_CLASS_DETECTION_FINDING
+                        || meta.min_event_time_ms > now_ms
+                    {
+                        continue;
+                    }
+                    if !seg_rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids)
+                        || !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids)
+                    {
+                        continue;
+                    }
+                    seen_segment_ids.insert(meta.segment_id.clone());
+                    let entries: Vec<(String, u64)> = authorized_segment_sources(meta, &rbac, scope)
+                        .into_iter()
+                        .filter(|(name, _)| {
+                            !is_unambiguous_detection_finding_source_name(&name.to_ascii_lowercase())
+                        })
+                        .collect();
+                    record_segment_entries(
+                        meta.min_event_time_ms,
+                        meta.max_event_time_ms,
+                        meta.class_uid,
+                        meta.row_count,
+                        meta.raw_wire_bytes,
+                        entries,
+                    );
+                }
+            }
+        }
+
+        // Local hot segments (single-VM, hybrid Multi-VM un-uploaded local segments, or degraded
+        // Multi-VM fallback when catalog snapshot is unavailable). Deduplicated via `seen_segment_ids`.
         for seg in &snap.segments {
             let meta = seg.meta();
             // P2-8: Exclude OCSF 2004 Detection Findings from recon census log totals!
-            if meta.class_uid == OCSF_CLASS_DETECTION_FINDING {
+            if seen_segment_ids.contains(&meta.segment_id)
+                || meta.class_uid == OCSF_CLASS_DETECTION_FINDING
+                || meta.min_event_time_ms > now_ms
+            {
                 continue;
             }
-            if !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids) {
+            if !seg_rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids)
+                || !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids)
+            {
                 continue;
             }
+            seen_segment_ids.insert(meta.segment_id.clone());
             let entries: Vec<(String, u64)> = authorized_segment_sources(meta, &rbac, scope)
                 .into_iter()
                 .filter(|(name, _)| {
                     !is_unambiguous_detection_finding_source_name(&name.to_ascii_lowercase())
                 })
                 .collect();
-            if entries.is_empty() {
+            record_segment_entries(
+                meta.min_event_time_ms,
+                meta.max_event_time_ms,
+                meta.class_uid,
+                meta.row_count,
+                meta.raw_wire_bytes,
+                entries,
+            );
+        }
+
+        // Accumulate tiered cold object-store segments (zero remote I/O — metadata lives in RAM)
+        // for BOTH single-VM cold tiering and multi-VM deployments, deduplicated against hot.
+        for cref in &snap.cold_segments {
+            if seen_segment_ids.contains(&cref.segment_id)
+                || cref.row_count == 0
+                || cref.class_uid == OCSF_CLASS_DETECTION_FINDING
+                || cref.min_event_time_ms > now_ms
+            {
                 continue;
             }
-            let seg_total_rows = meta.row_count.max(1);
-            let frac_7d = overlap_ratio(
-                meta.min_event_time_ms,
-                meta.max_event_time_ms,
-                cutoff_7d_ms,
-                now_ms,
-            );
-            let frac_24h = overlap_ratio(
-                meta.min_event_time_ms,
-                meta.max_event_time_ms,
-                cutoff_24h_ms,
-                now_ms,
-            );
-            let seg_min_dt = DateTime::<Utc>::from_timestamp_millis(meta.min_event_time_ms);
-            let seg_max_dt = DateTime::<Utc>::from_timestamp_millis(meta.max_event_time_ms);
+            if !cold_ref_allows_tenant(cref, seg_rbac.tenant_id.as_deref())
+                || !cold_ref_allows_tenant(cref, rbac.tenant_id.as_deref())
+            {
+                continue;
+            }
+            if effective_tenant.is_some() && cref.tenant_ids.len() > 1 {
+                mixed_tenant_skipped += 1;
+                seen_segment_ids.insert(cref.segment_id.clone());
+                continue;
+            }
+            seen_segment_ids.insert(cref.segment_id.clone());
+            let entries: Vec<(String, u64)> = authorized_cold_segment_sources(cref, &rbac, scope)
+                .into_iter()
+                .filter(|(name, _)| {
+                    !is_unambiguous_detection_finding_source_name(&name.to_ascii_lowercase())
+                })
+                .collect();
+            if !entries.is_empty() {
+                let wire_bytes = if cref.raw_wire_bytes > 0 {
+                    cref.raw_wire_bytes
+                } else {
+                    cref.bytes
+                };
+                record_segment_entries(
+                    cref.min_event_time_ms,
+                    cref.max_event_time_ms,
+                    cref.class_uid,
+                    cref.row_count,
+                    wire_bytes,
+                    entries,
+                );
+            } else if cref.row_count > 0
+                && cref.source_type_counts.is_empty()
+                && (cref.source_type_ids.len() > 1 || cref.source_type_names.len() > 1)
+            {
+                // Multi-source Multi-VM cold Parquet segments lack per-source counts in catalog
+                // metadata: always preserve `history` and 7d `observed_class_uids` for authorized
+                // sources, and flag degradation ONLY when overlapping `[cutoff_7d_ms, now_ms]`
+                // (older >7d cold segments contribute only `history`, which is already exact).
+                let mut auth_names = Vec::new();
+                for (&stid, name) in &cref.source_type_names {
+                    let trimmed = name.trim();
+                    let key = trimmed.to_ascii_lowercase();
+                    if trimmed.is_empty()
+                        || !rbac.allows(stid)
+                        || super::adapter::scope_denies_source_name_for_class(
+                            scope,
+                            trimmed,
+                            cref.class_uid,
+                        )
+                        || is_unambiguous_detection_finding_source_name(&key)
+                    {
+                        continue;
+                    }
+                    auth_names.push(key);
+                }
+                if !auth_names.is_empty() {
+                    if cref.max_event_time_ms >= cutoff_7d_ms {
+                        multi_source_cold_segments += 1;
+                    }
+                    multi_source_cold_meta.push((
+                        cref.min_event_time_ms,
+                        cref.max_event_time_ms,
+                        cref.class_uid,
+                        auth_names,
+                    ));
+                }
+            }
+        }
+        drop(record_segment_entries);
 
-            for (name, cnt) in entries {
-                let key = name.to_ascii_lowercase();
-                if let Some(min_dt) = seg_min_dt {
+        for (min_ms, max_ms, class_uid, auth_names) in multi_source_cold_meta {
+            let min_dt = DateTime::<Utc>::from_timestamp_millis(min_ms);
+            let overlaps_7d = max_ms >= cutoff_7d_ms && min_ms <= now_ms;
+            for key in auth_names {
+                if let Some(dt) = min_dt {
                     history
                         .entry(key.clone())
+                        .and_modify(|prev| {
+                            if dt < *prev {
+                                *prev = dt;
+                            }
+                        })
+                        .or_insert(dt);
+                }
+                if overlaps_7d && class_uid > 0 && class_uid != OCSF_CLASS_DETECTION_FINDING {
+                    seg_class_uids.entry(key).or_default().insert(class_uid);
+                }
+            }
+        }
+        if multi_source_cold_segments > 0 {
+            degraded_reasons.push(format!(
+                "{multi_source_cold_segments} multi-source cold segment(s) lacked per-source row counts"
+            ));
+        }
+        if mixed_tenant_skipped > 0 {
+            tracing::warn!(
+                skipped = mixed_tenant_skipped,
+                "recon_census_snapshot skipped mixed-tenant catalog/cold segment(s) fail-closed"
+            );
+            degraded_reasons.push(format!(
+                "{mixed_tenant_skipped} mixed-tenant segment(s) skipped fail-closed during metadata census"
+            ));
+        }
+
+        // Inspect in-memory multi-VM catalog metadata for remaining >7d multi-source hot segments
+        // (zero remote opens) so `history_depth_days` reflects full estate retention.
+        if let Some(pinned) = pinned_mvm.as_ref() {
+            for rec in pinned.hot_catalog.iter() {
+                if seen_segment_ids.contains(&rec.segment_id)
+                    || rec.class_uid == OCSF_CLASS_DETECTION_FINDING
+                    || rec.min_event_time_ms > now_ms
+                {
+                    continue;
+                }
+                if effective_tenant.is_some() && rec.tenant_ids.len() > 1 {
+                    continue;
+                }
+                if !catalog_record_has_authorized_source(rec, &seg_rbac, &rbac, scope) {
+                    continue;
+                }
+                let Some(min_dt) = DateTime::<Utc>::from_timestamp_millis(rec.min_event_time_ms) else {
+                    continue;
+                };
+                for (&stid, name) in &rec.source_type_names {
+                    let trimmed = name.trim();
+                    let key = trimmed.to_ascii_lowercase();
+                    if trimmed.is_empty()
+                        || !rbac.allows(stid)
+                        || super::adapter::scope_denies_source_name_for_class(
+                            scope,
+                            trimmed,
+                            rec.class_uid,
+                        )
+                        || is_unambiguous_detection_finding_source_name(&key)
+                    {
+                        continue;
+                    }
+                    history
+                        .entry(key)
                         .and_modify(|prev| {
                             if min_dt < *prev {
                                 *prev = min_dt;
@@ -4747,43 +5116,10 @@ impl NanoOcsfBackend {
                         })
                         .or_insert(min_dt);
                 }
-
-                let c_7d = scale_u64(cnt, frac_7d);
-                if c_7d > 0 {
-                    let bytes_share =
-                        ((meta.raw_wire_bytes as u128 * c_7d as u128) / seg_total_rows as u128)
-                            as u64;
-                    let entry = stats_7d.entry(key.clone()).or_insert_with(|| SourceTypeStats {
-                        source_type: key.clone(),
-                        events: 0,
-                        bytes: 0,
-                        last_event_at: None,
-                        first_event_at: None,
-                    });
-                    entry.events = entry.events.saturating_add(c_7d);
-                    entry.bytes = entry.bytes.saturating_add(bytes_share);
-                    if let Some(dt) = seg_min_dt {
-                        entry.first_event_at = Some(match entry.first_event_at {
-                            Some(prev) => prev.min(dt),
-                            None => dt,
-                        });
-                    }
-                    if let Some(dt) = seg_max_dt {
-                        let clamped = dt.min(observed_at);
-                        entry.last_event_at = Some(match entry.last_event_at {
-                            Some(prev) => prev.max(clamped),
-                            None => clamped,
-                        });
-                    }
-                }
-
-                let c_24h = scale_u64(cnt, frac_24h);
-                if c_24h > 0 {
-                    *events_24h.entry(key).or_insert(0) += c_24h;
-                }
             }
         }
 
+        let mut observed_class_sets: HashMap<String, BTreeSet<u32>> = seg_class_uids;
         let deep = if include_deep {
             let mut deep_map: HashMap<String, NanoReconDeepFacts> = HashMap::new();
             let mut hosts_24h: HashMap<String, HashSet<String>> = HashMap::new();
@@ -4791,8 +5127,9 @@ impl NanoOcsfBackend {
             let mut accts_24h: HashMap<String, HashSet<String>> = HashMap::new();
             let mut accts_7d: HashMap<String, HashSet<String>> = HashMap::new();
 
-            let rows = self.scan_projected_rows_window(
+            let (rows, deep_degraded) = self.scan_projected_rows_window_checked_pinned(
                 &snap,
+                pinned_mvm.as_ref(),
                 &rbac,
                 scope,
                 Some(cutoff_7d_ms),
@@ -4802,68 +5139,89 @@ impl NanoOcsfBackend {
                 &hunting_field_projection_columns(),
                 straggler_scan_cap(),
             )?;
-            if !rows.is_empty() {
-                for row in &rows {
-                    let Some(st) = row_source_type(row) else {
-                        continue;
-                    };
-                    if scope_denies_source(scope, &st) {
-                        continue;
-                    }
-                    if row_u64(row, "class_uid") == Some(OCSF_CLASS_DETECTION_FINDING as u64)
-                        || is_unambiguous_detection_finding_source_name(&st)
-                    {
-                        continue;
-                    }
-                    let ts_ms = row_i64(row, "event_time_ms").unwrap_or(now_ms);
-                    let in_24h = ts_ms >= cutoff_24h_ms;
-                    let entry = deep_map.entry(st.clone()).or_default();
-                    if in_24h {
-                        entry.recent_events += 1;
-                        for &(concept, _) in HUNTING_CONCEPTS {
-                            if row_has_hunting_concept(row, concept) {
-                                *entry.populated.entry(concept.to_string()).or_insert(0) += 1;
+            if deep_degraded {
+                degraded_reasons.push(
+                    "deep field-population scan degraded (partial storage availability); preserving existing inferred capability bindings".to_string(),
+                );
+                None
+            } else {
+                if !rows.is_empty() {
+                    for row in &rows {
+                        let Some(st) = row_source_type(row) else {
+                            continue;
+                        };
+                        let cuid = row_u64(row, "class_uid")
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(0);
+                        if cuid == OCSF_CLASS_DETECTION_FINDING
+                            || is_unambiguous_detection_finding_source_name(&st)
+                            || super::adapter::scope_denies_source_name_for_class(scope, &st, cuid)
+                        {
+                            continue;
+                        }
+                        if cuid > 0 {
+                            observed_class_sets.entry(st.clone()).or_default().insert(cuid);
+                        }
+                        let ts_ms = row_i64(row, "event_time_ms").unwrap_or(now_ms);
+                        let in_24h = ts_ms >= cutoff_24h_ms;
+                        let entry = deep_map.entry(st.clone()).or_default();
+                        if in_24h {
+                            entry.recent_events += 1;
+                            for &(concept, _) in HUNTING_CONCEPTS {
+                                if row_has_hunting_concept(row, concept) {
+                                    *entry.populated.entry(concept.to_string()).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                        if let Some(host) =
+                            first_non_empty(row, &["device.hostname", "src_endpoint.hostname"])
+                        {
+                            let h = host.to_ascii_lowercase();
+                            hosts_7d.entry(st.clone()).or_default().insert(h.clone());
+                            if in_24h {
+                                hosts_24h.entry(st.clone()).or_default().insert(h);
+                            }
+                        }
+                        if let Some(acct) = first_non_empty(
+                            row,
+                            &["actor.user.name", "user.name", "cloud.account.uid"],
+                        ) {
+                            let a = acct.to_ascii_lowercase();
+                            accts_7d.entry(st.clone()).or_default().insert(a.clone());
+                            if in_24h {
+                                accts_24h.entry(st.clone()).or_default().insert(a);
                             }
                         }
                     }
-                    if let Some(host) =
-                        first_non_empty(row, &["device.hostname", "src_endpoint.hostname"])
-                    {
-                        let h = host.to_ascii_lowercase();
-                        hosts_7d.entry(st.clone()).or_default().insert(h.clone());
-                        if in_24h {
-                            hosts_24h.entry(st.clone()).or_default().insert(h);
-                        }
-                    }
-                    if let Some(acct) = first_non_empty(
-                        row,
-                        &["actor.user.name", "user.name", "cloud.account.uid"],
-                    ) {
-                        let a = acct.to_ascii_lowercase();
-                        accts_7d.entry(st.clone()).or_default().insert(a.clone());
-                        if in_24h {
-                            accts_24h.entry(st.clone()).or_default().insert(a);
-                        }
+                    for (st, entry) in &mut deep_map {
+                        entry.hosts_24h = hosts_24h.get(st).map_or(0, HashSet::len) as u64;
+                        entry.hosts_window = hosts_7d.get(st).map_or(0, HashSet::len) as u64;
+                        entry.accounts_24h = accts_24h.get(st).map_or(0, HashSet::len) as u64;
+                        entry.accounts_window = accts_7d.get(st).map_or(0, HashSet::len) as u64;
                     }
                 }
-                for (st, entry) in &mut deep_map {
-                    entry.hosts_24h = hosts_24h.get(st).map_or(0, HashSet::len) as u64;
-                    entry.hosts_window = hosts_7d.get(st).map_or(0, HashSet::len) as u64;
-                    entry.accounts_24h = accts_24h.get(st).map_or(0, HashSet::len) as u64;
-                    entry.accounts_window = accts_7d.get(st).map_or(0, HashSet::len) as u64;
-                }
+                Some(deep_map)
             }
-            Some(deep_map)
         } else {
             None
         };
+
+        let observed_class_uids: HashMap<String, Vec<u32>> = observed_class_sets
+            .into_iter()
+            .map(|(st, cuids)| (st, cuids.into_iter().take(HUNT_MAX_CLASS_UIDS).collect()))
+            .collect();
+        let degraded = !degraded_reasons.is_empty();
+        let degraded_detail = degraded.then(|| degraded_reasons.join("; "));
 
         Ok(NanoReconCensusSnapshot {
             stats_7d,
             events_24h,
             sparklines,
             deep,
+            observed_class_uids,
             history,
+            degraded,
+            degraded_detail,
         })
     }
 
@@ -4878,7 +5236,11 @@ impl NanoOcsfBackend {
         let scope = scope.clone();
 
         tokio::task::spawn_blocking(move || {
-            let snap = this.straggler_snapshot();
+            let (snap, pinned_mvm, diag) = this.straggler_pinned_snapshot_checked()?;
+            let mut degraded_reasons: Vec<String> = Vec::new();
+            if let Some(d) = diag {
+                degraded_reasons.push(d);
+            }
             let rbac = this.scope_set_to_rbac_for_snapshot(&scope, &snap);
             let now_ms = observed_at.timestamp_millis();
             let cutoff_24h_ms =
@@ -4905,8 +5267,9 @@ impl NanoOcsfBackend {
                 "metadata.product.vendor_name",
                 "is_mfa",
             ];
-            let rows = this.scan_projected_rows_window(
+            let (rows, fp_degraded) = this.scan_projected_rows_window_checked_pinned(
                 &snap,
+                pinned_mvm.as_ref(),
                 &rbac,
                 &scope,
                 Some(cutoff_24h_ms),
@@ -4916,10 +5279,22 @@ impl NanoOcsfBackend {
                 &cols,
                 straggler_scan_cap(),
             )?;
+            if fp_degraded {
+                degraded_reasons.push(
+                    "24h fingerprint scan degraded (partial storage availability)".to_string(),
+                );
+            }
             if !rows.is_empty() {
                 for row in &rows {
                     let st = row_source_type(row);
-                    if scope_denies_source(&scope, st.as_deref().unwrap_or("")) {
+                    let cuid = row_u64(row, "class_uid")
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0);
+                    if super::adapter::scope_denies_source_name_for_class(
+                        &scope,
+                        st.as_deref().unwrap_or(""),
+                        cuid,
+                    ) {
                         continue;
                     }
                     total_events_24h += 1;
@@ -4981,6 +5356,8 @@ impl NanoOcsfBackend {
                 by_vendor,
             );
 
+            let degraded = !degraded_reasons.is_empty();
+            let degraded_detail = degraded.then(|| degraded_reasons.join("; "));
             Ok(NanoReconFingerprintSnapshot {
                 total_events_24h,
                 distinct_users: users.len() as u64,
@@ -4990,6 +5367,8 @@ impl NanoOcsfBackend {
                 hour_of_day_events,
                 dimensions,
                 top_source_types: top_sources,
+                degraded,
+                degraded_detail,
             })
         })
         .await
@@ -7173,6 +7552,7 @@ fn hunting_field_projection_columns() -> Vec<&'static str> {
         "file.path",
         "http_request.url.url_string",
         "url.url_string",
+        "query.hostname",
         "status",
         "status_id",
         "cloud.account.uid",
@@ -7195,6 +7575,7 @@ fn row_has_hunting_concept(row: &BTreeMap<String, Value>, concept: &str) -> bool
             row_str(row, "http_request.url.url_string").is_some()
                 || row_str(row, "url.url_string").is_some()
         }
+        "query" => row_str(row, "query.hostname").is_some(),
         "auth_result" => {
             row_str(row, "status").is_some() || row_u64(row, "status_id").unwrap_or(0) > 0
         }
@@ -11070,5 +11451,456 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn recon_census_snapshot_reads_multi_vm_hot_catalog_and_cold_segments() {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::catalog::{
+            CatalogSegmentRecord, CatalogTier, InMemorySegmentCatalog, SegmentCatalog,
+            SegmentFormat,
+        };
+        use nano_spool::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use nano_spool::storage::{ColdTierConfig, SegmentWriter, WriterConfig};
+        use nano_spool::types::OcsfVersion;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_recon_mvm_census_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::default());
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let old_14d_ms = (now - Duration::days(14)).timestamp_millis();
+
+        let st_routeros = deterministic_source_type_id("routeros");
+        let st_custom = deterministic_source_type_id("custom_homelab_edge");
+
+        // 1. Multi-VM Hot Etch segment (RouterOS DNS 4003) — ZERO local disk segments!
+        let (dns_bytes, dns_meta) = SegmentWriter::write_to_vec(
+            vec![make_record(
+                now_ms - 60_000,
+                4003,
+                "routeros",
+                json!({
+                    "class_uid": 4003,
+                    "src_endpoint": { "ip": "192.168.1.100", "hostname": "mikrotik-gw" },
+                    "query": { "hostname": "exfil.example.com", "type": "TXT" }
+                }),
+                1,
+            )],
+            WriterConfig {
+                segment_id: "seg_mvm_recon_dns".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dns_key = "segments/seg_mvm_recon_dns.seg";
+        let dns_sha = nano_spool::storage::hex_encode(&nano_spool::storage::sha256(&dns_bytes));
+        store.put(dns_key, &dns_bytes).unwrap();
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_mvm_recon_dns".into(),
+                node_id: "ingest-0".to_string(),
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                format: SegmentFormat::Seg,
+                object_uri: format!("mem://{dns_key}"),
+                object_key: dns_key.to_string(),
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: dns_meta.min_event_time_ms,
+                max_event_time_ms: dns_meta.max_event_time_ms,
+                row_count: dns_meta.row_count,
+                bytes: dns_bytes.len() as u64,
+                raw_wire_bytes: dns_meta.raw_wire_bytes,
+                source_type_ids: vec![st_routeros],
+                source_type_names: BTreeMap::from([(st_routeros, "routeros".to_string())]),
+                tenant_ids: vec!["default".to_string()],
+                sha256: dns_sha.clone(),
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        // 2. Older 14d Hot catalog segment (NOT stored in `store` — proves 0 remote opens for >7d history!)
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_mvm_recon_old_14d".into(),
+                node_id: "ingest-0".to_string(),
+                tier: CatalogTier::Hot,
+                compaction_level: 2,
+                format: SegmentFormat::Seg,
+                object_uri: "mem://segments/seg_mvm_recon_old_14d.seg".to_string(),
+                object_key: "segments/seg_mvm_recon_old_14d.seg".to_string(),
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: old_14d_ms,
+                max_event_time_ms: old_14d_ms + 60_000,
+                row_count: 50,
+                bytes: 2048,
+                raw_wire_bytes: 8192,
+                source_type_ids: vec![st_routeros],
+                source_type_names: BTreeMap::from([(st_routeros, "routeros".to_string())]),
+                tenant_ids: vec!["default".to_string()],
+                sha256: "a".repeat(64),
+                created_at_ms: old_14d_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        // 3. Cold-tier catalog segment (`custom_homelab_edge` Email 4009) — metadata-only RAM read!
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_mvm_recon_cold_email".into(),
+                node_id: "compactor-0".to_string(),
+                tier: CatalogTier::Cold,
+                compaction_level: 2,
+                format: SegmentFormat::Parquet,
+                object_uri: "mem://cold/seg_mvm_recon_cold_email.parquet".to_string(),
+                object_key: "cold/seg_mvm_recon_cold_email.parquet".to_string(),
+                class_uid: 4009,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: now_ms - 120_000,
+                max_event_time_ms: now_ms - 60_000,
+                row_count: 15,
+                bytes: 4096,
+                raw_wire_bytes: 12000,
+                source_type_ids: vec![st_custom],
+                source_type_names: BTreeMap::from([(st_custom, "custom_homelab_edge".to_string())]),
+                tenant_ids: vec!["default".to_string()],
+                sha256: "b".repeat(64),
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        let backend = Arc::new(
+            NanoOcsfBackend::open_with_multi_vm(
+                &dir,
+                catalog.clone(),
+                store.clone(),
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        );
+        let scope = ScopeSet::unrestricted();
+
+        // Part A: Metadata census (`include_deep=false`) reads Multi-VM hot segments, >7d hot
+        // catalog history, AND cold Parquet catalog metadata (zero remote Parquet I/O!).
+        let meta_snap = backend
+            .recon_census_snapshot(now, false, &scope)
+            .await
+            .expect("Multi-VM + cold-tier metadata recon census snapshot must succeed");
+        assert!(
+            meta_snap.stats_7d.get("routeros").is_some_and(|s| s.events >= 1),
+            "Multi-VM hot RouterOS segment must populate stats_7d: {:?}",
+            meta_snap.stats_7d
+        );
+        assert_eq!(
+            meta_snap.observed_class_uids.get("routeros"),
+            Some(&vec![4003]),
+            "Multi-VM hot RouterOS must report observed class_uid 4003"
+        );
+        assert!(
+            meta_snap
+                .history
+                .get("routeros")
+                .is_some_and(|dt| dt.timestamp_millis() <= old_14d_ms + 1_000),
+            "Multi-VM >7d hot catalog segment must extend history without remote open: {:?}",
+            meta_snap.history
+        );
+        assert!(
+            meta_snap
+                .stats_7d
+                .get("custom_homelab_edge")
+                .is_some_and(|s| s.events == 15),
+            "Cold-tier segment must populate stats_7d: {:?}",
+            meta_snap.stats_7d
+        );
+        assert_eq!(
+            meta_snap.observed_class_uids.get("custom_homelab_edge"),
+            Some(&vec![4009]),
+            "Cold-tier segment must report observed class_uid 4009"
+        );
+
+        // Part B: Full deep Recon (`include_deep=true`) on Multi-VM hot catalog (without the
+        // synthetic non-existent cold Parquet file) populates `deep` field population (`query`)
+        // alongside `stats_7d` and `observed_class_uids` with zero local disk segments.
+        let dir2 = std::env::temp_dir().join(format!(
+            "nano_recon_mvm_deep_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let catalog2: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::default());
+        catalog2
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_mvm_recon_dns".into(),
+                node_id: "ingest-0".to_string(),
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                format: SegmentFormat::Seg,
+                object_uri: format!("mem://{dns_key}"),
+                object_key: dns_key.to_string(),
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: dns_meta.min_event_time_ms,
+                max_event_time_ms: dns_meta.max_event_time_ms,
+                row_count: dns_meta.row_count,
+                bytes: dns_bytes.len() as u64,
+                raw_wire_bytes: dns_meta.raw_wire_bytes,
+                source_type_ids: vec![st_routeros],
+                source_type_names: BTreeMap::from([(st_routeros, "routeros".to_string())]),
+                tenant_ids: vec!["default".to_string()],
+                sha256: dns_sha.clone(),
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+        let backend2 = Arc::new(
+            NanoOcsfBackend::open_with_multi_vm(
+                &dir2,
+                catalog2,
+                store,
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        );
+        let deep_snap = backend2
+            .recon_census_snapshot(now, true, &scope)
+            .await
+            .expect("Multi-VM deep recon census snapshot must succeed");
+        let deep = deep_snap.deep.expect("deep probe populated");
+        assert!(!deep_snap.degraded, "healthy Multi-VM deep recon must not be degraded");
+        assert_eq!(
+            deep.get("routeros")
+                .and_then(|d| d.populated.get("query"))
+                .copied(),
+            Some(1),
+            "deep probe must read Multi-VM hot RouterOS query.hostname"
+        );
+        assert_eq!(deep_snap.observed_class_uids.get("routeros"), Some(&vec![4003]));
+
+        // Part C: Degraded Multi-VM outage (unreadable remote hot segment during deep scan) MUST
+        // set `degraded = true` AND return `deep = None` so existing inferred capability bindings
+        // are preserved rather than wiped, and callers stamp `source_types_complete = false`.
+        let dir3 = std::env::temp_dir().join(format!(
+            "nano_recon_mvm_degraded_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir3).unwrap();
+        let catalog3: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::default());
+        catalog3
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_mvm_recon_missing_hot".into(),
+                node_id: "ingest-0".to_string(),
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                format: SegmentFormat::Seg,
+                object_uri: "mem://segments/seg_mvm_recon_missing_hot.seg".to_string(),
+                object_key: "segments/seg_mvm_recon_missing_hot.seg".to_string(),
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: now_ms - 60_000,
+                max_event_time_ms: now_ms - 10_000,
+                row_count: 5,
+                bytes: 2048,
+                raw_wire_bytes: 4096,
+                source_type_ids: vec![st_routeros],
+                source_type_names: BTreeMap::from([(st_routeros, "routeros".to_string())]),
+                tenant_ids: vec!["default".to_string()],
+                sha256: "c".repeat(64),
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+        let backend3 = Arc::new(
+            NanoOcsfBackend::open_with_multi_vm(
+                &dir3,
+                catalog3,
+                Arc::new(InMemoryObjectStore::new()),
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        );
+        let deg_snap = backend3
+            .recon_census_snapshot(now, true, &scope)
+            .await
+            .expect("missing hot segment degrades deep scan instead of panicking");
+        assert!(deg_snap.degraded, "missing remote hot segment must set degraded=true");
+        assert!(
+            deg_snap.deep.is_none(),
+            "degraded deep scan must return deep=None to preserve existing inferred bindings"
+        );
+
+        // Part D: >7d multi-source cold Parquet preserves history WITHOUT falsely degrading,
+        // while <7d multi-source cold Parquet preserves history + observed_class_uids AND flags
+        // degradation; unrelated/tombstoned mixed-tenant segments do NOT degrade a tenant, while
+        // an active caller-tenant mixed-tenant segment fails closed and flags degradation.
+        let dir4 = std::env::temp_dir().join(format!(
+            "nano_recon_mvm_multisrc_tenant_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir4).unwrap();
+        let catalog4: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::default());
+        let st_a = deterministic_source_type_id("src_alpha");
+        let st_b = deterministic_source_type_id("src_beta");
+        let old_20d_ms = (now - Duration::days(20)).timestamp_millis();
+
+        // >7d multi-source cold segment for tenant-a -> MUST extend history WITHOUT degrading!
+        catalog4
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_cold_old_multisrc".into(),
+                node_id: "compactor-0".to_string(),
+                tier: CatalogTier::Cold,
+                compaction_level: 2,
+                format: SegmentFormat::Parquet,
+                object_uri: "mem://cold/seg_cold_old_multisrc.parquet".to_string(),
+                object_key: "cold/seg_cold_old_multisrc.parquet".to_string(),
+                class_uid: 4001,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: old_20d_ms,
+                max_event_time_ms: old_20d_ms + 60_000,
+                row_count: 100,
+                bytes: 4096,
+                raw_wire_bytes: 8192,
+                source_type_ids: vec![st_a, st_b],
+                source_type_names: BTreeMap::from([
+                    (st_a, "src_alpha".to_string()),
+                    (st_b, "src_beta".to_string()),
+                ]),
+                tenant_ids: vec!["tenant-a".to_string()],
+                sha256: "d".repeat(64),
+                created_at_ms: old_20d_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+        // Unrelated mixed-tenant cold segment (`tenant-b`, `tenant-c`) -> MUST NOT degrade `tenant-a`!
+        catalog4
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_cold_other_mixed".into(),
+                node_id: "compactor-0".to_string(),
+                tier: CatalogTier::Cold,
+                compaction_level: 2,
+                format: SegmentFormat::Parquet,
+                object_uri: "mem://cold/seg_cold_other_mixed.parquet".to_string(),
+                object_key: "cold/seg_cold_other_mixed.parquet".to_string(),
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: now_ms - 60_000,
+                max_event_time_ms: now_ms - 10_000,
+                row_count: 50,
+                bytes: 2048,
+                raw_wire_bytes: 4096,
+                source_type_ids: vec![st_a],
+                source_type_names: BTreeMap::from([(st_a, "src_alpha".to_string())]),
+                tenant_ids: vec!["tenant-b".to_string(), "tenant-c".to_string()],
+                sha256: "e".repeat(64),
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+        // Tombstoned mixed-tenant hot record -> MUST NOT degrade `tenant-a`!
+        catalog4
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_hot_tomb_mixed".into(),
+                node_id: "ingest-0".to_string(),
+                tier: CatalogTier::Hot,
+                compaction_level: 1,
+                format: SegmentFormat::Seg,
+                object_uri: "mem://segments/seg_hot_tomb_mixed.seg".to_string(),
+                object_key: "segments/seg_hot_tomb_mixed.seg".to_string(),
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: now_ms - 60_000,
+                max_event_time_ms: now_ms - 10_000,
+                row_count: 25,
+                bytes: 2048,
+                raw_wire_bytes: 4096,
+                source_type_ids: vec![st_a],
+                source_type_names: BTreeMap::from([(st_a, "src_alpha".to_string())]),
+                tenant_ids: vec!["tenant-a".to_string(), "tenant-b".to_string()],
+                sha256: "f".repeat(64),
+                created_at_ms: now_ms,
+                tombstoned_at_ms: Some(now_ms),
+            })
+            .await
+            .unwrap();
+
+        let backend4 = Arc::new(
+            NanoOcsfBackend::open_with_multi_vm(
+                &dir4,
+                catalog4.clone(),
+                Arc::new(InMemoryObjectStore::new()),
+                ColdTierConfig::default(),
+            )
+            .unwrap(),
+        )
+        .for_tenant(Some("tenant-a".to_string()));
+        let clean_snap = backend4
+            .recon_census_snapshot(now, false, &scope)
+            .await
+            .unwrap();
+        assert!(
+            !clean_snap.degraded,
+            ">7d multi-source cold + unrelated/tombstoned mixed-tenant must NOT degrade: {:?}",
+            clean_snap.degraded_detail
+        );
+        assert!(clean_snap.history.contains_key("src_alpha"));
+        assert!(clean_snap.history.contains_key("src_beta"));
+
+        // Now add a <7d multi-source cold segment for tenant-a -> preserves class_uid 4009 AND degrades!
+        catalog4
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "seg_cold_7d_multisrc".into(),
+                node_id: "compactor-0".to_string(),
+                tier: CatalogTier::Cold,
+                compaction_level: 2,
+                format: SegmentFormat::Parquet,
+                object_uri: "mem://cold/seg_cold_7d_multisrc.parquet".to_string(),
+                object_key: "cold/seg_cold_7d_multisrc.parquet".to_string(),
+                class_uid: 4009,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: now_ms - 60_000,
+                max_event_time_ms: now_ms - 10_000,
+                row_count: 30,
+                bytes: 2048,
+                raw_wire_bytes: 4096,
+                source_type_ids: vec![st_a, st_b],
+                source_type_names: BTreeMap::from([
+                    (st_a, "src_alpha".to_string()),
+                    (st_b, "src_beta".to_string()),
+                ]),
+                tenant_ids: vec!["tenant-a".to_string()],
+                sha256: "1".repeat(64),
+                created_at_ms: now_ms,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+        let _ = backend4.force_refresh_metadata_snapshot_pinned();
+        let ms_snap = backend4
+            .recon_census_snapshot(now, false, &scope)
+            .await
+            .unwrap();
+        assert!(ms_snap.degraded, "<7d multi-source cold without counts must flag degraded");
+        assert_eq!(ms_snap.observed_class_uids.get("src_alpha"), Some(&vec![4009]));
+        assert_eq!(ms_snap.observed_class_uids.get("src_beta"), Some(&vec![4009]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir3);
+        let _ = std::fs::remove_dir_all(&dir4);
     }
 }

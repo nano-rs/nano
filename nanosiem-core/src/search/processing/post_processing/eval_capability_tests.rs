@@ -33,7 +33,16 @@ fn sample_args(canonical: &str) -> Option<Vec<Value>> {
         "match" => vec![s("abc"), s("^a")],
         "like" => vec![s("abc"), s("a%")],
         "array_contains" => vec![s("abc"), s("b")],
-        "extract_domain" | "extract_tld" | "extract_path" => vec![s(url)],
+        "array_length" | "mvcount" => vec![s("abc")],
+        "array_join" | "mvjoin" => vec![s("abc"), s(",")],
+        "mvindex" => vec![s("abc"), n(0.0)],
+        "extract_domain"
+        | "extract_tld"
+        | "extract_path"
+        | "registered_domain"
+        | "extract_subdomain"
+        | "domain_depth" => vec![s(url)],
+        "entropy" => vec![s("a1b2c3d4")],
         "defang" => vec![s("1.2.3.4")],
         "refang" => vec![s("1[.]2[.]3[.]4")],
         "null" => vec![],

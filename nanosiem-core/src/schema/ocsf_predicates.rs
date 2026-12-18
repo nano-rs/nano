@@ -38,12 +38,24 @@ pub mod category {
 pub mod class {
     pub const FILE_SYSTEM_ACTIVITY: u32 = 1001;
     pub const MODULE_ACTIVITY: u32 = 1005;
+    pub const SCHEDULED_JOB_ACTIVITY: u32 = 1006;
     pub const PROCESS_ACTIVITY: u32 = 1007;
+    pub const DETECTION_FINDING: u32 = 2004;
+    pub const ACCOUNT_CHANGE: u32 = 3001;
     pub const AUTHENTICATION: u32 = 3002;
     pub const AUTHORIZE_SESSION: u32 = 3003;
+    pub const USER_ACCESS_MANAGEMENT: u32 = 3005;
+    pub const GROUP_MANAGEMENT: u32 = 3006;
+    pub const USER_MANAGEMENT: u32 = 3007;
     pub const NETWORK_ACTIVITY: u32 = 4001;
     pub const HTTP_ACTIVITY: u32 = 4002;
     pub const DNS_ACTIVITY: u32 = 4003;
+    pub const RDP_ACTIVITY: u32 = 4005;
+    pub const SMB_ACTIVITY: u32 = 4006;
+    pub const SSH_ACTIVITY: u32 = 4007;
+    pub const FTP_ACTIVITY: u32 = 4008;
+    pub const EMAIL_ACTIVITY: u32 = 4009;
+    pub const TUNNEL_ACTIVITY: u32 = 4014;
     pub const API_ACTIVITY: u32 = 6003;
     /// Windows extension classes.
     pub const REGISTRY_KEY_ACTIVITY: u32 = 201001;

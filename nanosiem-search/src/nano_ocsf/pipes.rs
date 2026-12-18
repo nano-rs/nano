@@ -14922,4 +14922,120 @@ mod tests {
         assert_eq!(derived_object_root("unmapped.vendor_key"), None);
         assert_eq!(derived_object_root("j.user.type"), Some("j"));
     }
+
+    #[test]
+    fn builtin_dns_tunneling_hunt_pivots_execute_end_to_end_on_routeros_rows() {
+        // Verbatim pivot queries from `nanosiem-core/src/hunts/templates/dns_tunneling.ocsf.md`
+        // (`dns_parent_domain_shape` + `dns_tunnel_candidate_queries`), verifying `registered_domain`,
+        // `mvindex(split(...), 0)`, `entropy`, `median`, `eventstats`, and `streamstats` end-to-end
+        // on nano/spool (`pipes.rs` -> `post_processing::eval`).
+        let shape_query = r#"class_uid=4003 query.hostname!="" | eval qtype=upper(tostring(query.type)), parent_domain=registered_domain(query.hostname), lbl=mvindex(split(query.hostname, "."), 0), lbl_len=len(lbl), name_len=len(query.hostname), ent=entropy(lbl), is_txt_null=if(qtype="TXT" OR qtype="NULL", 1, 0), is_apex=if(parent_domain==query.hostname, 1, 0) | where parent_domain!="" AND is_apex=0 | stats dc(query.hostname) AS distinct_names, count AS queries, sum(is_txt_null) AS txt_null_queries, avg(name_len) AS avg_name_length, median(lbl_len) AS median_label_length, max(lbl_len) AS max_label_length, avg(ent) AS label_entropy_bits, dc(src_endpoint.ip) AS source_ips, values(src_endpoint.hostname) AS source_hosts, values(src_endpoint.ip) AS source_ip_sample, min(timestamp) AS first_seen, max(timestamp) AS last_seen by parent_domain | eval txt_null_share=round(txt_null_queries / queries, 3), label_entropy_bits=round(label_entropy_bits, 3), avg_name_length=round(avg_name_length, 1) | where distinct_names>=20 AND (if(median_label_length>=25, 1, 0) + if(label_entropy_bits>=4.0, 1, 0) + if(txt_null_share>=0.5, 1, 0))>=2 | sort -distinct_names, parent_domain | head 200"#;
+        let candidate_query = r#"class_uid=4003 query.hostname!="" | eval qtype=upper(tostring(query.type)), parent_domain=registered_domain(query.hostname), lbl=mvindex(split(query.hostname, "."), 0), lbl_len=len(lbl), is_apex=if(parent_domain==query.hostname, 1, 0) | where parent_domain!="" | eval sub_name=if(is_apex=0, query.hostname, ""), sub=if(is_apex=0, 1, 0), sub_txt_null=if(is_apex=0 AND (qtype="TXT" OR qtype="NULL"), 1, 0), sub_lbl_len=if(is_apex=0, lbl_len, null()), sub_ent=if(is_apex=0, entropy(lbl), null()) | eventstats dc(sub_name) AS distinct_names, sum(sub) AS queries, sum(sub_txt_null) AS txt_null_queries, median(sub_lbl_len) AS median_label_length, avg(sub_ent) AS label_entropy_bits by parent_domain | eval txt_null_share=round(txt_null_queries / queries, 3), label_entropy_bits=round(label_entropy_bits, 3) | where distinct_names>=20 AND (if(median_label_length>=25, 1, 0) + if(label_entropy_bits>=4.0, 1, 0) + if(txt_null_share>=0.5, 1, 0))>=2 | eventstats count AS in_source by parent_domain, src_endpoint.hostname, src_endpoint.ip | streamstats count AS seq_in_source by parent_domain, src_endpoint.hostname, src_endpoint.ip | where seq_in_source>in_source - 25 | table id, timestamp, src_endpoint.hostname, src_endpoint.ip, query.hostname, qtype, parent_domain, lbl_len | sort parent_domain, src_endpoint.hostname, -timestamp | head 200"#;
+
+        // Build 22 high-entropy TXT tunneling queries (>= 25 chars, 5.0 bits entropy)
+        // under `exfil-rc1-demo.example`, plus benign `api.github.com` A lookups,
+        // lowercase + mixed-case apex queries, and a raw IP (which must be excluded from stats).
+        let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut rows: Vec<Value> = Vec::new();
+        for i in 0..22usize {
+            // Deterministic 32-char high-entropy label (32 distinct base36 chars -> 5.0 bits)
+            let mut lbl = String::with_capacity(32);
+            for j in 0..32usize {
+                let idx = (j + i) % alphabet.len();
+                lbl.push(alphabet[idx] as char);
+            }
+            rows.push(json!({
+                "id": format!("dns_tun_{i:02}"),
+                "timestamp": format!("2026-12-18T01:00:{i:02}Z"),
+                "class_uid": 4003,
+                "metadata.log_source": "routeros",
+                "src_endpoint.ip": "192.168.1.100",
+                "src_endpoint.hostname": "mikrotik-lan-host",
+                "query.hostname": format!("{lbl}.exfil-rc1-demo.example"),
+                "query.type": "TXT",
+            }));
+        }
+        // Benign normal traffic + lowercase apex + mixed-case apex + raw IP
+        for i in 0..5usize {
+            rows.push(json!({
+                "id": format!("dns_ok_{i:02}"),
+                "timestamp": format!("2026-12-18T01:01:{i:02}Z"),
+                "class_uid": 4003,
+                "metadata.log_source": "routeros",
+                "src_endpoint.ip": "192.168.1.25",
+                "src_endpoint.hostname": "workstation-1",
+                "query.hostname": "api.github.com",
+                "query.type": "A",
+            }));
+        }
+        rows.push(json!({
+            "id": "dns_apex_lower",
+            "timestamp": "2026-12-18T01:02:00Z",
+            "class_uid": 4003,
+            "metadata.log_source": "routeros",
+            "src_endpoint.ip": "192.168.1.100",
+            "src_endpoint.hostname": "mikrotik-lan-host",
+            "query.hostname": "exfil-rc1-demo.example",
+            "query.type": "TXT",
+        }));
+        rows.push(json!({
+            "id": "dns_apex_mixed",
+            "timestamp": "2026-12-18T01:02:01Z",
+            "class_uid": 4003,
+            "metadata.log_source": "routeros",
+            "src_endpoint.ip": "192.168.1.100",
+            "src_endpoint.hostname": "mikrotik-lan-host",
+            "query.hostname": "EXFIL-RC1-DEMO.EXAMPLE",
+            "query.type": "TXT",
+        }));
+        rows.push(json!({
+            "id": "dns_ip",
+            "timestamp": "2026-12-18T01:02:02Z",
+            "class_uid": 4003,
+            "metadata.log_source": "routeros",
+            "src_endpoint.ip": "192.168.1.100",
+            "src_endpoint.hostname": "mikrotik-lan-host",
+            "query.hostname": "192.168.1.1",
+            "query.type": "A",
+        }));
+
+        let ctx = PostPipeContext::standalone(200);
+
+        // Pivot 1: `dns_parent_domain_shape` (excludes both lowercase & mixed-case apex queries, benign, and IP)
+        let shape_out = run_query_on_rows(shape_query, rows.clone(), &ctx)
+            .expect("dns_parent_domain_shape pivot must execute cleanly on nano/spool");
+        assert_eq!(shape_out.rows.len(), 1, "expected only tunnel parent domain: {:?}", shape_out.rows);
+        let hit = &shape_out.rows[0];
+        assert_eq!(hit["parent_domain"], json!("exfil-rc1-demo.example"));
+        assert_eq!(hit["distinct_names"], json!(22));
+        assert_eq!(hit["txt_null_share"], json!(1.0));
+        assert!(hit["median_label_length"].as_f64().unwrap() >= 32.0);
+        assert!(hit["label_entropy_bits"].as_f64().unwrap() >= 4.0);
+
+        // Pivot 2: `dns_tunnel_candidate_queries` (keeps all rows of the flagged parent domain up to 25/source:
+        // 22 tunnel subdomains + 1 lowercase apex row = 23 rows; mixed-case apex groups separately with 0 subs)
+        let cand_out = run_query_on_rows(candidate_query, rows, &ctx)
+            .expect("dns_tunnel_candidate_queries pivot must execute cleanly on nano/spool");
+        assert_eq!(
+            cand_out.rows.len(),
+            23,
+            "expected 22 tunnel queries + 1 lowercase apex row for the flagged parent: {:?}",
+            cand_out.rows.len()
+        );
+        assert!(
+            cand_out
+                .rows
+                .iter()
+                .all(|r| r["parent_domain"] == json!("exfil-rc1-demo.example"))
+        );
+        assert!(
+            cand_out
+                .rows
+                .iter()
+                .filter(|r| r["id"].as_str().is_some_and(|id| id.starts_with("dns_tun_")))
+                .count()
+                == 22,
+            "all 22 tunnel candidate rows must be preserved"
+        );
+    }
 }

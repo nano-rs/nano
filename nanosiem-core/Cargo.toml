@@ -73,6 +73,10 @@ hkdf = "0.13"
 zeroize = "1.8"
 base64 = "0.22"
 percent-encoding = "2"
+# Public Suffix List: nPL `registered_domain()` / `extract_subdomain()` (both
+# open-core and enterprise) and enterprise internal-domain suffix policy
+# (NAN-3226/3230). Pinned to the version VRL and nano-spool already pull in.
+psl = "=2.1.199"
 hex = "0.4"
 urlencoding = "2.1"
 # OpenAPI schema derives
