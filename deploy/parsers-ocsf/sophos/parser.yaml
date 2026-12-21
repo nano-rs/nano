@@ -54,13 +54,58 @@ parser_vrl: |
 
   kv = parse_key_value(stripped, key_value_delimiter: "=", field_delimiter: " ") ?? {}
 
-  # ---- time: Sophos splits it into date + time -----------------------
+  # ---- time: Sophos splits it into date + time (+ optional timezone), or SFOS v19+ timestamp ----
   time_ms = 0
   date_str = to_string(kv.date) ?? ""
   time_str = to_string(kv.time) ?? ""
+  ts_iso = to_string(kv.timestamp) ?? ""
+  tz_raw = strip_whitespace(to_string(kv.timezone) ?? "")
+  tz_off = ""
+  tz_up = upcase(tz_raw)
+  if tz_up == "UTC" || tz_up == "GMT" { tz_off = "+0000" }
+  if tz_up == "EST" { tz_off = "-0500" }
+  if tz_up == "EDT" { tz_off = "-0400" }
+  if tz_up == "CST" { tz_off = "-0600" }
+  if tz_up == "CDT" { tz_off = "-0500" }
+  if tz_up == "MST" { tz_off = "-0700" }
+  if tz_up == "MDT" { tz_off = "-0600" }
+  if tz_up == "PST" { tz_off = "-0800" }
+  if tz_up == "PDT" { tz_off = "-0700" }
+  if tz_up == "CET" { tz_off = "+0100" }
+  if tz_up == "CEST" { tz_off = "+0200" }
+  if tz_up == "BST" { tz_off = "+0100" }
+  if tz_up == "IST" { tz_off = "+0530" }
+  if tz_up == "JST" { tz_off = "+0900" }
+  if tz_up == "AEST" { tz_off = "+1000" }
+  if tz_up == "AEDT" { tz_off = "+1100" }
+  if tz_off == "" && tz_raw != "" {
+      tzm, tzerr = parse_regex(tz_up, r'^(?:UTC|GMT)?(?P<off>[+-]\d{2}:?\d{2})$')
+      if tzerr == null && tzm != null { tz_off = replace(string!(tzm.off), ":", "") }
+  }
   if date_str != "" && time_str != "" {
-      t, terr = parse_timestamp(date_str + " " + time_str, "%Y-%m-%d %H:%M:%S")
-      if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
+      if tz_off != "" {
+          t, terr = parse_timestamp(date_str + " " + time_str + " " + tz_off, "%Y-%m-%d %H:%M:%S %z")
+          if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
+      }
+      if time_ms == 0 {
+          t2, terr2 = parse_timestamp(date_str + " " + time_str, "%Y-%m-%d %H:%M:%S")
+          if terr2 == null { time_ms = to_unix_timestamp(t2, unit: "milliseconds") }
+      }
+  } else if ts_iso != "" {
+      t3, terr3 = parse_timestamp(ts_iso, "%+")
+      if terr3 == null {
+          time_ms = to_unix_timestamp(t3, unit: "milliseconds")
+      } else {
+          ts_norm = replace(ts_iso, "T", " ")
+          if tz_off != "" {
+              t4, terr4 = parse_timestamp(ts_norm + " " + tz_off, "%Y-%m-%d %H:%M:%S %z")
+              if terr4 == null { time_ms = to_unix_timestamp(t4, unit: "milliseconds") }
+          }
+          if time_ms == 0 {
+              t5, terr5 = parse_timestamp(ts_norm, "%Y-%m-%d %H:%M:%S")
+              if terr5 == null { time_ms = to_unix_timestamp(t5, unit: "milliseconds") }
+          }
+      }
   }
 
   log_type = to_string(kv.log_type) ?? ""
@@ -117,11 +162,29 @@ parser_vrl: |
       action_id = 3; action = "Observed"; disposition_id = 19; disposition = "Alert"
   }
 
-  # ---- endpoints -----------------------------------------------------
+  # ---- endpoints (validate ISO-2 country; map ISO-3; omit R1/Reserved for GeoIP) ----
+  iso3_map = {
+      "USA": "US", "GBR": "GB", "DEU": "DE", "FRA": "FR", "CAN": "CA", "AUS": "AU",
+      "CHN": "CN", "JPN": "JP", "IND": "IN", "BRA": "BR", "RUS": "RU", "NLD": "NL",
+      "KOR": "KR", "ITA": "IT", "ESP": "ES", "SWE": "SE", "CHE": "CH", "NOR": "NO",
+      "FIN": "FI", "DNK": "DK", "POL": "PL", "IRL": "IE", "SGP": "SG", "HKG": "HK",
+      "TWN": "TW", "MEX": "MX", "ZAF": "ZA", "ISR": "IL", "ARE": "AE", "UKR": "UA",
+      "TUR": "TR", "IDN": "ID", "VNM": "VN", "THA": "TH", "MYS": "MY", "PHL": "PH",
+      "NZL": "NZ", "ARG": "AR", "COL": "CO", "CHL": "CL", "CZE": "CZ", "AUT": "AT",
+      "BEL": "BE", "PRT": "PT", "ROU": "RO", "HUN": "HU", "GRC": "GR", "IRN": "IR",
+      "PRK": "KP"
+  }
   src_ip = downcase(to_string(kv.src_ip) ?? "")
   dst_ip = downcase(to_string(kv.dst_ip) ?? "")
-  src_country = to_string(kv.src_country_code) ?? ""
-  dst_country = to_string(kv.dst_country_code) ?? ""
+  src_country = upcase(strip_whitespace(to_string(kv.src_country_code) ?? ""))
+  sc_mapped = to_string(get(iso3_map, [src_country]) ?? "") ?? ""
+  if sc_mapped != "" { src_country = sc_mapped }
+  src_cc_valid = match(src_country, r'^[A-Z]{2}$') && src_country != "R1" && src_country != "XX" && src_country != "ZZ"
+
+  dst_country = upcase(strip_whitespace(to_string(kv.dst_country_code) ?? ""))
+  dc_mapped = to_string(get(iso3_map, [dst_country]) ?? "") ?? ""
+  if dc_mapped != "" { dst_country = dc_mapped }
+  dst_cc_valid = match(dst_country, r'^[A-Z]{2}$') && dst_country != "R1" && dst_country != "XX" && dst_country != "ZZ"
 
   src_endpoint = {}
   if src_ip != "" { src_endpoint.ip = src_ip }
@@ -129,8 +192,7 @@ parser_vrl: |
   if src_port > 0 { src_endpoint.port = src_port }
   src_mac = downcase(to_string(kv.src_mac) ?? "")
   if src_mac != "" { src_endpoint.mac = src_mac }
-  # Sophos emits R1 for "reserved / non-routable", which is not a country.
-  if src_country != "" && src_country != "R1" { src_endpoint.location = { "country": src_country } }
+  if src_cc_valid { src_endpoint.location = { "country": src_country } }
 
   dst_endpoint = {}
   if dst_ip != "" { dst_endpoint.ip = dst_ip }
@@ -138,7 +200,7 @@ parser_vrl: |
   if dst_port > 0 { dst_endpoint.port = dst_port }
   dst_mac = downcase(to_string(kv.dst_mac) ?? "")
   if dst_mac != "" { dst_endpoint.mac = dst_mac }
-  if dst_country != "" && dst_country != "R1" { dst_endpoint.location = { "country": dst_country } }
+  if dst_cc_valid { dst_endpoint.location = { "country": dst_country } }
 
   # ---- protocol ------------------------------------------------------
   protocol_lc = downcase(to_string(kv.protocol) ?? "")
@@ -210,6 +272,9 @@ parser_vrl: |
       "sophos_message": to_string(kv.message) ?? null
   }
 
+  if !src_cc_valid && src_country != "" { unmapped.src_country_raw = to_string(kv.src_country_code) ?? src_country }
+  if !dst_cc_valid && dst_country != "" { unmapped.dst_country_raw = to_string(kv.dst_country_code) ?? dst_country }
+
   # ---- defaults; overridden per branch below --------------------------
   class_uid = 0
   class_name = "Base Event"
@@ -219,6 +284,12 @@ parser_vrl: |
   activity_name = "Other"
   profiles = ["host"]
   has_verdict = verdict != ""
+
+  msg_raw = to_string(kv.message) ?? ""
+  msg_lc = downcase(msg_raw)
+  is_explicit_auth_msg = contains(msg_lc, "logged in") || contains(msg_lc, "logged out") || contains(msg_lc, "log out") || contains(msg_lc, "logout") || contains(msg_lc, "failed to login") || contains(msg_lc, "failed to log in") || contains(msg_lc, "login failed") || contains(msg_lc, "signed in") || contains(msg_lc, "signed out") || contains(msg_lc, "sign out")
+  is_config_msg = contains(msg_lc, "setting") || contains(msg_lc, "changed") || contains(msg_lc, "modified") || contains(msg_lc, "updated") || contains(msg_lc, "banner") || contains(msg_lc, "configured") || contains(msg_lc, "created") || contains(msg_lc, "deleted")
+  is_admin_auth = log_type == "Event" && component_lc == "admin" && (is_explicit_auth_msg || (subtype_lc == "authentication" && !is_config_msg))
 
   ocsf = {}
 
@@ -251,11 +322,14 @@ parser_vrl: |
       if conn_duration > 0 { ocsf.duration = conn_duration }
       if user_name != "" { ocsf.actor = { "user": { "name": user_name } } }
       ocsf.device = device
-  } else if log_type == "Event" && (contains(component_lc, "auth") || contains(component_lc, "authentication")) {
-      # Firewall / user authentication -> Authentication 3002.
+  } else if (log_type == "Event" && (contains(component_lc, "auth") || contains(component_lc, "authentication"))) || is_admin_auth {
+      # Firewall / user / admin authentication -> Authentication 3002.
       class_uid = 3002; class_name = "Authentication"
       category_uid = 3; category_name = "Identity & Access Management"
       activity_id = 1; activity_name = "Logon"
+      if contains(msg_lc, "logged out") || contains(msg_lc, "logout") || contains(msg_lc, "log out") || contains(msg_lc, "sign out") || contains(msg_lc, "signed out") {
+          activity_id = 2; activity_name = "Logoff"
+      }
       ocsf.user = { "name": user_name }
       # 3002 needs one of [service, dst_endpoint]; the firewall is the target.
       if !is_empty(dst_endpoint) {
@@ -263,7 +337,17 @@ parser_vrl: |
       } else {
           ocsf.dst_endpoint = { "hostname": downcase(to_string(kv.device_name) ?? "") }
       }
-      if !is_empty(src_endpoint) { ocsf.src_endpoint = src_endpoint }
+      if !is_empty(src_endpoint) {
+          ocsf.src_endpoint = src_endpoint
+      } else if msg_raw != "" {
+          afm, aferr = parse_regex(msg_raw, r'\bfrom\s+(?P<ip>[0-9a-fA-F:.]+)')
+          if aferr == null && afm != null {
+              cand_ip = downcase(string!(afm.ip))
+              if is_ipv4(cand_ip) || is_ipv6(cand_ip) {
+                  ocsf.src_endpoint = { "ip": cand_ip }
+              }
+          }
+      }
       if verdict == "deny" {
           ocsf.status_id = 2; ocsf.status = "Failure"
       } else if verdict == "allow" {
@@ -443,7 +527,16 @@ parser_vrl: |
           if file_name == "" { file_name = file_path }
           file_obj = { "name": file_name, "path": file_path, "type_id": 1 }
           file_hash = downcase(to_string(kv.filehash) ?? "")
-          if file_hash != "" { file_obj.hashes = [{ "algorithm_id": 3, "value": file_hash }] }
+          if file_hash != "" {
+              fh_len = strlen(file_hash)
+              fh_alg_id = 0
+              fh_alg_name = "Unknown"
+              if fh_len == 32 { fh_alg_id = 1; fh_alg_name = "MD5" }
+              if fh_len == 40 { fh_alg_id = 2; fh_alg_name = "SHA-1" }
+              if fh_len == 64 { fh_alg_id = 3; fh_alg_name = "SHA-256" }
+              if fh_len == 128 { fh_alg_id = 4; fh_alg_name = "SHA-512" }
+              file_obj.hashes = [{ "algorithm_id": fh_alg_id, "algorithm": fh_alg_name, "value": file_hash }]
+          }
           evidence.file = file_obj
       }
       if !is_empty(evidence) { ocsf.evidences = [evidence] }
@@ -557,8 +650,8 @@ parser_vrl: |
 samples:
   - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:46:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=062516617101 log_type=\"Event\" log_component=\"Admin\" log_subtype=\"Admin\" status=\"Successful\" priority=Information user_name=\"admin\" message=\"Admin logged in from 10.1.1.5\" reason=\"\""
     expect:
-      "class_uid": 0
-      "activity_id": 99
+      "class_uid": 3002
+      "activity_id": 1
       "metadata.version": "1.10.0"
   - raw: "<30>device=\"SFW\" date=2026-08-18 time=10:40:00 timezone=\"UTC\" device_name=\"XGS2100\" log_id=018101618001 log_type=\"Anti-Spam\" log_component=\"SMTP\" log_subtype=\"Denied\" status=\"Blocked\" priority=Notice src_ip=203.0.113.77 dst_ip=10.1.1.25 src_port=40000 dst_port=25 protocol=\"TCP\" from_email_addr=\"attacker@evil.example\" to_email_addr=\"victim@corp.example\" subject=\"Urgent invoice\" mailid=\"1abcd2-000001\" mailsize=51200 reason=\"Spam\""
     expect:

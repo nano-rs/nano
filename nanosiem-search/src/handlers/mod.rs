@@ -113,6 +113,11 @@ pub(crate) fn require_dataset_access_parsed(
 pub(crate) fn require_search_execute(
     auth: &crate::AuthContext,
 ) -> Result<(), crate::error::SearchError> {
+    if auth.explicit_tenant_id().as_deref() == Some(nanosiem_core::auth::INVALID_TENANT_SENTINEL) {
+        return Err(crate::error::SearchError::Forbidden(
+            "Invalid or conflicting tenant scope claim in authentication token".to_string(),
+        ));
+    }
     if auth
         .claims
         .has_permission(nanosiem_core::auth::permissions::SEARCH_EXECUTE)

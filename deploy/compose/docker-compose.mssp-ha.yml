@@ -1,0 +1,331 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Process/Container-HA Docker Compose stack for NanoSIEM MSSP Command Plane & Ingest Edge.
+#
+# Provides zero-downtime active-active container redundancy and rolling restarts on a Docker host
+# paired with an external HA PostgreSQL cluster (e.g. 3-node Patroni `nanosiem-postgres-ha` /
+# Cloud SQL / RDS) and off-host object storage (`MSSP_ENCLAVE_COLD_TIER_*`).
+# Note: this single-daemon Compose topology survives container crashes and rolling restarts;
+# for full host/AZ-loss failover across multiple compute nodes, deploy the Kubernetes Helm chart
+# (`deploy/helm/nano-mssp`) or pair two Docker hosts behind an external L4 LB + external HA PG.
+# Prerequisites for production Docker HA + cloud cold tiering (see `docs/MSSP_SIZING_AND_HA.md`):
+#   1. Connect `MSSP_DATABASE_URL` directly or via session pooling (NOT PgBouncer transaction mode)
+#      so cross-replica PostgreSQL advisory locks remain bound to one session.
+#   2. Expand Docker `/etc/docker/daemon.json` `default-address-pools` (3 bridges/enclave).
+#   3. Apply `DOCKER-USER` iptables rules dropping RFC1918, `100.64.0.0/10`, and `169.254.0.0/16`
+#      from `nano-mssp-egress-*` bridges on cloud VMs so enclaves cannot query host IMDS.
+#
+# Components:
+#   - HAProxy (`mssp-haproxy`) L4 TLS/mTLS passthrough LB with PROXY protocol v2 (`:8443`, `:8444`)
+#   - 2x active-active `nano-mssp-nginx-{1,2}` (TLS + strict mTLS + dynamic DNS `resolve` upstreams)
+#   - 2x active-active `nano-mssp-control-plane` (`nano-mssp-cp-{1,2}`) sharing HA Postgres & broker key
+#   - 2x active-active `nano-mssp-ingest-edge` (`nano-mssp-edge-{1,2}`), each bound strictly to its own
+#     `mssp-edge` alias IP (`mssp-edge-{1,2}-internal:8081`) so enclave bridges get ECONNREFUSED
+#   - 2x active-active `mssp-ui` and `enclave-ui`
+#   - Dedicated per-enclave egress bridges (`nano-mssp-egress-<slug>`, `enable_icc=false`) when
+#     cloud-native cold-tier object storage (`gcs`/`s3`/`azure`/`r2`) is enabled (zero shared bridge!).
+#
+# Usage (external HA Postgres / Patroni):
+#   docker compose -f deploy/compose/docker-compose.mssp-ha.yml up -d
+#
+# Usage (single-host HA lab with local PG):
+#   docker compose -f deploy/compose/docker-compose.mssp-ha.yml --profile local-pg up -d
+
+name: nano-mssp-ha
+
+x-control-plane-common: &control-plane-common
+  image: ${NANO_MSSP_CONTROL_PLANE_IMAGE:-us-central1-docker.pkg.dev/nano-rs/nanosiem-customer/nanosiem-mssp-control-plane:2.7.0}
+  restart: unless-stopped
+  user: "10001:10001"
+  group_add:
+    - "${DOCKER_GID:-999}"
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  tmpfs:
+    - /tmp:noexec,nosuid,size=64m
+  deploy:
+    resources:
+      limits:
+        cpus: "2.0"
+        memory: 1024M
+  environment:
+    MSSP_BIND_ADDR: "0.0.0.0:8443"
+    MSSP_ORG_ID: ${MSSP_ORG_ID:?MSSP_ORG_ID is required}
+    MSSP_INSTALLATION_ID: ${MSSP_INSTALLATION_ID:?MSSP_INSTALLATION_ID is required}
+    MSSP_PUBLIC_URL: ${MSSP_PUBLIC_URL:?MSSP_PUBLIC_URL must be an https:// URL}
+    MSSP_INTERNAL_JWKS_URL: ${MSSP_INTERNAL_JWKS_URL:-http://nano-mssp-control-plane:8443/.well-known/mssp-jwks.json}
+    MSSP_DATABASE_URL: ${MSSP_DATABASE_URL:?MSSP_DATABASE_URL must point to HA PostgreSQL (e.g. Patroni primary/HAProxy)}
+    MSSP_BROKER_KEY_ID: ${MSSP_BROKER_KEY_ID:-mssp-broker-v1}
+    MSSP_BROKER_KEY_PATH: /var/lib/nano-mssp/keys/broker-ed25519.pkcs8
+    MSSP_SECRET_ENCRYPTION_KEY: ${MSSP_SECRET_ENCRYPTION_KEY:?MSSP_SECRET_ENCRYPTION_KEY (64 hex chars) is required}
+    MSSP_INGEST_EDGE_TOKEN: ${MSSP_INGEST_EDGE_TOKEN:?MSSP_INGEST_EDGE_TOKEN (min 32 chars) is required}
+    MSSP_BOOTSTRAP_ADMIN_EMAIL: ${MSSP_BOOTSTRAP_ADMIN_EMAIL:-}
+    MSSP_BOOTSTRAP_ADMIN_PASSWORD: ${MSSP_BOOTSTRAP_ADMIN_PASSWORD:-}
+    MSSP_ALLOW_INSECURE_DEV: ${MSSP_ALLOW_INSECURE_DEV:-false}
+    MSSP_DRIVER: ${MSSP_DRIVER:-docker}
+    MSSP_DOCKER_EXEC: ${MSSP_DOCKER_EXEC:-true}
+    MSSP_ENCLAVE_API_IMAGE: ${MSSP_ENCLAVE_API_IMAGE:-}
+    MSSP_ENCLAVE_SPOOL_IMAGE: ${MSSP_ENCLAVE_SPOOL_IMAGE:-}
+    MSSP_DOCKER_WORKSPACE_ROOT: ${MSSP_ENCLAVES_HOST_DIR:-/var/lib/nano-mssp/enclaves}
+    MSSP_EXPORTS_ROOT: ${MSSP_EXPORTS_HOST_DIR:-/var/lib/nano-mssp/exports}
+    MSSP_ENCLAVE_PG_HOST: ${MSSP_ENCLAVE_PG_HOST:-embedded}
+    MSSP_ENCLAVE_PG_PORT: ${MSSP_ENCLAVE_PG_PORT:-5432}
+    MSSP_ENCLAVE_PG_SSLMODE: ${MSSP_ENCLAVE_PG_SSLMODE:-require}
+    MSSP_ENCLAVE_PG_ADMIN_URL: ${MSSP_ENCLAVE_PG_ADMIN_URL:-}
+    MSSP_ENCLAVE_PG_PREPROVISIONED: ${MSSP_ENCLAVE_PG_PREPROVISIONED:-false}
+    MSSP_ENCLAVE_PG_ROLE_CONN_LIMIT: ${MSSP_ENCLAVE_PG_ROLE_CONN_LIMIT:-20}
+    MSSP_DOCKER_ENCLAVE_PG_CONTAINERS: ${MSSP_DOCKER_ENCLAVE_PG_CONTAINERS:-}
+    MSSP_DOCKER_ENCLAVE_PG_EGRESS: ${MSSP_DOCKER_ENCLAVE_PG_EGRESS:-false}
+    # Comma-separated HA container lists: both active replicas attach to every carved enclave bridge!
+    MSSP_ENCLAVE_PROXY_CONTAINER: ${MSSP_ENCLAVE_PROXY_CONTAINER:-nano-mssp-nginx-1,nano-mssp-nginx-2}
+    MSSP_CONTROL_PLANE_CONTAINER: ${MSSP_CONTROL_PLANE_CONTAINER:-nano-mssp-cp-1,nano-mssp-cp-2}
+    MSSP_INGEST_EDGE_CONTAINER: ${MSSP_INGEST_EDGE_CONTAINER:-nano-mssp-edge-1,nano-mssp-edge-2}
+    MSSP_MFA_FRESHNESS_SECS: ${MSSP_MFA_FRESHNESS_SECS:-300}
+    # Optional cloud-native / RustFS cold-tier object storage for durable off-host customer enclaves
+    MSSP_ENCLAVE_COLD_TIER_PROVIDER: ${MSSP_ENCLAVE_COLD_TIER_PROVIDER:-none}
+    MSSP_ENCLAVE_COLD_TIER_BUCKET: ${MSSP_ENCLAVE_COLD_TIER_BUCKET:-}
+    MSSP_ENCLAVE_COLD_TIER_PREFIX: ${MSSP_ENCLAVE_COLD_TIER_PREFIX:-mssp}
+    MSSP_ENCLAVE_COLD_TIER_ENDPOINT: ${MSSP_ENCLAVE_COLD_TIER_ENDPOINT:-}
+    MSSP_ENCLAVE_COLD_TIER_REGION: ${MSSP_ENCLAVE_COLD_TIER_REGION:-}
+    MSSP_ENCLAVE_COLD_TIER_PATH_STYLE: ${MSSP_ENCLAVE_COLD_TIER_PATH_STYLE:-true}
+    MSSP_ENCLAVE_COLD_TIER_HOT_DAYS: ${MSSP_ENCLAVE_COLD_TIER_HOT_DAYS:-7}
+    MSSP_ENCLAVE_COLD_TIER_FORMAT: ${MSSP_ENCLAVE_COLD_TIER_FORMAT:-seg}
+    MSSP_ENCLAVE_COLD_TIER_CHECK_SECS: ${MSSP_ENCLAVE_COLD_TIER_CHECK_SECS:-300}
+    MSSP_ENCLAVE_COLD_TIER_USE_MANAGED_IDENTITY: ${MSSP_ENCLAVE_COLD_TIER_USE_MANAGED_IDENTITY:-false}
+    MSSP_ENCLAVE_COLD_TIER_SSE: ${MSSP_ENCLAVE_COLD_TIER_SSE:-}
+    MSSP_ENCLAVE_COLD_TIER_KMS_KEY_ID: ${MSSP_ENCLAVE_COLD_TIER_KMS_KEY_ID:-}
+    MSSP_ENCLAVE_COLD_TIER_GCS_KMS_KEY_NAME: ${MSSP_ENCLAVE_COLD_TIER_GCS_KMS_KEY_NAME:-}
+    MSSP_ENCLAVE_COLD_TIER_ACCESS_KEY_ID: ${MSSP_ENCLAVE_COLD_TIER_ACCESS_KEY_ID:-}
+    MSSP_ENCLAVE_COLD_TIER_SECRET_ACCESS_KEY: ${MSSP_ENCLAVE_COLD_TIER_SECRET_ACCESS_KEY:-}
+    MSSP_ENCLAVE_COLD_TIER_ALLOW_SHARED_CREDENTIAL: ${MSSP_ENCLAVE_COLD_TIER_ALLOW_SHARED_CREDENTIAL:-false}
+    MSSP_ENCLAVE_COLD_TIER_BUCKET_TEMPLATE: ${MSSP_ENCLAVE_COLD_TIER_BUCKET_TEMPLATE:-}
+    MSSP_DOCKER_COLD_TIER_NETWORK: ${MSSP_DOCKER_COLD_TIER_NETWORK:-}
+    SENTRY_DSN: ${SENTRY_DSN:-}
+    SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+  volumes:
+    - ${MSSP_BROKER_KEYS_DIR:-mssp_broker_keys}:/var/lib/nano-mssp/keys
+    - ${MSSP_ENCLAVES_HOST_DIR:-/var/lib/nano-mssp/enclaves}:${MSSP_ENCLAVES_HOST_DIR:-/var/lib/nano-mssp/enclaves}
+    - ${MSSP_EXPORTS_HOST_DIR:-/var/lib/nano-mssp/exports}:${MSSP_EXPORTS_HOST_DIR:-/var/lib/nano-mssp/exports}
+    - /var/run/docker.sock:/var/run/docker.sock
+  healthcheck:
+    test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8443/health >/dev/null"]
+    interval: 10s
+    timeout: 5s
+    retries: 6
+    start_period: 15s
+
+x-ingest-edge-common: &ingest-edge-common
+  image: ${NANO_MSSP_INGEST_EDGE_IMAGE:-us-central1-docker.pkg.dev/nano-rs/nanosiem-customer/nanosiem-mssp-ingest-edge:2.7.0}
+  restart: unless-stopped
+  user: "10002:10002"
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  tmpfs:
+    - /tmp:noexec,nosuid,size=64m
+  deploy:
+    resources:
+      limits:
+        cpus: "2.0"
+        memory: 2048M
+  healthcheck:
+    test: ["CMD-SHELL", "wget -qO- http://$${MSSP_INGEST_EDGE_BIND_ADDR}/health >/dev/null"]
+    interval: 10s
+    timeout: 5s
+    retries: 6
+    start_period: 10s
+
+x-nginx-common: &nginx-common
+  image: nginx:1.27.5-alpine
+  restart: unless-stopped
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /var/cache/nginx:size=64m
+    - /var/run:size=8m
+    - /tmp:size=16m
+  volumes:
+    - ../nginx/nginx.mssp-ha.conf:/etc/nginx/nginx.conf:ro
+    - ${MSSP_TLS_CERT_DIR:?MSSP_TLS_CERT_DIR must contain server.crt/key, ingest.crt/key, and ingest-client-ca.crt}:/etc/nginx/certs:ro
+  networks:
+    - mssp-edge
+  healthcheck:
+    test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8089/healthz | grep -q '^ok$'"]
+    interval: 5s
+    timeout: 3s
+    retries: 3
+    start_period: 5s
+
+services:
+  # Optional local PG for single-host HA testing; production HA deployments point
+  # `MSSP_DATABASE_URL` at a 3-node Patroni `nanosiem-postgres-ha` cluster or managed HA PG.
+  mssp-postgres:
+    profiles: ["local-pg"]
+    image: postgres:17-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    environment:
+      POSTGRES_DB: ${MSSP_POSTGRES_DB:-nano_mssp_control}
+      POSTGRES_USER: ${MSSP_POSTGRES_USER:-nano_mssp}
+      POSTGRES_PASSWORD: ${MSSP_POSTGRES_PASSWORD:-}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - mssp_pg_data:/var/lib/postgresql/data
+    networks:
+      - mssp-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  nano-mssp-cp-1:
+    <<: *control-plane-common
+    container_name: nano-mssp-cp-1
+    networks:
+      mssp-internal: {}
+      mssp-edge:
+        aliases:
+          - nano-mssp-control-plane
+          - mssp-cp-internal
+          - mssp-cp-1-internal
+
+  nano-mssp-cp-2:
+    <<: *control-plane-common
+    container_name: nano-mssp-cp-2
+    networks:
+      mssp-internal: {}
+      mssp-edge:
+        aliases:
+          - nano-mssp-control-plane
+          - mssp-cp-internal
+          - mssp-cp-2-internal
+
+  nano-mssp-edge-1:
+    <<: *ingest-edge-common
+    container_name: nano-mssp-edge-1
+    environment:
+      MSSP_INGEST_EDGE_BIND_ADDR: "mssp-edge-1-internal:8081"
+      MSSP_CONTROL_PLANE_URL: "http://mssp-cp-internal:8443"
+      MSSP_INGEST_EDGE_TOKEN: ${MSSP_INGEST_EDGE_TOKEN:?MSSP_INGEST_EDGE_TOKEN is required}
+      MSSP_ALLOW_INSECURE_DEV: ${MSSP_EDGE_ALLOW_INSECURE_DEV:-true}
+      MSSP_TRUSTED_MTLS_PROXY: ${MSSP_TRUSTED_MTLS_PROXY:-true}
+      MSSP_TRUST_SAN_HEADER: ${MSSP_TRUST_SAN_HEADER:-false}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+    networks:
+      mssp-edge:
+        aliases:
+          - mssp-edge-1-internal
+
+  nano-mssp-edge-2:
+    <<: *ingest-edge-common
+    container_name: nano-mssp-edge-2
+    environment:
+      MSSP_INGEST_EDGE_BIND_ADDR: "mssp-edge-2-internal:8081"
+      MSSP_CONTROL_PLANE_URL: "http://mssp-cp-internal:8443"
+      MSSP_INGEST_EDGE_TOKEN: ${MSSP_INGEST_EDGE_TOKEN:?MSSP_INGEST_EDGE_TOKEN is required}
+      MSSP_ALLOW_INSECURE_DEV: ${MSSP_EDGE_ALLOW_INSECURE_DEV:-true}
+      MSSP_TRUSTED_MTLS_PROXY: ${MSSP_TRUSTED_MTLS_PROXY:-true}
+      MSSP_TRUST_SAN_HEADER: ${MSSP_TRUST_SAN_HEADER:-false}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+    networks:
+      mssp-edge:
+        aliases:
+          - mssp-edge-2-internal
+
+  mssp-ui-1:
+    image: ${NANO_MSSP_UI_IMAGE:-us-central1-docker.pkg.dev/nano-rs/nanosiem-customer/nanosiem-mssp-ui:2.7.0}
+    restart: unless-stopped
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/var/cache/nginx:size=32m, /var/run:size=8m, /tmp:size=16m]
+    networks:
+      mssp-edge:
+        aliases: [mssp-ui, mssp-ui-1]
+
+  mssp-ui-2:
+    image: ${NANO_MSSP_UI_IMAGE:-us-central1-docker.pkg.dev/nano-rs/nanosiem-customer/nanosiem-mssp-ui:2.7.0}
+    restart: unless-stopped
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/var/cache/nginx:size=32m, /var/run:size=8m, /tmp:size=16m]
+    networks:
+      mssp-edge:
+        aliases: [mssp-ui, mssp-ui-2]
+
+  enclave-ui-1:
+    image: ${NANO_ENCLAVE_UI_IMAGE:-us-central1-docker.pkg.dev/nano-rs/nanosiem-customer/nanosiem-enclave-web:2.7.0}
+    restart: unless-stopped
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/var/cache/nginx:size=32m, /var/run:size=8m, /tmp:size=16m]
+    networks:
+      mssp-edge:
+        aliases: [enclave-ui, enclave-ui-1]
+
+  enclave-ui-2:
+    image: ${NANO_ENCLAVE_UI_IMAGE:-us-central1-docker.pkg.dev/nano-rs/nanosiem-customer/nanosiem-enclave-web:2.7.0}
+    restart: unless-stopped
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/var/cache/nginx:size=32m, /var/run:size=8m, /tmp:size=16m]
+    networks:
+      mssp-edge:
+        aliases: [enclave-ui, enclave-ui-2]
+
+  nano-mssp-nginx-1:
+    <<: *nginx-common
+    container_name: nano-mssp-nginx-1
+
+  nano-mssp-nginx-2:
+    <<: *nginx-common
+    container_name: nano-mssp-nginx-2
+
+  mssp-haproxy:
+    image: haproxy:3.0-alpine
+    container_name: nano-mssp-haproxy
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "${MSSP_PORTAL_PORT:-8443}:8443"
+      - "${MSSP_INGEST_PORT:-8444}:8444"
+    volumes:
+      - ../nginx/haproxy.mssp-ha.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - mssp-edge
+    depends_on:
+      nano-mssp-nginx-1:
+        condition: service_healthy
+      nano-mssp-nginx-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8404/healthz >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+networks:
+  mssp-internal:
+    internal: true
+  mssp-edge:
+    internal: false
+
+volumes:
+  mssp_pg_data:
+  mssp_broker_keys:

@@ -73,6 +73,7 @@ parser_vrl: |
       raw_ts = string(p.CreationTime) ?? ""
       if raw_ts != "" {
           t, terr = parse_timestamp(raw_ts, "%+")
+          if terr != null { t, terr = parse_timestamp(raw_ts, "%Y-%m-%dT%H:%M:%S%.f") }
           if terr != null { t, terr = parse_timestamp(raw_ts, "%Y-%m-%dT%H:%M:%S") }
           if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
       }
@@ -316,6 +317,28 @@ parser_vrl: |
           if gname == "" { gname = string(p.ObjectId) ?? "" }
           if gname == "" { gname = "unknown" }
           ocsf.group = { "name": gname }
+          member_id = ""
+          fallback_member_id = ""
+          for_each(targets) -> |tidx, tv| {
+              to_ = object(tv) ?? {}
+              tval = string(to_.ID) ?? ""
+              ttype = to_int(to_.Type) ?? -1
+              if tval != "" && tval != gname {
+                  if ttype == 5 || match(tval, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') {
+                      if member_id == "" { member_id = tval }
+                  } else if tidx == 1 && fallback_member_id == "" {
+                      fallback_member_id = tval
+                  }
+              }
+          }
+          if member_id == "" { member_id = fallback_member_id }
+          if member_id != "" {
+              member_user = { "name": downcase(member_id) }
+              if match(member_id, r'^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$') {
+                  member_user = set!(member_user, ["email_addr"], downcase(member_id))
+              }
+              ocsf.user = member_user
+          }
           ocsf.actor = { "user": actor_user }
       } else {
           activity_id = 99

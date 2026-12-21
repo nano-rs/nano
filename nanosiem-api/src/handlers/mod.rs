@@ -118,6 +118,10 @@ pub mod marketplace;
 pub use nanosiem_enterprise::handlers::melod;
 pub mod mfa;
 pub mod mitre;
+#[cfg(feature = "enterprise")]
+pub mod mssp_enclave;
+#[cfg(feature = "enterprise")]
+pub mod mssp_enclave_search;
 // Notebooks handlers — lifted to nanosiem-enterprise in NAN-752 (Phase 2 of
 // the open-core split). Re-exported here so route registrations
 // (`handlers::notebooks::list_notebooks`, etc.) continue to resolve.

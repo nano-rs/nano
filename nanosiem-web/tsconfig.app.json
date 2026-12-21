@@ -26,6 +26,7 @@
        at build time via alias. See vite.config.ts and the open-core split
        plan at ~/.claude/plans/buzzing-brewing-crown.md. */
     "paths": {
+      "@/app-entry": ["./src/App.tsx", "./src/mssp/entry.tsx"],
       "@/enterprise/*": ["./src/enterprise/*", "./src/enterprise-stubs/*"],
       "@/*": ["./src/*"]
     }

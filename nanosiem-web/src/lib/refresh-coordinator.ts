@@ -24,6 +24,8 @@
  * the pre-NAN-2453 behaviour.
  */
 
+import { enclaveChannelName, enclaveLockName, enclaveStorageKey } from './enclave-isolation.ts';
+
 export type RefreshOutcome<T> =
   | { ok: true; value: T }
   | { ok: false; message: string };
@@ -239,17 +241,17 @@ class BrowserRefreshLock implements RefreshTryLock {
 
 function readLease(key: string): { owner: string; expiresAt: number } | null {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = localStorage.getItem(enclaveStorageKey(key));
     return raw ? JSON.parse(raw) as { owner: string; expiresAt: number } : null;
   } catch {
     return null;
   }
 }
 function writeLease(key: string, value: { owner: string; expiresAt: number }): void {
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage unavailable */ }
+  try { localStorage.setItem(enclaveStorageKey(key), JSON.stringify(value)); } catch { /* storage unavailable */ }
 }
 function removeLease(key: string): void {
-  try { localStorage.removeItem(key); } catch { /* storage unavailable */ }
+  try { localStorage.removeItem(enclaveStorageKey(key)); } catch { /* storage unavailable */ }
 }
 
 /** Credential-free election for browsers without Web Locks (http origins).
@@ -257,7 +259,7 @@ function removeLease(key: string): void {
  * holder always wins over a new contender. A suspended or closed leader's
  * claim expires without needing an unload handler. */
 class BroadcastRefreshLock implements RefreshTryLock {
-  private readonly channel = new BroadcastChannel(`${REFRESH_LOCK_NAME}:lease`);
+  private readonly channel: BroadcastChannel;
   private readonly id = contenderId();
   private readonly claims = new Map<string, number>();
   private expiresAt = 0;
@@ -265,7 +267,8 @@ class BroadcastRefreshLock implements RefreshTryLock {
   private holderExpiry = 0;
   private readonly leaseMs: number;
 
-  constructor(leaseMs: number) {
+  constructor(lockName: string, leaseMs: number) {
+    this.channel = new BroadcastChannel(`${lockName}:lease`);
     this.leaseMs = leaseMs;
     this.channel.onmessage = event => {
       const message = event.data;
@@ -329,11 +332,13 @@ export async function coordinateBrowserRefresh<T>(
     return operation();
   }
   const timeoutMs = options.timeoutMs ?? 15_000;
-  const channel = new BroadcastChannel(REFRESH_CHANNEL_NAME);
+  const channelName = enclaveChannelName(REFRESH_CHANNEL_NAME);
+  const lockName = enclaveLockName(REFRESH_LOCK_NAME);
+  const channel = new BroadcastChannel(channelName);
   const bus = new BroadcastRefreshBus<T>(channel);
   const lock = navigator.locks
-    ? new BrowserRefreshLock(REFRESH_LOCK_NAME, timeoutMs)
-    : new BroadcastRefreshLock(timeoutMs);
+    ? new BrowserRefreshLock(lockName, timeoutMs)
+    : new BroadcastRefreshLock(lockName, timeoutMs);
   try {
     return await coordinateSingleWinnerRefresh(lock, bus, operation, timeoutMs);
   } finally {

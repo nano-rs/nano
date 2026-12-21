@@ -17,6 +17,7 @@
  *   - skip `folder` and `freq` in the UI for now
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { enclaveStorageKey } from '@/lib/enclave-isolation';
 import { X, Search, Bookmark, User, Users, Clock, Play, Edit3, Share2, CalendarClock, Trash2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { formatUTCDate } from '@/lib/date-utils';
@@ -60,7 +61,7 @@ const PINNED_KEY = 'nanosiem-saved-queries-pinned';
 
 function loadPinned(): Set<string> {
   try {
-    const raw = localStorage.getItem(PINNED_KEY);
+    const raw = localStorage.getItem(enclaveStorageKey(PINNED_KEY));
     if (!raw) return new Set();
     const arr = JSON.parse(raw);
     return new Set(Array.isArray(arr) ? arr : []);
@@ -71,7 +72,7 @@ function loadPinned(): Set<string> {
 
 function savePinned(set: Set<string>) {
   try {
-    localStorage.setItem(PINNED_KEY, JSON.stringify(Array.from(set)));
+    localStorage.setItem(enclaveStorageKey(PINNED_KEY), JSON.stringify(Array.from(set)));
   } catch { /* ignore */ }
 }
 

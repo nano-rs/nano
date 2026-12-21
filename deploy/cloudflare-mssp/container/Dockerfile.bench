@@ -1,0 +1,16 @@
+# Lightweight linux/amd64 verification container for live Cloudflare Containers benchmarking
+# (measures real cold-wake latency, DO-WAL -> R2 .seg commit, NvmeLruCache cold vs warm search,
+# direct Container->R2 vs Worker-binding R2 PUT, and cross-enclave R2 bucket token isolation).
+FROM --platform=linux/amd64 node:22-alpine
+
+WORKDIR /app
+COPY bench-server.mjs /app/bench-server.mjs
+RUN mkdir -p /tmp/nano-lru-cache && chown -R node:node /app /tmp/nano-lru-cache
+
+USER node
+ENV PORT=8080 \
+    NANO_CACHE_DIR=/tmp/nano-lru-cache \
+    NANO_CACHE_MAX_BYTES=536870912
+
+EXPOSE 8080
+CMD ["node", "/app/bench-server.mjs"]

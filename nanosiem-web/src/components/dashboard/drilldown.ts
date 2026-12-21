@@ -10,8 +10,8 @@
  */
 
 import type { TimeRangeValue } from '@/hooks/use-api';
-import { nplQuotedBody } from '@/lib/npl-quote';
-import { nplFilterFieldRef } from '@/lib/npl-pipeline';
+import { nplExactEquals, nplExactNotEquals, nplLiteral, nplQuotedBody } from '@/lib/npl-quote';
+import { appendBaseSearchFilter, nplFilterFieldRef } from '@/lib/npl-pipeline';
 import { vendorFieldQueryName, type FormatVendorFieldOptions } from '@/lib/vendor-fields';
 
 // Drilldown filter interface - represents a single field filter
@@ -158,10 +158,14 @@ export function constructFilterQuery(
 ): string {
   return filters
     .map(filter => {
-      const escapedValue = escapeFilterValue(filter.value);
       const fieldRef = nplFilterFieldRef(vendorFieldQueryName(filter.field, opts));
-      return `${fieldRef}${filter.operator ?? '='}"${escapedValue}"`;
+      const op = filter.operator ?? '=';
+      if (op === '=') return nplExactEquals(fieldRef, filter.value);
+      if (op === '!=') return nplExactNotEquals(fieldRef, filter.value) ?? '';
+      const { literal } = nplLiteral(filter.value);
+      return `${fieldRef}${op}${literal}`;
     })
+    .filter(Boolean)
     .join(' ');
 }
 
@@ -203,7 +207,7 @@ export function buildSearchUrlParams(
   // Build the query
   const filterQuery = constructFilterQuery(filters);
   const fullQuery = baseQuery
-    ? `${baseQuery} ${filterQuery}`.trim()
+    ? appendBaseSearchFilter(baseQuery, filterQuery)
     : filterQuery;
 
   if (fullQuery) {
@@ -256,11 +260,11 @@ export function buildSearchUrl(
   let query: string;
   if (opts.template && opts.template.trim()) {
     const templated = applyDrilldownTemplate(opts.template, filters[0], vendorOpts);
-    query = opts.baseQuery ? `${opts.baseQuery} ${templated}`.trim() : templated;
+    query = opts.baseQuery ? appendBaseSearchFilter(opts.baseQuery, templated) : templated;
   } else {
     const filterQuery = constructFilterQuery(filters, vendorOpts);
     query = opts.baseQuery
-      ? `${opts.baseQuery} ${filterQuery}`.trim()
+      ? appendBaseSearchFilter(opts.baseQuery, filterQuery)
       : filterQuery;
   }
 

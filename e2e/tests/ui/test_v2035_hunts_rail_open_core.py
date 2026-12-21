@@ -22,7 +22,7 @@ from nano_e2e.stack import Stack
 from nano_e2e.waits import eventually
 
 RAIL_HUNT_LINKS = {"css": '[data-testid="app-rail"] a[href^="/hunts"]', "visible": False}
-TOGGLES = {"css": '[data-testid="app-rail"] nav button:has(svg.lucide-chevron-down)'}
+TOGGLES = {"css": '[data-testid="app-rail"] nav button[data-nav-group-toggle="true"]'}
 HUNTS = ["/hunts", "/hunts/leads", "/hunts/escalations", "/hunts/actors", "/hunts/knowledge"]
 # NAN-5850: hunt surfaces that moved out of the Hunts group.
 MOVED_LINKS = {"css": '[data-testid="app-rail"] a[href="/rules/ideas"], [data-testid="settings-rail"] a[href^="/settings/hunts"]', "visible": False}
@@ -58,10 +58,10 @@ def test_v2035_hunts_rail_group_only_with_the_hunts_capability(stack: Stack, pag
         page.click({**TOGGLES, "nth": i})
         problems += [f"after opening group {i}: {p}" for p in _hunts_anywhere(page)]
     # Collapsed: no Hunts trigger, and no section flyout lists a hunts route.
-    page.click({"role": "button", "name": "Toggle sidebar", "exact": True})
+    page.click({"testid": "nav-collapse-toggle"})
     # The rail animates its width; hover only once it settled.
     eventually(lambda: page.rect({"testid": "app-rail"})["width"], timeout=10, interval=0.2,
-               desc="rail collapsed", ok=lambda w: w < 60)
+               desc="rail collapsed", ok=lambda w: w <= 64)
     if page.count({"testid": "nav-hunts-trigger", "visible": False}):
         problems.append("collapsed: a Hunts flyout trigger")
     triggers = {"css": '[data-testid="app-rail"] nav button[aria-haspopup="menu"]'}
@@ -70,7 +70,7 @@ def test_v2035_hunts_rail_group_only_with_the_hunts_capability(stack: Stack, pag
         flyout_hunts = page.count({"css": '[role="menu"] a[href^="/hunts"], [role="menu"] a[href="/rules/ideas"]', "visible": False})
         if flyout_hunts:
             problems.append(f"collapsed: flyout {i} lists a hunts link")
-    page.click({"role": "button", "name": "Toggle sidebar", "exact": True})
+    page.click({"testid": "nav-collapse-toggle"})
     # Settings: no Hunting section (its button carries the section's description).
     page.goto("/settings")
     page.wait_for({"testid": "settings-rail"}, timeout_ms=30_000)

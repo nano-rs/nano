@@ -6,6 +6,7 @@
  */
 
 import { useState, useEffect, useCallback } from 'react';
+import { enclaveStorageKey } from '@/lib/enclave-isolation';
 
 const STORAGE_KEY = 'nanosiem_recently_viewed_dashboards';
 const MAX_RECENT_DASHBOARDS = 10;
@@ -24,7 +25,7 @@ export interface RecentDashboard {
  */
 function getStoredDashboards(): RecentDashboard[] {
   try {
-    const stored = localStorage.getItem(STORAGE_KEY);
+    const stored = localStorage.getItem(enclaveStorageKey(STORAGE_KEY));
     if (!stored) return [];
     const parsed = JSON.parse(stored);
     // Validate structure
@@ -46,7 +47,7 @@ function getStoredDashboards(): RecentDashboard[] {
  */
 function saveStoredDashboards(dashboards: RecentDashboard[]): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(dashboards));
+    localStorage.setItem(enclaveStorageKey(STORAGE_KEY), JSON.stringify(dashboards));
   } catch {
     // Ignore storage errors (e.g., quota exceeded)
   }

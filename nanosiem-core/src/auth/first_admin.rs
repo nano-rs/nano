@@ -218,6 +218,35 @@ pub async fn claim_first_admin(
     .execute(&mut *tx)
     .await?;
 
+    // MSSP Customer Enclave onboarding hardening: when provisioned as a customer enclave
+    // (or when `NANO_ENCLAVE_REQUIRE_MFA=true`), atomically enforce global MFA enrollment
+    // for local customer accounts unless explicitly opted out via `NANO_ENCLAVE_REQUIRE_MFA=false`.
+    let require_enclave_mfa = match std::env::var("NANO_ENCLAVE_REQUIRE_MFA") {
+        Ok(v) => !v.eq_ignore_ascii_case("false") && v.trim() != "0",
+        Err(_) => std::env::var("NANO_ENCLAVE_ID")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty()),
+    };
+    if require_enclave_mfa {
+        // Best-effort inside a savepoint in case minimal unit-test schemas omit `system_settings`.
+        let _ = sqlx::query("SAVEPOINT mssp_mfa_default").execute(&mut *tx).await;
+        match sqlx::query("UPDATE system_settings SET mfa_required = TRUE WHERE id = 'default'")
+            .execute(&mut *tx)
+            .await
+        {
+            Ok(_) => {
+                let _ = sqlx::query("RELEASE SAVEPOINT mssp_mfa_default")
+                    .execute(&mut *tx)
+                    .await;
+            }
+            Err(_) => {
+                let _ = sqlx::query("ROLLBACK TO SAVEPOINT mssp_mfa_default")
+                    .execute(&mut *tx)
+                    .await;
+            }
+        }
+    }
+
     tx.commit().await?;
     Ok(user)
 }

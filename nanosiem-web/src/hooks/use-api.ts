@@ -676,6 +676,7 @@ export function useTestLogSourceVrl() {
       sampleLog,
       extensionVrl,
       logSourceId,
+      ocsfAutoNormalize,
     }: {
       vrlCode: string;
       sampleLog: string;
@@ -683,7 +684,9 @@ export function useTestLogSourceVrl() {
       extensionVrl?: string;
       /** NAN-5079: attest a passing OCSF test of this source's stored generation. */
       logSourceId?: string;
-    }) => api.testLogSourceVrl(vrlCode, sampleLog, extensionVrl, logSourceId)
+      /** Run the automatic Rust OCSF post-pass (enum labels, casting, unmapped spill) after VRL. */
+      ocsfAutoNormalize?: boolean;
+    }) => api.testLogSourceVrl(vrlCode, sampleLog, extensionVrl, logSourceId, ocsfAutoNormalize)
   );
 }
 

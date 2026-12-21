@@ -13,7 +13,7 @@ import '@fontsource/geist-mono/700.css';
 
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import App from './App.tsx';
+import AppEntry from '@/app-entry';
 import './index.css';
 import { toast } from 'sonner';
 import { watchForNewBuild } from './lib/build-update';
@@ -25,13 +25,20 @@ import { captureFrontendException, initSentry } from './lib/sentry';
 // this tab only) for Help > Report a bug. Nothing is sent anywhere.
 installSupportCapture();
 
-// NAN-5798: opt-in Sentry for local/e2e builds; a no-op unless the build set
-// VITE_NANO_SENTRY_DSN (release builds never do).
-startErrorTracking();
+const IS_MSSP_EDITION = import.meta.env.VITE_EDITION === 'mssp';
 
-// NAN-6097: zero-dependency opt-in Sentry Envelope v7 telemetry; a strict
-// no-op unless VITE_SENTRY_DSN is set.
-initSentry();
+// Standard SIEM Sentry clients only run outside the dedicated MSSP Command
+// Plane build (`src/mssp/entry.tsx` initializes the PII-scrubbed MSSP Sentry
+// client so the same DSN never gets duplicate error reports).
+if (!IS_MSSP_EDITION) {
+  // NAN-5798: opt-in Sentry for local/e2e builds; a no-op unless the build set
+  // VITE_NANO_SENTRY_DSN (release builds never do).
+  startErrorTracking();
+
+  // NAN-6097: zero-dependency opt-in Sentry Envelope v7 telemetry; a strict
+  // no-op unless VITE_SENTRY_DSN is set.
+  initSentry();
+}
 
 interface RootBoundaryState {
   hasError: boolean;
@@ -45,11 +52,13 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, RootBoundaryS
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
-    captureFrontendException(error, {
-      mechanism: 'react.error_boundary',
-      boundary: 'root',
-      componentStack: info.componentStack ?? '',
-    });
+    if (!IS_MSSP_EDITION) {
+      captureFrontendException(error, {
+        mechanism: 'react.error_boundary',
+        boundary: 'root',
+        componentStack: info.componentStack ?? '',
+      });
+    }
   }
 
   render(): ReactNode {
@@ -85,6 +94,6 @@ if (import.meta.env.PROD) {
 
 createRoot(document.getElementById('root')!).render(
   <RootErrorBoundary>
-    <App />
+    <AppEntry />
   </RootErrorBoundary>
 );

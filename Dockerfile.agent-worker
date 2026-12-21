@@ -34,8 +34,11 @@
 # Base: Pinned Rust toolchain with cargo-chef + cargo-auditable (matches Dockerfile)
 # -----------------------------------------------------------------------------
 FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS chef
+ARG TARGETARCH
 
-RUN cargo install cargo-chef --locked \
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-chef,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH}-chef,target=/usr/local/cargo/git,sharing=locked \
+    cargo install cargo-chef --locked \
     && cargo install cargo-auditable --locked --version 0.7.7 \
     && apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
@@ -43,6 +46,11 @@ RUN cargo install cargo-chef --locked \
     && rm -rf /var/lib/apt/lists/*
 
 ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+# Pin rustup to the digest-pinned base image's pre-installed toolchain so
+# `rust-toolchain.toml` (`channel = "1.100"`) after `COPY . .` never triggers
+# an unpinned rustup auto-install (e.g. 1.100.1) that busts `cargo chef cook`.
+ENV RUSTUP_TOOLCHAIN=1.100.0
+ENV RUSTUP_AUTO_INSTALL=0
 
 WORKDIR /app
 
@@ -58,24 +66,46 @@ RUN cargo chef prepare --recipe-path recipe.json
 # Stage 2: Builder - Cook dependencies, then compile nano-agent-worker & nano-shim
 # -----------------------------------------------------------------------------
 FROM chef AS builder
+ARG TARGETARCH
 
-COPY --from=planner /app/recipe.json recipe.json
+COPY .cargo ./.cargo
 COPY vendor ./vendor
+COPY --from=planner /app/recipe.json recipe.json
 
-RUN cargo chef cook --release --recipe-path recipe.json -p nano-agent-worker \
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-agent-worker,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH}-agent-worker,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=nano-target-${TARGETARCH}-agent-worker,target=/app/target,sharing=locked \
+    cargo chef cook --release --recipe-path recipe.json -p nano-agent-worker \
     && if [ -f nano-shim/Cargo.toml ]; then \
         cargo chef cook --release --recipe-path recipe.json -p nano-shim; \
     fi
 
 COPY . .
 
-RUN cargo update --workspace --offline \
-    && cargo auditable build --release --locked -p nano-agent-worker --bin nano-agent-worker \
-    && if [ -f nano-shim/Cargo.toml ]; then \
-        cargo auditable build --release --locked -p nano-shim --bin nano-shim; \
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-agent-worker,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH}-agent-worker,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=nano-target-${TARGETARCH}-agent-worker,target=/app/target,sharing=locked \
+    set -eu; \
+    mkdir -p /out; \
+    cargo update --workspace --offline || cargo update --workspace; \
+    cargo fetch --locked; \
+    tree_out=$(cargo tree --workspace --depth 0 --prefix none --offline); \
+    pkgs=$(printf '%s\n' "$tree_out" | awk 'NF && !seen[$1]++ {printf " -p %s", $1}'); \
+    test -n "$pkgs" || { echo "error: failed to discover workspace packages" >&2; exit 1; }; \
+    for vm in vendor/*/Cargo.toml; do \
+        [ -f "$vm" ] || continue; \
+        vpkg=$(awk -F'"' '/^name[[:space:]]*=/ {print $2; exit}' "$vm"); \
+        [ -n "$vpkg" ] && pkgs="$pkgs -p $vpkg"; \
+    done; \
+    cargo clean --release --offline $pkgs; \
+    rm -f /app/target/release/nano-agent-worker /app/target/release/nano-shim; \
+    if [ -f nano-shim/Cargo.toml ]; then \
+        cargo auditable build --release --locked -p nano-agent-worker --bin nano-agent-worker \
+        && cargo auditable build --release --locked -p nano-shim --bin nano-shim; \
     else \
-        cargo auditable build --release --locked -p nano-agent-worker --bin nano-shim; \
-    fi
+        cargo auditable build --release --locked -p nano-agent-worker --bin nano-agent-worker --bin nano-shim; \
+    fi; \
+    cp /app/target/release/nano-agent-worker /app/target/release/nano-shim /out/
 
 # -----------------------------------------------------------------------------
 # Stage 3: CLI Installer - Node.js 22 LTS + pinned @anthropic-ai/claude-code & @openai/codex
@@ -145,8 +175,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd -r -u 1000 -g 999 -d /var/lib/nano-worker -s /usr/sbin/nologin nanocli
 
 # Copy compiled Rust enclave binaries.
-COPY --from=builder /app/target/release/nano-agent-worker /usr/local/bin/nano-agent-worker
-COPY --from=builder /app/target/release/nano-shim /usr/local/bin/nano-shim
+COPY --from=builder /out/nano-agent-worker /usr/local/bin/nano-agent-worker
+COPY --from=builder /out/nano-shim /usr/local/bin/nano-shim
 RUN chmod 0755 /usr/local/bin/nano-agent-worker /usr/local/bin/nano-shim
 
 # Copy Node.js 22 LTS runtime binary ONLY (no npm/npx/corepack in the enclave)

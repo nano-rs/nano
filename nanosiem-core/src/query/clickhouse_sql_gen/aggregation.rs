@@ -238,15 +238,15 @@ impl ClickHouseSqlGenerator {
                             return format!(
                                 "arrayJoin(arrayFilter(x -> x IS NOT NULL, {})) AS {}",
                                 expr,
-                                escape_identifier(&element_alias(normalized))
+                                escape_identifier(&element_alias(&normalized))
                             );
                         }
                         // Wrap dynamic/JSON fields with toString() to match GROUP BY clause
                         // Always add explicit alias to ensure column name appears in output
                         if needs_cast {
-                            format!("toString({}) AS {}", expr, escape_identifier(normalized))
+                            format!("toString({}) AS {}", expr, escape_identifier(&normalized))
                         } else {
-                            format!("{} AS {}", expr, escape_identifier(normalized))
+                            format!("{} AS {}", expr, escape_identifier(&normalized))
                         }
                     })
                     .collect();
@@ -265,7 +265,7 @@ impl ClickHouseSqlGenerator {
                     // expression would apply arrayJoin to the alias (a
                     // scalar) and fail; the alias is the joined element.
                     if self.stats_by_field_is_array(f) {
-                        return escape_identifier(&element_alias(by_field_output_name(f, self)));
+                        return escape_identifier(&element_alias(by_field_output_name(f, self).as_ref()));
                     }
                     let (expr, needs_cast) = field_to_sql_expr(f, self);
                     // Wrap dynamic/JSON fields with toString() to avoid ClickHouse GROUP BY type errors
@@ -281,7 +281,7 @@ impl ClickHouseSqlGenerator {
 
         // NAN-4295: per-element by-fields carry a private alias (see above);
         // the outer subquery names them back, first, in by-clause order.
-        let element_fields: Vec<&str> = group_by
+        let element_fields: Vec<std::borrow::Cow<'_, str>> = group_by
             .unwrap_or_default()
             .iter()
             .filter(|f| self.stats_by_field_is_array(f))
@@ -344,7 +344,7 @@ impl ClickHouseSqlGenerator {
             return false;
         }
         let canonical = self.canonicalize_field(field);
-        (self.profile.is_array_field(canonical) || super::is_array_column(canonical))
+        (self.profile.is_array_field(canonical.as_ref()) || super::is_array_column(canonical.as_ref()))
             && !field_to_sql_expr(field, self).1
     }
 

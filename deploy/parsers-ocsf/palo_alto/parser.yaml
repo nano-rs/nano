@@ -399,13 +399,34 @@ parser_vrl: |
   if proto == "gre" { proto_num = 47 }
   if proto == "esp" { proto_num = 50 }
 
-  # ---- endpoints ----
+  # ---- endpoints (validate ISO-2 country; map ISO-3; omit IP ranges / Reserved for GeoIP) ----
+  iso3_map = {
+      "USA": "US", "GBR": "GB", "DEU": "DE", "FRA": "FR", "CAN": "CA", "AUS": "AU",
+      "CHN": "CN", "JPN": "JP", "IND": "IN", "BRA": "BR", "RUS": "RU", "NLD": "NL",
+      "KOR": "KR", "ITA": "IT", "ESP": "ES", "SWE": "SE", "CHE": "CH", "NOR": "NO",
+      "FIN": "FI", "DNK": "DK", "POL": "PL", "IRL": "IE", "SGP": "SG", "HKG": "HK",
+      "TWN": "TW", "MEX": "MX", "ZAF": "ZA", "ISR": "IL", "ARE": "AE", "UKR": "UA",
+      "TUR": "TR", "IDN": "ID", "VNM": "VN", "THA": "TH", "MYS": "MY", "PHL": "PH",
+      "NZL": "NZ", "ARG": "AR", "COL": "CO", "CHL": "CL", "CZE": "CZ", "AUT": "AT",
+      "BEL": "BE", "PRT": "PT", "ROU": "RO", "HUN": "HU", "GRC": "GR", "IRN": "IR",
+      "PRK": "KP"
+  }
+  sc_up = upcase(strip_whitespace(src_country))
+  sc_mapped = to_string(get(iso3_map, [sc_up]) ?? "") ?? ""
+  if sc_mapped != "" { sc_up = sc_mapped }
+  sc_valid = match(sc_up, r'^[A-Z]{2}$') && sc_up != "XX" && sc_up != "ZZ" && sc_up != "R1"
+
+  dc_up = upcase(strip_whitespace(dst_country))
+  dc_mapped = to_string(get(iso3_map, [dc_up]) ?? "") ?? ""
+  if dc_mapped != "" { dc_up = dc_mapped }
+  dc_valid = match(dc_up, r'^[A-Z]{2}$') && dc_up != "XX" && dc_up != "ZZ" && dc_up != "R1"
+
   src = {}
   if src_ip != "" && src_ip != "0.0.0.0" { src.ip = downcase(src_ip) }
   if src_port > 0 { src.port = src_port }
   if src_zone != "" { src.zone = src_zone }
   if src_if != "" { src.interface_name = src_if }
-  if src_country != "" { src.location = { "country": src_country } }
+  if sc_valid { src.location = { "country": sc_up } }
   if gp_host != "" { src.hostname = gp_host }
 
   dst = {}
@@ -413,7 +434,7 @@ parser_vrl: |
   if dst_port > 0 { dst.port = dst_port }
   if dst_zone != "" { dst.zone = dst_zone }
   if dst_if != "" { dst.interface_name = dst_if }
-  if dst_country != "" { dst.location = { "country": dst_country } }
+  if dc_valid { dst.location = { "country": dc_up } }
   if app_name != "" { dst.svc_name = app_name }
 
   metadata = {
@@ -452,6 +473,8 @@ parser_vrl: |
   if gp_private_ip != "" && gp_private_ip != "0.0.0.0" { unmapped.gp_private_ip = gp_private_ip }
   if hip_name != "" { unmapped.hip_match_name = hip_name }
   if cfg_path != "" { unmapped.config_path = cfg_path }
+  if src_country != "" && !sc_valid { unmapped.src_country_raw = src_country }
+  if dst_country != "" && !dc_valid { unmapped.dst_country_raw = dst_country }
   if log_type == "" { unmapped.parse_status = "no_panos_log_type" }
 
   obs = []

@@ -1,0 +1,100 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "nano-cf-mssp-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "observability": {
+    "enabled": true
+  },
+  // Serve compiled nano-mssp-ui / nanosiem-web static assets at $0 container compute cost.
+  // Build the UI bundle into ./public before deploying, or omit assets for API-only edge.
+  // "assets": {
+  //   "directory": "./public",
+  //   "binding": "ASSETS",
+  //   "not_found_handling": "single-page-application"
+  // },
+  "containers": [
+    {
+      "class_name": "EnclaveContainerStd1DO",
+      "image": "./container/Dockerfile",
+      "instance_type": "standard-1",
+      "max_instances": 500
+    },
+    {
+      "class_name": "EnclaveContainerStd2DO",
+      "image": "./container/Dockerfile",
+      "instance_type": "standard-2",
+      "max_instances": 250
+    },
+    {
+      "class_name": "EnclaveContainerStd3DO",
+      "image": "./container/Dockerfile",
+      "instance_type": "standard-3",
+      "max_instances": 100
+    },
+    {
+      "class_name": "EnclaveContainerStd4DO",
+      "image": "./container/Dockerfile",
+      "instance_type": "standard-4",
+      "max_instances": 50
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ENCLAVE_REGISTRY",
+        "class_name": "EnclaveRegistryDO"
+      },
+      {
+        "name": "ENCLAVE_WAL",
+        "class_name": "EnclaveWalDO"
+      },
+      {
+        "name": "ENCLAVE_CONTAINER",
+        "class_name": "EnclaveContainerStd1DO"
+      },
+      {
+        "name": "ENCLAVE_CONTAINER_STD1",
+        "class_name": "EnclaveContainerStd1DO"
+      },
+      {
+        "name": "ENCLAVE_CONTAINER_STD2",
+        "class_name": "EnclaveContainerStd2DO"
+      },
+      {
+        "name": "ENCLAVE_CONTAINER_STD3",
+        "class_name": "EnclaveContainerStd3DO"
+      },
+      {
+        "name": "ENCLAVE_CONTAINER_STD4",
+        "class_name": "EnclaveContainerStd4DO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "EnclaveRegistryDO",
+        "EnclaveWalDO",
+        "EnclaveContainerStd1DO",
+        "EnclaveContainerStd2DO",
+        "EnclaveContainerStd3DO",
+        "EnclaveContainerStd4DO"
+      ]
+    }
+  ],
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  "vars": {
+    "SPIFFE_TRUST_DOMAIN": "cloud.nano.rs"
+    // Optional per-cell regional placement (set per regional cell deploy, e.g. via Pulumi):
+    // - "DO_LOCATION_HINT": "enam" | "wnam" | "oc" | "weur" | "eeur" | "apac" (US / AU / APAC latency)
+    // - "DO_JURISDICTION": "eu" | "fedramp" (strict legal residency; omit DO_LOCATION_HINT when set)
+  }
+  // Secrets (set via `wrangler secret put` or `cf workers secrets put`, NEVER committed):
+  // - CF_EDGE_DRIVER_TOKEN (>=32 chars, shared with nano-mssp-control-plane)
+  // - EDGE_PUBLIC_URL (e.g. https://cloud.nano.rs)
+}

@@ -130,7 +130,12 @@ impl PrettyPrint for SearchExpr {
                 op,
                 function,
             } => {
-                format!("{}{}{}", field, op.as_str(), function.pretty_print())
+                format!(
+                    "{}{}{}",
+                    emit_field(field),
+                    op.as_str(),
+                    function.pretty_print()
+                )
             }
             SearchExpr::InList {
                 field,
@@ -139,13 +144,14 @@ impl PrettyPrint for SearchExpr {
             } => {
                 let values_str = values
                     .iter()
-                    .map(|v| format_value_for_filter(v))
+                    .map(format_value_for_filter)
                     .collect::<Vec<_>>()
                     .join(", ");
+                let field_str = emit_field(field);
                 if *negated {
-                    format!("{} NOT IN ({})", field, values_str)
+                    format!("{} NOT IN ({})", field_str, values_str)
                 } else {
-                    format!("{} IN ({})", field, values_str)
+                    format!("{} IN ({})", field_str, values_str)
                 }
             }
             SearchExpr::And(_, _)
@@ -208,7 +214,7 @@ impl PrettyPrint for SearchExpr {
                 };
                 format!(
                     "{} {}IN [{}{}]",
-                    field,
+                    emit_field(field),
                     not_str,
                     ds_prefix,
                     subsearch.pretty_print()

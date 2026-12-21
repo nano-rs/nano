@@ -139,13 +139,10 @@ type Key = (String, String);
 /// Normalized ledger key: tenant as the forge bridge stores it (`default` when empty)
 /// and the parser name lowercased (the forge bridge keys tracked parsers the same way).
 pub fn ledger_key(tenant_id: &str, parser_name: &str) -> Key {
-    let tenant = tenant_id.trim();
-    let tenant = if tenant.is_empty() {
-        crate::ingest::fingerprint::DEFAULT_TENANT_ID
-    } else {
-        tenant
-    };
-    (tenant.to_string(), parser_name.trim().to_ascii_lowercase())
+    (
+        crate::ingest::forge_bridge::normalize_tenant_id(tenant_id),
+        parser_name.trim().to_ascii_lowercase(),
+    )
 }
 
 /// See the module docs.
@@ -178,7 +175,26 @@ impl ForgeControlLedger {
             Ok(bytes) => match serde_json::from_slice::<PersistedLedger>(&bytes) {
                 Ok(doc) => {
                     for row in doc.entries {
-                        entries.insert(ledger_key(&row.tenant_id, &row.parser_name), row.entry);
+                        let key = ledger_key(&row.tenant_id, &row.parser_name);
+                        entries
+                            .entry(key)
+                            .and_modify(|existing: &mut LedgerEntry| {
+                                existing.active_revision =
+                                    match (existing.active_revision, row.entry.active_revision) {
+                                        (Some(a), Some(b)) => Some(a.max(b)),
+                                        (a, b) => a.or(b),
+                                    };
+                                existing.tombstone_revision = match (
+                                    existing.tombstone_revision,
+                                    row.entry.tombstone_revision,
+                                ) {
+                                    (Some(a), Some(b)) => Some(a.max(b)),
+                                    (a, b) => a.or(b),
+                                };
+                                existing.updated_at_ms =
+                                    existing.updated_at_ms.max(row.entry.updated_at_ms);
+                            })
+                            .or_insert(row.entry);
                     }
                 }
                 Err(err) => {
@@ -345,11 +361,13 @@ impl ForgeControlLedger {
     }
 
     pub fn status(&self, tenant_filter: Option<&str>) -> Vec<ForgeControlStatus> {
+        let norm_filter =
+            tenant_filter.map(crate::ingest::forge_bridge::normalize_tenant_id);
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|((t, _), _)| tenant_filter.is_none_or(|f| f == t))
+            .filter(|((t, _), _)| norm_filter.as_deref().is_none_or(|f| f == t))
             .map(|((t, n), e)| ForgeControlStatus {
                 tenant_id: t.clone(),
                 parser_name: n.clone(),
@@ -624,5 +642,55 @@ mod tests {
         assert!(m.contains_key(&("t".to_string(), "a".to_string())));
         assert!(m.contains_key(&("t".to_string(), "b".to_string())));
         assert!(!m.contains_key(&("t".to_string(), "c".to_string())));
+    }
+
+    #[test]
+    fn rc3_ws3_ledger_normalizes_mixed_case_tenants_and_merges_legacy_entries_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = ForgeControlLedger::load(dir.path());
+        l.record_promote("Acme", "vpn_ocsf", Some(5)).unwrap();
+        assert!(
+            l.check_promote("acme", "vpn_ocsf", Some(4), None, false)
+                .is_err(),
+            "stale lowercase promote must be rejected against mixed-case Acme ledger entry"
+        );
+        assert_eq!(l.status(Some("ACME")).len(), 1);
+        assert_eq!(l.status(Some("acme"))[0].tenant_id, "acme");
+
+        // Simulate a pre-upgrade ledger file containing both `"Acme"` (tombstone 7) and `"acme"` (active 3).
+        let legacy_doc = serde_json::json!({
+            "version": 1,
+            "entries": [
+                {
+                    "tenant_id": "Acme",
+                    "parser_name": "vpn_ocsf",
+                    "active_revision": null,
+                    "tombstone_revision": 7,
+                    "updated_at_ms": 200
+                },
+                {
+                    "tenant_id": "acme",
+                    "parser_name": "vpn_ocsf",
+                    "active_revision": 3,
+                    "tombstone_revision": null,
+                    "updated_at_ms": 100
+                }
+            ]
+        });
+        fs::write(
+            dir.path().join(FORGE_CONTROL_LEDGER_FILENAME),
+            serde_json::to_vec(&legacy_doc).unwrap(),
+        )
+        .unwrap();
+        let reloaded = ForgeControlLedger::load(dir.path());
+        let merged = reloaded.get("acme", "vpn_ocsf").unwrap();
+        assert_eq!(merged.tombstone_revision, Some(7));
+        assert_eq!(merged.active_revision, Some(3));
+        assert!(
+            reloaded
+                .check_promote("acme", "vpn_ocsf", Some(5), None, false)
+                .is_err(),
+            "merged tombstone must still guard older promotes"
+        );
     }
 }

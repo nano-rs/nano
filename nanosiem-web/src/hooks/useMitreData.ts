@@ -3,6 +3,7 @@
 /** React Query hooks for the ATT&CK catalog and coverage data. */
 
 import { authenticatedFetch } from '@/lib/authenticated-fetch';
+import { getServiceUrl } from '@/lib/api/utils';
 import { useQuery } from '@tanstack/react-query';
 
 import type { CoverageFilters, MitreCoverageResponse } from '@/components/mitre/types';
@@ -59,12 +60,10 @@ interface MitreDataResponse {
   sync_state?: MitreSyncState | null;
 }
 
-const API_BASE_URL = import.meta.env.VITE_API_URL ?? '';
-
 async function fetchJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers({ 'Content-Type': 'application/json' });
   new Headers(init.headers).forEach((value, key) => headers.set(key, value));
-  const response = await authenticatedFetch(path, `${API_BASE_URL}${path}`, {
+  const response = await authenticatedFetch(path, `${getServiceUrl(path)}${path}`, {
     ...init,
     headers,
   });

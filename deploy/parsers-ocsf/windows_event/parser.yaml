@@ -48,68 +48,365 @@ parser_vrl: |
       }
   } else {
       p = object!(parsed)
+      wl = object(p.winlog) ?? {}
       ed = object(p.event_data) ?? {}
-      eid = to_int(p.event_id) ?? 0
+      if length(ed) == 0 { ed = object(p.EventData) ?? {} }
+      if length(ed) == 0 { ed = object(wl.event_data) ?? {} }
+      if length(ed) == 0 { ed = object(p.user_data) ?? {} }
+      if length(ed) == 0 { ed = object(wl.user_data) ?? {} }
 
-      computer = downcase(string(p.computer) ?? string(p.host) ?? "")
+      eid = to_int(p.event_id) ?? 0
+      if eid == 0 { eid = to_int(p.EventID) ?? 0 }
+      if eid == 0 { eid = to_int(wl.event_id) ?? 0 }
+
+      computer = downcase(string(p.computer) ?? "")
+      if computer == "" { computer = downcase(string(p.Computer) ?? "") }
+      if computer == "" { computer = downcase(string(p.Hostname) ?? "") }
+      if computer == "" { computer = downcase(string(wl.computer_name) ?? "") }
+      if computer == "" {
+          if is_object(p.host) {
+              computer = downcase(string(object!(p.host).name) ?? "")
+          } else {
+              computer = downcase(string(p.host) ?? "")
+          }
+      }
+
+      channel = string(p.channel) ?? ""
+      if channel == "" { channel = string(p.Channel) ?? "" }
+      if channel == "" { channel = string(wl.channel) ?? "" }
+      if channel == "" { channel = "Security" }
+
+      provider_name = string(p.provider_name) ?? ""
+      if provider_name == "" { provider_name = string(p.ProviderName) ?? "" }
+      if provider_name == "" { provider_name = string(p.SourceName) ?? "" }
+      if provider_name == "" { provider_name = string(wl.provider_name) ?? "" }
+      if provider_name == "" { provider_name = "Microsoft-Windows-Security-Auditing" }
+
+      record_id = to_string(p.record_id) ?? ""
+      if record_id == "" { record_id = to_string(p.EventRecordID) ?? "" }
+      if record_id == "" { record_id = to_string(wl.record_id) ?? "" }
 
       # human-readable Windows message if present, else the raw JSON
       msg = string(p.message) ?? ""
+      if msg == "" { msg = string(p.Message) ?? "" }
       if msg == "" { msg = raw_log }
 
       # ---- event time (top-level ISO8601) -> epoch ms ----
       time_ms = 0
       ts_str = string(p.timestamp) ?? ""
+      if ts_str == "" { ts_str = string(p."@timestamp") ?? "" }
+      if ts_str == "" { ts_str = string(p.EventTime) ?? "" }
+      if ts_str == "" { ts_str = string(p.TimeCreated) ?? "" }
       if ts_str != "" {
           t, terr = parse_timestamp(ts_str, "%+")
-          if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
+          if terr == null {
+              time_ms = to_unix_timestamp(t, unit: "milliseconds")
+          } else {
+              tn, tnerr = parse_timestamp(ts_str, "%Y-%m-%d %H:%M:%S%.f")
+              if tnerr != null { tn, tnerr = parse_timestamp(ts_str, "%Y-%m-%d %H:%M:%S") }
+              if tnerr != null { tn, tnerr = parse_timestamp(ts_str, "%Y-%m-%dT%H:%M:%S%.f") }
+              if tnerr != null { tn, tnerr = parse_timestamp(ts_str, "%Y-%m-%dT%H:%M:%S") }
+              if tnerr == null { time_ms = to_unix_timestamp(tn, unit: "milliseconds") }
+          }
       }
 
-      ocsf = {}
+      # ---- common actors / targets (also check flat NXLog top-level fallbacks) ----
+      subj_user = downcase(string(ed.SubjectUserName) ?? string(p.SubjectUserName) ?? "")
+      subj_domain = downcase(string(ed.SubjectDomainName) ?? string(p.SubjectDomainName) ?? "")
+      subj_sid = string(ed.SubjectUserSid) ?? string(p.SubjectUserSid) ?? ""
+      tgt_user = downcase(string(ed.TargetUserName) ?? string(p.TargetUserName) ?? "")
+      tgt_domain = downcase(string(ed.TargetDomainName) ?? string(p.TargetDomainName) ?? "")
+      tgt_sid = string(ed.TargetUserSid) ?? string(p.TargetUserSid) ?? ""
+      if tgt_sid == "" { tgt_sid = string(ed.TargetSid) ?? string(p.TargetSid) ?? "" }
+      actor_user = { "name": subj_user, "domain": subj_domain, "uid": subj_sid }
+      device = { "hostname": computer, "type_id": 0 }
+      um = {}
+      if computer != "" { um = set!(um, ["host_name"], computer) }
 
-      if eid == 4688 {
-          # Process Creation -> Process Activity 1007 (Launch)
-          npn = string(ed.NewProcessName) ?? ""
+      ocsf = {}
+      wants_host_profile = true
+
+      if eid == 4688 || eid == 4689 {
+          # Process Creation / Termination -> Process Activity 1007
+          npn = string(ed.NewProcessName) ?? string(p.NewProcessName) ?? ""
+          if eid == 4689 { npn = string(ed.ProcessName) ?? string(p.ProcessName) ?? "" }
           proc_name = ""
           nm, nmerr = parse_regex(npn, r'(?P<b>[^\\/]+)$')
           if nmerr == null { proc_name = string(nm.b) ?? "" }
-          ppn = string(ed.ParentProcessName) ?? ""
+          ppn = string(ed.ParentProcessName) ?? string(p.ParentProcessName) ?? ""
           parent_name = ""
           pm, pmerr = parse_regex(ppn, r'(?P<b>[^\\/]+)$')
           if pmerr == null { parent_name = string(pm.b) ?? "" }
+
+          activity_id = 1
+          activity_name = "Launch"
+          if eid == 4689 { activity_id = 2; activity_name = "Terminate" }
+
+          raw_new_pid = ed.NewProcessId
+          if raw_new_pid == null { raw_new_pid = p.NewProcessId }
+          raw_proc_pid = ed.ProcessId
+          if raw_proc_pid == null { raw_proc_pid = p.ProcessId }
+          new_pid = parse_int(to_string(raw_new_pid) ?? "0") ?? to_int(raw_new_pid) ?? 0
+          if new_pid == 0 { new_pid = parse_int(to_string(raw_proc_pid) ?? "0") ?? to_int(raw_proc_pid) ?? 0 }
+          parent_pid = parse_int(to_string(raw_proc_pid) ?? "0") ?? to_int(raw_proc_pid) ?? 0
 
           ocsf.class_uid = 1007
           ocsf.class_name = "Process Activity"
           ocsf.category_uid = 1
           ocsf.category_name = "System Activity"
-          ocsf.activity_id = 1
-          ocsf.activity_name = "Launch"
-          # OCSF 1007: top-level `process` (REQUIRED) = the SUBJECT (the new
-          # process); `actor.process` = the PARENT/initiator.
-          ocsf.process = {
+          ocsf.activity_id = activity_id
+          ocsf.activity_name = activity_name
+          proc_obj = {
               "name": proc_name,
-              "cmd_line": string(ed.CommandLine) ?? "",
-              "pid": parse_int(string(ed.NewProcessId) ?? "0") ?? 0,
+              "cmd_line": string(ed.CommandLine) ?? string(p.CommandLine) ?? "",
+              "pid": new_pid,
               "file": { "name": proc_name, "path": npn, "type_id": 1 }
           }
-          actor_user = {
-              "name": downcase(string(ed.SubjectUserName) ?? ""),
-              "domain": downcase(string(ed.SubjectDomainName) ?? ""),
-              "uid": string(ed.SubjectUserSid) ?? ""
-          }
-          ocsf.actor = {
-              "process": {
+          actor = { "user": actor_user }
+          if eid == 4688 {
+              parent_proc = {
                   "name": parent_name,
-                  "pid": parse_int(string(ed.ProcessId) ?? "0") ?? 0,
+                  "pid": parent_pid,
                   "file": { "name": parent_name, "path": ppn, "type_id": 1 }
-              },
-              "user": actor_user
+              }
+              proc_obj = set!(proc_obj, ["parent_process"], parent_proc)
+              actor = set!(actor, ["process"], parent_proc)
           }
-          ocsf.device = { "hostname": computer }
+          ocsf.process = proc_obj
+          ocsf.actor = actor
+          ocsf.device = device
           ocsf.status_id = 1
           ocsf.status = "Success"
           ocsf.severity_id = 1
           ocsf.severity = "Informational"
+      } else if eid == 4697 || eid == 7045 {
+          # Windows Service Activity 201004 (win extension)
+          svc_name = string(ed.ServiceName) ?? string(p.ServiceName) ?? ""
+          svc_cmd = string(ed.ServiceFileName) ?? string(p.ServiceFileName) ?? ""
+          if svc_cmd == "" { svc_cmd = string(ed.ImagePath) ?? string(p.ImagePath) ?? "" }
+          svc_account = string(ed.ServiceAccount) ?? string(p.ServiceAccount) ?? ""
+          if svc_account == "" { svc_account = string(ed.AccountName) ?? string(p.AccountName) ?? "" }
+
+          ocsf.class_uid = 201004
+          ocsf.class_name = "Windows Service Activity"
+          ocsf.category_uid = 1
+          ocsf.category_name = "System Activity"
+          ocsf.activity_id = 1
+          ocsf.activity_name = "Create"
+          ocsf.win_service = { "name": svc_name, "cmd_line": svc_cmd, "service_start_name": svc_account }
+          ocsf.actor = { "user": actor_user }
+          ocsf.device = device
+          ocsf.status_id = 1
+          ocsf.status = "Success"
+          ocsf.severity_id = 3
+          ocsf.severity = "Medium"
+          if svc_name != "" { um = set!(um, ["service_name"], svc_name) }
+      } else if eid == 4698 || eid == 4699 || eid == 4700 || eid == 4701 || eid == 4702 {
+          # Scheduled Job Activity 1006
+          activity_id = 1
+          activity_name = "Create"
+          if eid == 4699 { activity_id = 3; activity_name = "Delete" }
+          if eid == 4700 { activity_id = 4; activity_name = "Enable" }
+          if eid == 4701 { activity_id = 5; activity_name = "Disable" }
+          if eid == 4702 { activity_id = 2; activity_name = "Update" }
+
+          task_name = string(ed.TaskName) ?? string(p.TaskName) ?? ""
+          leaf = task_name
+          lm, lmerr = parse_regex(task_name, r'(?P<b>[^\\/]+)$')
+          if lmerr == null { leaf = string(lm.b) ?? leaf }
+
+          ocsf.class_uid = 1006
+          ocsf.class_name = "Scheduled Job Activity"
+          ocsf.category_uid = 1
+          ocsf.category_name = "System Activity"
+          ocsf.activity_id = activity_id
+          ocsf.activity_name = activity_name
+          ocsf.job = {
+              "name": leaf,
+              "file": { "name": leaf, "path": task_name, "type_id": 1 }
+          }
+          ocsf.actor = { "user": actor_user }
+          ocsf.device = device
+          ocsf.status_id = 1
+          ocsf.status = "Success"
+          ocsf.severity_id = 1
+          ocsf.severity = "Informational"
+      } else if eid == 4720 || eid == 4722 || eid == 4723 || eid == 4724 || eid == 4725 || eid == 4726 || eid == 4738 || eid == 4740 || eid == 4767 {
+          # User Management 3007
+          activity_id = 99
+          activity_name = "Other"
+          if eid == 4720 { activity_id = 1; activity_name = "Create" }
+          if eid == 4738 { activity_id = 2; activity_name = "Update" }
+          if eid == 4726 { activity_id = 3; activity_name = "Delete" }
+          if eid == 4722 { activity_id = 4; activity_name = "Enable" }
+          if eid == 4725 { activity_id = 5; activity_name = "Disable" }
+          if eid == 4740 { activity_id = 6; activity_name = "Lock" }
+          if eid == 4767 { activity_id = 7; activity_name = "Unlock" }
+          if eid == 4723 { activity_id = 8; activity_name = "Password Change" }
+          if eid == 4724 { activity_id = 9; activity_name = "Password Reset" }
+
+          ocsf.class_uid = 3007
+          ocsf.class_name = "User Management"
+          ocsf.category_uid = 3
+          ocsf.category_name = "Identity & Access Management"
+          ocsf.activity_id = activity_id
+          ocsf.activity_name = activity_name
+          ocsf.user = { "name": tgt_user, "domain": tgt_domain, "uid": tgt_sid }
+          ocsf.actor = { "user": actor_user }
+          ocsf.device = device
+          ocsf.status_id = 1
+          ocsf.status = "Success"
+          ocsf.severity_id = 1
+          ocsf.severity = "Informational"
+          if eid == 4740 { ocsf.severity_id = 3; ocsf.severity = "Medium" }
+      } else if eid == 4728 || eid == 4732 || eid == 4756 || eid == 4729 || eid == 4733 || eid == 4757 {
+          # Group Management 3006
+          activity_id = 3
+          activity_name = "Add User"
+          if eid == 4729 || eid == 4733 || eid == 4757 { activity_id = 4; activity_name = "Remove User" }
+
+          member = string(ed.MemberName) ?? string(p.MemberName) ?? ""
+          member_sid = string(ed.MemberSid) ?? string(p.MemberSid) ?? ""
+
+          ocsf.class_uid = 3006
+          ocsf.class_name = "Group Management"
+          ocsf.category_uid = 3
+          ocsf.category_name = "Identity & Access Management"
+          ocsf.activity_id = activity_id
+          ocsf.activity_name = activity_name
+          ocsf.group = { "name": tgt_user, "uid": tgt_sid, "domain": tgt_domain }
+          ocsf.user = { "name": downcase(member), "uid": member_sid, "domain": tgt_domain }
+          ocsf.actor = { "user": actor_user }
+          ocsf.device = device
+          ocsf.status_id = 1
+          ocsf.status = "Success"
+          ocsf.severity_id = 3
+          ocsf.severity = "Medium"
+      } else if eid == 4657 {
+          # Registry Value Activity 201002 (win extension)
+          key_path = string(ed.ObjectName) ?? string(p.ObjectName) ?? ""
+          value_name = string(ed.ObjectValueName) ?? string(p.ObjectValueName) ?? ""
+          op = string(ed.OperationType) ?? string(p.OperationType) ?? ""
+          activity_id = 3
+          activity_name = "Modify"
+          if op == "%%1905" { activity_id = 2; activity_name = "Set" }
+          if op == "%%1906" { activity_id = 4; activity_name = "Delete" }
+
+          raw_nv = ed.NewValue
+          if raw_nv == null { raw_nv = p.NewValue }
+          new_value = to_string(raw_nv) ?? ""
+          raw_pid4657 = ed.ProcessId
+          if raw_pid4657 == null { raw_pid4657 = p.ProcessId }
+          pid4657 = parse_int(to_string(raw_pid4657) ?? "0") ?? to_int(raw_pid4657) ?? 0
+
+          ocsf.class_uid = 201002
+          ocsf.class_name = "Registry Value Activity"
+          ocsf.category_uid = 1
+          ocsf.category_name = "System Activity"
+          ocsf.activity_id = activity_id
+          ocsf.activity_name = activity_name
+          ocsf.reg_value = { "name": value_name, "path": key_path, "data": new_value }
+          ocsf.actor = {
+              "user": actor_user,
+              "process": { "name": string(ed.ProcessName) ?? string(p.ProcessName) ?? "", "pid": pid4657 }
+          }
+          ocsf.device = device
+          ocsf.status_id = 1
+          ocsf.status = "Success"
+          ocsf.severity_id = 1
+          ocsf.severity = "Informational"
+      } else if eid == 4663 || eid == 5140 || eid == 5145 {
+          # File System Activity 1001
+          activity_id = 99
+          activity_name = "Access Attempt"
+          if eid == 5140 { activity_id = 14; activity_name = "Open" }
+          if eid == 5145 { activity_name = "Share Access Check" }
+
+          obj_path = string(ed.ObjectName) ?? string(p.ObjectName) ?? ""
+          if obj_path == "" { obj_path = string(ed.ShareLocalPath) ?? string(p.ShareLocalPath) ?? "" }
+          if obj_path == "" { obj_path = string(ed.ShareName) ?? string(p.ShareName) ?? "" }
+          if obj_path == "" { obj_path = string(ed.RelativeTargetName) ?? string(p.RelativeTargetName) ?? "" }
+          file_name = obj_path
+          fm, fmerr = parse_regex(obj_path, r'(?P<b>[^\\/]+)$')
+          if fmerr == null { file_name = string(fm.b) ?? file_name }
+          file_type_id = 1
+          if eid == 5140 { file_type_id = 2 }
+          raw_pid4663 = ed.ProcessId
+          if raw_pid4663 == null { raw_pid4663 = p.ProcessId }
+          pid4663 = parse_int(to_string(raw_pid4663) ?? "0") ?? to_int(raw_pid4663) ?? 0
+
+          ocsf.class_uid = 1001
+          ocsf.class_name = "File System Activity"
+          ocsf.category_uid = 1
+          ocsf.category_name = "System Activity"
+          ocsf.activity_id = activity_id
+          ocsf.activity_name = activity_name
+          ocsf.file = { "name": file_name, "path": obj_path, "type_id": file_type_id }
+          ocsf.actor = {
+              "user": actor_user,
+              "process": { "name": string(ed.ProcessName) ?? string(p.ProcessName) ?? "", "pid": pid4663 }
+          }
+          ocsf.device = device
+          ocsf.status_id = 1
+          ocsf.status = "Success"
+          ocsf.severity_id = 1
+          ocsf.severity = "Informational"
+          ip4663 = replace(downcase(string(ed.IpAddress) ?? string(p.IpAddress) ?? ""), "::ffff:", "")
+          if ip4663 != "" { um = set!(um, ["client_address"], ip4663) }
+          access = string(ed.AccessMask) ?? string(p.AccessMask) ?? ""
+          if access != "" { um = set!(um, ["details", "mode"], access) }
+      } else if eid == 1102 {
+          # Event Log Activity 1008 (audit log cleared)
+          ocsf.class_uid = 1008
+          ocsf.class_name = "Event Log Activity"
+          ocsf.category_uid = 1
+          ocsf.category_name = "System Activity"
+          ocsf.activity_id = 1
+          ocsf.activity_name = "Clear"
+          ocsf.log_name = channel
+          ocsf.log_provider = provider_name
+          clearer = subj_user
+          if clearer == "" { clearer = downcase(string(ed.UserName) ?? string(p.UserName) ?? "") }
+          clearer_domain = subj_domain
+          if clearer_domain == "" { clearer_domain = downcase(string(ed.DomainName) ?? string(p.DomainName) ?? "") }
+          clearer_sid = subj_sid
+          if clearer_sid == "" { clearer_sid = string(ed.UserSid) ?? string(p.UserSid) ?? "" }
+          ocsf.actor = { "user": { "name": clearer, "domain": clearer_domain, "uid": clearer_sid } }
+          ocsf.device = device
+          ocsf.status_id = 1
+          ocsf.status = "Success"
+          ocsf.severity_id = 4
+          ocsf.severity = "High"
+      } else if eid == 4104 {
+          # Script Activity 1009 (PowerShell script block logging)
+          script_text = string(ed.ScriptBlockText) ?? string(p.ScriptBlockText) ?? ""
+          script_path = string(ed.Path) ?? string(p.Path) ?? ""
+          script_name = script_path
+          sm, smerr = parse_regex(script_path, r'(?P<b>[^\\/]+)$')
+          if smerr == null { script_name = string(sm.b) ?? script_name }
+          if script_name == "" { script_name = "ScriptBlock" }
+
+          ocsf.class_uid = 1009
+          ocsf.class_name = "Script Activity"
+          ocsf.category_uid = 1
+          ocsf.category_name = "System Activity"
+          ocsf.activity_id = 1
+          ocsf.activity_name = "Execute"
+          ocsf.script = {
+              "name": script_name,
+              "type_id": 3,
+              "type": "PowerShell",
+              "uid": string(ed.ScriptBlockId) ?? string(p.ScriptBlockId) ?? "",
+              "script_content": { "value": script_text },
+              "file": { "name": script_name, "path": script_path, "type_id": 1 }
+          }
+          ocsf.actor = { "user": actor_user }
+          ocsf.device = device
+          ocsf.status_id = 1
+          ocsf.status = "Success"
+          ocsf.severity_id = 1
+          ocsf.severity = "Informational"
+          if script_text != "" { msg = script_text }
       } else if eid == 4672 {
           # Special Privileges Assigned -> Authorize Session 3003 (IAM),
           # activity 1 (Assign Privileges). Required: user + at_least_one of
@@ -124,14 +421,14 @@ parser_vrl: |
           ocsf.status = "Success"
           ocsf.severity_id = 1
           ocsf.severity = "Informational"
-          ocsf.user = { "name": downcase(string(ed.SubjectUserName) ?? ""), "domain": downcase(string(ed.SubjectDomainName) ?? ""), "uid": string(ed.SubjectUserSid) ?? "" }
-          priv_raw = strip_whitespace(string(ed.PrivilegeList) ?? "")
+          ocsf.user = actor_user
+          priv_raw = strip_whitespace(string(ed.PrivilegeList) ?? string(p.PrivilegeList) ?? "")
           privileges = []
           if priv_raw != "" { privileges = split(priv_raw, r'\s+') }
           ocsf.privileges = privileges
-          ocsf.device = { "hostname": computer }
-          ocsf.session = { "uid": string(ed.SubjectLogonId) ?? "" }
-      } else {
+          ocsf.device = device
+          ocsf.session = { "uid": string(ed.SubjectLogonId) ?? string(p.SubjectLogonId) ?? "" }
+      } else if eid == 4624 || eid == 4625 || eid == 4634 || eid == 4647 || eid == 4648 || eid == 4768 || eid == 4769 || eid == 4771 || eid == 4776 {
           # Authentication family -> 3002
           ocsf.class_uid = 3002
           ocsf.class_name = "Authentication"
@@ -144,21 +441,40 @@ parser_vrl: |
           status_str = "Success"
           severity_id = 1
           severity = "Informational"
-          if eid == 4624 { activity_id = 1; activity_name = "Logon" }
+          if eid == 4624 || eid == 4648 || eid == 4776 { activity_id = 1; activity_name = "Logon" }
           if eid == 4625 { activity_id = 1; activity_name = "Logon"; status_id = 2; status_str = "Failure"; severity_id = 2; severity = "Low" }
-          if eid == 4634 { activity_id = 2; activity_name = "Logoff" }
+          if eid == 4634 || eid == 4647 { activity_id = 2; activity_name = "Logoff" }
+          if eid == 4768 { activity_id = 3; activity_name = "Authentication Ticket" }
+          if eid == 4769 { activity_id = 4; activity_name = "Service Ticket Request" }
+          if eid == 4771 { activity_id = 6; activity_name = "Preauth"; status_id = 2; status_str = "Failure"; severity_id = 3; severity = "Medium" }
+
+          auth_err = to_string(ed.Status) ?? ""
+          if auth_err == "" { auth_err = to_string(p.Status) ?? "" }
+          if auth_err == "" { auth_err = to_string(ed.ResultCode) ?? "" }
+          if auth_err == "" { auth_err = to_string(p.ResultCode) ?? "" }
+          if auth_err == "" { auth_err = to_string(ed.ErrorCode) ?? "" }
+          if auth_err == "" { auth_err = to_string(p.ErrorCode) ?? "" }
+          auth_err_l = downcase(strip_whitespace(auth_err))
+          if (eid == 4768 || eid == 4769 || eid == 4776) && auth_err_l != "" && auth_err_l != "0" && auth_err_l != "0x0" && auth_err_l != "0x00" && auth_err_l != "0x00000000" {
+              status_id = 2
+              status_str = "Failure"
+              if severity_id < 3 { severity_id = 3; severity = "Medium" }
+          }
 
           # logon events carry the principal in Target*
-          uname = string(ed.TargetUserName) ?? ""
-          udom = string(ed.TargetDomainName) ?? ""
-          usid = string(ed.TargetUserSid) ?? ""
+          uname = tgt_user
+          udom = tgt_domain
+          usid = tgt_sid
+          if uname == "" { uname = subj_user; udom = subj_domain; usid = subj_sid }
 
           # auth package -> auth_protocol(_id)
-          pkg = string(ed.AuthenticationPackageName) ?? ""
+          pkg = string(ed.AuthenticationPackageName) ?? string(p.AuthenticationPackageName) ?? ""
+          if pkg == "" { pkg = string(ed.AuthenticationPackage) ?? string(p.AuthenticationPackage) ?? "" }
           pkg_l = downcase(pkg)
           auth_protocol_id = 0
-          if pkg_l == "ntlm" { auth_protocol_id = 1 }
+          if pkg_l == "ntlm" || pkg_l == "microsoft_authentication_package_v1_0" { auth_protocol_id = 1 }
           if pkg_l == "kerberos" { auth_protocol_id = 2 }
+          if eid == 4768 || eid == 4769 || eid == 4771 { auth_protocol_id = 2; pkg = "Kerberos" }
           if pkg != "" && auth_protocol_id == 0 { auth_protocol_id = 99 }
 
           ocsf.activity_id = activity_id
@@ -167,31 +483,40 @@ parser_vrl: |
           ocsf.status = status_str
           ocsf.severity_id = severity_id
           ocsf.severity = severity
-          ocsf.user = { "name": downcase(uname), "domain": downcase(udom), "uid": usid }
-          logon_id = string(ed.TargetLogonId) ?? string(ed.SubjectLogonId) ?? ""
+          ocsf.user = { "name": uname, "domain": udom, "uid": usid }
+          ocsf.actor = { "user": actor_user }
+          logon_id = string(ed.TargetLogonId) ?? string(ed.SubjectLogonId) ?? string(p.TargetLogonId) ?? string(p.SubjectLogonId) ?? ""
           if logon_id != "" { ocsf.session = { "uid": logon_id } }
           if auth_protocol_id != 0 {
               ocsf.auth_protocol_id = auth_protocol_id
               ocsf.auth_protocol = pkg
           }
 
-          # source endpoint (network logons carry IpAddress/IpPort/Workstation)
-          ip = string(ed.IpAddress) ?? ""
-          ws = string(ed.WorkstationName) ?? ""
+          # source endpoint (network logons carry IpAddress/ClientAddress/IpPort/Workstation)
+          ip = string(ed.IpAddress) ?? string(p.IpAddress) ?? ""
+          if ip == "" { ip = string(ed.ClientAddress) ?? string(p.ClientAddress) ?? "" }
+          ip = replace(downcase(ip), "::ffff:", "")
+          ws = string(ed.WorkstationName) ?? string(p.WorkstationName) ?? ""
           if ip != "" || ws != "" {
+              raw_port = ed.IpPort
+              if raw_port == null { raw_port = ed.ClientPort }
+              if raw_port == null { raw_port = p.IpPort }
+              port = parse_int(to_string(raw_port) ?? "0") ?? to_int(raw_port) ?? 0
               ocsf.src_endpoint = {
-                  "ip": downcase(ip),
-                  "port": to_int(ed.IpPort) ?? 0,
+                  "ip": ip,
+                  "port": port,
                   "hostname": downcase(ws)
               }
           }
           # Authentication 3002 requires at_least_one(service, dst_endpoint):
           # the logon TARGET is the reporting machine.
           ocsf.dst_endpoint = { "hostname": computer }
-          ocsf.device = { "hostname": computer }
+          ocsf.device = device
 
-          logon_type_raw = string(ed.LogonType) ?? ""
-          logon_type_id = to_int(ed.LogonType) ?? 0
+          raw_lt = ed.LogonType
+          if raw_lt == null { raw_lt = p.LogonType }
+          logon_type_raw = to_string(raw_lt) ?? ""
+          logon_type_id = parse_int(logon_type_raw) ?? to_int(raw_lt) ?? 0
           logon_type = "Unknown"
           if logon_type_id == 1 { logon_type = "System" }
           if logon_type_id == 2 { logon_type = "Interactive" }
@@ -216,11 +541,32 @@ parser_vrl: |
               ocsf.is_cleartext = logon_type_id == 8
           }
 
-          if eid == 4625 {
-              ocsf.status_code = string(ed.Status) ?? ""
-              ocsf.status_detail = string(ed.FailureReason) ?? ""
-              ocsf.unmapped = { "sub_status": string(ed.SubStatus) ?? null }
+          if status_id == 2 {
+              ocsf.status_code = auth_err
+              ocsf.status_detail = string(ed.FailureReason) ?? string(p.FailureReason) ?? ""
+              sub = string(ed.SubStatus) ?? string(p.SubStatus) ?? ""
+              if sub != "" { um = set!(um, ["sub_status"], sub) }
           }
+          tet = to_string(ed.TicketEncryptionType) ?? ""
+          if tet == "" { tet = to_string(p.TicketEncryptionType) ?? "" }
+          if tet != "" { um = set!(um, ["ticket_encryption_type"], tet) }
+          svc_name = string(ed.ServiceName) ?? string(p.ServiceName) ?? ""
+          if svc_name != "" { um = set!(um, ["service_name"], svc_name) }
+      } else {
+          # ---- everything else: Base Event 0, nothing invented (matches windows_event_xml) ----
+          ocsf.class_uid = 0
+          ocsf.class_name = "Base Event"
+          ocsf.category_uid = 0
+          ocsf.category_name = "Uncategorized"
+          ocsf.activity_id = 0
+          ocsf.activity_name = "Unknown"
+          ocsf.status_id = 0
+          ocsf.status = "Unknown"
+          ocsf.severity_id = 1
+          ocsf.severity = "Informational"
+          wants_host_profile = false
+          if subj_user != "" { um = set!(um, ["actor_name"], subj_user) }
+          if subj_sid != "" { um = set!(um, ["actor_id"], subj_sid) }
       }
 
       # ---- common envelope ----
@@ -228,28 +574,29 @@ parser_vrl: |
       ocsf.time = time_ms
       ocsf.message = msg
       ocsf.raw_data = raw_log
+      if um != {} { ocsf.unmapped = um }
       # Windows record_id is only unique within a host/channel stream and can be
       # reused after a log reset. Include the source event time so replaying the
       # same event stays idempotent while a later reused RecordID cannot collide.
-      record_id = to_string(p.record_id) ?? ""
-      log_name = downcase(string(p.channel) ?? "Security")
-      log_provider = downcase(string(p.provider_name) ?? "Microsoft-Windows-Security-Auditing")
+      log_name = downcase(channel)
+      log_provider = downcase(provider_name)
       record_uid = ""
       if record_id != "" && computer != "" && ts_str != "" {
           record_uid = join!(["windows_event", computer, log_name, log_provider, record_id, ts_str], "|")
       }
       if record_uid == "" { record_uid = uuid_v4() }
       if is_object(ocsf.device) { ocsf.device.type_id = 0 }
-      ocsf.metadata = {
+      md = {
           "version": "1.10.0",
-          "profiles": ["host"],
           "uid": record_uid,
           "original_event_uid": record_uid,
           "event_code": to_string(eid),
-          "log_name": string(p.channel) ?? "Security",
-          "log_provider": string(p.provider_name) ?? "Microsoft-Windows-Security-Auditing",
+          "log_name": channel,
+          "log_provider": provider_name,
           "product": { "name": "Windows", "vendor_name": "Microsoft" }
       }
+      if wants_host_profile { md = set!(md, ["profiles"], ["host"]) }
+      ocsf.metadata = md
 
       . = ocsf
   }
@@ -287,5 +634,5 @@ samples:
   - raw: "{\"event_id\":4776,\"record_id\":5006,\"computer\":\"DC-01\",\"timestamp\":\"2026-08-18T11:05:00Z\",\"event_data\":{\"TargetUserName\":\"bob\"}}"
     expect:
       "class_uid": 3002
-      "activity_id": 99
+      "activity_id": 1
       "metadata.version": "1.10.0"

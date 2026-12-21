@@ -12,7 +12,8 @@
 //!   walking lets `BinaryFuse8` filters prune regexes (`H4`) automatically with 0% false negatives.
 
 use crate::query::compat::{
-    json_get_path, json_value_to_canonical_string, CompatAdapter, ValueTransform,
+    extract_array_elems_owned, extract_json_leaf_strings, find_json_string_parent_col,
+    json_value_to_canonical_string, CompatAdapter, ValueTransform,
 };
 use crate::storage::dremel::{
     is_reserved_stripe_column, normalize_array_path, ColumnDtype, COL_ID, COL_JSON_META,
@@ -1221,6 +1222,37 @@ where
 }
 
 /// Pre-compiled `FilterExpr` tree ready for Tier-0 JSON eval, Gear-1 stripe eval, and `BinaryFuse8` pruning.
+/// Convert a bare keyword containing `*`/`?` wildcards (`powershell*.exe`, `cmd?exe`) into an
+/// unanchored dotall regex pattern (`(?s)...`) for case-insensitive matching across all engines.
+pub fn keyword_glob_regex_pattern(needle: &str) -> String {
+    let mut re = String::with_capacity(needle.len() + 8);
+    re.push_str("(?s)");
+    for ch in needle.chars() {
+        match ch {
+            '*' => re.push_str(".*"),
+            '?' => re.push('.'),
+            other => re.push_str(&regex::escape(&other.to_string())),
+        }
+    }
+    re
+}
+
+/// Compile a bare wildcard keyword (`*`/`?`) into a bounded case-insensitive dotall `Regex`.
+/// Returns `None` when `needle_lower` contains no wildcards or fails size limits.
+pub fn compile_keyword_glob_regex(needle_lower: &str) -> Option<Arc<regex::Regex>> {
+    if !needle_lower.contains(['*', '?']) {
+        return None;
+    }
+    let pat = keyword_glob_regex_pattern(needle_lower);
+    regex::RegexBuilder::new(&pat)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()
+        .ok()
+        .map(Arc::new)
+}
+
 #[derive(Debug, Clone)]
 pub enum CompiledFilterNode {
     Compare {
@@ -1234,6 +1266,9 @@ pub enum CompiledFilterNode {
     Keyword {
         needle_lower: String,
         ac: Option<AhoCorasick>,
+        /// Present when `needle_lower` contains bare interior wildcards (`*` / `?`, e.g.
+        /// `powershell*.exe`, `cmd?exe`), compiled as an unanchored case-insensitive dotall regex.
+        glob_re: Option<Arc<regex::Regex>>,
     },
     And(Vec<CompiledFilterNode>),
     Or(Vec<CompiledFilterNode>),
@@ -1597,6 +1632,14 @@ impl CompiledFilter {
             .may_match_in_stripe(s_dir, filters, segment_may_have_spilled_root)
     }
 
+    /// Build a schema-free packfile-safe pruning plan (`PruningPlan`) that never emits
+    /// `ExactValue` (`required_values`) or `AllTrigrams` (`required_trigrams`) for `unmapped`,
+    /// `unmapped.*`, `ext`, `ext.*`, bare-unmapped-eligible names, or dotted paths that may live
+    /// inside JSON-encoded string columns (preserving `AllRawTokens` where 0% FN holds).
+    pub fn packfile_pruning_plan(&self) -> PruningPlan {
+        build_packfile_pruning_plan(&self.root)
+    }
+
     /// Zero-I/O check whether segment-level raw-token `BinaryFuse16` pruning is schema-safe
     /// across EVERY stripe of a segment (P1-21 + Fable P1-1 / CRE P0-3).
     #[inline]
@@ -1667,7 +1710,18 @@ impl CompiledFilter {
     /// (`min_u64`/`max_u64`/`small_int_mask`). Call BEFORE fetching `StripeFilters`!
     #[inline]
     pub fn may_match_stripe_zone_map(&self, s_dir: &StripeDirectory) -> bool {
-        stripe_column_zone_map_may_match(s_dir, self)
+        self.may_match_stripe_zone_map_for_segment(s_dir, false)
+    }
+
+    /// Segment-aware counterpart to [`Self::may_match_stripe_zone_map`] taking
+    /// `SegmentReader::may_have_spilled_root_columns()`.
+    #[inline]
+    pub fn may_match_stripe_zone_map_for_segment(
+        &self,
+        s_dir: &StripeDirectory,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
+        stripe_column_zone_map_may_match_for_segment(s_dir, self, segment_may_have_spilled_root)
     }
 
     #[inline]
@@ -1694,7 +1748,23 @@ impl CompiledFilter {
     /// match this filter from `StripeDirectory` zone maps alone (0% false positives).
     #[inline]
     pub fn proven_true_stripe_zone_map(&self, s_dir: &StripeDirectory) -> bool {
-        eval_proven_true_zone_only(&self.proven_true, &self.root, s_dir)
+        self.proven_true_stripe_zone_map_for_segment(s_dir, false)
+    }
+
+    /// Segment-aware counterpart to [`Self::proven_true_stripe_zone_map`] taking
+    /// `SegmentReader::may_have_spilled_root_columns()`.
+    #[inline]
+    pub fn proven_true_stripe_zone_map_for_segment(
+        &self,
+        s_dir: &StripeDirectory,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
+        eval_proven_true_zone_only(
+            &self.proven_true,
+            &self.root,
+            s_dir,
+            segment_may_have_spilled_root,
+        )
     }
 
     /// Zero-I/O per-stripe gate: returns `true` iff fetching `StripeFilters` for `s_dir` can
@@ -1722,7 +1792,12 @@ impl CompiledFilter {
     ) -> bool {
         let plan = self.proven_true_plan_for_version(trigram_index_version);
         plan.needs_filters_for_proof()
-            && !eval_proven_true_zone_only(plan, &self.root, s_dir)
+            && !eval_proven_true_zone_only(
+                plan,
+                &self.root,
+                s_dir,
+                segment_may_have_spilled_root,
+            )
             && eval_proven_true_possible_with_filters(
                 plan,
                 &self.root,
@@ -2126,7 +2201,15 @@ fn compile_node_memo(
             let mut compiled_preds = Vec::with_capacity(predicates.len());
             for (sub, op, val) in predicates {
                 regex_budget.charge(op, val)?;
-                compiled_preds.push((sub.clone(), CompiledOp::compile_for_field(sub, op, val)?));
+                let eff_field = if sub.is_empty() {
+                    array_path.as_str()
+                } else {
+                    sub.as_str()
+                };
+                compiled_preds.push((
+                    sub.clone(),
+                    CompiledOp::compile_for_field(eff_field, op, val)?,
+                ));
             }
             CompiledFilterNode::ArrayElemMatch {
                 array_path: array_path.clone(),
@@ -2135,8 +2218,9 @@ fn compile_node_memo(
         }
         FilterExpr::Keyword(kw) => {
             let needle_lower = kw.to_lowercase();
+            let glob_re = compile_keyword_glob_regex(&needle_lower);
             let is_ascii = kw.is_ascii() && needle_lower.is_ascii();
-            let ac = if needle_lower.is_empty() || !is_ascii {
+            let ac = if glob_re.is_some() || needle_lower.is_empty() || !is_ascii {
                 None
             } else {
                 Some(
@@ -2145,7 +2229,11 @@ fn compile_node_memo(
                         .build([&needle_lower])?,
                 )
             };
-            CompiledFilterNode::Keyword { needle_lower, ac }
+            CompiledFilterNode::Keyword {
+                needle_lower,
+                ac,
+                glob_re,
+            }
         }
         FilterExpr::And(children) => {
             let mut out = Vec::with_capacity(children.len());
@@ -2220,10 +2308,42 @@ fn build_pruning_plan_with_version(
     let v2 = trigram_index_version >= TRIGRAM_INDEX_VERSION_V2;
     match node {
         CompiledFilterNode::True | CompiledFilterNode::Not(_) => PruningPlan::AlwaysScan,
-        CompiledFilterNode::Keyword { needle_lower, .. } => {
+        CompiledFilterNode::Keyword {
+            needle_lower,
+            glob_re,
+            ..
+        } => {
+            if glob_re.is_some() {
+                // Bare wildcard keyword (`powershell*.exe`, `cmd?exe`): NEVER hash `*`/`?`
+                // into tokens/trigrams! On v2 segments we can still prune safely using only
+                // trigrams from literal non-numeric ASCII pieces >= 3 chars.
+                if !v2 {
+                    return PruningPlan::AlwaysScan;
+                }
+                let mut all_tris: Vec<[u8; 3]> = Vec::new();
+                for piece in needle_lower.split(['*', '?']) {
+                    if piece.len() < 3
+                        || !piece.is_ascii()
+                        || is_likely_json_number_or_bool(piece)
+                        || could_be_json_number_substring(piece)
+                        || could_be_uuid_substring(piece)
+                    {
+                        continue;
+                    }
+                    all_tris.extend(extract_trigrams(piece));
+                }
+                all_tris.sort_unstable();
+                all_tris.dedup();
+                return if all_tris.is_empty() {
+                    PruningPlan::AlwaysScan
+                } else {
+                    PruningPlan::AllTrigrams(all_tris)
+                };
+            }
             if !needle_lower.is_ascii()
                 || is_likely_json_number_or_bool(needle_lower)
                 || (v2 && could_be_json_number_substring(needle_lower))
+                || could_be_uuid_substring(needle_lower)
             {
                 return PruningPlan::AlwaysScan;
             }
@@ -2400,7 +2520,7 @@ pub fn eval_stripe_pruning_full_for_segment(
     trigram_index_version: u8,
     segment_may_have_spilled_root: bool,
 ) -> bool {
-    stripe_column_zone_map_may_match(s_dir, filter)
+    stripe_column_zone_map_may_match_for_segment(s_dir, filter, segment_may_have_spilled_root)
         && eval_stripe_pruning_with_schema_for_segment(
             s_dir,
             filter,
@@ -2566,7 +2686,13 @@ fn array_elem_field_safe_for_fuse_refute(
         }
         match arr_dir.columns.get(sub) {
             Some(meta) => meta.dtype == ColumnDtype::String && !meta.is_polymorphic,
-            None => !has_unmapped_tail && !has_json_meta,
+            None => {
+                !has_unmapped_tail
+                    && !has_json_meta
+                    && !arr_dir.columns.contains_key(PRIMITIVE_ELEM_LEAF)
+                    && find_json_string_parent_col(sub, |prefix| arr_dir.columns.contains_key(prefix))
+                        .is_none()
+            }
         }
     } else {
         let arr_dot = format!("{norm_arr}.");
@@ -2618,10 +2744,18 @@ fn compare_field_safe_for_fuse_refute(
     }
     for p in &candidates {
         let root_key = p.split('.').next().unwrap_or(p.as_str());
-        if (p == "unmapped"
+        // Shredded `unmapped` / `unmapped.*` / `ext` / `ext.*` columns can hold JSON-encoded
+        // primitive arrays (e.g. `unmapped.user_groups = "[\"system:masters\"]"`) whose elements
+        // are expanded during evaluation even when `unmapped_tail` is absent; never allow
+        // BinaryFuse refutation or NOT proven-true short-circuits on these paths!
+        if p == "unmapped"
             || p.starts_with("unmapped.")
-            || is_reserved_stripe_column(p)
-            || is_reserved_stripe_column(root_key))
+            || p == "ext"
+            || p.starts_with("ext.")
+        {
+            return false;
+        }
+        if (is_reserved_stripe_column(p) || is_reserved_stripe_column(root_key))
             && has_unmapped_tail
         {
             return false;
@@ -2633,6 +2767,9 @@ fn compare_field_safe_for_fuse_refute(
             || btree_has_prefix(&s_dir.arrays, &p_dot)
             || btree_has_prefix(&s_dir.arrays, &p_bracket)
         {
+            return false;
+        }
+        if find_json_string_parent_col(p, |prefix| s_dir.columns.contains_key(prefix)).is_some() {
             return false;
         }
         let mut matched_array_leaf = false;
@@ -2658,9 +2795,7 @@ fn compare_field_safe_for_fuse_refute(
             }
             None => {
                 let may_be_in_tail = has_unmapped_tail
-                    && (p == "unmapped"
-                        || p.starts_with("unmapped.")
-                        || segment_may_have_spilled_root
+                    && (segment_may_have_spilled_root
                         || stripe_near_promoted_cap(s_dir)
                         || is_reserved_stripe_column(p)
                         || is_reserved_stripe_column(root_key));
@@ -2916,7 +3051,10 @@ fn build_schema_pruning_plan_with_version(
     let v2 = trigram_index_version >= TRIGRAM_INDEX_VERSION_V2;
     match node {
         CompiledFilterNode::True | CompiledFilterNode::Not(_) => NotFusePlan::AlwaysScan,
-        CompiledFilterNode::Keyword { .. } => {
+        CompiledFilterNode::Keyword { glob_re, .. } => {
+            if glob_re.is_some() {
+                return NotFusePlan::AlwaysScan;
+            }
             let p = build_pruning_plan_with_version(node, trigram_index_version);
             if matches!(p, PruningPlan::AlwaysScan) {
                 NotFusePlan::AlwaysScan
@@ -3015,7 +3153,10 @@ fn build_pruning_plan_for_not_proven_true(
     let v2 = trigram_index_version >= TRIGRAM_INDEX_VERSION_V2;
     match node {
         CompiledFilterNode::True | CompiledFilterNode::Not(_) => NotFusePlan::AlwaysScan,
-        CompiledFilterNode::Keyword { .. } => {
+        CompiledFilterNode::Keyword { glob_re, .. } => {
+            if glob_re.is_some() {
+                return NotFusePlan::AlwaysScan;
+            }
             let p = build_pruning_plan_with_version(node, trigram_index_version);
             if matches!(p, PruningPlan::AlwaysScan) {
                 NotFusePlan::AlwaysScan
@@ -3185,22 +3326,25 @@ fn build_proven_true_plan(node: &CompiledFilterNode, trigram_index_version: u8) 
 fn node_zone_map_may_match_positive_only(
     s_dir: &StripeDirectory,
     node: &CompiledFilterNode,
+    segment_may_have_spilled_root: bool,
 ) -> bool {
     match node {
         CompiledFilterNode::True
         | CompiledFilterNode::Keyword { .. }
         | CompiledFilterNode::ArrayElemMatch { .. }
         | CompiledFilterNode::Not(_) => true,
-        CompiledFilterNode::And(children) => children
-            .iter()
-            .all(|c| node_zone_map_may_match_positive_only(s_dir, c)),
+        CompiledFilterNode::And(children) => children.iter().all(|c| {
+            node_zone_map_may_match_positive_only(s_dir, c, segment_may_have_spilled_root)
+        }),
         CompiledFilterNode::Or(children) => {
             children.is_empty()
-                || children
-                    .iter()
-                    .any(|c| node_zone_map_may_match_positive_only(s_dir, c))
+                || children.iter().any(|c| {
+                    node_zone_map_may_match_positive_only(s_dir, c, segment_may_have_spilled_root)
+                })
         }
-        CompiledFilterNode::Compare { .. } => node_zone_map_may_match(s_dir, node),
+        CompiledFilterNode::Compare { .. } => {
+            node_zone_map_may_match(s_dir, node, segment_may_have_spilled_root)
+        }
     }
 }
 
@@ -3388,6 +3532,7 @@ fn compare_node_zone_map_proven_true(
     s_dir: &StripeDirectory,
     field: &str,
     op: &CompiledOp,
+    segment_may_have_spilled_root: bool,
 ) -> bool {
     if s_dir.row_count == 0 {
         return false;
@@ -3411,7 +3556,7 @@ fn compare_node_zone_map_proven_true(
         }
         return false;
     }
-    let Some(meta) = resolve_zone_map_column(s_dir, field) else {
+    let Some(meta) = resolve_zone_map_column(s_dir, field, segment_may_have_spilled_root) else {
         return false;
     };
     compare_zone_map_proven_true(meta, op)
@@ -3421,12 +3566,13 @@ fn eval_proven_true_zone_only(
     plan: &ProvenTrueNode,
     node: &CompiledFilterNode,
     s_dir: &StripeDirectory,
+    segment_may_have_spilled_root: bool,
 ) -> bool {
     match (plan, node) {
         (ProvenTrueNode::AlwaysTrue, _) => true,
         (ProvenTrueNode::Never, _) => false,
         (ProvenTrueNode::ZoneCompare, CompiledFilterNode::Compare { field, op }) => {
-            compare_node_zone_map_proven_true(s_dir, field, op)
+            compare_node_zone_map_proven_true(s_dir, field, op, segment_may_have_spilled_root)
         }
         (
             ProvenTrueNode::Not {
@@ -3434,21 +3580,26 @@ fn eval_proven_true_zone_only(
                 ..
             },
             CompiledFilterNode::Not(inner),
-        ) => s_dir.row_count > 0 && !node_zone_map_may_match_positive_only(s_dir, inner),
+        ) => {
+            s_dir.row_count > 0
+                && !node_zone_map_may_match_positive_only(
+                    s_dir,
+                    inner,
+                    segment_may_have_spilled_root,
+                )
+        }
         (ProvenTrueNode::Not { .. }, _) => false,
         (ProvenTrueNode::And(pcs), CompiledFilterNode::And(fcs)) => {
             pcs.len() == fcs.len()
-                && pcs
-                    .iter()
-                    .zip(fcs.iter())
-                    .all(|(p, f)| eval_proven_true_zone_only(p, f, s_dir))
+                && pcs.iter().zip(fcs.iter()).all(|(p, f)| {
+                    eval_proven_true_zone_only(p, f, s_dir, segment_may_have_spilled_root)
+                })
         }
         (ProvenTrueNode::Or(pcs), CompiledFilterNode::Or(fcs)) => {
             pcs.len() == fcs.len()
-                && pcs
-                    .iter()
-                    .zip(fcs.iter())
-                    .any(|(p, f)| eval_proven_true_zone_only(p, f, s_dir))
+                && pcs.iter().zip(fcs.iter()).any(|(p, f)| {
+                    eval_proven_true_zone_only(p, f, s_dir, segment_may_have_spilled_root)
+                })
         }
         _ => false,
     }
@@ -3464,7 +3615,7 @@ fn eval_proven_true_possible_with_filters(
         (ProvenTrueNode::AlwaysTrue, _) => true,
         (ProvenTrueNode::Never, _) => false,
         (ProvenTrueNode::ZoneCompare, CompiledFilterNode::Compare { field, op }) => {
-            compare_node_zone_map_proven_true(s_dir, field, op)
+            compare_node_zone_map_proven_true(s_dir, field, op, segment_may_have_spilled_root)
         }
         (
             ProvenTrueNode::Not {
@@ -3475,7 +3626,11 @@ fn eval_proven_true_possible_with_filters(
         ) => {
             (*has_zone_refute
                 && s_dir.row_count > 0
-                && !node_zone_map_may_match_positive_only(s_dir, inner))
+                && !node_zone_map_may_match_positive_only(
+                    s_dir,
+                    inner,
+                    segment_may_have_spilled_root,
+                ))
                 || fuse_plan.can_refute_in_stripe(s_dir, segment_may_have_spilled_root)
         }
         (ProvenTrueNode::And(pcs), CompiledFilterNode::And(fcs)) => {
@@ -3515,7 +3670,7 @@ fn eval_proven_true_with_filters(
         (ProvenTrueNode::AlwaysTrue, _) => true,
         (ProvenTrueNode::Never, _) => false,
         (ProvenTrueNode::ZoneCompare, CompiledFilterNode::Compare { field, op }) => {
-            compare_node_zone_map_proven_true(s_dir, field, op)
+            compare_node_zone_map_proven_true(s_dir, field, op, segment_may_have_spilled_root)
         }
         (
             ProvenTrueNode::Not {
@@ -3526,7 +3681,11 @@ fn eval_proven_true_with_filters(
         ) => {
             if *has_zone_refute
                 && s_dir.row_count > 0
-                && !node_zone_map_may_match_positive_only(s_dir, inner)
+                && !node_zone_map_may_match_positive_only(
+                    s_dir,
+                    inner,
+                    segment_may_have_spilled_root,
+                )
             {
                 return true;
             }
@@ -3578,7 +3737,17 @@ fn eval_proven_true_with_filters(
 ///   `null_count == Some(0)` (never false-negative when nulls exist or are unknown).
 /// - `Not(...)` always returns `true` (except trivially false `Not(True)` from empty `InSet`).
 pub fn stripe_column_zone_map_may_match(s_dir: &StripeDirectory, filter: &CompiledFilter) -> bool {
-    node_zone_map_may_match(s_dir, &filter.root)
+    stripe_column_zone_map_may_match_for_segment(s_dir, filter, false)
+}
+
+/// Segment-aware counterpart to [`stripe_column_zone_map_may_match`] taking
+/// `SegmentReader::may_have_spilled_root_columns()`.
+pub fn stripe_column_zone_map_may_match_for_segment(
+    s_dir: &StripeDirectory,
+    filter: &CompiledFilter,
+    segment_may_have_spilled_root: bool,
+) -> bool {
+    node_zone_map_may_match(s_dir, &filter.root, segment_may_have_spilled_root)
 }
 
 /// Zero-I/O IPv4 inclusive range `[min_ip..=max_ip]` check against an `Ipv4Zstd` column's zone map.
@@ -3618,6 +3787,7 @@ fn is_pure_ipv4_zone_meta(meta: &ColumnChunkMeta) -> bool {
 fn resolve_zone_map_column<'a>(
     s_dir: &'a StripeDirectory,
     field: &str,
+    segment_may_have_spilled_root: bool,
 ) -> Option<&'a ColumnChunkMeta> {
     if split_array_bracket_path(field).is_some()
         || CompatAdapter::is_transformed_field(field)
@@ -3670,6 +3840,7 @@ fn resolve_zone_map_column<'a>(
                 .arrays
                 .keys()
                 .any(|arr| p.starts_with(arr.as_str()) && p.as_bytes().get(arr.len()) == Some(&b'.'))
+            || find_json_string_parent_col(p, |prefix| s_dir.columns.contains_key(prefix)).is_some()
         {
             return None;
         }
@@ -3688,24 +3859,31 @@ fn resolve_zone_map_column<'a>(
     }
     if has_unmapped_tail
         && (candidates.len() > 1 || meta.null_count != Some(0))
-        && stripe_near_promoted_cap(s_dir)
+        && (segment_may_have_spilled_root || stripe_near_promoted_cap(s_dir))
     {
         return None;
     }
     Some(meta)
 }
 
-fn node_zone_map_may_match(s_dir: &StripeDirectory, node: &CompiledFilterNode) -> bool {
+fn node_zone_map_may_match(
+    s_dir: &StripeDirectory,
+    node: &CompiledFilterNode,
+    segment_may_have_spilled_root: bool,
+) -> bool {
     match node {
         CompiledFilterNode::True
         | CompiledFilterNode::Keyword { .. }
         | CompiledFilterNode::ArrayElemMatch { .. } => true,
         CompiledFilterNode::Not(inner) => !matches!(inner.as_ref(), CompiledFilterNode::True),
-        CompiledFilterNode::And(children) => {
-            children.iter().all(|c| node_zone_map_may_match(s_dir, c))
-        }
+        CompiledFilterNode::And(children) => children
+            .iter()
+            .all(|c| node_zone_map_may_match(s_dir, c, segment_may_have_spilled_root)),
         CompiledFilterNode::Or(children) => {
-            children.is_empty() || children.iter().any(|c| node_zone_map_may_match(s_dir, c))
+            children.is_empty()
+                || children
+                    .iter()
+                    .any(|c| node_zone_map_may_match(s_dir, c, segment_may_have_spilled_root))
         }
         CompiledFilterNode::Compare { field, op } => {
             // Fable P2: For `time` / `event_time_ms` / `_event_time_ms`, use `_event_time_ms`
@@ -3731,7 +3909,8 @@ fn node_zone_map_may_match(s_dir: &StripeDirectory, node: &CompiledFilterNode) -
                 }
                 return true;
             }
-            let Some(meta) = resolve_zone_map_column(s_dir, field) else {
+            let Some(meta) = resolve_zone_map_column(s_dir, field, segment_may_have_spilled_root)
+            else {
                 return true;
             };
             compare_zone_map_may_match(meta, op)
@@ -4058,6 +4237,8 @@ fn array_elem_container_unsafe_for_pruning(clean_arr: &str) -> bool {
     CompatAdapter::is_transformed_field(clean_arr)
         || clean_arr == "unmapped"
         || clean_arr.starts_with("unmapped.")
+        || clean_arr == "ext"
+        || clean_arr.starts_with("ext.")
         || CompatAdapter::is_bare_unmapped_fallback_eligible(clean_arr)
 }
 
@@ -4088,6 +4269,8 @@ fn is_non_string_or_transformed_field_inner(field: &str, check_bare_unmapped: bo
         // filters — keep 0% FN!
         || field == "unmapped"
         || field.starts_with("unmapped.")
+        || field == "ext"
+        || field.starts_with("ext.")
         || (check_bare_unmapped && CompatAdapter::is_bare_unmapped_fallback_eligible(field))
         || matches!(
             field,
@@ -4224,6 +4407,40 @@ fn could_be_json_number_substring(s: &str) -> bool {
     has_digit || dots == 1
 }
 
+/// True iff `s` can occur as a contiguous substring of any canonical hyphenated 36-char UUID
+/// (`8-4-4-4-12` lowercase hex, matching `COL_ID` / `_id` `Fixed16` values, which are NOT indexed
+/// in stripe raw-token or trigram `BinaryFuse` filters).
+///
+/// Exact sliding check against the 36-char mask keeps SHA-256 (64 hex), SHA-1 (40 hex), MD5
+/// (32 hex), and non-hex strings 100% prunable while preventing false negatives on bare UUIDv8
+/// or UUID-fragment keyword searches.
+fn could_be_uuid_substring(s: &str) -> bool {
+    const MASK: &[u8; 36] = b"HHHHHHHH-HHHH-HHHH-HHHH-HHHHHHHHHHHH";
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > MASK.len() {
+        return false;
+    }
+    if !b
+        .iter()
+        .all(|&c| matches!(c, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+    {
+        return false;
+    }
+    for start in 0..=(MASK.len() - b.len()) {
+        let mut ok = true;
+        for (i, &c) in b.iter().enumerate() {
+            if (c == b'-') != (MASK[start + i] == b'-') {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
 fn build_eq_value_pruning_plan(val: &str, trigram_indexed: bool) -> PruningPlan {
     // Non-ASCII strings use Unicode case folding on Eq/InSet while BinaryFuse8 is ASCII-lowercased.
     if val.is_empty() || !val.is_ascii() || is_likely_json_number_or_bool(val) {
@@ -4345,48 +4562,72 @@ fn eval_node_json(
         CompiledFilterNode::Compare { field, op } => {
             // Support explicit `array[].sub` syntax in Compare
             if let Some((arr_path, sub_path)) = split_array_bracket_path(field) {
-                return eval_array_single_field_json(doc, arr_path, sub_path, op);
+                return eval_array_single_field_json(doc, arr_path, sub_path, op, compat);
             }
-            let val = match compat {
+            let vals = match compat {
                 Some((ver, cls, src)) => {
-                    CompatAdapter::extract_value_from_json(doc, field, ver, cls, src)
+                    CompatAdapter::extract_values_from_json(doc, field, ver, cls, src)
                 }
-                None if CompatAdapter::is_virtual_enrichment_field(field) => {
-                    CompatAdapter::extract_value_from_json(doc, field, OcsfVersion::V1_9, 0, None)
+                None if CompatAdapter::is_virtual_enrichment_field(field)
+                    || CompatAdapter::is_bare_unmapped_fallback_eligible(field)
+                    || field == "unmapped"
+                    || field.starts_with("unmapped.") =>
+                {
+                    CompatAdapter::extract_values_from_json(doc, field, OcsfVersion::V1_9, 0, None)
                 }
-                None => json_get_path(doc, field)
-                    .map(json_value_to_canonical_string)
-                    .unwrap_or_default(),
+                None => extract_json_leaf_strings(doc, field, field.starts_with("ext.")),
             };
-            op.eval_str(&val)
+            if vals.is_empty() {
+                return op.eval_str("");
+            }
+            if matches!(op, CompiledOp::Neq(_)) {
+                vals.iter().all(|v| op.eval_str(v))
+            } else {
+                vals.iter().any(|v| op.eval_str(v))
+            }
         }
         CompiledFilterNode::ArrayElemMatch {
             array_path,
             predicates,
         } => {
-            let Some(Value::Array(elems)) = json_get_path(doc, array_path) else {
+            let elems = extract_array_elems_owned(doc, array_path, compat);
+            if elems.is_empty() {
                 return false;
-            };
+            }
             elems.iter().any(|elem| {
                 predicates.iter().all(|(sub, op)| {
-                    let v = if sub.is_empty() {
-                        json_value_to_canonical_string(elem)
+                    if sub.is_empty() {
+                        op.eval_str(&json_value_to_canonical_string(elem))
                     } else {
-                        json_get_path(elem, sub)
-                            .map(json_value_to_canonical_string)
-                            .unwrap_or_default()
-                    };
-                    op.eval_str(&v)
+                        let vals = extract_json_leaf_strings(elem, sub, false);
+                        if vals.is_empty() {
+                            op.eval_str("")
+                        } else if matches!(op, CompiledOp::Neq(_)) {
+                            vals.iter().all(|v| op.eval_str(v))
+                        } else {
+                            vals.iter().any(|v| op.eval_str(v))
+                        }
+                    }
                 })
             })
         }
-        CompiledFilterNode::Keyword { needle_lower, ac } => {
+        CompiledFilterNode::Keyword {
+            needle_lower,
+            ac,
+            glob_re,
+        } => {
             if needle_lower.is_empty() {
                 return true;
             }
-            json_any_leaf_matches(doc, &|s| match ac {
-                Some(a) if s.is_ascii() => a.is_match(s),
-                _ => s.to_lowercase().contains(needle_lower.as_str()),
+            json_any_leaf_matches(doc, &|s| {
+                if let Some(re) = glob_re {
+                    re.is_match(s)
+                } else {
+                    match ac {
+                        Some(a) if s.is_ascii() => a.is_match(s),
+                        _ => s.to_lowercase().contains(needle_lower.as_str()),
+                    }
+                }
             })
         }
         CompiledFilterNode::And(children) => {
@@ -4399,25 +4640,180 @@ fn eval_node_json(
     }
 }
 
+fn op_has_json_escaped_control_chars(op: &CompiledOp) -> bool {
+    let has_ctrl = |s: &str| s.bytes().any(|b| b < 0x20);
+    match op {
+        CompiledOp::Eq(v) | CompiledOp::Neq(v) => has_ctrl(v),
+        CompiledOp::InSet(set) => set.pruning_values.iter().any(|v| has_ctrl(v)),
+        CompiledOp::Contains { needle, .. } => has_ctrl(needle),
+        CompiledOp::ContainsIgnoreCase { needle_lower, .. } => has_ctrl(needle_lower),
+        CompiledOp::Regex(_) => true,
+        _ => false,
+    }
+}
+
+fn strip_exact_values_and_trigrams(plan: PruningPlan) -> PruningPlan {
+    match plan {
+        PruningPlan::AlwaysScan | PruningPlan::ExactValue(_) | PruningPlan::AllTrigrams(_) => {
+            PruningPlan::AlwaysScan
+        }
+        PruningPlan::AllRawTokens(ts) => PruningPlan::AllRawTokens(ts),
+        PruningPlan::And(children) => {
+            let kept: Vec<PruningPlan> = children
+                .into_iter()
+                .map(strip_exact_values_and_trigrams)
+                .filter(|p| !matches!(p, PruningPlan::AlwaysScan))
+                .collect();
+            if kept.is_empty() {
+                PruningPlan::AlwaysScan
+            } else if kept.len() == 1 {
+                kept.into_iter().next().unwrap()
+            } else {
+                PruningPlan::And(kept)
+            }
+        }
+        PruningPlan::Or(children) => {
+            if children.is_empty() {
+                return PruningPlan::AlwaysScan;
+            }
+            let kept: Vec<PruningPlan> = children
+                .into_iter()
+                .map(strip_exact_values_and_trigrams)
+                .collect();
+            if kept.iter().any(|p| matches!(p, PruningPlan::AlwaysScan)) {
+                PruningPlan::AlwaysScan
+            } else {
+                PruningPlan::Or(kept)
+            }
+        }
+    }
+}
+
+fn packfile_field_may_live_in_json_string(clean_field: &str) -> bool {
+    clean_field == "unmapped"
+        || clean_field.starts_with("unmapped.")
+        || clean_field == "ext"
+        || clean_field.starts_with("ext.")
+        || CompatAdapter::is_bare_unmapped_fallback_eligible(clean_field)
+        || clean_field.contains('.')
+}
+
+fn build_packfile_pruning_plan(node: &CompiledFilterNode) -> PruningPlan {
+    match node {
+        CompiledFilterNode::True | CompiledFilterNode::Not(_) => PruningPlan::AlwaysScan,
+        CompiledFilterNode::Keyword { .. } => build_pruning_plan_with_version(node, 0),
+        CompiledFilterNode::Compare { field, op } => {
+            let clean_field = field.replace("[]", "");
+            if is_non_string_or_transformed_field(&clean_field) {
+                return PruningPlan::AlwaysScan;
+            }
+            if packfile_field_may_live_in_json_string(&clean_field) {
+                if op_has_json_escaped_control_chars(op) {
+                    return PruningPlan::AlwaysScan;
+                }
+                return strip_exact_values_and_trigrams(build_op_pruning_plan(op, false));
+            }
+            let trigram_ok = is_legacy_trigram_indexed(&clean_field);
+            build_op_pruning_plan(op, trigram_ok)
+        }
+        CompiledFilterNode::ArrayElemMatch {
+            array_path,
+            predicates,
+        } => {
+            let clean_arr = array_path.replace("[]", "");
+            if array_elem_container_unsafe_for_pruning(&clean_arr) {
+                return PruningPlan::AlwaysScan;
+            }
+            let mut plans = Vec::new();
+            for (sub, op) in predicates {
+                if array_elem_leaf_unsafe_for_pruning(&clean_arr, sub) {
+                    continue;
+                }
+                let full = if sub.is_empty() {
+                    clean_arr.clone()
+                } else {
+                    format!("{clean_arr}.{sub}")
+                };
+                let p = if packfile_field_may_live_in_json_string(&full) {
+                    if op_has_json_escaped_control_chars(op) {
+                        PruningPlan::AlwaysScan
+                    } else {
+                        strip_exact_values_and_trigrams(build_op_pruning_plan(op, false))
+                    }
+                } else {
+                    build_op_pruning_plan(op, false)
+                };
+                if !matches!(p, PruningPlan::AlwaysScan) {
+                    plans.push(p);
+                }
+            }
+            if plans.is_empty() {
+                PruningPlan::AlwaysScan
+            } else if plans.len() == 1 {
+                plans.pop().unwrap()
+            } else {
+                PruningPlan::And(plans)
+            }
+        }
+        CompiledFilterNode::And(children) => {
+            let plans: Vec<PruningPlan> = children
+                .iter()
+                .map(build_packfile_pruning_plan)
+                .filter(|p| !matches!(p, PruningPlan::AlwaysScan))
+                .collect();
+            if plans.is_empty() {
+                PruningPlan::AlwaysScan
+            } else if plans.len() == 1 {
+                plans.into_iter().next().unwrap()
+            } else {
+                PruningPlan::And(plans)
+            }
+        }
+        CompiledFilterNode::Or(children) => {
+            if children.is_empty() || children.len() > MAX_PRUNABLE_IN_SET_LEN {
+                return PruningPlan::AlwaysScan;
+            }
+            let plans: Vec<PruningPlan> =
+                children.iter().map(build_packfile_pruning_plan).collect();
+            if plans.iter().any(|p| matches!(p, PruningPlan::AlwaysScan)) {
+                PruningPlan::AlwaysScan
+            } else {
+                PruningPlan::Or(plans)
+            }
+        }
+    }
+}
+
 fn eval_array_single_field_json(
     doc: &Value,
     arr_path: &str,
     sub_path: &str,
     op: &CompiledOp,
+    compat: Option<(OcsfVersion, u32, Option<&str>)>,
 ) -> bool {
-    match json_get_path(doc, arr_path) {
-        Some(Value::Array(elems)) if !elems.is_empty() => elems.iter().any(|elem| {
-            let v = if sub_path.is_empty() {
-                json_value_to_canonical_string(elem)
-            } else {
-                json_get_path(elem, sub_path)
-                    .map(json_value_to_canonical_string)
-                    .unwrap_or_default()
-            };
-            op.eval_str(&v)
-        }),
+    let elems = extract_array_elems_owned(doc, arr_path, compat);
+    if elems.is_empty() {
         // Missing / empty array materializes as "" for single-field Compare (consistent with DuckDB!)
-        _ => op.eval_str(""),
+        return op.eval_str("");
+    }
+    let eval_elem = |elem: &Value| {
+        if sub_path.is_empty() {
+            op.eval_str(&json_value_to_canonical_string(elem))
+        } else {
+            let vals = extract_json_leaf_strings(elem, sub_path, false);
+            if vals.is_empty() {
+                op.eval_str("")
+            } else if matches!(op, CompiledOp::Neq(_)) {
+                vals.iter().all(|v| op.eval_str(v))
+            } else {
+                vals.iter().any(|v| op.eval_str(v))
+            }
+        }
+    };
+    if matches!(op, CompiledOp::Neq(_)) {
+        elems.iter().all(eval_elem)
+    } else {
+        elems.iter().any(eval_elem)
     }
 }
 
@@ -4440,6 +4836,15 @@ fn eval_node_stripe(node: &CompiledFilterNode, view: &dyn StripeColumnView, row_
                 let len = view.array_len(arr_path, row_idx);
                 if len == 0 {
                     return op.eval_str("");
+                }
+                if matches!(op, CompiledOp::Neq(_)) {
+                    for elem_idx in 0..len {
+                        let v = view.array_elem_value(arr_path, row_idx, elem_idx, sub_path);
+                        if !op.eval_str(&v) {
+                            return false;
+                        }
+                    }
+                    return true;
                 }
                 for elem_idx in 0..len {
                     let v = view.array_elem_value(arr_path, row_idx, elem_idx, sub_path);
@@ -4471,13 +4876,23 @@ fn eval_node_stripe(node: &CompiledFilterNode, view: &dyn StripeColumnView, row_
             }
             false
         }
-        CompiledFilterNode::Keyword { needle_lower, ac } => {
+        CompiledFilterNode::Keyword {
+            needle_lower,
+            ac,
+            glob_re,
+        } => {
             if needle_lower.is_empty() {
                 return true;
             }
-            view.row_matches_keyword(row_idx, &|s| match ac {
-                Some(a) if s.is_ascii() => a.is_match(s),
-                _ => s.to_lowercase().contains(needle_lower.as_str()),
+            view.row_matches_keyword(row_idx, &|s| {
+                if let Some(re) = glob_re {
+                    re.is_match(s)
+                } else {
+                    match ac {
+                        Some(a) if s.is_ascii() => a.is_match(s),
+                        _ => s.to_lowercase().contains(needle_lower.as_str()),
+                    }
+                }
             })
         }
         CompiledFilterNode::And(children) => {
@@ -6698,5 +7113,100 @@ mod tests {
                 "bare vendor array leaf {arr}[].{sub} must keep PruningPlan::AlwaysScan (v2)"
             );
         }
+    }
+
+    #[test]
+    fn regression_unmapped_ext_fuse_refute_not_proven_true_and_packfile_pruning() {
+        let str_col = || make_col_meta(ColumnCodec::ZstdBinary, ColumnDtype::String, None, None, None, Some(0));
+
+        // 1. Plain shredded `unmapped.user_groups` / `ext.user_groups` / `unmapped` / `ext` with
+        //    NO `unmapped_tail` MUST NEVER allow BinaryFuse refutation or NOT proven-true!
+        let s_dir = make_zone_stripe(vec![
+            ("unmapped.user_groups", str_col()),
+            ("unmapped", str_col()),
+            ("ext.user_groups", str_col()),
+            ("ext", str_col()),
+            ("resource", str_col()),
+            ("resource.name", str_col()),
+            ("device.hostname", str_col()),
+        ]);
+
+        for field in [
+            "unmapped.user_groups",
+            "unmapped",
+            "ext.user_groups",
+            "ext",
+            // Mixed-shape: both `resource` parent and `resource.name` child present!
+            "resource.name",
+        ] {
+            assert!(
+                !compare_field_safe_for_fuse_refute(&s_dir, field, false),
+                "compare_field_safe_for_fuse_refute must return false for `{field}`"
+            );
+        }
+        // Sanity: plain non-unmapped scalar column without a parent column stays prunable.
+        assert!(
+            compare_field_safe_for_fuse_refute(&s_dir, "device.hostname", false),
+            "plain scalar `device.hostname` without parent must stay fuse-prunable"
+        );
+
+        // 2. `NOT unmapped.user_groups = "system:masters"` must NEVER prove true via BinaryFuse!
+        let inner_node = CompiledFilterNode::Compare {
+            field: "unmapped.user_groups".to_string(),
+            op: CompiledOp::Eq("system:masters".to_string()),
+        };
+        assert!(
+            !build_pruning_plan_for_not_proven_true(&inner_node, TRIGRAM_INDEX_VERSION_V2)
+                .can_refute_in_stripe(&s_dir, false),
+            "NOT unmapped.user_groups='system:masters' must never short-circuit to proven-true"
+        );
+
+        // 3. `packfile_pruning_plan()` omits `ExactValue` and `AllTrigrams` for `unmapped.*`,
+        //    `ext.*`, bare-unmapped-eligible names, and dotted paths that may live in JSON strings,
+        //    while keeping `AllRawTokens` on safe dotted OCSF paths!
+        fn has_exact_or_trigram(p: &PruningPlan) -> bool {
+            match p {
+                PruningPlan::ExactValue(_) | PruningPlan::AllTrigrams(_) => true,
+                PruningPlan::And(cs) | PruningPlan::Or(cs) => cs.iter().any(has_exact_or_trigram),
+                PruningPlan::AlwaysScan | PruningPlan::AllRawTokens(_) => false,
+            }
+        }
+        fn has_raw_tokens(p: &PruningPlan) -> bool {
+            match p {
+                PruningPlan::AllRawTokens(t) => !t.is_empty(),
+                PruningPlan::And(cs) | PruningPlan::Or(cs) => cs.iter().any(has_raw_tokens),
+                _ => false,
+            }
+        }
+
+        for always_scan_field in ["unmapped.user_groups", "ext.user_groups", "user_groups"] {
+            let expr = FilterExpr::Compare {
+                field: always_scan_field.to_string(),
+                op: CmpOp::Eq,
+                value: "system:masters".to_string(),
+            };
+            let plan = CompiledFilter::compile(&expr).unwrap().packfile_pruning_plan();
+            assert!(
+                matches!(plan, PruningPlan::AlwaysScan),
+                "packfile plan for `{always_scan_field}` must be AlwaysScan, got {plan:?}"
+            );
+        }
+
+        let dotted_expr = FilterExpr::Compare {
+            field: "resource.name".to_string(),
+            op: CmpOp::Eq,
+            value: "prod-db-01".to_string(),
+        };
+        let dotted_plan = CompiledFilter::compile(&dotted_expr)
+            .unwrap()
+            .packfile_pruning_plan();
+        assert!(
+            !has_exact_or_trigram(&dotted_plan),
+            "packfile plan for dotted path `resource.name` must not emit ExactValue/AllTrigrams: {dotted_plan:?}"
+        );
+        assert!(
+            has_raw_tokens(&dotted_plan),
+            "packfile plan for dotted path `resource.name` must preserve AllRawTokens: {dotted_plan:?}"
+        );
     }
 }

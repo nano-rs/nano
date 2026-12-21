@@ -123,6 +123,23 @@ impl OcsfVersion {
 /// `OcsfRecord`'s wire/WAL struct layout. Always stripped before segment serialization.
 pub const INTERNAL_TENANT_META_KEY: &str = "_nano_tenant_id";
 
+/// Trusted `unmapped` marker stamped on events accepted through `POST /v1/direct-ocsf` AFTER
+/// client-supplied `unmapped._nano_*` keys have been stripped. Protects already-normalized direct
+/// OCSF events (especially Base Events with `class_uid == 0`) from destructive VRL back-parse /
+/// reparse and distinguishes healthy direct Base Events from unparsed passthrough in parser health.
+pub const INTERNAL_DIRECT_OCSF_UNMAPPED_KEY: &str = "_nano_direct_ocsf";
+
+/// Returns `true` when `payload` carries the trusted `unmapped._nano_direct_ocsf == true` marker.
+#[inline]
+pub fn is_direct_ocsf_marked_payload(payload: &Value) -> bool {
+    payload
+        .get("unmapped")
+        .and_then(Value::as_object)
+        .and_then(|u| u.get(INTERNAL_DIRECT_OCSF_UNMAPPED_KEY))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 /// Canonical normalized OCSF event moving from `ingest` -> `storage`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcsfRecord {
@@ -585,7 +602,8 @@ impl RbacScope {
         self.allowed_source_type_ids.is_some() || !self.denied_source_type_ids.is_empty()
     }
 
-    /// Fail-closed tenant match check.
+    /// Fail-closed tenant match check (ASCII case-insensitive so normalized lowercase
+    /// `"acme"` matches `"Acme"`, while still rejecting leading/trailing whitespace or blanks).
     ///
     /// An empty or whitespace-only `self.tenant_id` (e.g. `Some("")` or [`RbacScope::deny_all`])
     /// ALWAYS returns `false`, even against an empty candidate `tenant_id`.
@@ -594,7 +612,7 @@ impl RbacScope {
             Some(expected) => {
                 !expected.trim().is_empty()
                     && !tenant_id.trim().is_empty()
-                    && expected == tenant_id
+                    && expected.eq_ignore_ascii_case(tenant_id)
             }
             None => true,
         }
@@ -937,11 +955,31 @@ impl PrevalenceEntityKind {
 }
 
 /// Canonical domain-separated 128-bit `xxh3` key used by the disk-backed `.prev` sorted SSTable
-/// and external streaming spill runs. Zero heap allocation for keys up to 384 bytes.
+/// and external streaming spill runs. Normalizes both `tenant_id` and `normalized_value` to ASCII
+/// lowercase. Zero heap allocation for keys up to 384 bytes.
 pub fn prevalence_disk_key_hash(
     tenant_id: &str,
     kind: PrevalenceEntityKind,
     normalized_value: &str,
+) -> u128 {
+    prevalence_disk_key_hash_impl(tenant_id, kind, normalized_value, true)
+}
+
+/// Legacy case-preserving variant of [`prevalence_disk_key_hash`] used strictly for read fallback
+/// against pre-upgrade `.prev` disk indexes whose tenant keys contained uppercase ASCII characters.
+pub fn prevalence_disk_key_hash_exact(
+    tenant_id: &str,
+    kind: PrevalenceEntityKind,
+    normalized_value: &str,
+) -> u128 {
+    prevalence_disk_key_hash_impl(tenant_id, kind, normalized_value, false)
+}
+
+fn prevalence_disk_key_hash_impl(
+    tenant_id: &str,
+    kind: PrevalenceEntityKind,
+    normalized_value: &str,
+    lowercase_tenant: bool,
 ) -> u128 {
     let t = tenant_id.trim();
     let tenant = if t.is_empty() { "default" } else { t };
@@ -954,8 +992,15 @@ pub fn prevalence_disk_key_hash(
         buf[0..5].copy_from_slice(b"NPV1\0");
         buf[5..9].copy_from_slice(&tenant_len_be);
         let mut pos = 9;
-        buf[pos..pos + tenant.len()].copy_from_slice(tenant.as_bytes());
-        pos += tenant.len();
+        if lowercase_tenant {
+            for b in tenant.bytes() {
+                buf[pos] = b.to_ascii_lowercase();
+                pos += 1;
+            }
+        } else {
+            buf[pos..pos + tenant.len()].copy_from_slice(tenant.as_bytes());
+            pos += tenant.len();
+        }
         buf[pos] = 0;
         pos += 1;
         buf[pos] = kind.hash_tag();
@@ -971,7 +1016,11 @@ pub fn prevalence_disk_key_hash(
         let mut buf = Vec::with_capacity(needed);
         buf.extend_from_slice(b"NPV1\0");
         buf.extend_from_slice(&tenant_len_be);
-        buf.extend_from_slice(tenant.as_bytes());
+        if lowercase_tenant {
+            buf.extend(tenant.bytes().map(|b| b.to_ascii_lowercase()));
+        } else {
+            buf.extend_from_slice(tenant.as_bytes());
+        }
         buf.push(0);
         buf.push(kind.hash_tag());
         buf.push(0);
@@ -1158,6 +1207,17 @@ pub trait PrevalenceDiskLookup: Send + Sync + std::fmt::Debug {
         normalized_value: &str,
     ) -> Option<PrevalenceRecord>;
 
+    /// Legacy case-preserving disk lookup used strictly when probing pre-upgrade `.prev` files
+    /// alongside mixed-case RAM tenant keys.
+    fn lookup_for_tenant_exact(
+        &self,
+        _tenant_id: &str,
+        _kind: PrevalenceEntityKind,
+        _normalized_value: &str,
+    ) -> Option<PrevalenceRecord> {
+        None
+    }
+
     fn entry_count(&self) -> u64;
 
     fn kind_count(&self, kind: PrevalenceEntityKind) -> u64 {
@@ -1212,40 +1272,55 @@ pub trait PrevalenceSpillSink: Send + Sync + std::fmt::Debug {
     fn write_spill_batch(&self, records: Vec<PrevalenceSpillRecord>) -> anyhow::Result<usize>;
 }
 
-/// Lock-free lazy bitmask cache (`bit 15` = initialized, `bits 0..=7` = tracked entity kinds) so
-/// `PrevalenceSnapshot::tracks_kind()` is O(1) (`< 1 ns`) on the ingest hot path without breaking
-/// `Clone`/`Default`/`Serialize`/`Deserialize`.
+/// Lock-free lazy bitmask cache (`bit 15` = initialized, `bits 0..=7` = tracked entity kinds) plus
+/// lazy list of any pre-upgrade mixed-case tenant keys in `tenant_entries` (empty for normalized
+/// snapshots) so `PrevalenceSnapshot::tracks_kind()` and case-insensitive `lookup_record_for_tenant`
+/// are O(1) on the hot path without breaking `Clone`/`Default`/`Serialize`/`Deserialize`.
 #[derive(Debug, Default)]
-pub struct PrevalenceKindMaskCache(std::sync::atomic::AtomicU16);
+pub struct PrevalenceKindMaskCache {
+    mask: std::sync::atomic::AtomicU16,
+    mixed_case_tenants: std::sync::OnceLock<Vec<String>>,
+}
 
 impl Clone for PrevalenceKindMaskCache {
     fn clone(&self) -> Self {
-        Self(std::sync::atomic::AtomicU16::new(
-            self.0.load(std::sync::atomic::Ordering::Relaxed),
-        ))
+        Self {
+            mask: std::sync::atomic::AtomicU16::new(
+                self.mask.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            mixed_case_tenants: std::sync::OnceLock::new(),
+        }
     }
 }
 
 impl PrevalenceKindMaskCache {
     pub const fn new() -> Self {
-        Self(std::sync::atomic::AtomicU16::new(0))
+        Self {
+            mask: std::sync::atomic::AtomicU16::new(0),
+            mixed_case_tenants: std::sync::OnceLock::new(),
+        }
     }
 
     #[inline]
     pub fn reset(&self) {
-        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.mask.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[inline]
     pub fn get_or_init(&self, compute: impl FnOnce() -> u8) -> u8 {
-        let cur = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        let cur = self.mask.load(std::sync::atomic::Ordering::Relaxed);
         if (cur & 0x8000) != 0 {
             return (cur & 0x00FF) as u8;
         }
         let bits = compute();
-        self.0
+        self.mask
             .store(0x8000 | (bits as u16), std::sync::atomic::Ordering::Relaxed);
         bits
+    }
+
+    #[inline]
+    pub fn mixed_case_tenants(&self, compute: impl FnOnce() -> Vec<String>) -> &[String] {
+        self.mixed_case_tenants.get_or_init(compute).as_slice()
     }
 }
 
@@ -1379,7 +1454,10 @@ impl PrevalenceSnapshot {
     /// post-eviction hot-RAM fragment (`host_count = 1`) never shadows a higher historical count
     /// or earlier `first_seen_ms` stored in `.prev` (P0 #3).
     #[inline]
-    fn merge_tier_records(ram: &PrevalenceRecord, disk: &PrevalenceRecord) -> PrevalenceRecord {
+    pub(crate) fn merge_tier_records(
+        ram: &PrevalenceRecord,
+        disk: &PrevalenceRecord,
+    ) -> PrevalenceRecord {
         let host_count = ram.host_count.max(disk.host_count);
         let is_exact = if ram.host_count > disk.host_count {
             ram.is_exact
@@ -1406,6 +1484,20 @@ impl PrevalenceSnapshot {
     /// Lookup an entity in the hot RAM tier strictly scoped to `tenant_id` (fail-closed across
     /// tenants when `tenant_entries` is populated!). For two-tier RAM + disk lookup use
     /// [`Self::lookup_record_for_tenant`].
+    #[inline]
+    fn mixed_case_tenants(&self) -> &[String] {
+        self.tracked_kinds_cache.mixed_case_tenants(|| {
+            let mut out: Vec<String> = Vec::new();
+            for (tid, _, _) in self.tenant_entries.keys() {
+                if tid.bytes().any(|b| b.is_ascii_uppercase()) && !out.contains(tid) {
+                    out.push(tid.clone());
+                }
+            }
+            out.sort();
+            out
+        })
+    }
+
     pub fn lookup_for_tenant(
         &self,
         tenant_id: &str,
@@ -1417,9 +1509,29 @@ impl PrevalenceSnapshot {
             return None;
         }
         if !self.tenant_entries.is_empty() {
-            return self
+            let trimmed = tenant_id.trim();
+            let tenant_lc = if trimmed.is_empty() {
+                "default".to_string()
+            } else {
+                trimmed.to_ascii_lowercase()
+            };
+            if let Some(rec) = self
                 .tenant_entries
-                .get(&(tenant_id.to_string(), kind, lower));
+                .get(&(tenant_lc.clone(), kind, lower.clone()))
+            {
+                return Some(rec);
+            }
+            for legacy_tid in self.mixed_case_tenants() {
+                if legacy_tid.eq_ignore_ascii_case(&tenant_lc) {
+                    if let Some(rec) = self
+                        .tenant_entries
+                        .get(&(legacy_tid.clone(), kind, lower.clone()))
+                    {
+                        return Some(rec);
+                    }
+                }
+            }
+            return None;
         }
         self.entries.get(&(kind, lower))
     }
@@ -1438,21 +1550,65 @@ impl PrevalenceSnapshot {
         if lower.is_empty() {
             return None;
         }
-        let disk = self.with_active_disk_index(|opt_disk| {
-            opt_disk.and_then(|d| d.lookup_for_tenant(tenant_id, kind, &lower))
-        });
-        let ram = if !self.tenant_entries.is_empty() {
-            self.tenant_entries
-                .get(&(tenant_id.to_string(), kind, lower))
+        let trimmed = tenant_id.trim();
+        let tenant_lc = if trimmed.is_empty() {
+            "default".to_string()
         } else {
-            self.entries.get(&(kind, lower))
+            trimmed.to_ascii_lowercase()
         };
-        match (ram, disk) {
-            (Some(r), Some(d)) => Some(Self::merge_tier_records(r, &d)),
-            (Some(r), None) => Some(r.clone()),
-            (None, Some(d)) => Some(d),
-            (None, None) => None,
+        let legacy_tids: &[String] = if self.tenant_entries.is_empty() {
+            &[]
+        } else {
+            self.mixed_case_tenants()
+        };
+        let mut merged: Option<PrevalenceRecord> = None;
+        let merge_in = |acc: &mut Option<PrevalenceRecord>, rec: PrevalenceRecord| {
+            *acc = Some(match acc.take() {
+                Some(prev) => Self::merge_tier_records(&prev, &rec),
+                None => rec,
+            });
+        };
+
+        let disk = self.with_active_disk_index(|opt_disk| {
+            let d = opt_disk?;
+            let mut d_acc = d.lookup_for_tenant(&tenant_lc, kind, &lower);
+            for legacy_tid in legacy_tids {
+                if legacy_tid.eq_ignore_ascii_case(&tenant_lc) {
+                    if let Some(rec) = d.lookup_for_tenant_exact(legacy_tid, kind, &lower) {
+                        d_acc = Some(match d_acc {
+                            Some(prev) => Self::merge_tier_records(&prev, &rec),
+                            None => rec,
+                        });
+                    }
+                }
+            }
+            d_acc
+        });
+        if let Some(d) = disk {
+            merge_in(&mut merged, d);
         }
+
+        if !self.tenant_entries.is_empty() {
+            if let Some(r) = self
+                .tenant_entries
+                .get(&(tenant_lc.clone(), kind, lower.clone()))
+            {
+                merge_in(&mut merged, r.clone());
+            }
+            for legacy_tid in legacy_tids {
+                if legacy_tid.eq_ignore_ascii_case(&tenant_lc) {
+                    if let Some(r) = self
+                        .tenant_entries
+                        .get(&(legacy_tid.clone(), kind, lower.clone()))
+                    {
+                        merge_in(&mut merged, r.clone());
+                    }
+                }
+            }
+        } else if let Some(r) = self.entries.get(&(kind, lower)) {
+            merge_in(&mut merged, r.clone());
+        }
+        merged
     }
 
     /// Single-tenant / default RAM lookup helper (for single-tenant snapshots or `"default"` tenant).
@@ -1865,6 +2021,8 @@ mod tests {
         assert!(!scoped.is_unrestricted());
         assert_eq!(scoped.require_tenant(), Ok("tenant-alpha"));
         assert!(scoped.allows_tenant("tenant-alpha"));
+        assert!(scoped.allows_tenant("Tenant-Alpha"));
+        assert!(scoped.allows_tenant("TENANT-ALPHA"));
         assert!(!scoped.allows_tenant(" tenant-alpha "));
         assert!(!scoped.allows_tenant("tenant-beta"));
         assert!(!scoped.allows_tenant(""));
@@ -2204,8 +2362,50 @@ mod tests {
             prevalence_disk_key_hash("tenant-1", PrevalenceEntityKind::Domain, "example.com")
         );
         assert_eq!(
+            prevalence_disk_key_hash("Acme", PrevalenceEntityKind::Domain, "Example.COM"),
+            prevalence_disk_key_hash("acme", PrevalenceEntityKind::Domain, "example.com")
+        );
+        assert_eq!(
             prevalence_disk_key_hash("", PrevalenceEntityKind::Domain, "a.test"),
             prevalence_disk_key_hash("default", PrevalenceEntityKind::Domain, "a.test")
+        );
+
+        // Legacy mixed-case RAM prevalence snapshot (`"Acme"`) matches normalized `"acme"` lookup
+        // and still isolates `"globex"`.
+        let mut legacy_entries = std::collections::HashMap::new();
+        legacy_entries.insert(
+            (
+                "Acme".to_string(),
+                PrevalenceEntityKind::Domain,
+                "known.acme.test".to_string(),
+            ),
+            PrevalenceRecord {
+                host_count: 12,
+                is_exact: true,
+                first_seen_ms: 1000,
+                last_seen_ms: 2000,
+                event_count: 50,
+            },
+        );
+        let snap = PrevalenceSnapshot {
+            tenant_entries: legacy_entries,
+            ..PrevalenceSnapshot::default()
+        };
+        assert_eq!(
+            snap.lookup_for_tenant("acme", PrevalenceEntityKind::Domain, "known.acme.test")
+                .map(|r| r.host_count),
+            Some(12),
+            "normalized 'acme' lookup must match legacy mixed-case 'Acme' RAM entry"
+        );
+        assert_eq!(
+            snap.lookup_record_for_tenant("acme", PrevalenceEntityKind::Domain, "known.acme.test")
+                .map(|r| r.host_count),
+            Some(12)
+        );
+        assert!(
+            snap.lookup_record_for_tenant("globex", PrevalenceEntityKind::Domain, "known.acme.test")
+                .is_none(),
+            "foreign tenant must remain isolated"
         );
 
         // Keys > 384 bytes (heap path) remain deterministic and distinct from truncated prefixes.

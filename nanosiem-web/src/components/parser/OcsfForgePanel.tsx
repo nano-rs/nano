@@ -28,18 +28,21 @@ import {
   History,
   Layers,
   PauseCircle,
+  Pencil,
   PlayCircle,
   RefreshCw,
   Rocket,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Terminal,
   Trash2,
   Wrench,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { PivtIcon } from '@/components/icons/PivtIcon';
+import { EasyModeParserEditor, buildStarterIr, sanitizeIrForCompile } from './EasyModeParserEditor';
 import { ForgeAgentBundleSheet } from './ForgeAgentBundleSheet';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
@@ -52,7 +55,9 @@ import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
 import {
   formatForgeProviderSummary,
+  type ForgeCompileIrPreview,
   type ForgeDetectedFormat,
+  type ForgeParserIr,
   type ForgeProfileResponse,
   type ForgePromoteResponse,
   type ForgeRepairResponse,
@@ -207,6 +212,18 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
   const [synthMode, setSynthMode] = useState<'auto' | 'offline'>('auto');
   const [yamlDraft, setYamlDraft] = useState('');
 
+  // Easy Mode declarative IR editor state
+  const [irDraft, setIrDraft] = useState<ForgeParserIr | null>(null);
+  const [recipeYamlDraft, setRecipeYamlDraft] = useState('');
+  const [compiledVrl, setCompiledVrl] = useState('');
+  const [easyAutoNormalize, setEasyAutoNormalize] = useState(true);
+  const [compileVerification, setCompileVerification] = useState<ForgeVerificationReport | null>(null);
+  const [compilePreviews, setCompilePreviews] = useState<ForgeCompileIrPreview[]>([]);
+  const [compileError, setCompileError] = useState<string | null>(null);
+  const [easyDirty, setEasyDirty] = useState(false);
+  const [easyEditorKey, setEasyEditorKey] = useState(0);
+  const [loadingEditParser, setLoadingEditParser] = useState<string | null>(null);
+
   const [profileResult, setProfileResult] = useState<ForgeProfileResponse | null>(null);
   const [synthResult, setSynthResult] = useState<ForgeSynthResponse | null>(null);
   const [promoteResult, setPromoteResult] = useState<ForgePromoteResponse | null>(null);
@@ -272,6 +289,56 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
 
   const samples = useMemo(() => parseSampleLines(samplesText), [samplesText]);
   const hasYamlDraft = yamlDraft.trim().length > 0;
+  const profiledFieldPaths = useMemo(() => {
+    const out = new Set<string>();
+    for (const cluster of profileResult?.profile.sub_clusters ?? []) {
+      for (const path of Object.keys(cluster.fields ?? {})) {
+        out.add(path);
+      }
+    }
+    return Array.from(out).sort();
+  }, [profileResult]);
+
+  const compileIrMutation = useMutation({
+    mutationFn: (opts: {
+      ir?: ForgeParserIr;
+      recipeYaml?: string;
+      autoNormalize?: boolean;
+      overrideSamples?: string[];
+    }) =>
+      api.parsersForge.compileIr({
+        ...(opts.recipeYaml !== undefined
+          ? { recipe_yaml: opts.recipeYaml }
+          : {
+              ir: (opts.ir ?? irDraft)
+                ? sanitizeIrForCompile((opts.ir ?? irDraft)!)
+                : undefined,
+            }),
+        samples: opts.overrideSamples ?? samples,
+        ocsf_auto_normalize: opts.autoNormalize ?? easyAutoNormalize,
+      }),
+    onSuccess: (res) => {
+      setIrDraft(res.ir);
+      setRecipeYamlDraft(res.recipe_yaml);
+      setCompiledVrl(res.parser_vrl);
+      setYamlDraft(res.parser_yaml);
+      setEasyAutoNormalize(res.ocsf_auto_normalize);
+      setCompileVerification(res.verification);
+      setCompilePreviews(res.previews);
+      setCompileError(null);
+      setEasyDirty(false);
+      setValidateResult(null);
+      setPromoteResult(null);
+    },
+    onError: (err: Error) => {
+      setCompileError(err.message);
+      toast({
+        title: 'Easy Mode compile failed',
+        description: err.message,
+        variant: 'destructive',
+      });
+    },
+  });
 
   const profileMutation = useMutation({
     mutationFn: () => api.parsersForge.profile({ samples }),
@@ -317,6 +384,16 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
       setPromoteResult(null);
       setYamlDraft(res.parser_yaml);
       setValidateResult(null);
+      if (res.ir) {
+        setIrDraft(res.ir);
+        setRecipeYamlDraft(res.recipe_yaml ?? '');
+        setCompiledVrl(res.parser_vrl);
+        setCompileVerification(res.verification);
+        setCompilePreviews([]);
+        setCompileError(null);
+        setEasyDirty(false);
+        setEasyEditorKey((k) => k + 1);
+      }
       if (vars.promote && res.promoted) {
         void queryClient.invalidateQueries({ queryKey: FORGE_STATUS_KEY });
         const failedCount = res.failed_nodes?.length ?? 0;
@@ -580,6 +657,13 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
     setSourceHint(entry.source_hint ?? '');
     setSamplesText(entry.sample_lines && entry.sample_lines.length > 0 ? entry.sample_lines.join('\n') : '');
     setYamlDraft('');
+    setIrDraft(null);
+    setRecipeYamlDraft('');
+    setCompiledVrl('');
+    setCompileVerification(null);
+    setCompilePreviews([]);
+    setCompileError(null);
+    setEasyDirty(false);
     setPromoteResult(null);
     setValidateResult(null);
     setSynthResult(null);
@@ -605,14 +689,82 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
     });
   };
 
+  const isValidIrShape = (val: unknown): val is ForgeParserIr =>
+    typeof val === 'object' &&
+    val !== null &&
+    typeof (val as ForgeParserIr).parser_name === 'string' &&
+    typeof (val as ForgeParserIr).router === 'object' &&
+    (val as ForgeParserIr).router !== null &&
+    Array.isArray((val as ForgeParserIr).router.branches);
+
+  const openNewEasyMode = () => {
+    const starter = buildStarterIr({
+      sourceHint,
+      samples,
+      profile: profileResult,
+    });
+    setIrDraft(starter);
+    setCompileError(null);
+    setEasyDirty(false);
+    setEasyEditorKey((k) => k + 1);
+    compileIrMutation.mutate({ ir: starter, autoNormalize: easyAutoNormalize });
+  };
+
   const loadRevisionIntoEditor = (rev: ForgeRevisionItem) => {
     setYamlDraft(rev.yaml_body);
     setValidateResult(null);
     setPromoteResult(null);
-    toast({
-      title: `Loaded v${rev.revision} into editor`,
-      description: 'Inspect, validate, or click Promote Draft directly without re-running an LLM.',
-    });
+    if (isValidIrShape(rev.ir_json)) {
+      const loadedIr = rev.ir_json;
+      setIrDraft(loadedIr);
+      setCompileError(null);
+      setEasyDirty(false);
+      setEasyEditorKey((k) => k + 1);
+      const goldenRaw = (loadedIr.golden_samples ?? []).map((g) => g.raw).filter(Boolean);
+      if (samples.length === 0 && goldenRaw.length > 0) {
+        setSamplesText(goldenRaw.join('\n'));
+      }
+      compileIrMutation.mutate({
+        ir: loadedIr,
+        autoNormalize: easyAutoNormalize,
+        overrideSamples: samples.length > 0 ? samples : goldenRaw,
+      });
+      toast({
+        title: `Loaded v${rev.revision} in Easy Mode`,
+        description: 'Edit mappings visually or via Recipe YAML, then click Promote Draft.',
+      });
+    } else {
+      setIrDraft(null);
+      toast({
+        title: `Loaded v${rev.revision} into editor`,
+        description: 'Inspect, validate, or click Promote Draft directly without re-running an LLM.',
+      });
+    }
+  };
+
+  const editPersistedParser = async (parserName: string) => {
+    setLoadingEditParser(parserName);
+    try {
+      const resp = await api.parsersForge.revisions(parserName);
+      const latest = resp.revisions[0];
+      if (!latest) {
+        toast({
+          title: `No saved revision for ${parserName}`,
+          description: 'Promote a revision first or inspect it via the Revisions drawer.',
+          variant: 'destructive',
+        });
+        return;
+      }
+      loadRevisionIntoEditor(latest);
+    } catch (err) {
+      toast({
+        title: `Failed to load ${parserName}`,
+        description: err instanceof Error ? err.message : 'Unable to fetch parser revisions.',
+        variant: 'destructive',
+      });
+    } finally {
+      setLoadingEditParser(null);
+    }
   };
 
   const activeParserCount = unifiedParsers.filter((p) => p.status !== 'disabled').length;
@@ -950,6 +1102,19 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
             size="sm"
             variant="outline"
             className="h-7 text-[11.5px]"
+            onClick={openNewEasyMode}
+            disabled={compileIrMutation.isPending}
+            data-testid="forge-easy-mode-btn"
+            title="Open the visual Easy Mode mapper / Recipe YAML editor seeded from your current samples"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 mr-1" strokeWidth={1.5} />
+            {irDraft ? 'Reset Easy Mode' : 'Easy Mode'}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 text-[11.5px]"
             disabled={!hasYamlDraft || validateMutation.isPending}
             onClick={() => validateMutation.mutate()}
           >
@@ -1093,35 +1258,79 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
           </div>
         )}
 
-        {/* parser.yaml inspector / direct promote editor */}
-        <label className="block space-y-1">
-          <div className="flex items-center justify-between">
-            <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-              parser.yaml (editable for Validate &amp; Direct Promote)
-            </span>
-            {hasYamlDraft && (
-              <button
-                type="button"
-                className="font-mono text-[10px] text-muted-foreground hover:text-foreground"
-                onClick={() => {
-                  setYamlDraft('');
-                  setPromoteResult(null);
-                  setValidateResult(null);
-                }}
-              >
-                Clear draft
-              </button>
-            )}
-          </div>
-          <textarea
-            aria-label="Parser YAML"
-            rows={5}
-            value={yamlDraft}
-            onChange={(e) => setYamlDraft(e.target.value)}
-            placeholder="Forge a parser above or paste parser.yaml to run 5-Gate + golden verification or Promote Draft directly…"
-            className="w-full rounded-md border border-border bg-background px-2.5 py-2 font-mono text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:border-primary"
+        {/* Easy Mode Mapper OR raw parser.yaml inspector / direct promote editor */}
+        {irDraft ? (
+          <EasyModeParserEditor
+            key={easyEditorKey}
+            ir={irDraft}
+            recipeYaml={recipeYamlDraft}
+            compiledVrl={compiledVrl}
+            parserYaml={yamlDraft}
+            autoNormalize={easyAutoNormalize}
+            samples={samples}
+            profiledFieldPaths={profiledFieldPaths}
+            verification={compileVerification}
+            previews={compilePreviews}
+            compiling={compileIrMutation.isPending}
+            compileError={compileError}
+            dirty={easyDirty}
+            onIrChange={(next) => {
+              setIrDraft(next);
+              setEasyDirty(true);
+            }}
+            onRecipeYamlChange={(next) => {
+              setRecipeYamlDraft(next);
+              setEasyDirty(true);
+            }}
+            onAutoNormalizeChange={(next) => {
+              setEasyAutoNormalize(next);
+              setEasyDirty(true);
+            }}
+            onParserYamlChange={(next) => setYamlDraft(next)}
+            onCompileFromIr={(overrideIr, overrideAuto) =>
+              compileIrMutation.mutate({
+                ir: overrideIr ?? irDraft,
+                autoNormalize: overrideAuto ?? easyAutoNormalize,
+              })
+            }
+            onCompileFromRecipeYaml={(overrideYaml) =>
+              compileIrMutation.mutate({
+                recipeYaml: overrideYaml ?? recipeYamlDraft,
+                autoNormalize: easyAutoNormalize,
+              })
+            }
+            onCloseEasyMode={() => setIrDraft(null)}
           />
-        </label>
+        ) : (
+          <label className="block space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                parser.yaml (editable for Validate &amp; Direct Promote)
+              </span>
+              {hasYamlDraft && (
+                <button
+                  type="button"
+                  className="font-mono text-[10px] text-muted-foreground hover:text-foreground"
+                  onClick={() => {
+                    setYamlDraft('');
+                    setPromoteResult(null);
+                    setValidateResult(null);
+                  }}
+                >
+                  Clear draft
+                </button>
+              )}
+            </div>
+            <textarea
+              aria-label="Parser YAML"
+              rows={5}
+              value={yamlDraft}
+              onChange={(e) => setYamlDraft(e.target.value)}
+              placeholder="Forge a parser above, open Easy Mode, or paste parser.yaml to run 5-Gate + golden verification or Promote Draft directly…"
+              className="w-full rounded-md border border-border bg-background px-2.5 py-2 font-mono text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:border-primary"
+            />
+          </label>
+        )}
 
         {validateResult && (
           <div className="space-y-2" data-testid="forge-validate-result">
@@ -1402,6 +1611,24 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                       <td className="py-1.5 px-3 font-mono text-[10.5px] text-muted-foreground">{p.updatedLabel}</td>
                       <td className="py-1.5 px-3 text-right">
                         <div className="inline-flex items-center gap-1">
+                          {p.persistedInPg && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-6 px-2 text-[10.5px] font-mono"
+                              disabled={loadingEditParser === p.parserName}
+                              onClick={() => void editPersistedParser(p.parserName)}
+                              title={`Load latest revision of ${p.parserName} into Easy Mode`}
+                            >
+                              {loadingEditParser === p.parserName ? (
+                                <LoadingIcon className="w-3 h-3 mr-1" />
+                              ) : (
+                                <Pencil className="w-3 h-3 mr-1" strokeWidth={1.5} />
+                              )}
+                              Edit
+                            </Button>
+                          )}
                           <Button
                             type="button"
                             size="sm"

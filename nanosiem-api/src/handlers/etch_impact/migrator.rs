@@ -1298,6 +1298,27 @@ fn validate_dormant_detection_query(target_query: &str) -> Result<(), SurfaceMut
     Ok(())
 }
 
+/// Enforce fail-closed detection-rule tenant-scope authorization when a
+/// user-driven caller auth context is present (`Some(caller_auth)`). Background
+/// system auto-heal apply/rollback paths pass `None` symmetrically so system
+/// recovery can restore unpinned default-tenant rules cleanly.
+fn check_detection_rule_mutation_scope(
+    rule_scope_auth: Option<&AuthContext>,
+    rule_tags: &[String],
+) -> Result<(), SurfaceMutationError> {
+    if let Some(caller_auth) = rule_scope_auth {
+        crate::handlers::detections::crud::ensure_caller_can_mutate_rule_scope(
+            caller_auth,
+            rule_tags,
+        )
+        .map_err(|e| SurfaceMutationError::Failed {
+            sanitized: "detection rule is outside caller tenant scope".to_string(),
+            raw: format!("detection rule tenant scope violation: {e}"),
+        })?;
+    }
+    Ok(())
+}
+
 /// Apply one query/metadata mutation to its canonical downstream surface with
 /// strict content Compare-And-Swap (`P1-5`) and surface safety invariants:
 /// - Detection rules: content CAS + dormant cron-less rule non-activation guard (`P2`).
@@ -1312,6 +1333,7 @@ async fn apply_surface_query_mutation(
     target_query: &str,
     target_meta: Option<&Value>,
     expectation: SurfaceExpectation<'_>,
+    auth: Option<&AuthContext>,
     actor_id: Option<Uuid>,
     restricted_editor: Option<Uuid>,
     change_reason: &str,
@@ -1339,6 +1361,7 @@ async fn apply_surface_query_mutation(
                         sanitized: "detection rule not found or unavailable".to_string(),
                         raw: format!("failed loading detection rule: {e}"),
                     })?;
+                check_detection_rule_mutation_scope(auth, &old_rule.tags)?;
                 if old_rule.archived {
                     return Err(SurfaceMutationError::ModifiedSince(
                         "detection rule was archived concurrently".to_string(),
@@ -1430,6 +1453,7 @@ async fn apply_surface_query_mutation(
                         sanitized: "detection rule not found or unavailable".to_string(),
                         raw: format!("failed loading detection rule: {e}"),
                     })?;
+                check_detection_rule_mutation_scope(auth, &old_rule.tags)?;
                 if old_rule.archived {
                     return Err(SurfaceMutationError::ModifiedSince(
                         "detection rule was archived concurrently".to_string(),
@@ -2028,6 +2052,7 @@ pub async fn apply_validated_migrations(
             proposed_query,
             effective_meta,
             expectation,
+            auth,
             actor_id,
             restricted_editor,
             "etch_parser_migration",
@@ -2615,6 +2640,7 @@ pub async fn rollback_proposal_and_items(
     rollback_claimed_proposal_and_items(
         state,
         auth,
+        Some(auth),
         None,
         &claimed,
         &fresh_items,
@@ -2626,10 +2652,17 @@ pub async fn rollback_proposal_and_items(
 
 /// Execute rollback on a proposal already claimed into `rolling_back`, `promoting`,
 /// or `auto_migrating` (`P1-3`, `P1-4`, `P1-5`, `P1-6`, `R2-P1-3`, `R2-P1-4`).
+///
+/// `auth` carries the actor identity for audit/parser-revert records, while
+/// `rule_scope_auth` controls detection-rule tenant-scope enforcement:
+/// user-driven HTTP routes pass `Some(&auth)`, whereas background system
+/// auto-heal paths pass `None` (symmetric with `apply_validated_migrations`)
+/// so system rollback can restore unpinned default-tenant rules cleanly.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn rollback_claimed_proposal_and_items(
     state: &AppState,
     auth: &AuthContext,
+    rule_scope_auth: Option<&AuthContext>,
     client: Option<&ClientContext>,
     proposal: &EtchChangeProposal,
     items: &[EtchImpactItem],
@@ -2766,6 +2799,7 @@ pub(crate) async fn rollback_claimed_proposal_and_items(
                 &item.original_query,
                 rollback_meta,
                 expectation,
+                rule_scope_auth,
                 actor_id,
                 restricted_editor,
                 "etch_parser_migration_rollback",
@@ -2977,4 +3011,61 @@ pub(crate) async fn rollback_claimed_proposal_and_items(
         modified_since_items,
         parser_rolled_back,
     })
+}
+
+#[cfg(test)]
+mod rule_scope_tests {
+    use super::*;
+    use nanosiem_core::auth::permissions;
+    use nanosiem_core::auth::token::{DEFAULT_TOKEN_AUDIENCE, DEFAULT_TOKEN_ISSUER};
+    use nanosiem_core::auth::TokenClaims;
+
+    fn test_auth(roles: &[&str], perms: &[&str]) -> AuthContext {
+        AuthContext::from_jwt(TokenClaims {
+            sid: None,
+            iss: DEFAULT_TOKEN_ISSUER.to_string(),
+            aud: DEFAULT_TOKEN_AUDIENCE.to_string(),
+            sub: Uuid::now_v7(),
+            roles: roles.iter().map(|r| (*r).to_string()).collect(),
+            permissions: perms.iter().map(|p| (*p).to_string()).collect(),
+            exp: i64::MAX,
+            iat: 0,
+            jti: Uuid::now_v7(),
+            purpose: "access".to_string(),
+        })
+    }
+
+    #[test]
+    fn system_auto_heal_rollback_allows_untagged_rules_while_scoped_caller_rejects_them() {
+        let untagged = vec!["mitre".to_string()];
+        let acme_rule = vec!["tenant:acme".to_string()];
+        let victim_rule = vec!["tenant:victim".to_string()];
+
+        // Background system auto-heal rollback passes `rule_scope_auth = None`
+        // (symmetric with `apply_validated_migrations`), so unpinned default-tenant
+        // rules and tenant-pinned rules can both be restored cleanly.
+        assert!(check_detection_rule_mutation_scope(None, &untagged).is_ok());
+        assert!(check_detection_rule_mutation_scope(None, &acme_rule).is_ok());
+
+        // User-driven HTTP rollback/apply passes `Some(&caller_auth)`: a tenant-scoped
+        // caller (including `tenant:default` or `tenant:acme`) is still rejected on
+        // untagged default-tenant rules and foreign-pinned rules.
+        let acme_caller = test_auth(&["tenant:acme"], &[permissions::DETECTIONS_EDIT]);
+        let default_scoped_caller = test_auth(&["tenant:default"], &[permissions::DETECTIONS_EDIT]);
+        let unscoped_editor = test_auth(&["editor"], &[permissions::DETECTIONS_EDIT]);
+        let platform_admin = test_auth(
+            &["admin"],
+            &[permissions::DETECTIONS_EDIT, permissions::SETTINGS_SYSTEM],
+        );
+
+        assert!(check_detection_rule_mutation_scope(Some(&acme_caller), &acme_rule).is_ok());
+        assert!(check_detection_rule_mutation_scope(Some(&acme_caller), &untagged).is_err());
+        assert!(check_detection_rule_mutation_scope(Some(&acme_caller), &victim_rule).is_err());
+        assert!(
+            check_detection_rule_mutation_scope(Some(&default_scoped_caller), &untagged).is_err()
+        );
+        assert!(check_detection_rule_mutation_scope(Some(&unscoped_editor), &untagged).is_ok());
+        assert!(check_detection_rule_mutation_scope(Some(&unscoped_editor), &victim_rule).is_err());
+        assert!(check_detection_rule_mutation_scope(Some(&platform_admin), &victim_rule).is_ok());
+    }
 }

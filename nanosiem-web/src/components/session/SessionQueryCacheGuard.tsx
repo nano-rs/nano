@@ -15,6 +15,7 @@ import { useCallback, useEffect, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '@/contexts/AuthContext';
 import { onAuthSessionChange } from '@/lib/auth-token';
+import { clearSearchResultCache } from '@/lib/search-result-cache';
 
 export function SessionQueryCacheGuard() {
   const { user } = useAuth();
@@ -30,6 +31,7 @@ export function SessionQueryCacheGuard() {
   // user-keyed app subtree) loading forever.
   const purge = useCallback(() => {
     queryClient.clear();
+    clearSearchResultCache();
   }, [queryClient]);
 
   useEffect(() => onAuthSessionChange((prevOwner) => {

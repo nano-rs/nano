@@ -3,6 +3,7 @@
 // Shared autocomplete logic for query editors (Search, RuleEditor)
 import { authenticatedFetch } from '@/lib/authenticated-fetch';
 import { api } from '@/lib/api';
+import { getEnclaveBasePath, registerEnclaveCleanup } from '@/lib/enclave-isolation';
 import { PIPE_COMMANDS, EVAL_FUNCTIONS, COMMAND_PARAMS } from '@/lib/query-tokens';
 import {
   CURATED_DATASET_FIELDS,
@@ -86,13 +87,15 @@ const defaultDataSource: AutocompleteDataSource = {
   getSourceTypes: (timeRange) => api.getSourceTypes(timeRange),
   getSchemaFields: () => api.getSchemaFields(),
   getLegacyUdmFields: () => {
-    return authenticatedFetch('/api/udm/fields', `${import.meta.env.VITE_API_URL ?? ''}/api/udm/fields`)
+    const base = import.meta.env.VITE_API_URL || getEnclaveBasePath();
+    return authenticatedFetch('/api/udm/fields', `${base}/api/udm/fields`)
       .then((res) => res.json())
       .then((data) => (data.fields || []) as UdmFieldInfo[])
       .catch(() => [] as UdmFieldInfo[]);
   },
   getFieldUsage: () => {
-    return authenticatedFetch('/api/me/field-usage', `${import.meta.env.VITE_API_URL ?? ''}/api/me/field-usage`)
+    const base = import.meta.env.VITE_API_URL || getEnclaveBasePath();
+    return authenticatedFetch('/api/me/field-usage', `${base}/api/me/field-usage`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => (data ? normalizeFieldUsage(data) : null))
       .catch(() => null);
@@ -168,6 +171,19 @@ export function setAutocompleteDataSource(source: AutocompleteDataSource) {
   currentSchemaIsOcsf = true;
   invalidateFieldUsageCache();
 }
+
+/** Clear all module-level autocomplete caches (used on enclave boundary reset). */
+export function resetQueryAutocompleteCache(): void {
+  sourceTypesCache = null;
+  sourceTypesCacheKey = null;
+  sourceTypesFetchPromise = null;
+  udmFieldsCache = null;
+  udmFieldsFetchPromise = null;
+  currentSchemaIsOcsf = true;
+  invalidateFieldUsageCache();
+}
+
+registerEnclaveCleanup(resetQueryAutocompleteCache);
 
 /** Drop cached field usage so the next suggestion re-reads it (call after a
  *  search lands in history, or history is cleared). */

@@ -21,8 +21,10 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use nanosiem_core::auth::{
-    permissions, ApiKeyInfo, ApiKeyService, ApiKeyServiceError, PermissionResolver,
-    SourceScopeResolver, TokenClaims, TokenConfig, TokenService, UserStatusResolver,
+    has_mssp_role, mssp_enclave_admin_permissions, mssp_soc_analyst_permissions, permissions,
+    ApiKeyInfo, ApiKeyService, ApiKeyServiceError, MsspSessionCheckError, MsspSessionVerifier,
+    PermissionResolver, SourceScopeResolver, TokenClaims, TokenConfig, TokenService,
+    UserStatusResolver, MSSP_ROLE_ENCLAVE_ADMIN, MSSP_ROLE_SOC_ANALYST,
 };
 use nanosiem_core::ip_allowlist::{AllowlistDecision, IpAllowlistScope, IpAllowlistService};
 
@@ -52,6 +54,31 @@ impl AuthErrorResponse {
             message: message.to_string(),
         }
     }
+
+    pub fn forbidden(message: &str) -> Self {
+        Self {
+            error: "forbidden".to_string(),
+            message: message.to_string(),
+        }
+    }
+}
+
+/// Fail closed with HTTP 403 Forbidden whenever a caller carries malformed or
+/// conflicting `tenant:` role claims (`INVALID_TENANT_SENTINEL`), rather than
+/// letting search endpoints silently return HTTP 200 with 0 results.
+fn reject_invalid_tenant_claim(auth_context: &AuthContext) -> Result<(), Response> {
+    if auth_context.explicit_tenant_id().as_deref()
+        == Some(nanosiem_core::auth::INVALID_TENANT_SENTINEL)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(AuthErrorResponse::forbidden(
+                "Invalid or conflicting tenant scope claim in authentication token",
+            )),
+        )
+            .into_response());
+    }
+    Ok(())
 }
 
 /// Authentication context that can be extracted from requests
@@ -160,33 +187,23 @@ impl AuthContext {
     }
 
     /// Derive an explicit tenant identifier from server-verified `tenant:<id>` role claims,
-    /// returning `None` when the principal carries no explicit tenant claim (W10-P0-2).
+    /// returning `None` ONLY when the principal carries zero `tenant:` claims, and failing
+    /// closed to [`nanosiem_core::auth::INVALID_TENANT_SENTINEL`] on malformed or conflicting
+    /// claims (W10-P0-2).
     pub fn explicit_tenant_id(&self) -> Option<String> {
-        self.claims.roles.iter().find_map(|r| {
-            let trimmed = r.trim();
-            if trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("tenant:") {
-                return None;
-            }
-            let tenant = trimmed[7..].trim();
-            if !tenant.is_empty()
-                && tenant.len() <= 64
-                && tenant
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            {
-                Some(tenant.to_string())
-            } else {
-                None
-            }
-        })
+        nanosiem_core::auth::explicit_tenant_from_roles(&self.claims.roles)
     }
 
     /// Derive the authoritative fail-closed tenant identifier for this authenticated caller
     /// (`tenant:<id>` role claim -> `NANO_VECTOR_NATIVE_TENANT_ID` -> `NANO_TENANT_ID` ->
     /// `NANO_DEFAULT_TENANT_ID` -> `NANO_ORG_ID` -> `"default"`).
-    /// NEVER reads untrusted client request parameters or headers (W10-P0-2).
+    /// NEVER reads untrusted client request parameters or headers, and NEVER falls back to
+    /// the deployment default on malformed or conflicting `tenant:` claims (W10-P0-2).
     pub fn tenant_id(&self) -> String {
         if let Some(explicit) = self.explicit_tenant_id() {
+            if explicit == nanosiem_core::auth::INVALID_TENANT_SENTINEL {
+                return explicit;
+            }
             return nano_spool::storage::otel_store::normalize_otel_tenant(&explicit);
         }
         resolve_default_tenant_id()
@@ -314,6 +331,10 @@ pub struct AuthState {
     /// instead of silently falling back to the deployment default tenant.
     /// `None` in standalone / minimal test setups (no tenant claims anywhere).
     pub owner_tenant_claims: Option<Arc<dyn OwnerTenantClaimStore>>,
+    /// Opt-in MSSP enclave session verifier (`mssp_enclave_sessions` +
+    /// `mssp_enclave_revoked_jtis`). `None` by default (100% dormant; any `mssp:*`
+    /// token fails closed with `401`).
+    pub mssp_session_verifier: Option<Arc<dyn MsspSessionVerifier>>,
 }
 
 /// Boxed future returned by [`OwnerTenantClaimStore`].
@@ -381,6 +402,7 @@ impl OwnerTenantClaimStore for InMemoryOwnerTenantClaims {
 /// Sentinel role carried when a credential owner's tenant cannot be
 /// determined unambiguously: it resolves to a tenant id no data is stored
 /// under, so the request sees nothing rather than the default tenant.
+#[cfg(test)]
 const INVALID_TENANT_ROLE: &str = "tenant:__invalid_tenant__";
 
 /// Mythos f010: append the credential OWNER's tenant claim to a synthetic
@@ -422,34 +444,7 @@ async fn attach_owner_tenant_claim(
 /// `None` when the owner is unscoped, the sentinel when claims conflict or
 /// are malformed.
 fn owner_tenant_role(owner_roles: &[String]) -> Option<String> {
-    let mut tenants: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for role in owner_roles {
-        let trimmed = role.trim();
-        if !trimmed
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("tenant:"))
-        {
-            continue;
-        }
-        let tenant = trimmed[7..].trim();
-        let valid = !tenant.is_empty()
-            && tenant != "."
-            && tenant != ".."
-            && tenant.len() <= 64
-            && tenant
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-        if !valid {
-            // A malformed claim on the owner must not read as "unscoped".
-            return Some(INVALID_TENANT_ROLE.to_string());
-        }
-        tenants.insert(tenant.to_string());
-    }
-    match tenants.len() {
-        0 => None,
-        1 => tenants.into_iter().next().map(|t| format!("tenant:{t}")),
-        _ => Some(INVALID_TENANT_ROLE.to_string()),
-    }
+    nanosiem_core::auth::explicit_tenant_from_roles(owner_roles).map(|t| format!("tenant:{t}"))
 }
 
 impl AuthState {
@@ -468,12 +463,23 @@ impl AuthState {
             user_status_resolver: None,
             agentlane_gate: None,
             owner_tenant_claims: None,
+            mssp_session_verifier: None,
         }
     }
 
     /// Create from JWT secret (minimal setup for microservices)
     pub fn from_jwt_secret(jwt_secret: &str) -> Self {
-        let token_config = TokenConfig::new(jwt_secret.to_string());
+        let mut token_config = TokenConfig::new(jwt_secret.to_string());
+        if let Ok(iss) = std::env::var("JWT_ISSUER") {
+            if !iss.trim().is_empty() {
+                token_config = token_config.with_issuer(iss);
+            }
+        }
+        if let Ok(aud) = std::env::var("JWT_AUDIENCE") {
+            if !aud.trim().is_empty() {
+                token_config = token_config.with_audience(aud);
+            }
+        }
         let token_service = TokenService::new(token_config);
 
         Self {
@@ -485,6 +491,7 @@ impl AuthState {
             user_status_resolver: None,
             agentlane_gate: None,
             owner_tenant_claims: None,
+            mssp_session_verifier: None,
         }
     }
 
@@ -527,6 +534,16 @@ impl AuthState {
         self
     }
 
+    /// Attach the opt-in MSSP enclave session verifier so exchanged MSSP analyst tokens
+    /// validate live against `mssp_enclave_sessions` + `mssp_enclave_revoked_jtis`.
+    pub fn with_mssp_session_verifier(
+        mut self,
+        verifier: Option<Arc<dyn MsspSessionVerifier>>,
+    ) -> Self {
+        self.mssp_session_verifier = verifier;
+        self
+    }
+
     /// Disable authentication (for development/testing)
     pub fn disabled() -> Self {
         let token_config = TokenConfig::new("disabled".to_string());
@@ -541,7 +558,81 @@ impl AuthState {
             user_status_resolver: None,
             agentlane_gate: None,
             owner_tenant_claims: None,
+            mssp_session_verifier: None,
         }
+    }
+}
+
+/// Validates an MSSP enclave-adapter JWT (`mssp:*`) against the live enclave session &
+/// revocation registry and stamps its least-privilege permission set.
+///
+/// Fast-path returns `Ok(false)` immediately when no `mssp:*` role is present (zero overhead
+/// on standard deployments). Fails closed (`401`) when dormant or revoked, `503` on PG errors.
+async fn resolve_mssp_enclave_jwt(
+    auth_state: &AuthState,
+    claims: &mut TokenClaims,
+) -> Result<bool, Response> {
+    if !has_mssp_role(&claims.roles) {
+        return Ok(false);
+    }
+
+    let Some(ref verifier) = auth_state.mssp_session_verifier else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(AuthErrorResponse::unauthorized(
+                "MSSP enclave session is not enabled on this deployment",
+            )),
+        )
+            .into_response());
+    };
+
+    let has_analyst = claims.roles.iter().any(|r| r == MSSP_ROLE_SOC_ANALYST);
+    let has_admin = claims.roles.iter().any(|r| r == MSSP_ROLE_ENCLAVE_ADMIN);
+    if has_analyst == has_admin {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(AuthErrorResponse::unauthorized(
+                "Invalid or conflicting MSSP grant role claims",
+            )),
+        )
+            .into_response());
+    }
+    let Some(grant_id) = claims.sid else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(AuthErrorResponse::unauthorized(
+                "MSSP enclave session token missing grant sid",
+            )),
+        )
+            .into_response());
+    };
+    let expected_role = if has_admin {
+        "enclave_admin"
+    } else {
+        "soc_analyst"
+    };
+
+    match verifier
+        .verify_active_session(grant_id, claims.sub, expected_role)
+        .await
+    {
+        Ok(verified_role) => {
+            claims.roles.retain(|r| !r.eq_ignore_ascii_case("admin"));
+            claims.permissions = if verified_role == "enclave_admin" {
+                mssp_enclave_admin_permissions()
+            } else {
+                mssp_soc_analyst_permissions()
+            };
+            Ok(true)
+        }
+        Err(MsspSessionCheckError::Storage(_)) => Err(revocation_unavailable_response()),
+        Err(MsspSessionCheckError::Unauthorized(_)) => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(AuthErrorResponse::unauthorized(
+                "MSSP enclave session is invalid, expired, or revoked",
+            )),
+        )
+            .into_response()),
     }
 }
 
@@ -1001,6 +1092,9 @@ pub async fn auth_middleware(
                         &mut request,
                     )
                     .await?;
+                    if let Some(auth_ctx) = request.extensions().get::<AuthContext>() {
+                        reject_invalid_tenant_claim(auth_ctx)?;
+                    }
                     let req_tenant = request
                         .extensions()
                         .get::<AuthContext>()
@@ -1039,21 +1133,24 @@ pub async fn auth_middleware(
                     )
                         .into_response());
                 }
-                // F-32 + CP-10: reject disabled/locked/deleted users and pre-revocation
-                // tokens (fail-closed 503 on lookup error) and reuse the fetched
-                // `users.authz_generation` for downstream permission & source-scope checks.
-                let authz_generation =
-                    enforce_user_status(&auth_state, claims.sub, claims.iat).await?;
-                // Resolve permissions server-side (not stored in JWT)
-                if let Some(ref resolver) = auth_state.permission_resolver {
-                    claims.permissions = resolver
-                        .resolve_with_roles_and_generation(
-                            claims.sub,
-                            &claims.roles,
-                            authz_generation,
-                        )
-                        .await;
-                }
+                // Opt-in MSSP enclave sessions validate live against `mssp_enclave_sessions`
+                // + `mssp_enclave_revoked_jtis` instead of the customer's local `users` table.
+                let authz_generation = if resolve_mssp_enclave_jwt(&auth_state, &mut claims).await?
+                {
+                    None
+                } else {
+                    // F-32 + CP-10: reject disabled/locked/deleted users and pre-revocation
+                    // tokens (fail-closed 503 on lookup error) and reuse the fetched
+                    // `users.authz_generation` for downstream permission & source-scope checks.
+                    let gen = enforce_user_status(&auth_state, claims.sub, claims.iat).await?;
+                    // Resolve permissions server-side (not stored in JWT)
+                    if let Some(ref resolver) = auth_state.permission_resolver {
+                        claims.permissions = resolver
+                            .resolve_with_roles_and_generation(claims.sub, &claims.roles, gen)
+                            .await;
+                    }
+                    gen
+                };
                 // Resolve the per-user source-scope deny set (fail closed → 503).
                 let denied_sources = resolve_denied_sources(
                     &auth_state,
@@ -1065,6 +1162,7 @@ pub async fn auth_middleware(
                 .await?;
                 let mut auth_context = AuthContext::from_jwt(claims.clone());
                 auth_context.denied_sources = denied_sources;
+                reject_invalid_tenant_claim(&auth_context)?;
                 let req_tenant = auth_context
                     .explicit_tenant_id()
                     .unwrap_or_else(
@@ -1127,6 +1225,7 @@ pub async fn auth_middleware(
                     )
                     .await?;
                     auth_context.denied_sources = denied_sources;
+                    reject_invalid_tenant_claim(&auth_context)?;
                     let req_tenant = auth_context
                         .explicit_tenant_id()
                         .unwrap_or_else(
@@ -1544,6 +1643,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn explicit_tenant_id_fails_closed_on_malformed_and_conflicting_claims() {
+        use nanosiem_core::auth::INVALID_TENANT_SENTINEL;
+
+        let make_ctx = |roles: &[&str]| {
+            AuthContext::from_jwt(TokenClaims {
+                sid: None,
+                iss: "iss".to_string(),
+                aud: "aud".to_string(),
+                sub: Uuid::now_v7(),
+                roles: roles.iter().map(|r| (*r).to_string()).collect(),
+                permissions: vec![],
+                exp: i64::MAX,
+                iat: 0,
+                jti: Uuid::now_v7(),
+                purpose: "access".to_string(),
+            })
+        };
+
+        assert_eq!(make_ctx(&["analyst"]).explicit_tenant_id(), None);
+        assert_eq!(
+            make_ctx(&["analyst", "TENANT:acme-1"]).explicit_tenant_id().as_deref(),
+            Some("acme-1")
+        );
+        assert_eq!(make_ctx(&["tenant:acme-1"]).tenant_id(), "acme-1");
+
+        for bad_roles in [
+            vec!["tenant:"],
+            vec!["tenant:.."],
+            vec!["tenant:../etc"],
+            vec!["tenant:a:b"],
+            vec!["tenant:a b"],
+            vec!["tenant:acme", "tenant:globex"],
+            vec!["tenant:acme", "tenant:../etc"],
+        ] {
+            let ctx = make_ctx(&bad_roles);
+            assert_eq!(
+                ctx.explicit_tenant_id().as_deref(),
+                Some(INVALID_TENANT_SENTINEL),
+                "malformed/conflicting {bad_roles:?} must fail closed"
+            );
+            assert_eq!(
+                ctx.tenant_id(),
+                INVALID_TENANT_SENTINEL,
+                "malformed/conflicting {bad_roles:?} must never fall back to default tenant"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn f010_no_store_or_no_owner_keeps_single_tenant_behavior() {
         let state = AuthState::from_jwt_secret("f010-test-secret-f010-test-secret-0000");
@@ -1608,5 +1756,193 @@ mod tests {
             "org"
         );
         assert_eq!(resolve_default_tenant_id_from_lookup(|_| None), "default");
+    }
+
+    #[tokio::test]
+    async fn mssp_soc_analyst_session_works_on_search_and_honors_live_kill_switch() {
+        use axum::{Extension, Router, body::Body, routing::get};
+        use nanosiem_core::auth::mssp_session::BoxMsspSessionFuture;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tower::ServiceExt;
+
+        struct MockMsspSessionStore {
+            grants: Mutex<HashMap<Uuid, (Uuid, String, bool)>>,
+        }
+
+        impl MsspSessionVerifier for MockMsspSessionStore {
+            fn verify_active_session(
+                &self,
+                grant_id: Uuid,
+                actor_id: Uuid,
+                expected_role: &str,
+            ) -> BoxMsspSessionFuture<'_> {
+                let res = {
+                    let guard = self.grants.lock().unwrap();
+                    match guard.get(&grant_id) {
+                        Some((a, role, revoked))
+                            if *a == actor_id && role == expected_role && !*revoked =>
+                        {
+                            Ok(role.clone())
+                        }
+                        _ => Err(MsspSessionCheckError::Unauthorized("revoked".into())),
+                    }
+                };
+                Box::pin(async move { res })
+            }
+        }
+
+        let secret = "mssp-search-test-secret-at-least-32-bytes!";
+        let actor_id = Uuid::now_v7();
+        let grant_id = Uuid::now_v7();
+        let tokens = TokenService::new(TokenConfig::new(secret.to_string()));
+        let (jwt, _, _) = tokens
+            .create_bounded_access_token_for_session(
+                actor_id,
+                vec![MSSP_ROLE_SOC_ANALYST.to_string()],
+                grant_id,
+                300,
+            )
+            .unwrap();
+
+        let store = Arc::new(MockMsspSessionStore {
+            grants: Mutex::new(HashMap::from([(
+                grant_id,
+                (actor_id, "soc_analyst".to_string(), false),
+            )])),
+        });
+
+        async fn search_probe(Extension(auth): Extension<AuthContext>) -> Json<serde_json::Value> {
+            Json(serde_json::json!({
+                "search_execute": auth.claims.has_permission(permissions::SEARCH_EXECUTE),
+                "users_create": auth.claims.has_permission(permissions::USERS_CREATE),
+                "settings_system": auth.claims.has_permission(permissions::SETTINGS_SYSTEM),
+                "playbooks_run": auth.claims.has_permission(permissions::PLAYBOOKS_RUN),
+            }))
+        }
+
+        // 1. Active soc_analyst token succeeds on nanosiem-search with least-privilege permissions.
+        let active_state = AuthState::from_jwt_secret(secret)
+            .with_mssp_session_verifier(Some(store.clone()));
+        let app = Router::new()
+            .route("/api/search", get(search_probe))
+            .layer(axum::middleware::from_fn_with_state(
+                active_state,
+                auth_middleware,
+            ));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/search")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["search_execute"], true);
+        assert_eq!(body["users_create"], false);
+        assert_eq!(body["settings_system"], false);
+        assert_eq!(body["playbooks_run"], false);
+
+        // 2. Customer kill-switch marks grant revoked -> nanosiem-search IMMEDIATELY returns 401!
+        store.grants.lock().unwrap().get_mut(&grant_id).unwrap().2 = true;
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/search")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Dormant deployment (mssp_session_verifier == None) rejects mssp:* token with 401!
+        let dormant_app = Router::new()
+            .route("/api/search", get(search_probe))
+            .layer(axum::middleware::from_fn_with_state(
+                AuthState::from_jwt_secret(secret),
+                auth_middleware,
+            ));
+        let resp = dormant_app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/search")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn rc3_ws3_auth_middleware_rejects_invalid_tenant_sentinel_with_403() {
+        use axum::{Router, body::Body, routing::get};
+        use tower::ServiceExt;
+
+        let secret = "invalid-tenant-403-test-secret-32-bytes!";
+        let tokens = TokenService::new(TokenConfig::new(secret.to_string()));
+        let app = Router::new()
+            .route("/api/search", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                AuthState::from_jwt_secret(secret),
+                auth_middleware,
+            ));
+
+        for bad_roles in [
+            vec!["tenant:acme".to_string(), "tenant:globex".to_string()],
+            vec!["tenant:../escape".to_string()],
+            vec!["tenant:".to_string()],
+        ] {
+            let (jwt, _, _) = tokens
+                .create_bounded_access_token_for_session(Uuid::now_v7(), bad_roles.clone(), Uuid::now_v7(), 300)
+                .unwrap();
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/search")
+                        .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "malformed/conflicting tenant claims {bad_roles:?} MUST return HTTP 403 Forbidden instead of silent 200"
+            );
+        }
+
+        // Mixed-case identical tenant roles normalize cleanly and succeed (HTTP 200).
+        let (ok_jwt, _, _) = tokens
+            .create_bounded_access_token_for_session(
+                Uuid::now_v7(),
+                vec!["Tenant: Acme".to_string(), "tenant:acme".to_string()],
+                Uuid::now_v7(),
+                300,
+            )
+            .unwrap();
+        let ok_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/search")
+                    .header(header::AUTHORIZATION, format!("Bearer {ok_jwt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
     }
 }

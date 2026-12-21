@@ -2329,7 +2329,11 @@ pub async fn prevalence_artifacts(
     let read_cache = !bypass && nano_cache_ttl.map_or(true, |ttl| ttl.is_some());
     if read_cache {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(mut cached) = cache.get_cached::<PrevalenceScatterData>(&cache_key).await {
+            if let Some(mut cached) = cache
+                .get_cached::<PrevalenceScatterData>(&cache_key)
+                .await
+                .filter(should_cache_prevalence_scatter)
+            {
                 redact_prevalence_scatter_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("prevalence_artifacts_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
@@ -2347,12 +2351,16 @@ pub async fn prevalence_artifacts(
         record_search_query("prevalence_artifacts", duration_ms, result.is_ok());
         let mut response = result?;
         redact_prevalence_scatter_for_tenant(&mut response, caller_tenant.as_deref()).await;
-        if let (Some(cache), Some(Some(ttl_secs))) = (state.result_cache.as_ref(), nano_cache_ttl) {
-            let cache = cache.clone();
-            let resp = response.clone();
-            tokio::spawn(async move {
-                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
-            });
+        if should_cache_prevalence_scatter(&response) {
+            if let (Some(cache), Some(Some(ttl_secs))) =
+                (state.result_cache.as_ref(), nano_cache_ttl)
+            {
+                let cache = cache.clone();
+                let resp = response.clone();
+                tokio::spawn(async move {
+                    cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+                });
+            }
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
@@ -2370,12 +2378,14 @@ pub async fn prevalence_artifacts(
 
     let mut response = result?;
     redact_prevalence_scatter_for_tenant(&mut response, caller_tenant.as_deref()).await;
-    if let Some(cache) = state.result_cache.as_ref() {
-        let cache = cache.clone();
-        let resp = response.clone();
-        tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
-        });
+    if should_cache_prevalence_scatter(&response) {
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
     }
 
     Ok((crate::cache::cache_status_headers(false, None), Json(response)))
@@ -2445,7 +2455,11 @@ pub async fn field_stats_for_query(
     let read_cache = !bypass && nano_cache_ttl.map_or(true, |ttl| ttl.is_some());
     if read_cache {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(mut cached) = cache.get_cached::<FieldStatsResponse>(&cache_key).await {
+            if let Some(mut cached) = cache
+                .get_cached::<FieldStatsResponse>(&cache_key)
+                .await
+                .filter(should_cache_field_stats)
+            {
                 redact_field_stats_response_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("field_stats_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
@@ -2482,12 +2496,16 @@ pub async fn field_stats_for_query(
         record_search_query("field_stats", duration_ms, result.is_ok());
         let mut response = result?;
         redact_field_stats_response_for_tenant(&mut response, caller_tenant.as_deref()).await;
-        if let (Some(cache), Some(Some(ttl_secs))) = (state.result_cache.as_ref(), nano_cache_ttl) {
-            let cache = cache.clone();
-            let resp = response.clone();
-            tokio::spawn(async move {
-                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
-            });
+        if should_cache_field_stats(&response) {
+            if let (Some(cache), Some(Some(ttl_secs))) =
+                (state.result_cache.as_ref(), nano_cache_ttl)
+            {
+                let cache = cache.clone();
+                let resp = response.clone();
+                tokio::spawn(async move {
+                    cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+                });
+            }
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
@@ -2531,12 +2549,14 @@ pub async fn field_stats_for_query(
         partial_reason,
     };
     redact_field_stats_response_for_tenant(&mut response, caller_tenant.as_deref()).await;
-    if let Some(cache) = state.result_cache.as_ref() {
-        let cache = cache.clone();
-        let resp = response.clone();
-        tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
-        });
+    if should_cache_field_stats(&response) {
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
     }
 
     Ok((crate::cache::cache_status_headers(false, None), Json(response)))
@@ -2609,7 +2629,11 @@ pub async fn field_values(
     let read_cache = !bypass && nano_cache_ttl.map_or(true, |ttl| ttl.is_some());
     if read_cache {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(mut cached) = cache.get_cached::<FieldValuesResponse>(&cache_key).await {
+            if let Some(mut cached) = cache
+                .get_cached::<FieldValuesResponse>(&cache_key)
+                .await
+                .filter(should_cache_field_values)
+            {
                 redact_field_values_response_for_tenant(&mut cached, caller_tenant.as_deref())
                     .await;
                 record_search_query("field_values_cached", 0.0, true);
@@ -2641,12 +2665,16 @@ pub async fn field_values(
         record_search_query("field_values", duration_ms, result.is_ok());
         let mut response = result?;
         redact_field_values_response_for_tenant(&mut response, caller_tenant.as_deref()).await;
-        if let (Some(cache), Some(Some(ttl_secs))) = (state.result_cache.as_ref(), nano_cache_ttl) {
-            let cache = cache.clone();
-            let resp = response.clone();
-            tokio::spawn(async move {
-                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
-            });
+        if should_cache_field_values(&response) {
+            if let (Some(cache), Some(Some(ttl_secs))) =
+                (state.result_cache.as_ref(), nano_cache_ttl)
+            {
+                let cache = cache.clone();
+                let resp = response.clone();
+                tokio::spawn(async move {
+                    cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+                });
+            }
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
@@ -2669,12 +2697,14 @@ pub async fn field_values(
     let values = result?;
     let mut response = field_values_response(request.field, values, request.limit);
     redact_field_values_response_for_tenant(&mut response, caller_tenant.as_deref()).await;
-    if let Some(cache) = state.result_cache.as_ref() {
-        let cache = cache.clone();
-        let resp = response.clone();
-        tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
-        });
+    if should_cache_field_values(&response) {
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
     }
 
     Ok((crate::cache::cache_status_headers(false, None), Json(response)))
@@ -3045,7 +3075,7 @@ pub async fn field_inventory(
                 if let Some(cached) = cache
                     .get_cached::<CachedDynamicFieldInventory>(&cache_key)
                     .await
-                    .filter(|c| !c.partial)
+                    .filter(|c| !c.partial && !c.names.is_empty())
                 {
                     record_search_query("field_inventory_cached", 0.0, true);
                     return Ok(Json(cached.into_inventory()));
@@ -4225,9 +4255,144 @@ mod effective_scope_split_tests {
         );
         // Rolling-upgrade read guard: pre-existing cached partial DTOs are also bypassed on hit.
         let cached_partial = super::CachedDynamicFieldInventory::from_inventory(&partial);
-        assert!(Some(cached_partial).filter(|c| !c.partial).is_none());
+        assert!(Some(cached_partial).filter(|c| !c.partial && !c.names.is_empty()).is_none());
         let cached_complete = super::CachedDynamicFieldInventory::from_inventory(&complete);
-        assert!(Some(cached_complete).filter(|c| !c.partial).is_some());
+        assert!(Some(cached_complete).filter(|c| !c.partial && !c.names.is_empty()).is_some());
+
+        // RC3 P1-1: empty field inventory is also never cached.
+        let empty = DynamicFieldInventory {
+            names: vec![],
+            partial: false,
+            reason: None,
+            rows_examined: Some(0),
+            row_limit: Some(50_000),
+        };
+        assert!(!should_cache_nano_field_inventory(true, &empty));
+    }
+
+    #[test]
+    fn rc3_p1_1_companion_cache_guards_skip_empty_and_degraded_responses() {
+        use super::{
+            should_cache_field_stats, should_cache_field_values, should_cache_prevalence_scatter,
+            FieldStatsResponse, FieldValuesResponse,
+        };
+        use nanosiem_core::prevalence::{
+            ArtifactType, PrevalenceCoverageState, PrevalenceProductState, PrevalenceScatterData,
+            PrevalenceScatterPoint,
+        };
+        use nanosiem_core::search::{FieldInfo, FieldValueInfo};
+
+        let sample_field = FieldInfo {
+            name: "actor.user.name".to_string(),
+            field_type: "string".to_string(),
+            count: 5,
+            cardinality: Some(2),
+            top_values: vec![("alice".to_string(), 5)],
+        };
+
+        // field-stats: empty, 0 events, partial, or partial_reason must be skipped.
+        assert!(!should_cache_field_stats(&FieldStatsResponse {
+            fields: vec![],
+            total_events: 0,
+            rows_examined: Some(0),
+            row_cap: None,
+            sampled: false,
+            partial: false,
+            partial_reason: None,
+        }));
+        assert!(!should_cache_field_stats(&FieldStatsResponse {
+            fields: vec![sample_field.clone()],
+            total_events: 0,
+            rows_examined: Some(0),
+            row_cap: None,
+            sampled: false,
+            partial: false,
+            partial_reason: None,
+        }));
+        assert!(!should_cache_field_stats(&FieldStatsResponse {
+            fields: vec![sample_field.clone()],
+            total_events: 5,
+            rows_examined: Some(5),
+            row_cap: None,
+            sampled: false,
+            partial: true,
+            partial_reason: Some("degraded_segments".to_string()),
+        }));
+        assert!(should_cache_field_stats(&FieldStatsResponse {
+            fields: vec![sample_field],
+            total_events: 5,
+            rows_examined: Some(5),
+            row_cap: None,
+            sampled: false,
+            partial: false,
+            partial_reason: None,
+        }));
+
+        // field-values: empty must be skipped.
+        assert!(!should_cache_field_values(&FieldValuesResponse {
+            field: "actor.user.name".to_string(),
+            values: vec![],
+            returned_value_count: 0,
+            covered_event_count: 0,
+            may_have_more_values: false,
+            total_count: 0,
+        }));
+        assert!(should_cache_field_values(&FieldValuesResponse {
+            field: "actor.user.name".to_string(),
+            values: vec![FieldValueInfo {
+                value: "alice".to_string(),
+                count: 5,
+                percentage: 100.0,
+            }],
+            returned_value_count: 1,
+            covered_event_count: 5,
+            may_have_more_values: false,
+            total_count: 5,
+        }));
+
+        // prevalence-artifacts: empty or warming/stale/partial must be skipped.
+        let empty_scatter = PrevalenceScatterData {
+            hash_points: vec![],
+            domain_points: vec![],
+            ip_points: vec![],
+            registered_domain_points: vec![],
+            src_ip_points: vec![],
+            web_src_ip_points: vec![],
+            process_points: vec![],
+            parent_child_points: vec![],
+            rarity_threshold: 3,
+            product_state: None,
+        };
+        assert!(!should_cache_prevalence_scatter(&empty_scatter));
+
+        let now = chrono::Utc::now();
+        let mut populated_scatter = empty_scatter.clone();
+        populated_scatter.domain_points.push(PrevalenceScatterPoint {
+            artifact: "example.com".to_string(),
+            artifact_type: ArtifactType::Domain,
+            host_count: Some(1),
+            is_rare: true,
+            prevalence_score: 1,
+            total_occurrences: 1,
+            first_seen: now,
+            last_seen: now,
+        });
+        assert!(should_cache_prevalence_scatter(&populated_scatter));
+
+        let mut warming_scatter = populated_scatter.clone();
+        warming_scatter.product_state = Some(PrevalenceProductState {
+            state: PrevalenceCoverageState::Warming,
+            warming: true,
+            stale: false,
+            partial: false,
+            covered_since: None,
+            refreshed_at: None,
+            ingest_head: None,
+            window_start: now,
+            retry_after_s: Some(30),
+            age_s: None,
+        });
+        assert!(!should_cache_prevalence_scatter(&warming_scatter));
     }
 
     #[test]
@@ -4431,15 +4596,47 @@ fn should_cache_nano_search_response(
 }
 
 /// Decide whether a completed `nano_ocsf` dynamic field inventory may be written to
-/// `SearchResultCache` (`Fable R2 P2-20`).
+/// `SearchResultCache` (`Fable R2 P2-20` + RC3 P1-1).
 ///
-/// Skips any `partial == true` inventory (e.g. after a transient deadline skip) so a
-/// degraded snapshot is never pinned in cache for up to 3600s.
+/// Skips any `partial == true` OR empty (`names.is_empty()`) inventory so a degraded
+/// or empty snapshot is never pinned in cache for up to 3600s.
 fn should_cache_nano_field_inventory(
     cacheable: bool,
     inventory: &nanosiem_core::search::service::DynamicFieldInventory,
 ) -> bool {
-    cacheable && !inventory.partial
+    cacheable && !inventory.partial && !inventory.names.is_empty()
+}
+
+/// Never cache empty or partial/degraded field-stats responses in Valkey.
+pub(crate) fn should_cache_field_stats(resp: &FieldStatsResponse) -> bool {
+    !resp.partial
+        && resp.partial_reason.is_none()
+        && !resp.fields.is_empty()
+        && resp.total_events > 0
+}
+
+/// Never cache empty field-values responses in Valkey.
+pub(crate) fn should_cache_field_values(resp: &FieldValuesResponse) -> bool {
+    !resp.values.is_empty() && resp.covered_event_count > 0
+}
+
+/// Never cache empty or warming/stale/partial prevalence scatter responses in Valkey.
+pub(crate) fn should_cache_prevalence_scatter(resp: &PrevalenceScatterData) -> bool {
+    if resp
+        .product_state
+        .as_ref()
+        .is_some_and(|s| s.warming || s.stale || s.partial)
+    {
+        return false;
+    }
+    !resp.hash_points.is_empty()
+        || !resp.domain_points.is_empty()
+        || !resp.ip_points.is_empty()
+        || !resp.registered_domain_points.is_empty()
+        || !resp.src_ip_points.is_empty()
+        || !resp.web_src_ip_points.is_empty()
+        || !resp.process_points.is_empty()
+        || !resp.parent_child_points.is_empty()
 }
 
 /// NAN-5817: a mistyped query lands on the prevalence-artifacts call on every

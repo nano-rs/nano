@@ -94,6 +94,11 @@ impl AuthApiError {
                 "invalid_token",
                 "Invalid or expired token",
             ),
+            AuthError::RevocationUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "revocation_status_unavailable",
+                "Session status is temporarily unavailable. Please retry shortly.",
+            ),
             // NAN-5973: detected reuse answers exactly like an unknown
             // session; the revocation is recorded in the audit row only.
             AuthError::SessionNotFound | AuthError::RefreshTokenReused { .. } => (
@@ -215,7 +220,8 @@ pub async fn login(
             // token). Completion/failure is audited by verify_mfa_challenge.
             let actor_id = state
                 .token_service
-                .validate_mfa_challenge_token(&challenge_token)
+                .validate_mfa_challenge_token_async(&challenge_token)
+                .await
                 .ok()
                 .map(|c| c.sub);
             state.emit_audit(
@@ -474,6 +480,21 @@ pub async fn logout(
             .parse()
             .expect("valid cookie header"),
     );
+    #[cfg(feature = "enterprise")]
+    if let Some(ref rt) = state.mssp_enclave {
+        let secure_attr = if rt.config.allow_insecure_dev {
+            ""
+        } else {
+            "; Secure"
+        };
+        let enclave_clear = format!(
+            "access_token=; HttpOnly; SameSite=Strict; Path={}; Max-Age=0{secure_attr}",
+            rt.config.enclave_auth_cookie_path()
+        );
+        if let Ok(hdr) = enclave_clear.parse() {
+            res.headers_mut().append(SET_COOKIE, hdr);
+        }
+    }
     append_clear_refresh_token_cookies(res.headers_mut());
     Ok(res)
 }
@@ -1024,6 +1045,43 @@ pub async fn get_current_user(
             roles: auth.claims.roles.clone(),
             permissions: auth.claims.permissions.clone(),
             is_api_key: true,
+            preferred_query_mode: None,
+            landing_page: None,
+            data_scope_restricted: data_scope_restricted(&auth),
+        }));
+    }
+
+    #[cfg(feature = "enterprise")]
+    if nanosiem_core::auth::has_mssp_role(&auth.claims.roles) {
+        // MSSP brokered enclave sessions are validated against `mssp_enclave_sessions`
+        // rather than the customer's local `users` table (zero shadow local accounts).
+        let (email, name) = match (&state.mssp_enclave, auth.claims.sid) {
+            (Some(rt), Some(grant_id)) => match rt.sessions.get_session(grant_id).await {
+                Ok(Some(sess)) => (
+                    format!("mssp+{}@{}", sess.role_granted, sess.mssp_org),
+                    format!(
+                        "MSSP {} · {}",
+                        sess.role_granted.replace('_', " "),
+                        sess.ticket_ref
+                    ),
+                ),
+                _ => (
+                    "mssp-analyst@enclave.local".to_string(),
+                    "MSSP Analyst".to_string(),
+                ),
+            },
+            _ => (
+                "mssp-analyst@enclave.local".to_string(),
+                "MSSP Analyst".to_string(),
+            ),
+        };
+        return Ok(Json(CurrentUserResponse {
+            id: auth.claims.sub,
+            email,
+            name,
+            roles: auth.claims.roles.clone(),
+            permissions: auth.claims.permissions.clone(),
+            is_api_key: false,
             preferred_query_mode: None,
             landing_page: None,
             data_scope_restricted: data_scope_restricted(&auth),

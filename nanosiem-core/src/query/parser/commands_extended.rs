@@ -18,7 +18,10 @@ use std::time::Duration;
 
 use super::commands_core::{duration, field_list};
 use super::search_expr::{parse_paren_search_expr, unquoted_keyword, where_expr};
-use super::values::{field_name, field_name_with_wildcard, quoted_string};
+use super::values::{
+    field_name, field_name_with_wildcard, quoted_string, raw_quoted_string,
+    spl_double_layer_quoted_string,
+};
 use super::ParseResult;
 use crate::query::ast::*;
 
@@ -350,7 +353,7 @@ pub(super) fn rex_command(input: &str) -> ParseResult<'_, Command> {
     // string layer collapses `\\` to `\` first, then the regex engine parses the
     // result. So `\\d+` and `\d+` both reach the regex as `\d+`, and a literal
     // backslash is written `\\\\` (string layer gives `\\`, regex reads `\`).
-    let (input, pattern_str) = quoted_string(input)?;
+    let (input, pattern_str) = spl_double_layer_quoted_string(input)?;
 
     // Parse optional max_match=N — parsed and ignored (AST doesn't support it)
     let (input, _max_match) = opt(preceded(
@@ -506,7 +509,7 @@ pub(super) fn regex_command(input: &str) -> ParseResult<'_, Command> {
         (rest, None) => (rest, "message".to_string(), false),
     };
 
-    let (input, pattern) = quoted_string(input)?;
+    let (input, pattern) = raw_quoted_string(input)?;
 
     let op = if negated {
         Comparator::NotRegex

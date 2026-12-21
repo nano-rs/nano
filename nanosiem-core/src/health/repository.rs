@@ -27,6 +27,39 @@ const NOTIFY_ADMINS_SQL: &str = r#"
       )
 "#;
 
+/// One in-app notification per active admin eligible for `$6` (tenant_id):
+/// global admins (no `tenant:*` role) plus admins holding `tenant:<$6>`.
+/// Excludes admins scoped to a different `tenant:*` role.
+const NOTIFY_ADMINS_FOR_TENANT_SQL: &str = r#"
+    INSERT INTO notifications (
+        user_id, notification_type, title, message, link, metadata
+    )
+    SELECT DISTINCT
+        u.id, $1, $2, $3, $4, $5
+    FROM users u
+    WHERE u.status = 'active'
+      AND EXISTS (
+          SELECT 1 FROM user_groups ug
+          JOIN group_roles gr ON gr.group_id = ug.group_id
+          JOIN roles r ON r.id = gr.role_id
+          WHERE ug.user_id = u.id AND r.name = 'Admin'
+      )
+      AND (
+          NOT EXISTS (
+              SELECT 1 FROM user_groups ug
+              JOIN group_roles gr ON gr.group_id = ug.group_id
+              JOIN roles r ON r.id = gr.role_id
+              WHERE ug.user_id = u.id AND r.name LIKE 'tenant:%'
+          )
+          OR EXISTS (
+              SELECT 1 FROM user_groups ug
+              JOIN group_roles gr ON gr.group_id = ug.group_id
+              JOIN roles r ON r.id = gr.role_id
+              WHERE ug.user_id = u.id AND r.name = 'tenant:' || $6
+          )
+      )
+"#;
+
 
 /// Notification payload inserted transactionally with a health-issue claim.
 pub struct HealthNotification {
@@ -188,6 +221,25 @@ impl HealthRepository {
             .bind(&notification.message)
             .bind(&notification.link)
             .bind(&notification.metadata)
+            .execute(&self.pool)
+            .await?
+            .rows_affected())
+    }
+
+    /// Notify active admins eligible for `tenant_id` (global admins plus admins
+    /// scoped to `tenant:<tenant_id>`), excluding admins scoped to other tenants.
+    pub async fn notify_admins_for_tenant(
+        &self,
+        tenant_id: &str,
+        notification: &HealthNotification,
+    ) -> Result<u64, HealthRepositoryError> {
+        Ok(sqlx::query(NOTIFY_ADMINS_FOR_TENANT_SQL)
+            .bind(notification.notification_type.to_string())
+            .bind(&notification.title)
+            .bind(&notification.message)
+            .bind(&notification.link)
+            .bind(&notification.metadata)
+            .bind(tenant_id)
             .execute(&self.pool)
             .await?
             .rows_affected())

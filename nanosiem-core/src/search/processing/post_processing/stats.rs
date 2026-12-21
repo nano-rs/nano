@@ -13,7 +13,7 @@ use crate::query::{AggFunc, Aggregation};
 use crate::search::evaluator::helpers::parse_datetime_flexible;
 use crate::search::SearchError;
 
-use super::helpers::json_value_to_raw_string;
+use super::helpers::{json_value_to_raw_string, resolve_nested_value};
 
 // ============================================================================
 // Stats Aggregation
@@ -175,7 +175,11 @@ fn apply_stats_post_processing_with_budgets(
             Some(fields) => {
                 let values: Vec<serde_json::Value> = fields
                     .iter()
-                    .map(|f| row.get(f).cloned().unwrap_or(serde_json::Value::Null))
+                    .map(|f| {
+                        resolve_nested_value(row, f)
+                            .map(|v| v.into_owned())
+                            .unwrap_or(serde_json::Value::Null)
+                    })
                     .collect();
                 let key = values
                     .iter()
@@ -359,16 +363,24 @@ fn compute_aggregation_with_budgets(
         AggFunc::Sum => {
             let sum: f64 = rows
                 .iter()
-                .filter_map(|r| agg.field.as_ref().and_then(|f| r.get(f)))
-                .filter_map(|v| v.as_f64())
+                .filter_map(|r| agg.field.as_ref().and_then(|f| resolve_nested_value(r, f)))
+                .flat_map(|v| match v.into_owned() {
+                    serde_json::Value::Array(items) => items,
+                    other => vec![other],
+                })
+                .filter_map(|v| super::eval::eval_value_as_f64(&v))
                 .sum();
             serde_json::json!(sum)
         }
         AggFunc::Avg => {
             let values: Vec<f64> = rows
                 .iter()
-                .filter_map(|r| agg.field.as_ref().and_then(|f| r.get(f)))
-                .filter_map(|v| v.as_f64())
+                .filter_map(|r| agg.field.as_ref().and_then(|f| resolve_nested_value(r, f)))
+                .flat_map(|v| match v.into_owned() {
+                    serde_json::Value::Array(items) => items,
+                    other => vec![other],
+                })
+                .filter_map(|v| super::eval::eval_value_as_f64(&v))
                 .collect();
             if values.is_empty() {
                 serde_json::Value::Null
@@ -378,15 +390,23 @@ fn compute_aggregation_with_budgets(
         }
         AggFunc::Min => rows
             .iter()
-            .filter_map(|r| agg.field.as_ref().and_then(|f| r.get(f)))
-            .filter_map(|v| v.as_f64())
+            .filter_map(|r| agg.field.as_ref().and_then(|f| resolve_nested_value(r, f)))
+            .flat_map(|v| match v.into_owned() {
+                serde_json::Value::Array(items) => items,
+                other => vec![other],
+            })
+            .filter_map(|v| super::eval::eval_value_as_f64(&v))
             .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
             .map(|v| serde_json::json!(v))
             .unwrap_or(serde_json::Value::Null),
         AggFunc::Max => rows
             .iter()
-            .filter_map(|r| agg.field.as_ref().and_then(|f| r.get(f)))
-            .filter_map(|v| v.as_f64())
+            .filter_map(|r| agg.field.as_ref().and_then(|f| resolve_nested_value(r, f)))
+            .flat_map(|v| match v.into_owned() {
+                serde_json::Value::Array(items) => items,
+                other => vec![other],
+            })
+            .filter_map(|v| super::eval::eval_value_as_f64(&v))
             .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
             .map(|v| serde_json::json!(v))
             .unwrap_or(serde_json::Value::Null),
@@ -398,7 +418,11 @@ fn compute_aggregation_with_budgets(
         AggFunc::Dc | AggFunc::EstDc => {
             let unique: std::collections::HashSet<String> = rows
                 .iter()
-                .filter_map(|r| agg.field.as_ref().and_then(|f| r.get(f)))
+                .filter_map(|r| agg.field.as_ref().and_then(|f| resolve_nested_value(r, f)))
+                .flat_map(|v| match v.into_owned() {
+                    serde_json::Value::Array(items) => items,
+                    other => vec![other],
+                })
                 .filter(|v| !v.is_null() && !json_value_to_raw_string(v).is_empty())
                 .map(|v| v.to_string())
                 .collect();
@@ -409,31 +433,50 @@ fn compute_aggregation_with_budgets(
             // per-cell byte cap (`16 KiB`), and cumulative per-stage output byte budget (`64 MiB`).
             let mut seen = std::collections::HashSet::new();
             let mut joined = String::new();
-            for r in rows {
+            let mut push_item = |item: &serde_json::Value| -> bool {
                 if seen.len() >= max_group_array_size {
-                    break;
+                    return false;
                 }
-                let Some(v) = agg.field.as_ref().and_then(|f| r.get(f)) else {
-                    continue;
-                };
-                let s = json_value_to_raw_string(v);
+                let s = json_value_to_raw_string(item);
                 if s.is_empty() || seen.contains(&s) {
-                    continue;
+                    return true;
                 }
                 let sep = if joined.is_empty() { 0 } else { 2 };
                 if joined.is_empty() && s.len() > max_cell_bytes {
                     let truncated = truncate_utf8_bytes(&s, max_cell_bytes);
                     joined.push_str(truncated);
-                    break;
+                    return false;
                 }
                 if joined.len().saturating_add(sep).saturating_add(s.len()) > max_cell_bytes {
-                    break;
+                    return false;
                 }
                 if sep > 0 {
                     joined.push_str(", ");
                 }
                 joined.push_str(&s);
                 seen.insert(s);
+                seen.len() < max_group_array_size
+            };
+            if max_group_array_size > 0 {
+                'rows_values: for r in rows {
+                    let Some(v) = agg.field.as_ref().and_then(|f| resolve_nested_value(r, f)) else {
+                        continue;
+                    };
+                    match v.as_ref() {
+                        serde_json::Value::Array(items) => {
+                            for item in items {
+                                if !push_item(item) {
+                                    break 'rows_values;
+                                }
+                            }
+                        }
+                        other => {
+                            if !push_item(other) {
+                                break 'rows_values;
+                            }
+                        }
+                    }
+                }
             }
             if joined.len() > *stage_bytes_remaining {
                 return Err(SearchError::ResourceLimit(format!(
@@ -446,42 +489,69 @@ fn compute_aggregation_with_budgets(
         }
         AggFunc::First => rows
             .first()
-            .and_then(|r| agg.field.as_ref().and_then(|f| r.get(f).cloned()))
+            .and_then(|r| {
+                agg.field
+                    .as_ref()
+                    .and_then(|f| resolve_nested_value(r, f).map(|v| v.into_owned()))
+            })
             .unwrap_or(serde_json::Value::Null),
         AggFunc::Last => rows
             .last()
-            .and_then(|r| agg.field.as_ref().and_then(|f| r.get(f).cloned()))
+            .and_then(|r| {
+                agg.field
+                    .as_ref()
+                    .and_then(|f| resolve_nested_value(r, f).map(|v| v.into_owned()))
+            })
             .unwrap_or(serde_json::Value::Null),
         AggFunc::List => {
             // Return comma-separated values (including duplicates), bounded by item count,
             // per-cell byte cap (`16 KiB`), and cumulative per-stage output byte budget (`64 MiB`).
             let mut count = 0usize;
             let mut joined = String::new();
-            for r in rows {
+            let mut push_item = |item: &serde_json::Value| -> bool {
                 if count >= max_group_array_size {
-                    break;
+                    return false;
                 }
-                let Some(v) = agg.field.as_ref().and_then(|f| r.get(f)) else {
-                    continue;
-                };
-                let s = json_value_to_raw_string(v);
+                let s = json_value_to_raw_string(item);
                 if s.is_empty() {
-                    continue;
+                    return true;
                 }
                 let sep = if joined.is_empty() { 0 } else { 2 };
                 if joined.is_empty() && s.len() > max_cell_bytes {
                     let truncated = truncate_utf8_bytes(&s, max_cell_bytes);
                     joined.push_str(truncated);
-                    break;
+                    return false;
                 }
                 if joined.len().saturating_add(sep).saturating_add(s.len()) > max_cell_bytes {
-                    break;
+                    return false;
                 }
                 if sep > 0 {
                     joined.push_str(", ");
                 }
                 joined.push_str(&s);
                 count += 1;
+                count < max_group_array_size
+            };
+            if max_group_array_size > 0 {
+                'rows_list: for r in rows {
+                    let Some(v) = agg.field.as_ref().and_then(|f| resolve_nested_value(r, f)) else {
+                        continue;
+                    };
+                    match v.as_ref() {
+                        serde_json::Value::Array(items) => {
+                            for item in items {
+                                if !push_item(item) {
+                                    break 'rows_list;
+                                }
+                            }
+                        }
+                        other => {
+                            if !push_item(other) {
+                                break 'rows_list;
+                            }
+                        }
+                    }
+                }
             }
             if joined.len() > *stage_bytes_remaining {
                 return Err(SearchError::ResourceLimit(format!(
@@ -544,13 +614,26 @@ pub fn apply_top_rare_post_processing_with_limit(
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut counts_capped = false;
     for row in results {
-        if let Some(val) = row.get(field) {
-            let key = val.to_string();
-            if !counts.contains_key(&key) && counts.len() >= max_groups {
-                counts_capped = true;
-                continue;
+        if let Some(val) = resolve_nested_value(row, field) {
+            let mut record_key = |v: &serde_json::Value| {
+                if v.is_null() {
+                    return;
+                }
+                let key = v.to_string();
+                if !counts.contains_key(&key) && counts.len() >= max_groups {
+                    counts_capped = true;
+                    return;
+                }
+                *counts.entry(key).or_default() += 1;
+            };
+            match val.as_ref() {
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        record_key(item);
+                    }
+                }
+                other => record_key(other),
             }
-            *counts.entry(key).or_default() += 1;
         }
     }
     if counts_capped {
@@ -666,9 +749,14 @@ pub fn apply_timechart_post_processing_with_limit(
 
         // Get split value if specified (use first split_by field)
         let split_value = split_by.first().and_then(|field| {
-            row.get(field.as_str())
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
+            resolve_nested_value(row, field.as_str()).and_then(|v| match v.as_ref() {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(s) => (!s.is_empty()).then(|| s.clone()),
+                other => {
+                    let s = json_value_to_raw_string(other);
+                    (!s.is_empty()).then_some(s)
+                }
+            })
         });
 
         let key = (bucket_str, split_value);

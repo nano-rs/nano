@@ -361,8 +361,9 @@ def seed(manifest: Path) -> int:
     def mk_log_source() -> None:
         ls = admin.post("/api/log-sources", {"name": "upg_parsed", "source_type": "routed", "match_values": ["upg_parsed"],
                                              "parser_vrl": PARSER_VRL, "description": "upgrade lane parser"})
-        admin.post(f"/api/log-sources/{ls['id']}/publish")
-        admin.post(f"/api/log-sources/{ls['id']}/deploy")
+        pub_body = {"acknowledge_unattested": True} if PROFILE == "ocsf" else None
+        admin.post(f"/api/log-sources/{ls['id']}/publish", pub_body)
+        admin.post(f"/api/log-sources/{ls['id']}/deploy", pub_body)
         o["log_source"] = {"id": ls["id"], "name": ls["name"], "parser_vrl": ls.get("parser_vrl")}
     step("log source (VRL parser, published + deployed)", mk_log_source)
 

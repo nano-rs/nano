@@ -1117,9 +1117,9 @@ pub fn estimate_preflight_cost(
     for (idx, seg) in meta.hot_segments.iter().enumerate() {
         let tenant_ok = rbac.tenant_id.as_deref().is_none_or(|t| {
             if !seg.tenant_ids.is_empty() {
-                seg.tenant_ids.iter().any(|ct| ct == t)
+                seg.tenant_ids.iter().any(|ct| ct.eq_ignore_ascii_case(t))
             } else {
-                seg.tenant_id == t
+                seg.tenant_id.eq_ignore_ascii_case(t)
             }
         });
         if !tenant_ok {

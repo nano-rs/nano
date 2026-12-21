@@ -33,6 +33,8 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
     paths:
       - 'clickhouse/**.sql'
+      - 'migrations/postgres/**.sql'
+      - 'nano-mssp/migrations/**.sql'
       - .github/workflows/migration-immutability-gate.yml
   # Heavy suite on main after merges; same paths as the PR trigger.
   # docs-internal/ci-runner-pools.md#heavy-gates-on-main
@@ -40,6 +42,8 @@ on:
     branches: [main]
     paths:
       - 'clickhouse/**.sql'
+      - 'migrations/postgres/**.sql'
+      - 'nano-mssp/migrations/**.sql'
       - .github/workflows/migration-immutability-gate.yml
   workflow_dispatch:
 
@@ -145,12 +149,12 @@ jobs:
           DIFF_RANGE="$BASE_SHA...$HEAD_SHA"
           if [ "$EVENT_NAME" = push ]; then DIFF_RANGE="$BASE_SHA..$HEAD_SHA"; fi
           CHANGED=$(git diff --name-status --find-renames \
-            "$DIFF_RANGE" -- 'clickhouse/[0-9]*.sql')
+            "$DIFF_RANGE" -- 'clickhouse/[0-9]*.sql' 'clickhouse/ocsf/migrations/[0-9]*.sql' 'migrations/postgres/[0-9]*.sql' 'nano-mssp/migrations/[0-9]*.sql')
           # No `|| true`: git diff exits 0 when nothing matches, so a non-zero
           # exit is a real error (e.g. unreachable SHA) and must fail the gate.
 
           if [ -z "$CHANGED" ]; then
-            echo "No numbered ClickHouse migrations touched."
+            echo "No numbered ClickHouse, PostgreSQL, or MSSP migrations touched."
             exit 0
           fi
 
@@ -168,8 +172,8 @@ jobs:
               echo "::error file=${file}::This migration has shipped and is frozen. The migrator hashes raw file bytes, so ANY change — including comments — trips the drift guard and blocks boot on every box that already applied it. Put the change in a NEW numbered migration; put documentation in the code that reads the table."
             done
             echo
-            echo "Blocked: applied ClickHouse migrations are immutable (NAN-2171)."
-            echo "Adding new clickhouse/NNN_*.sql files is unrestricted."
+            echo "Blocked: applied ClickHouse, PostgreSQL, and MSSP migrations are immutable (NAN-2171)."
+            echo "Adding new numbered migration files is unrestricted."
             exit 1
           fi
 

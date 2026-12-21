@@ -3,6 +3,7 @@
 import { type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { API_BASE_URL } from '@/lib/api/utils';
+import { getEnclaveBasePath } from '@/lib/enclave-isolation';
 import {
   CapabilitiesContext,
   type CapabilitiesContextValue,
@@ -16,7 +17,7 @@ import {
 // available in both editions.
 
 const FALLBACK_CAPABILITIES: CapabilitiesContextValue = {
-  edition: __EDITION__,
+  edition: __EDITION__ === 'open' ? 'open' : 'enterprise',
   version: 'unknown',
   fallback: true,
   capabilities: {
@@ -45,7 +46,7 @@ const FALLBACK_CAPABILITIES: CapabilitiesContextValue = {
 };
 
 async function fetchCapabilities(): Promise<CapabilitiesContextValue> {
-  const response = await fetch(`${API_BASE_URL}/api/capabilities`);
+  const response = await fetch(`${API_BASE_URL || getEnclaveBasePath()}/api/capabilities`);
   if (!response.ok) {
     throw new Error(`Failed to fetch capabilities: ${response.status}`);
   }

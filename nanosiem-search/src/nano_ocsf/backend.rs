@@ -548,6 +548,341 @@ pub(crate) fn push_partial_histogram_warning(warnings: &mut Vec<QueryWarningOutp
     });
 }
 
+/// RC3 WS3: Surface an explicit freshness warning whenever the Multi-VM catalog cache serves
+/// a stale snapshot (`age >= refresh_ttl`) whose query window overlaps the recent potentially
+/// unflushed period (`end_ms >= now_ms - age_ms`), rather than staying completely silent up to 15s
+/// or emitting false positives on healthy `< refresh_ttl` or historical searches.
+pub(crate) fn push_catalog_freshness_warning(
+    warnings: &mut Vec<QueryWarningOutput>,
+    pinned: &PinnedMultiVmCatalogView,
+    end_ms: Option<i64>,
+    now_ms: i64,
+) {
+    if pinned.refresh_ttl.is_zero() || pinned.snapshot_age < pinned.refresh_ttl {
+        return;
+    }
+    if warnings
+        .iter()
+        .any(|w| w.code == "PARTIAL_RESULTS_DEGRADED" || w.code == "CATALOG_CACHE_STALE")
+    {
+        return;
+    }
+    let age_ms = pinned.snapshot_age.as_millis().min(i64::MAX as u128) as i64;
+    let overlaps_unflushed_window = end_ms.is_none_or(|e| e >= now_ms.saturating_sub(age_ms));
+    if !overlaps_unflushed_window {
+        return;
+    }
+    let age_desc = if pinned.snapshot_age.as_secs() >= 1 {
+        format!("{:.1}s", pinned.snapshot_age.as_secs_f64())
+    } else {
+        format!("{}ms", pinned.snapshot_age.as_millis())
+    };
+    let message = format!(
+        "Multi-VM catalog cache served a stale snapshot ({age_desc} old, refresh TTL {}ms) while background refresh is in flight.",
+        pinned.refresh_ttl.as_millis()
+    );
+    warnings.push(QueryWarningOutput {
+        severity: "info".to_string(),
+        code: "CATALOG_CACHE_STALE".to_string(),
+        message,
+        suggestion: Some(
+            "Re-run the search shortly if you are checking events ingested within the last few seconds."
+                .to_string(),
+        ),
+        impact: Some(
+            "Recently flushed segments newer than the cached Multi-VM catalog snapshot may be missing."
+                .to_string(),
+        ),
+    });
+}
+
+/// RC3 WS3: Surface a structured warning when active RBAC restrictions exclude unattributed or
+/// unknown-source segments in the query's window (never naming restricted sources or disclosing
+/// hidden `class_uid == 2004` detection findings).
+pub(crate) fn push_rbac_unattributed_excluded_warning(
+    warnings: &mut Vec<QueryWarningOutput>,
+    excluded_segments: usize,
+    per_source_restricted: bool,
+) {
+    if excluded_segments == 0
+        || warnings
+            .iter()
+            .any(|w| w.code == "RBAC_UNATTRIBUTED_SEGMENTS_EXCLUDED")
+    {
+        return;
+    }
+    let scope_label = if per_source_restricted {
+        "active per-source RBAC restrictions"
+    } else {
+        "active RBAC restrictions"
+    };
+    warnings.push(QueryWarningOutput {
+        severity: "warning".to_string(),
+        code: "RBAC_UNATTRIBUTED_SEGMENTS_EXCLUDED".to_string(),
+        message: format!(
+            "Excluded {excluded_segments} unattributed or unknown-source segment(s) in the requested window due to {scope_label}."
+        ),
+        suggestion: Some(
+            "Ensure log sources have parser/source attribution or request source_scopes:view_all to inspect unattributed telemetry."
+                .to_string(),
+        ),
+        impact: Some(
+            "Events without source attribution are hidden fail-closed while RBAC restrictions are active."
+                .to_string(),
+        ),
+    });
+}
+
+/// RC3 WS3: Surface a structured warning when corrupt/unreadable or missing local segments
+/// matching the caller's tenant, RBAC scope, class filter, and time window are excluded from results.
+pub(crate) fn push_quarantined_segments_warning(
+    warnings: &mut Vec<QueryWarningOutput>,
+    quarantined_count: usize,
+    missing_count: usize,
+) {
+    let total = quarantined_count.saturating_add(missing_count);
+    if total == 0 || warnings.iter().any(|w| w.code == "SEGMENTS_QUARANTINED") {
+        return;
+    }
+    let message = match (quarantined_count, missing_count) {
+        (q, 0) => format!(
+            "{q} corrupt or unreadable local segment(s) overlapping the requested window are quarantined and excluded from search results."
+        ),
+        (0, m) => format!(
+            "{m} manifest-listed local segment(s) overlapping the requested window are missing on disk and excluded from search results."
+        ),
+        (q, m) => format!(
+            "{q} quarantined corrupt segment(s) and {m} missing local segment(s) overlapping the requested window are excluded from search results."
+        ),
+    };
+    warnings.push(QueryWarningOutput {
+        severity: "warning".to_string(),
+        code: "SEGMENTS_QUARANTINED".to_string(),
+        message,
+        suggestion: Some(
+            "Inspect node storage logs and quarantined/missing segment diagnostics to investigate affected segment files."
+                .to_string(),
+        ),
+        impact: Some(
+            "Results may be incomplete for time windows covered by unavailable local segments."
+                .to_string(),
+        ),
+    });
+}
+
+fn segment_overlaps_window(
+    min_ms: i64,
+    max_ms: i64,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+) -> bool {
+    if let Some(s) = start_ms {
+        if max_ms < s {
+            return false;
+        }
+    }
+    if let Some(e) = end_ms {
+        if min_ms > e {
+            return false;
+        }
+    }
+    true
+}
+
+fn segment_has_rbac_excluded_unattributed_source(
+    class_uid: u32,
+    source_type_ids: &[u16],
+    source_type_names: &BTreeMap<u16, String>,
+    scope: &ScopeSet,
+    rbac: &RbacScope,
+) -> bool {
+    // Fable P2 #5: NEVER disclose hidden `class_uid == 2004` detection findings to any caller
+    // lacking `detections:view` (`signals_denied`), even if they also hold per-source restrictions.
+    if class_uid == 2004 && scope.signals_denied() {
+        return false;
+    }
+    if !rbac.is_source_restricted() {
+        return false;
+    }
+    if source_type_ids.is_empty() {
+        return true;
+    }
+    if !scope.is_artifact_restricted() {
+        return false;
+    }
+    source_type_ids.iter().any(|&st_id| {
+        if rbac.allows(st_id) {
+            return false;
+        }
+        match source_type_names.get(&st_id) {
+            None => true,
+            Some(name) => {
+                let lc = name.trim().to_ascii_lowercase();
+                lc.is_empty()
+                    || lc == "unknown"
+                    || nanosiem_core::auth::is_reserved_source_type(&lc)
+            }
+        }
+    })
+}
+
+/// Fable P2 #11 & #6: Count local quarantined (corrupt) and missing (`NotFound`) manifest segments
+/// strictly scoped to the caller's tenant, RBAC scope, class filter, and time window (0 I/O when
+/// no local segments are quarantined or missing!).
+fn count_matching_unavailable_local_segments(
+    store: &LiveOcsfStore,
+    scope: &ScopeSet,
+    rbac: &RbacScope,
+    class_uid_set: Option<&nano_spool::query::npl::ClassUidSet>,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+) -> (usize, usize) {
+    if store.unreadable_segment_count() == 0 && store.missing_segment_count() == 0 {
+        return (0, 0);
+    }
+    let quarantined = store.unreadable_segments();
+    let missing = store.missing_segments();
+    let q_set: HashSet<&str> = quarantined.iter().map(String::as_str).collect();
+    let m_set: HashSet<&str> = missing.iter().map(String::as_str).collect();
+    let unavailable_entries = store.unavailable_manifest_entries();
+    if unavailable_entries.is_empty() {
+        // Fallback path (no manifest metadata available, e.g., legacy directory-scan quarantine):
+        // never leak cross-tenant counts to tenant-scoped callers, while still warning unscoped
+        // deployment admins rather than hiding unreadable files silently.
+        return if rbac.tenant_id.is_none() {
+            (quarantined.len(), missing.len())
+        } else {
+            (0, 0)
+        };
+    }
+    let mut matching_q = 0usize;
+    let mut matching_m = 0usize;
+    for e in unavailable_entries.iter() {
+        let is_q = q_set.contains(e.file_name.as_str());
+        let is_m = !is_q && m_set.contains(e.file_name.as_str());
+        if !is_q && !is_m {
+            continue;
+        }
+        if e.class_uid == 2004 && scope.signals_denied() {
+            continue;
+        }
+        if !rbac.allows_segment(&e.tenant_id, &e.source_type_ids) {
+            continue;
+        }
+        if class_uid_set.is_some_and(|cs| !cs.matches(e.class_uid)) {
+            continue;
+        }
+        if !segment_overlaps_window(e.min_event_time_ms, e.max_event_time_ms, start_ms, end_ms) {
+            continue;
+        }
+        if is_q {
+            matching_q += 1;
+        } else {
+            matching_m += 1;
+        }
+    }
+    (matching_q, matching_m)
+}
+
+fn count_rbac_excluded_unattributed_segments(
+    snap: &LiveStoreSnapshot,
+    pinned_hot: Option<&PinnedMultiVmCatalogView>,
+    scope: &ScopeSet,
+    rbac: &RbacScope,
+    class_uid_set: Option<&nano_spool::query::npl::ClassUidSet>,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+) -> usize {
+    if !rbac.is_source_restricted() {
+        return 0;
+    }
+    let mut excluded = 0usize;
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    for seg in &snap.segments {
+        let meta = seg.meta();
+        if !rbac.allows_tenant(&meta.tenant_id) {
+            continue;
+        }
+        if class_uid_set.is_some_and(|cs| !cs.matches(meta.class_uid)) {
+            continue;
+        }
+        if !segment_overlaps_window(meta.min_event_time_ms, meta.max_event_time_ms, start_ms, end_ms)
+        {
+            continue;
+        }
+        if segment_has_rbac_excluded_unattributed_source(
+            meta.class_uid,
+            &meta.source_type_ids,
+            &meta.source_type_names,
+            scope,
+            rbac,
+        ) {
+            if seen_ids.insert(meta.segment_id.as_str()) {
+                excluded += 1;
+            }
+        }
+    }
+    if let Some(pinned) = pinned_hot {
+        for rec in pinned.hot_catalog.iter() {
+            let tenant_ok = if rec.tenant_ids.is_empty() {
+                rbac.allows_tenant("default")
+            } else {
+                rec.tenant_ids.iter().any(|t| rbac.allows_tenant(t))
+            };
+            if !tenant_ok {
+                continue;
+            }
+            if class_uid_set.is_some_and(|cs| !cs.matches(rec.class_uid)) {
+                continue;
+            }
+            if !segment_overlaps_window(rec.min_event_time_ms, rec.max_event_time_ms, start_ms, end_ms)
+            {
+                continue;
+            }
+            if segment_has_rbac_excluded_unattributed_source(
+                rec.class_uid,
+                &rec.source_type_ids,
+                &rec.source_type_names,
+                scope,
+                rbac,
+            ) {
+                if seen_ids.insert(rec.segment_id.as_str()) {
+                    excluded += 1;
+                }
+            }
+        }
+    }
+    for cref in &snap.cold_segments {
+        let tenant_ok = if cref.tenant_ids.is_empty() {
+            rbac.allows_tenant("default")
+        } else {
+            cref.tenant_ids.iter().any(|t| rbac.allows_tenant(t))
+        };
+        if !tenant_ok {
+            continue;
+        }
+        if class_uid_set.is_some_and(|cs| !cs.matches(cref.class_uid)) {
+            continue;
+        }
+        if !segment_overlaps_window(cref.min_event_time_ms, cref.max_event_time_ms, start_ms, end_ms)
+        {
+            continue;
+        }
+        if segment_has_rbac_excluded_unattributed_source(
+            cref.class_uid,
+            &cref.source_type_ids,
+            &cref.source_type_names,
+            scope,
+            rbac,
+        ) {
+            if seen_ids.insert(cref.segment_id.as_str()) {
+                excluded += 1;
+            }
+        }
+    }
+    excluded
+}
+
 /// Extend `dst` with `src` warnings, deduplicating identical `(code, message)` entries and
 /// avoiding duplicate `JOIN_SUBSEARCH_TRUNCATED` warnings when both `backend.rs` and `pipes.rs`
 /// observe truncation (WS3 P1-7).
@@ -1800,6 +2135,10 @@ pub(crate) struct PinnedMultiVmCatalogView {
     pub(crate) selection_range_epoch: u64,
     pub(crate) selection_reader_epoch: u64,
     pub(crate) hot_catalog: Arc<Vec<CatalogSegmentRecord>>,
+    /// Elapsed age of the cached Multi-VM snapshot at capture time (`Duration::ZERO` on fresh poll).
+    pub(crate) snapshot_age: StdDuration,
+    /// Configured catalog `refresh_ttl` (`Duration::ZERO` when synchronous).
+    pub(crate) refresh_ttl: StdDuration,
 }
 
 struct MultiVmCatalogState {
@@ -1815,12 +2154,20 @@ struct MultiVmCatalogState {
     /// cached and scan-resistant (`bypass_reader_cache`) paths while isolating epochs & retired
     /// segments (`FP-5A`, `P1-17`, `D30-11`).
     open_inflight: Mutex<HashMap<OpenInflightKey, OpenInflightSlot>>,
-    /// Cached combined `(remote_weak, local_gen, merged)` snapshot so combined local+remote mode
-    /// avoids re-cloning the full remote snapshot on every search (Opus `M3`) while using a
-    /// `Weak<LiveStoreSnapshot>` identity handle to prevent `Arc::as_ptr` ABA stale/tombstoned
-    /// snapshot reuse after allocator address recycling (Carbon #482 #2).
-    cached_merged_snapshot:
-        RwLock<Option<(std::sync::Weak<LiveStoreSnapshot>, u64, Arc<LiveStoreSnapshot>)>>,
+    /// Cached combined `(remote_weak, local_gen, local_seg_count, local_total_rows, merged)`
+    /// snapshot so combined local+remote mode avoids re-cloning the full remote snapshot on every
+    /// search (Opus `M3`) while using a `Weak<LiveStoreSnapshot>` identity handle (Carbon #482 #2)
+    /// and local segment/row counts (Fable P3 #14) so a segment reappearing at the same generation
+    /// is never masked by a stale cached merge.
+    cached_merged_snapshot: RwLock<
+        Option<(
+            std::sync::Weak<LiveStoreSnapshot>,
+            u64,
+            usize,
+            u64,
+            Arc<LiveStoreSnapshot>,
+        )>,
+    >,
     /// Singleflight lock serializing catalog + prevalence polls (`FP-5E`).
     refresh_mutex: Mutex<()>,
     prevalence_sync: Mutex<RemotePrevalenceSyncState>,
@@ -2805,11 +3152,15 @@ impl MultiVmCatalogState {
         }
         let remote_weak = Arc::downgrade(remote_snap);
         let local_gen = local_snap.generation;
+        let local_seg_count = local_snap.segments.len();
+        let local_total_rows = local_snap.total_rows;
         if let Ok(guard) = self.cached_merged_snapshot.read() {
-            if let Some((ref weak, g, ref cached)) = *guard {
+            if let Some((ref weak, g, segs, rows, ref cached)) = *guard {
                 if weak.strong_count() > 0
                     && std::sync::Weak::ptr_eq(weak, &remote_weak)
                     && g == local_gen
+                    && segs == local_seg_count
+                    && rows == local_total_rows
                 {
                     return Arc::clone(cached);
                 }
@@ -2817,7 +3168,13 @@ impl MultiVmCatalogState {
         }
         let merged = Self::merge_local_into_remote_snapshot(remote_snap, local_snap);
         if let Ok(mut guard) = self.cached_merged_snapshot.write() {
-            *guard = Some((remote_weak, local_gen, Arc::clone(&merged)));
+            *guard = Some((
+                remote_weak,
+                local_gen,
+                local_seg_count,
+                local_total_rows,
+                Arc::clone(&merged),
+            ));
         }
         merged
     }
@@ -2944,7 +3301,8 @@ impl MultiVmCatalogState {
         if !bypass_ttl && !self.refresh_ttl.is_zero() {
             if let Ok(view) = self.published_view.read() {
                 if let Some((at, ref snap)) = view.meta_snapshot {
-                    if at.elapsed() < self.refresh_ttl {
+                    let age = at.elapsed();
+                    if age < self.refresh_ttl {
                         return Ok((
                             Arc::clone(snap),
                             PinnedMultiVmCatalogView {
@@ -2952,6 +3310,8 @@ impl MultiVmCatalogState {
                                 selection_range_epoch: view.selection_range_epoch,
                                 selection_reader_epoch: view.selection_reader_epoch,
                                 hot_catalog: Arc::clone(&view.hot_catalog),
+                                snapshot_age: age,
+                                refresh_ttl: self.refresh_ttl,
                             },
                         ));
                     }
@@ -3014,6 +3374,8 @@ impl MultiVmCatalogState {
                         selection_range_epoch: view.selection_range_epoch,
                         selection_reader_epoch: view.selection_reader_epoch,
                         hot_catalog: Arc::clone(&view.hot_catalog),
+                        snapshot_age: StdDuration::ZERO,
+                        refresh_ttl: self.refresh_ttl,
                     };
                     return Ok((snap, pinned));
                 }
@@ -3056,6 +3418,8 @@ impl MultiVmCatalogState {
                 selection_range_epoch: range_epoch,
                 selection_reader_epoch: reader_epoch,
                 hot_catalog: Arc::new(Vec::new()),
+                snapshot_age: StdDuration::ZERO,
+                refresh_ttl: self.refresh_ttl,
             };
             if let Ok(mut view) = self.published_view.write() {
                 view.version = view.version.saturating_add(1);
@@ -3243,6 +3607,8 @@ impl MultiVmCatalogState {
             selection_range_epoch: post_invalidate_range_epoch,
             selection_reader_epoch: post_retire_reader_epoch,
             hot_catalog: Arc::clone(&hot_catalog_arc),
+            snapshot_age: StdDuration::ZERO,
+            refresh_ttl: self.refresh_ttl,
         };
         if let Ok(mut view) = self.published_view.write() {
             view.version = view.version.saturating_add(1);
@@ -3294,6 +3660,8 @@ impl MultiVmCatalogState {
                     selection_range_epoch: view.selection_range_epoch,
                     selection_reader_epoch: view.selection_reader_epoch,
                     hot_catalog: Arc::clone(&view.hot_catalog),
+                    snapshot_age: age,
+                    refresh_ttl: self.refresh_ttl,
                 };
                 return Ok((
                     self.merge_local_into_remote_snapshot_cached(snap, local_snap),
@@ -3311,12 +3679,14 @@ impl MultiVmCatalogState {
             )),
             Err(err_msg) => {
                 if let Ok(view) = self.published_view.read() {
-                    if let Some((_, ref snap)) = view.meta_snapshot {
+                    if let Some((at, ref snap)) = view.meta_snapshot {
                         let pinned = PinnedMultiVmCatalogView {
                             view_version: view.version,
                             selection_range_epoch: view.selection_range_epoch,
                             selection_reader_epoch: view.selection_reader_epoch,
                             hot_catalog: Arc::clone(&view.hot_catalog),
+                            snapshot_age: at.elapsed(),
+                            refresh_ttl: self.refresh_ttl,
                         };
                         return Ok((
                             self.merge_local_into_remote_snapshot_cached(snap, local_snap),
@@ -3401,12 +3771,19 @@ impl MultiVmCatalogState {
                 selection_range_epoch: v.selection_range_epoch,
                 selection_reader_epoch: v.selection_reader_epoch,
                 hot_catalog: Arc::clone(&v.hot_catalog),
+                snapshot_age: v
+                    .meta_snapshot
+                    .as_ref()
+                    .map_or(StdDuration::ZERO, |(at, _)| at.elapsed()),
+                refresh_ttl: self.refresh_ttl,
             })
             .unwrap_or_else(|_| PinnedMultiVmCatalogView {
                 view_version: 0,
                 selection_range_epoch: 0,
                 selection_reader_epoch: 0,
                 hot_catalog: Arc::new(Vec::new()),
+                snapshot_age: StdDuration::ZERO,
+                refresh_ttl: self.refresh_ttl,
             })
     }
 
@@ -4155,7 +4532,7 @@ impl MultiVmCatalogState {
             let tenant_id = rbac
                 .tenant_id
                 .as_ref()
-                .filter(|tid| rec.tenant_ids.iter().any(|t| t == *tid))
+                .filter(|tid| rec.tenant_ids.iter().any(|t| t.eq_ignore_ascii_case(tid)))
                 .cloned()
                 .or_else(|| rec.tenant_ids.first().cloned())
                 .unwrap_or_else(|| "default".to_string());
@@ -5489,9 +5866,9 @@ impl NanoOcsfBackend {
          -> bool {
             let tenant_ok = effective_tenant.is_none_or(|t| {
                 if !tenant_ids.is_empty() {
-                    tenant_ids.iter().any(|ct| ct == t)
+                    tenant_ids.iter().any(|ct| ct.eq_ignore_ascii_case(t))
                 } else {
-                    tenant_id == t
+                    tenant_id.eq_ignore_ascii_case(t)
                 }
             });
             if !tenant_ok {
@@ -5917,9 +6294,9 @@ impl NanoOcsfBackend {
             .iter()
             .filter(|rec| {
                 if rec.tenant_ids.is_empty() {
-                    tid == "default"
+                    tid.eq_ignore_ascii_case("default")
                 } else {
-                    rec.tenant_ids.iter().any(|t| t == tid)
+                    rec.tenant_ids.iter().any(|t| t.eq_ignore_ascii_case(tid))
                 }
             })
             .cloned()
@@ -6367,9 +6744,9 @@ impl NanoOcsfBackend {
                 .filter(|rec| {
                     let tenant_ok = self.tenant_filter.as_deref().is_none_or(|tid| {
                         if rec.tenant_ids.is_empty() {
-                            tid == "default"
+                            tid.eq_ignore_ascii_case("default")
                         } else {
-                            rec.tenant_ids.iter().any(|t| t == tid)
+                            rec.tenant_ids.iter().any(|t| t.eq_ignore_ascii_case(tid))
                         }
                     });
                     tenant_ok
@@ -6491,9 +6868,9 @@ impl NanoOcsfBackend {
                 .iter()
                 .filter(|rec| {
                     if rec.tenant_ids.is_empty() {
-                        tid == "default"
+                        tid.eq_ignore_ascii_case("default")
                     } else {
-                        rec.tenant_ids.iter().any(|t| t == tid)
+                        rec.tenant_ids.iter().any(|t| t.eq_ignore_ascii_case(tid))
                     }
                 })
                 .cloned()
@@ -6560,9 +6937,9 @@ impl NanoOcsfBackend {
                 .iter()
                 .filter(|rec| {
                     if rec.tenant_ids.is_empty() {
-                        tid == "default"
+                        tid.eq_ignore_ascii_case("default")
                     } else {
-                        rec.tenant_ids.iter().any(|t| t == tid)
+                        rec.tenant_ids.iter().any(|t| t.eq_ignore_ascii_case(tid))
                     }
                 })
                 .cloned()
@@ -6621,15 +6998,15 @@ impl NanoOcsfBackend {
         let mut filtered = (*snap).clone();
         filtered.segments.retain(|seg| {
             if let Some(cref) = seg.cold_ref() {
-                cref.tenant_ids.iter().any(|ct| ct == tid)
-                    || (cref.tenant_ids.is_empty() && tid == "default")
+                cref.tenant_ids.iter().any(|ct| ct.eq_ignore_ascii_case(tid))
+                    || (cref.tenant_ids.is_empty() && tid.eq_ignore_ascii_case("default"))
             } else {
-                seg.meta().tenant_id == *tid
+                seg.meta().tenant_id.eq_ignore_ascii_case(tid)
             }
         });
         filtered.cold_segments.retain(|cref| {
-            cref.tenant_ids.iter().any(|ct| ct == tid)
-                || (cref.tenant_ids.is_empty() && tid == "default")
+            cref.tenant_ids.iter().any(|ct| ct.eq_ignore_ascii_case(tid))
+                || (cref.tenant_ids.is_empty() && tid.eq_ignore_ascii_case("default"))
         });
         let mut seen_ids: HashSet<String> = HashSet::new();
         let mut hot_segments_count = 0usize;
@@ -8372,15 +8749,20 @@ impl NanoOcsfBackend {
                 reason,
                 "Search executed against a stale or incomplete segment catalog snapshot".to_string(),
             );
+        } else if let Some(ref pinned) = pinned_hot {
+            push_catalog_freshness_warning(&mut response_warnings, pinned, end_ms, now_ms);
         }
-        let mut rbac = self.scope_set_to_rbac_for_snapshot(scope, &snap);
+        // RC3 WS3 P0: Resolve effective tenant BEFORE building `RbacScope` so Tenant B's
+        // denied/unknown `source_type_id`s can NEVER poison Tenant A's `denied_source_type_ids`.
         let effective_tenant_override = tenant_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or(self.tenant_filter.as_deref());
-        if let Some(tid) = effective_tenant_override {
-            rbac.tenant_id = Some(tid.to_string());
-        }
+        let mut rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(
+            scope,
+            &snap,
+            effective_tenant_override,
+        );
         let tenant_id_owned = rbac
             .tenant_id
             .as_deref()
@@ -8611,6 +8993,35 @@ impl NanoOcsfBackend {
             return Err(SearchError::Cancelled);
         }
 
+        let class_uid_set = effective_class_uid_set(&compiled);
+        let (matching_quarantined, matching_missing) = count_matching_unavailable_local_segments(
+            self.store(),
+            scope,
+            &rbac,
+            class_uid_set.as_ref(),
+            start_ms,
+            end_ms,
+        );
+        push_quarantined_segments_warning(
+            &mut response_warnings,
+            matching_quarantined,
+            matching_missing,
+        );
+        let excluded_unattributed = count_rbac_excluded_unattributed_segments(
+            &snap,
+            pinned_hot.as_ref(),
+            scope,
+            &rbac,
+            class_uid_set.as_ref(),
+            start_ms,
+            end_ms,
+        );
+        push_rbac_unattributed_excluded_warning(
+            &mut response_warnings,
+            excluded_unattributed,
+            scope.is_artifact_restricted(),
+        );
+
         // Pillar 2: Unified Gear-2 DuckDB multi-branch pushdown for `| join [...]` and
         // `field [NOT] IN [...]` subsearches (handles hot-only AND hot+cold across ALL branches
         // from the single pinned `(snap, pinned_hot)` view with ZERO 10k/50k caps!).
@@ -8637,7 +9048,6 @@ impl NanoOcsfBackend {
             );
         }
 
-        let class_uid_set = effective_class_uid_set(&compiled);
         if !snap.cold_segments.is_empty() {
             if self.has_overlapping_cold_segments_with_class_set(
                 &snap,
@@ -8781,10 +9191,12 @@ impl NanoOcsfBackend {
                 );
                 snap = fresh_snap;
                 pinned_hot = fresh_pinned_hot;
-                rbac = self.scope_set_to_rbac_for_snapshot(scope, &snap);
-                if let Some(tid) = effective_tenant_override {
-                    rbac.tenant_id = Some(tid.to_string());
-                }
+                response_warnings.retain(|w| w.code != "CATALOG_CACHE_STALE");
+                rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(
+                    scope,
+                    &snap,
+                    effective_tenant_override,
+                );
                 if !snap.cold_segments.is_empty()
                     && self.has_overlapping_cold_segments_with_class_set(
                         &snap,
@@ -10252,10 +10664,11 @@ impl NanoOcsfBackend {
         // Resolve hot segments for ALL branches (`0..=N`) from the single pinned `(snap, pinned_hot)`,
         // with one atomic refresh-and-retry across every branch if any branch hits a compaction/GC
         // segment open miss (WS3 P1-2 + P1-23).
-        let mut base_rbac = self.scope_set_to_rbac_for_snapshot(scope, &snap);
-        if let Some(tid) = effective_tenant_override {
-            base_rbac.tenant_id = Some(tid.to_string());
-        }
+        let mut base_rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(
+            scope,
+            &snap,
+            effective_tenant_override,
+        );
         let mut branch_open_outcomes: Vec<OpenSegmentsOutcome> =
             Vec::with_capacity(compiled_specs.len());
         for attempt in 0..2 {
@@ -10303,10 +10716,12 @@ impl NanoOcsfBackend {
                     );
                     snap = fresh_snap;
                     pinned_hot = fresh_pinned;
-                    base_rbac = self.scope_set_to_rbac_for_snapshot(scope, &snap);
-                    if let Some(tid) = effective_tenant_override {
-                        base_rbac.tenant_id = Some(tid.to_string());
-                    }
+                    response_warnings.retain(|w| w.code != "CATALOG_CACHE_STALE");
+                    base_rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(
+                        scope,
+                        &snap,
+                        effective_tenant_override,
+                    );
                     continue;
                 }
             }
@@ -11325,10 +11740,12 @@ impl NanoOcsfBackend {
                         );
                         *snap = fresh_snap;
                         *pinned_hot = fresh_pinned_hot;
-                        *rbac = self.scope_set_to_rbac_for_snapshot(scope, snap);
-                        if let Some(tid) = effective_tenant_override {
-                            rbac.tenant_id = Some(tid.to_string());
-                        }
+                        response_warnings.retain(|w| w.code != "CATALOG_CACHE_STALE");
+                        *rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(
+                            scope,
+                            snap,
+                            effective_tenant_override,
+                        );
                         if !snap.cold_segments.is_empty()
                             && self.has_overlapping_cold_segments_with_class_set(
                                 snap,
@@ -11992,10 +12409,12 @@ impl NanoOcsfBackend {
                     );
                     *snap = fresh_snap;
                     *pinned_hot = fresh_pinned_hot;
-                    *rbac = self.scope_set_to_rbac_for_snapshot(scope, snap);
-                    if let Some(tid) = effective_tenant_override {
-                        rbac.tenant_id = Some(tid.to_string());
-                    }
+                    response_warnings.retain(|w| w.code != "CATALOG_CACHE_STALE");
+                    *rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(
+                        scope,
+                        snap,
+                        effective_tenant_override,
+                    );
                     if !snap.cold_segments.is_empty()
                         && self.has_overlapping_cold_segments_with_class_set(
                             snap,
@@ -14924,6 +15343,7 @@ impl NanoOcsfBackend {
                     let target_counts: Option<([usize; 8], bool)> = if filter_by_tenant {
                         let mut targets = [0usize; 8];
                         let mut any_exceeds = false;
+                        let mut total_exact = 0usize;
                         for kind in PrevalenceEntityKind::ALL {
                             let lo = idx
                                 .entries
@@ -14932,13 +15352,20 @@ impl NanoOcsfBackend {
                                 .entries
                                 .partition_point(|e| (e.tenant_id.as_ref(), e.kind) <= (tenant_id.as_str(), kind));
                             let avail = hi.saturating_sub(lo);
+                            total_exact = total_exact.saturating_add(avail);
                             if avail > MAX_PREVALENCE_POINTS_PER_KIND {
                                 any_exceeds = true;
                             }
                             targets[kind.wire_tag() as usize] =
                                 avail.min(MAX_PREVALENCE_POINTS_PER_KIND);
                         }
-                        Some((targets, any_exceeds))
+                        // If exact-case binary search found 0 entries, fall back to a case-insensitive
+                        // rare_order scan below so legacy mixed-case `"Acme"` snapshots still match `"acme"`.
+                        if total_exact > 0 {
+                            Some((targets, any_exceeds))
+                        } else {
+                            None
+                        }
                     } else if idx
                         .entries
                         .first()
@@ -14971,7 +15398,9 @@ impl NanoOcsfBackend {
                     }
                     for &entry_i in &idx.rare_order {
                         let entry = &idx.entries[entry_i];
-                        if filter_by_tenant && entry.tenant_id.as_ref() != tenant_id.as_str() {
+                        if filter_by_tenant
+                            && !entry.tenant_id.as_ref().eq_ignore_ascii_case(tenant_id.as_str())
+                        {
                             continue;
                         }
                         if !push_prevalence_point_with_threshold(
@@ -15756,7 +16185,8 @@ impl NanoOcsfBackend {
                 let mut matched = 0usize;
                 for &entry_i in order {
                     let entry = &idx.entries[entry_i];
-                    if filter_by_tenant && entry.tenant_id.as_ref() != tenant_id {
+                    if filter_by_tenant && !entry.tenant_id.as_ref().eq_ignore_ascii_case(tenant_id)
+                    {
                         continue;
                     }
                     if let Some(want) = kind_filter {
@@ -15873,8 +16303,10 @@ impl NanoOcsfBackend {
                 }
             }
         }
-        if scope.is_restricted() {
+        if scope.is_artifact_restricted() {
             denied.insert(0);
+        }
+        if scope.is_restricted() {
             let audit_id = deterministic_source_type_id("audit");
             if audit_id != 0 {
                 denied.insert(audit_id);
@@ -15898,6 +16330,9 @@ impl NanoOcsfBackend {
                 }
             }
             for seg in &snap.segments {
+                if !rbac.allows_tenant(&seg.meta().tenant_id) {
+                    continue;
+                }
                 for (&st_id, st_name) in &seg.meta().source_type_names {
                     if is_detection_finding_source_name(&st_name.trim().to_ascii_lowercase()) {
                         denied.insert(st_id);
@@ -15905,6 +16340,11 @@ impl NanoOcsfBackend {
                 }
             }
             for cref in &snap.cold_segments {
+                if !cref.tenant_ids.is_empty()
+                    && !cref.tenant_ids.iter().any(|t| rbac.allows_tenant(t))
+                {
+                    continue;
+                }
                 for (&st_id, st_name) in &cref.source_type_names {
                     if is_detection_finding_source_name(&st_name.trim().to_ascii_lowercase()) {
                         denied.insert(st_id);
@@ -15912,6 +16352,11 @@ impl NanoOcsfBackend {
                 }
             }
             for rec in &self.multi_vm_hot_catalog() {
+                if !rec.tenant_ids.is_empty()
+                    && !rec.tenant_ids.iter().any(|t| rbac.allows_tenant(t))
+                {
+                    continue;
+                }
                 for (&st_id, st_name) in &rec.source_type_names {
                     if is_detection_finding_source_name(&st_name.trim().to_ascii_lowercase()) {
                         denied.insert(st_id);
@@ -16633,7 +17078,7 @@ fn select_top_prevalence_scatter_points_bounded<'a>(
 
     if !prev_snap.tenant_entries.is_empty() {
         for ((tid, kind, val), rec) in &prev_snap.tenant_entries {
-            if tid == tenant_id {
+            if tid.eq_ignore_ascii_case(tenant_id) {
                 consider(*kind, val.as_str(), rec);
             }
         }
@@ -17100,15 +17545,15 @@ fn compute_field_stats_from_json_rows(
         for row in rows {
             for col in cols.iter().take(MAX_FIELD_STATS_COLUMNS) {
                 let mapped = map_udm_to_ocsf_field(col);
-                let val_opt = super::pipes::get_row_field(row, col).or_else(|| {
+                let val_opt = super::pipes::resolve_row_field(row, col).or_else(|| {
                     if mapped.as_ref() != col.as_str() {
-                        super::pipes::get_row_field(row, mapped.as_ref())
+                        super::pipes::resolve_row_field(row, mapped.as_ref())
                     } else {
                         None
                     }
                 });
                 let Some(v) = val_opt else { continue };
-                if !is_non_empty_json(v) {
+                if !is_non_empty_json(v.as_ref()) {
                     continue;
                 }
                 let entry = stats
@@ -17116,9 +17561,18 @@ fn compute_field_stats_from_json_rows(
                     .or_insert_with(|| (0, HashMap::new(), None, false));
                 entry.0 += 1;
                 if entry.2.is_none() {
-                    entry.2 = Some(v.clone());
+                    entry.2 = Some(v.as_ref().clone());
                 }
-                record_value(&mut entry.1, &mut entry.3, v);
+                match v.as_ref() {
+                    Value::Array(items) => {
+                        for item in items {
+                            if is_non_empty_json(item) {
+                                record_value(&mut entry.1, &mut entry.3, item);
+                            }
+                        }
+                    }
+                    other => record_value(&mut entry.1, &mut entry.3, other),
+                }
             }
         }
     } else {
@@ -17197,15 +17651,15 @@ fn compute_field_values_from_json_rows(
         }
     };
     for row in rows {
-        let val_opt = super::pipes::get_row_field(row, field_name).or_else(|| {
+        let val_opt = super::pipes::resolve_row_field(row, field_name).or_else(|| {
             if mapped.as_ref() != field_name {
-                super::pipes::get_row_field(row, mapped.as_ref())
+                super::pipes::resolve_row_field(row, mapped.as_ref())
             } else {
                 None
             }
         });
         let Some(v) = val_opt else { continue };
-        match v {
+        match v.as_ref() {
             Value::Array(items) => {
                 for item in items {
                     if is_non_empty_json(item) {
@@ -19702,7 +20156,11 @@ impl NanoBackgroundJobs {
             if let Some(existing) = guard.values().find(|e| {
                 matches!(e.job.state, SearchJobStatus::Queued | SearchJobStatus::Running)
                     && e.job.owner_user_id == owner_user_id
-                    && e.tenant_id == norm_tenant
+                    && match (e.tenant_id.as_deref(), norm_tenant.as_deref()) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        (None, None) => true,
+                        _ => false,
+                    }
                     && e.allow_identity_enrichment == allow_identity_enrichment
                     && e.job.identity_hash == id_hash
                     && Self::entry_visible_under_scope(e, scope)
@@ -36165,5 +36623,609 @@ mod ws3_multivm_cold_tier_tests {
                 .expect("empty table returns Some(zero buckets, 0)");
         assert_eq!(empty_total, 0);
         assert_eq!(empty_buckets.iter().map(|b| b.count).sum::<u64>(), 0);
+    }
+
+    #[test]
+    fn regression_backend_field_stats_and_values_resolve_json_strings_and_arrays() {
+        let rows = vec![
+            serde_json::json!({
+                "unmapped": {
+                    "user_groups": "[\"system:masters\",\"ops\"]",
+                    "req": "{\"user\":\"alice\"}"
+                }
+            }),
+            serde_json::json!({
+                "unmapped": {
+                    "user_groups": "[\"ops\",\"dev\"]",
+                    "req": "{\"user\":\"bob\"}"
+                }
+            }),
+        ];
+
+        let cols = vec!["unmapped.user_groups".to_string()];
+        let stats = compute_field_stats_from_json_rows(&rows, Some(&cols));
+        let ug = stats
+            .fields
+            .iter()
+            .find(|f| f.name == "unmapped.user_groups")
+            .expect("field stats must include unmapped.user_groups");
+        assert_eq!(ug.count, 2);
+        assert_eq!(ug.cardinality, Some(3));
+        assert!(
+            ug.top_values.iter().any(|(v, c)| v == "ops" && *c == 2)
+                && ug
+                    .top_values
+                    .iter()
+                    .any(|(v, c)| v == "system:masters" && *c == 1),
+            "field stats must flatten JSON primitive array elements: {:?}",
+            ug.top_values
+        );
+
+        let vals = compute_field_values_from_json_rows(&rows, "req.user", 10);
+        let names: Vec<&str> = vals.values.iter().map(|v| v.value.as_str()).collect();
+        assert!(
+            names.contains(&"alice") && names.contains(&"bob"),
+            "field values must traverse bare JSON-encoded string paths: {:?}",
+            vals
+        );
+    }
+
+    #[tokio::test]
+    async fn rc3_ws3_non_admin_sees_unknown_source_type_id_0_blocks_audit_and_warns_when_per_source_rbac_excludes() {
+        use nano_spool::storage::{ManifestCoordinator, ManifestSegmentEntry, TIER_L0};
+        use nano_spool::storage::writer::{SegmentWriter, WriterConfig};
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+
+        let dir = ScopedTempDir::new(&std::env::temp_dir(), "rc3_ws3_non_admin");
+        let coord = ManifestCoordinator::open(dir.path()).unwrap();
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+
+        let commit_one = |seg_id: &str, tenant: &str, class_uid: u32, st_id: u16, st_name: &str, host: &str, seq: u64| {
+            let rec = OcsfRecord {
+                id: mint_uuidv8(now_ms - 5_000 + seq as i64 * 10, class_uid, st_id, seq),
+                event_time_ms: now_ms - 5_000 + seq as i64 * 10,
+                ingest_time_ms: now_ms,
+                class_uid,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: st_id,
+                source_type: st_name.to_string(),
+                payload: serde_json::json!({
+                    "class_uid": class_uid,
+                    "device": { "hostname": host },
+                    "message": format!("msg-{host}")
+                }),
+                wire_bytes: 128,
+                matched_rule_ids: Vec::new(),
+            };
+            let (bytes, meta) = SegmentWriter::write_to_vec(
+                vec![rec],
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    tenant_id: tenant.to_string(),
+                    ..WriterConfig::default()
+                },
+            )
+            .unwrap();
+            let fname = format!("{seg_id}.seg");
+            std::fs::write(dir.path().join(&fname), &bytes).unwrap();
+            coord
+                .commit_segment(ManifestSegmentEntry::from_meta(&meta, fname, TIER_L0), None)
+                .unwrap();
+        };
+
+        let sysmon_id = deterministic_source_type_id("windows_sysmon");
+        let audit_id = deterministic_source_type_id("audit");
+        let hr_id = deterministic_source_type_id("hr_audit");
+
+        commit_one("rc3_unknown", "default", 0, 0, "unknown", "host-unknown", 1);
+        commit_one("rc3_sysmon", "default", 1007, sysmon_id, "windows_sysmon", "host-sysmon", 2);
+        commit_one("rc3_audit", "default", 6003, audit_id, "audit", "host-audit", 3);
+        commit_one("rc3_hr", "default", 3002, hr_id, "hr_audit", "host-hr", 4);
+
+        let backend = Arc::new(NanoOcsfBackend::open(dir.path()).unwrap());
+        let tr = TimeRangeInput::new(now - chrono::Duration::hours(1), now + chrono::Duration::minutes(1));
+        let req = SearchRequest {
+            query: "*".to_string(),
+            time_range: tr,
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: Some("logs".to_string()),
+        };
+
+        // 1. Non-admin WITHOUT audit:view and WITHOUT per-source restrictions MUST see
+        //    `source_type_id == 0` ("unknown"), windows_sysmon, hr_audit — and NEVER see `"audit"`.
+        let non_admin = nanosiem_core::auth::compose_viewer_scope(&ScopeSet::unrestricted(), false);
+        let resp_non_admin = backend.execute_search(&req, &non_admin).await.unwrap();
+        let hosts_non_admin: BTreeSet<String> = resp_non_admin
+            .results
+            .iter()
+            .filter_map(|r| r.get("device.hostname").and_then(Value::as_str).map(String::from))
+            .collect();
+        assert!(hosts_non_admin.contains("host-unknown"), "non-admin without per-source restrictions must see source_type_id=0 ('unknown'): {hosts_non_admin:?}");
+        assert!(hosts_non_admin.contains("host-sysmon"));
+        assert!(hosts_non_admin.contains("host-hr"));
+        assert!(!hosts_non_admin.contains("host-audit"), "non-admin without audit:view MUST NEVER see audit logs");
+        assert!(
+            !resp_non_admin
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "RBAC_UNATTRIBUTED_SEGMENTS_EXCLUDED"),
+            "non-admin without per-source restrictions should not emit RBAC_UNATTRIBUTED_SEGMENTS_EXCLUDED"
+        );
+
+        // 2. Non-admin WITH genuine per-source deny (`hr_audit`) MUST fail closed on BOTH `hr_audit`
+        //    AND `source_type_id == 0` ("unknown"), AND emit structured `RBAC_UNATTRIBUTED_SEGMENTS_EXCLUDED` warning!
+        let restricted = nanosiem_core::auth::compose_viewer_scope(
+            &ScopeSet::from_denied(BTreeSet::from(["hr_audit".to_string()])),
+            false,
+        );
+        let resp_restricted = backend.execute_search(&req, &restricted).await.unwrap();
+        let hosts_restricted: BTreeSet<String> = resp_restricted
+            .results
+            .iter()
+            .filter_map(|r| r.get("device.hostname").and_then(Value::as_str).map(String::from))
+            .collect();
+        assert_eq!(
+            hosts_restricted,
+            BTreeSet::from(["host-sysmon".to_string()]),
+            "per-source restricted analyst must only see windows_sysmon (blocking hr_audit, audit, AND unknown/0)"
+        );
+        assert!(
+            resp_restricted
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "RBAC_UNATTRIBUTED_SEGMENTS_EXCLUDED"),
+            "per-source RBAC excluding unattributed/unknown segments must emit RBAC_UNATTRIBUTED_SEGMENTS_EXCLUDED: {:?}",
+            resp_restricted.warnings
+        );
+
+        // 3. Corrupt local segment quarantined in LiveOcsfStore MUST surface `SEGMENTS_QUARANTINED`
+        //    warning for the owning tenant (`default`), and MUST NOT leak across tenants (`other-tenant`)!
+        commit_one("rc3_corrupt", "default", 1007, sysmon_id, "windows_sysmon", "host-corrupt", 5);
+        std::fs::write(dir.path().join("rc3_corrupt.seg"), b"CORRUPT_HEADER_BYTES").unwrap();
+        let _ = backend.store().refresh_if_changed();
+        assert_eq!(backend.store().unreadable_segment_count(), 1);
+        let resp_q = backend.execute_search(&req, &ScopeSet::unrestricted()).await.unwrap();
+        assert!(
+            resp_q
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "SEGMENTS_QUARANTINED"),
+            "quarantined corrupt local segment must surface SEGMENTS_QUARANTINED warning: {:?}",
+            resp_q.warnings
+        );
+        let resp_other_tenant = backend
+            .execute_search_with_cancel_and_tenant(&req, &ScopeSet::unrestricted(), None, Some("other-tenant"))
+            .await
+            .unwrap();
+        assert!(
+            !resp_other_tenant
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "SEGMENTS_QUARANTINED"),
+            "Fable P2 #11: Tenant B's corrupt segment MUST NOT emit SEGMENTS_QUARANTINED on Tenant A: {:?}",
+            resp_other_tenant.warnings
+        );
+
+        // 4. Fable P2 #5: A caller with BOTH per-source restrictions AND `signals_denied` MUST NOT
+        //    receive `RBAC_UNATTRIBUTED_SEGMENTS_EXCLUDED` for a hidden unattributed `class_uid=2004` segment.
+        commit_one("rc3_2004_unattr", "default", 2004, 0, "unknown", "host-2004-hidden", 6);
+        let req_2004 = SearchRequest {
+            query: "class_uid=2004".to_string(),
+            ..req.clone()
+        };
+        let restricted_no_signals = restricted.with_signals_denied(true);
+        let resp_2004 = backend
+            .execute_search(&req_2004, &restricted_no_signals)
+            .await
+            .unwrap();
+        assert_eq!(resp_2004.total_count, 0);
+        assert!(
+            !resp_2004
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "RBAC_UNATTRIBUTED_SEGMENTS_EXCLUDED"),
+            "Fable P2 #5: must never disclose hidden class_uid=2004 findings via RBAC_UNATTRIBUTED_SEGMENTS_EXCLUDED: {:?}",
+            resp_2004.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn rc3_ws3_cross_tenant_denied_source_type_ids_isolation_and_case_insensitive_tenant() {
+        use nano_spool::storage::{ManifestCoordinator, ManifestSegmentEntry, TIER_L0};
+        use nano_spool::storage::writer::{SegmentWriter, WriterConfig};
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+
+        let dir = ScopedTempDir::new(&std::env::temp_dir(), "rc3_ws3_cross_tenant");
+        let coord = ManifestCoordinator::open(dir.path()).unwrap();
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+
+        // Tenant A ("Acme" mixed-case!) uses custom `source_type_id = 4242` for ALLOWED `"windows_sysmon"`.
+        // Tenant B ("tenant-b") uses the EXACT SAME `source_type_id = 4242` for DENIED `"hr_audit"`.
+        let shared_st_id = 4242u16;
+        let commit_seg = |seg_id: &str, tenant: &str, st_name: &str, host: &str, seq: u64| {
+            let rec = OcsfRecord {
+                id: mint_uuidv8(now_ms - 2_000 + seq as i64 * 10, 1007, shared_st_id, seq),
+                event_time_ms: now_ms - 2_000 + seq as i64 * 10,
+                ingest_time_ms: now_ms,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: shared_st_id,
+                source_type: st_name.to_string(),
+                payload: serde_json::json!({
+                    "class_uid": 1007,
+                    "device": { "hostname": host }
+                }),
+                wire_bytes: 128,
+                matched_rule_ids: Vec::new(),
+            };
+            let (bytes, meta) = SegmentWriter::write_to_vec(
+                vec![rec],
+                WriterConfig {
+                    segment_id: seg_id.to_string(),
+                    tenant_id: tenant.to_string(),
+                    ..WriterConfig::default()
+                },
+            )
+            .unwrap();
+            let fname = format!("{seg_id}.seg");
+            std::fs::write(dir.path().join(&fname), &bytes).unwrap();
+            coord
+                .commit_segment(ManifestSegmentEntry::from_meta(&meta, fname, TIER_L0), None)
+                .unwrap();
+        };
+
+        commit_seg("rc3_ta_sysmon", "Acme", "windows_sysmon", "acme-host", 1);
+        commit_seg("rc3_tb_hr", "tenant-b", "hr_audit", "tenant-b-secret-host", 2);
+
+        let backend = Arc::new(NanoOcsfBackend::open(dir.path()).unwrap());
+        let tr = TimeRangeInput::new(now - chrono::Duration::hours(1), now + chrono::Duration::minutes(1));
+        let req = SearchRequest {
+            query: "class_uid=1007".to_string(),
+            time_range: tr,
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: Some("logs".to_string()),
+        };
+        let deny_hr = ScopeSet::from_denied(BTreeSet::from(["hr_audit".to_string()]));
+
+        // Query Tenant A with lowercase normalized `"acme"` -> MUST match `"Acme"` segment AND
+        // MUST NOT have `4242` poisoned by Tenant B's `"hr_audit"` segment!
+        let resp_a = backend
+            .execute_search_with_cancel_and_tenant(&req, &deny_hr, None, Some("acme"))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_a.total_count, 1,
+            "Tenant B's denied source_type_id=4242 MUST NOT poison Tenant A's query, and 'acme' must match 'Acme'"
+        );
+        assert_eq!(
+            resp_a.results[0].get("device.hostname").and_then(Value::as_str),
+            Some("acme-host")
+        );
+
+        // Query Tenant B with the same `deny_hr` scope -> MUST still block Tenant B's `"hr_audit"` (0 rows)!
+        let resp_b = backend
+            .execute_search_with_cancel_and_tenant(&req, &deny_hr, None, Some("tenant-b"))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_b.total_count, 0,
+            "Tenant B's own denied hr_audit segment must remain blocked"
+        );
+    }
+
+    #[tokio::test]
+    async fn rc3_ws3_multivm_catalog_stale_view_emits_freshness_warning_before_15s() {
+        use nano_spool::storage::{
+            CatalogSegmentRecord, CatalogTier, ColdTierConfig, InMemoryObjectStore,
+            InMemorySegmentCatalog, ObjectStore, SegmentCatalog, SegmentFormat,
+        };
+        use nano_spool::storage::writer::{SegmentWriter, WriterConfig};
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use sha2::{Digest, Sha256};
+
+        let dir = ScopedTempDir::new(&std::env::temp_dir(), "rc3_ws3_mvm_stale");
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+
+        let sysmon_id = deterministic_source_type_id("windows_sysmon");
+        let rec = OcsfRecord {
+            id: mint_uuidv8(now_ms - 5_000, 1007, sysmon_id, 1),
+            event_time_ms: now_ms - 5_000,
+            ingest_time_ms: now_ms - 5_000,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: sysmon_id,
+            source_type: "windows_sysmon".to_string(),
+            payload: serde_json::json!({
+                "class_uid": 1007,
+                "device": { "hostname": "mvm-fresh-host" }
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        let (bytes, meta) = SegmentWriter::write_to_vec(
+            vec![rec],
+            WriterConfig {
+                segment_id: "rc3_mvm_stale_seg".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        let sha = hex::encode(Sha256::digest(&bytes));
+        let key = "segments/node=ing/day=2026-12-20/rc3_mvm_stale_seg.seg";
+        store.put(key, &bytes).unwrap();
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "rc3_mvm_stale_seg".into(),
+                node_id: "ing".into(),
+                object_key: key.into(),
+                object_uri: format!("mem://{key}"),
+                format: SegmentFormat::Seg,
+                sha256: sha,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: 1,
+                bytes: bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: vec![sysmon_id],
+                source_type_names: BTreeMap::from([(sysmon_id, "windows_sysmon".into())]),
+                tenant_ids: vec!["default".into()],
+                tier: CatalogTier::Hot,
+                compaction_level: 0,
+                created_at_ms: now_ms - 5_000,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        let scratch_dir = resolve_scratch_dir(dir.path());
+        // Use a 50ms refresh TTL (far below 15s lag_threshold) and stop the background refresher
+        // after priming so the cached view ages past `refresh_ttl` deterministically.
+        let multi_vm = MultiVmCatalogState::from_parts_with_max_readers(
+            catalog,
+            store,
+            ColdTierConfig::default(),
+            &scratch_dir,
+            StdDuration::from_millis(50),
+            8,
+        )
+        .unwrap();
+        let live = Arc::new(LiveOcsfStore::open(dir.path()).unwrap());
+        let backend = Arc::new(NanoOcsfBackend::from_store_internal(
+            live,
+            scratch_dir,
+            Some(multi_vm),
+        ));
+
+        // Prime cache and halt background thread so cached view ages past 50ms TTL.
+        let _ = backend.refresh_metadata_snapshot();
+        if let Some(ref mvm) = backend.multi_vm {
+            mvm.bg_stop.store(true, Ordering::Release);
+        }
+        tokio::time::sleep(StdDuration::from_millis(80)).await;
+
+        let tr = TimeRangeInput::new(now - chrono::Duration::hours(1), now + chrono::Duration::minutes(1));
+        let req = SearchRequest {
+            query: "class_uid=1007".to_string(),
+            time_range: tr,
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: Some("logs".to_string()),
+        };
+        let resp = backend
+            .execute_search(&req, &ScopeSet::unrestricted())
+            .await
+            .unwrap();
+        assert_eq!(resp.total_count, 1);
+        let codes: Vec<&str> = resp
+            .warnings
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|w| w.code.as_str())
+            .collect();
+        assert!(
+            codes.contains(&"CATALOG_CACHE_STALE"),
+            "stale Multi-VM catalog view (age >= refresh_ttl, < 15s) MUST emit CATALOG_CACHE_STALE warning: {codes:?}"
+        );
+        assert!(
+            !codes.contains(&"PARTIAL_RESULTS_DEGRADED"),
+            "sub-15s stale cache view must emit informational CATALOG_CACHE_STALE, not PARTIAL_RESULTS_DEGRADED: {codes:?}"
+        );
+        assert!(!resp.truncated);
+
+        // Fable P2 #10: Historical search whose `end_ms` does NOT overlap the recent unflushed
+        // window MUST NOT emit `CATALOG_CACHE_STALE` even when `age >= refresh_ttl`.
+        let hist_tr = TimeRangeInput::new(
+            now - chrono::Duration::hours(2),
+            now - chrono::Duration::hours(1),
+        );
+        let hist_req = SearchRequest {
+            time_range: hist_tr,
+            ..req
+        };
+        let hist_resp = backend
+            .execute_search(&hist_req, &ScopeSet::unrestricted())
+            .await
+            .unwrap();
+        assert!(
+            !hist_resp
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "CATALOG_CACHE_STALE"),
+            "historical search must not emit CATALOG_CACHE_STALE: {:?}",
+            hist_resp.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn rc3_ws3_multivm_hot_catalog_segment_matches_mixed_case_tenant_and_isolates_foreign() {
+        use nano_spool::storage::{
+            CatalogSegmentRecord, CatalogTier, ColdTierConfig, InMemoryObjectStore,
+            InMemorySegmentCatalog, LiveOcsfStore, ObjectStore, SegmentCatalog, SegmentFormat,
+            SegmentWriter, WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use sha2::{Digest, Sha256};
+
+        let dir = Ws3TestDir::new("rc3_mvm_mixed_case_tenant");
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let store = Arc::new(InMemoryObjectStore::new());
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let sysmon_id = nano_spool::ingest::deterministic_source_type_id("windows_sysmon");
+
+        let rec = OcsfRecord {
+            id: mint_uuidv8(now_ms - 5_000, 1007, sysmon_id, 1),
+            event_time_ms: now_ms - 5_000,
+            ingest_time_ms: now_ms - 4_900,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: sysmon_id,
+            source_type: "windows_sysmon".to_string(),
+            payload: serde_json::json!({
+                "class_uid": 1007,
+                "device": { "hostname": "acme-mvm-host" }
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        let (bytes, meta) = SegmentWriter::write_to_vec(
+            vec![rec],
+            WriterConfig {
+                segment_id: "rc3_mvm_mixed_acme".into(),
+                tenant_id: "Acme".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        let sha = hex::encode(Sha256::digest(&bytes));
+        let key = "segments/node=ing/day=2026-12-20/rc3_mvm_mixed_acme.seg";
+        store.put(key, &bytes).unwrap();
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "rc3_mvm_mixed_acme".into(),
+                node_id: "ing".into(),
+                object_key: key.into(),
+                object_uri: format!("mem://{key}"),
+                format: SegmentFormat::Seg,
+                sha256: sha,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: 1,
+                bytes: bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: vec![sysmon_id],
+                source_type_names: BTreeMap::from([(sysmon_id, "windows_sysmon".into())]),
+                tenant_ids: vec!["Acme".into()],
+                tier: CatalogTier::Hot,
+                compaction_level: 0,
+                created_at_ms: now_ms - 4_500,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        let scratch_dir = resolve_scratch_dir(dir.path());
+        let multi_vm = MultiVmCatalogState::from_parts_with_max_readers(
+            catalog,
+            store,
+            ColdTierConfig::default(),
+            &scratch_dir,
+            StdDuration::from_secs(30),
+            8,
+        )
+        .unwrap();
+        let live = Arc::new(LiveOcsfStore::open(dir.path()).unwrap());
+        let backend = Arc::new(NanoOcsfBackend::from_store_internal(
+            live,
+            scratch_dir,
+            Some(multi_vm),
+        ));
+
+        let req = SearchRequest {
+            query: "class_uid=1007".to_string(),
+            time_range: TimeRangeInput::new(
+                now - chrono::Duration::hours(1),
+                now + chrono::Duration::minutes(1),
+            ),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: Some("logs".to_string()),
+        };
+
+        // Normalized lowercase tenant ("acme") from `Tenant: Acme` JWT MUST match Multi-VM hot `"Acme"` segment.
+        let resp_acme = backend
+            .execute_search_for_tenant(&req, &ScopeSet::unrestricted(), Some("acme"))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_acme.total_count, 1,
+            "Multi-VM hot segment stamped 'Acme' MUST be visible to normalized 'acme' caller"
+        );
+
+        // Foreign tenant MUST stay isolated (0 results).
+        let resp_globex = backend
+            .execute_search_for_tenant(&req, &ScopeSet::unrestricted(), Some("globex"))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_globex.total_count, 0,
+            "foreign tenant 'globex' MUST NOT see Multi-VM hot 'Acme' segment"
+        );
     }
 }

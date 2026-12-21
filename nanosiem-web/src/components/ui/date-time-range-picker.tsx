@@ -672,7 +672,11 @@ export function DateTimeRangePicker({ value, onChange, className, variant = 'def
                     setStaged(true);
                     setStartDate(d);
                   }}
-                  onTimeChange={setStartTime}
+                  onTimeChange={(t) => {
+                    setStaged(true);
+                    setStartTime(t);
+                  }}
+                  defaultSeconds="00"
                 />
                 {/* Arrow sits centered against the input box's vertical
                     middle. The grid row is taller than the input because the
@@ -702,7 +706,11 @@ export function DateTimeRangePicker({ value, onChange, className, variant = 'def
                     setStaged(true);
                     setEndDate(d);
                   }}
-                  onTimeChange={setEndTime}
+                  onTimeChange={(t) => {
+                    setStaged(true);
+                    setEndTime(t);
+                  }}
+                  defaultSeconds="59"
                 />
                 <button
                   onClick={() => setCalendarPref(showCalendar ? 'hidden' : 'shown')}
@@ -767,28 +775,82 @@ interface DateTimeFieldProps {
   time: string;
   onDateChange: (date: Date | undefined) => void;
   onTimeChange: (time: string) => void;
+  /** Seconds used when the user enters a new `HH:MM` value without explicit seconds. */
+  defaultSeconds?: '00' | '59';
 }
 
-function DateTimeField({ label, date, time, onDateChange, onTimeChange }: DateTimeFieldProps) {
+function normalizeTimeInput(
+  raw: string,
+  previousTime: string,
+  defaultSeconds: '00' | '59',
+): string | null {
+  const trimmed = raw.trim();
+  let hhStr: string;
+  let mmStr: string;
+  let ssStr: string | undefined;
+
+  const colonMatch = trimmed.match(/^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/);
+  if (colonMatch) {
+    hhStr = colonMatch[1];
+    mmStr = colonMatch[2];
+    ssStr = colonMatch[3];
+  } else {
+    const bareMatch = trimmed.match(/^(\d{1,2})(?::?(\d{0,2}))$/);
+    if (!bareMatch) return null;
+    hhStr = bareMatch[1];
+    mmStr = bareMatch[2] || '00';
+  }
+
+  const hhNum = Number(hhStr);
+  const mmNum = Number(mmStr);
+  if (!Number.isInteger(hhNum) || hhNum < 0 || hhNum > 23) return null;
+  if (!Number.isInteger(mmNum) || mmNum < 0 || mmNum > 59) return null;
+
+  const hh = String(hhNum).padStart(2, '0');
+  const mm = String(mmNum).padStart(2, '0');
+
+  let ss: string;
+  if (ssStr !== undefined && ssStr !== '') {
+    const ssNum = Number(ssStr);
+    if (!Number.isInteger(ssNum) || ssNum < 0 || ssNum > 59) return null;
+    ss = String(ssNum).padStart(2, '0');
+  } else if (`${hh}:${mm}` === previousTime.slice(0, 5) && /^\d{2}:\d{2}:\d{2}$/.test(previousTime)) {
+    // Unchanged HH:MM on blur — preserve the existing seconds instead of clobbering `:59` to `:00`.
+    ss = previousTime.slice(6, 8);
+  } else {
+    ss = defaultSeconds;
+  }
+
+  return `${hh}:${mm}:${ss}`;
+}
+
+function DateTimeField({
+  label,
+  date,
+  time,
+  onDateChange,
+  onTimeChange,
+  defaultSeconds = '00',
+}: DateTimeFieldProps) {
   const dateVal = date
     ? `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
     : '';
-  const timeHm = time.slice(0, 5);
+  const displayTime = /^\d{2}:\d{2}:\d{2}$/.test(time) ? time : `${time.slice(0, 5)}:${defaultSeconds}`;
 
-  // Local draft so partial typing ("2", "23:", "23:4") doesn't get padded
-  // back into "02:00" mid-keystroke. Commit on blur / Enter.
-  const [timeDraft, setTimeDraft] = React.useState(timeHm);
-  React.useEffect(() => { setTimeDraft(timeHm); }, [timeHm]);
+  // Local draft so partial typing ("2", "23:", "23:4", "23:45:1") doesn't get
+  // padded back mid-keystroke. Commit on blur / Enter.
+  const [timeDraft, setTimeDraft] = React.useState(displayTime);
+  React.useEffect(() => { setTimeDraft(displayTime); }, [displayTime]);
 
   const commitTime = React.useCallback(() => {
-    const m = timeDraft.match(/^(\d{1,2}):?(\d{0,2})$/);
-    if (!m) { setTimeDraft(timeHm); return; }
-    const hh = m[1].padStart(2, '0').slice(0, 2);
-    const mm = (m[2] || '').padStart(2, '0').slice(0, 2);
-    const next = `${hh}:${mm}:00`;
+    const next = normalizeTimeInput(timeDraft, displayTime, defaultSeconds);
+    if (!next) {
+      setTimeDraft(displayTime);
+      return;
+    }
     if (next !== time) onTimeChange(next);
-    else setTimeDraft(timeHm);
-  }, [timeDraft, time, timeHm, onTimeChange]);
+    setTimeDraft(next);
+  }, [timeDraft, displayTime, defaultSeconds, time, onTimeChange]);
 
   return (
     <div className="flex flex-col gap-1 min-w-0">
@@ -816,7 +878,7 @@ function DateTimeField({ label, date, time, onDateChange, onTimeChange }: DateTi
           value={timeDraft}
           onChange={(e) => {
             const v = e.target.value;
-            if (!/^\d{0,2}:?\d{0,2}$/.test(v)) return;
+            if (!/^\d{0,2}(?::\d{0,2}){0,2}$/.test(v) && !/^\d{0,4}$/.test(v)) return;
             setTimeDraft(v);
           }}
           onBlur={commitTime}
@@ -827,9 +889,9 @@ function DateTimeField({ label, date, time, onDateChange, onTimeChange }: DateTi
               (e.currentTarget as HTMLInputElement).blur();
             }
           }}
-          maxLength={5}
-          placeholder="HH:MM"
-          className="bg-transparent outline-none font-mono text-[11.5px] text-foreground w-[44px] shrink-0 text-center tabular-nums"
+          maxLength={8}
+          placeholder="HH:MM:SS"
+          className="bg-transparent outline-none font-mono text-[11.5px] text-foreground w-[62px] shrink-0 text-center tabular-nums"
         />
       </div>
     </div>

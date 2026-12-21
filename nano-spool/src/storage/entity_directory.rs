@@ -309,12 +309,14 @@ pub fn configured_entity_dir_max_lease_age_ms() -> i64 {
 }
 
 #[inline]
-fn norm_tenant(tenant_id: &str) -> &str {
+fn norm_tenant(tenant_id: &str) -> std::borrow::Cow<'_, str> {
     let t = tenant_id.trim();
     if t.is_empty() {
-        "default"
+        std::borrow::Cow::Borrowed("default")
+    } else if t.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(t.to_ascii_lowercase())
     } else {
-        t
+        std::borrow::Cow::Borrowed(t)
     }
 }
 
@@ -1987,11 +1989,16 @@ impl EntityDirectorySnapshot {
 
     #[inline]
     fn tenant_slice(&self, eff_tenant: &str) -> Option<&TenantDirectorySlice> {
-        let pos = self
+        if let Ok(pos) = self
             .tenants
             .binary_search_by(|t| self.get_str(t.tenant).unwrap_or("").cmp(eff_tenant))
-            .ok()?;
-        self.tenants.get(pos)
+        {
+            return self.tenants.get(pos);
+        }
+        // Fallback for pre-upgrade snapshots carrying mixed-case tenant keys (e.g. `"Acme"`).
+        self.tenants
+            .iter()
+            .find(|t| self.get_str(t.tenant).is_some_and(|s| s.eq_ignore_ascii_case(eff_tenant)))
     }
 
     #[inline]
@@ -2340,7 +2347,7 @@ impl EntityDirectorySnapshot {
         if canon_sid.is_empty() {
             return None;
         }
-        let tenant = self.tenant_slice(eff_tenant)?;
+        let tenant = self.tenant_slice(&eff_tenant)?;
         let pos = tenant
             .sid_entries
             .binary_search_by(|e| self.get_str(e.key).unwrap_or("").cmp(canon_sid.as_str()))
@@ -2359,7 +2366,7 @@ impl EntityDirectorySnapshot {
             || department.is_none()
             || title.is_none()
         {
-            if let Some(prof) = self.lookup_user_profile(eff_tenant, &username) {
+            if let Some(prof) = self.lookup_user_profile(&eff_tenant, &username) {
                 if upn.is_none() {
                     upn = prof.upn;
                 }
@@ -2395,7 +2402,7 @@ impl EntityDirectorySnapshot {
         if canon_sensor.is_empty() {
             return None;
         }
-        let tenant = self.tenant_slice(eff_tenant)?;
+        let tenant = self.tenant_slice(&eff_tenant)?;
         let pos = tenant
             .sensor_entries
             .binary_search_by(|e| self.get_str(e.key).unwrap_or("").cmp(canon_sensor.as_str()))
@@ -2421,11 +2428,11 @@ impl EntityDirectorySnapshot {
     ) -> Vec<ExportedSensorBinding> {
         let eff_tenant = norm_tenant(tenant_id);
         if let Some(scope) = rbac {
-            if !scope.allows_tenant(eff_tenant) {
+            if !scope.allows_tenant(&eff_tenant) {
                 return Vec::new();
             }
         }
-        let Some(tenant) = self.tenant_slice(eff_tenant) else {
+        let Some(tenant) = self.tenant_slice(&eff_tenant) else {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(tenant.sensor_entries.len());
@@ -2467,7 +2474,7 @@ impl EntityDirectorySnapshot {
         if canon_key.is_empty() {
             return None;
         }
-        let tenant = self.tenant_slice(eff_tenant)?;
+        let tenant = self.tenant_slice(&eff_tenant)?;
         let pos = tenant
             .user_aliases
             .binary_search_by(|e| self.get_str(e.key).unwrap_or("").cmp(canon_key.as_str()))
@@ -2698,7 +2705,7 @@ impl EntityDirectorySnapshot {
     ) -> EntityIpLookupResult {
         let eff_tenant = norm_tenant(tenant_id);
         if let Some(scope) = rbac {
-            if !scope.allows_tenant(eff_tenant) {
+            if !scope.allows_tenant(&eff_tenant) {
                 return EntityIpLookupResult::Miss {
                     fallback_required: false,
                 };
@@ -2713,7 +2720,7 @@ impl EntityDirectorySnapshot {
         let pre_coverage_miss = self
             .coverage_start_ms
             .is_none_or(|start| event_time_ms < start);
-        let Some(tenant) = self.tenant_slice(eff_tenant) else {
+        let Some(tenant) = self.tenant_slice(&eff_tenant) else {
             return EntityIpLookupResult::Miss {
                 fallback_required: pre_coverage_miss,
             };
@@ -2893,7 +2900,7 @@ impl EntityDirectorySnapshot {
     ) -> Option<ResolvedIpLease> {
         let eff_tenant = norm_tenant(tenant_id);
         if let Some(scope) = rbac {
-            if !scope.allows_tenant(eff_tenant) {
+            if !scope.allows_tenant(&eff_tenant) {
                 return None;
             }
         }
@@ -2901,7 +2908,7 @@ impl EntityDirectorySnapshot {
         if canon.is_empty() {
             return None;
         }
-        let tenant = self.tenant_slice(eff_tenant)?;
+        let tenant = self.tenant_slice(&eff_tenant)?;
         let pos = tenant
             .host_latest_index
             .binary_search_by(|e| self.get_str(e.key).unwrap_or("").cmp(canon.as_str()))
@@ -2956,7 +2963,7 @@ impl EntityDirectorySnapshot {
     ) -> Option<ResolvedIpLease> {
         let eff_tenant = norm_tenant(tenant_id);
         if let Some(scope) = rbac {
-            if !scope.allows_tenant(eff_tenant) {
+            if !scope.allows_tenant(&eff_tenant) {
                 return None;
             }
         }
@@ -2964,7 +2971,7 @@ impl EntityDirectorySnapshot {
         if canon.is_empty() {
             return None;
         }
-        let tenant = self.tenant_slice(eff_tenant)?;
+        let tenant = self.tenant_slice(&eff_tenant)?;
         let pos = tenant
             .user_latest_index
             .binary_search_by(|e| self.get_str(e.key).unwrap_or("").cmp(canon.as_str()))
@@ -3022,14 +3029,14 @@ impl EntityDirectorySnapshot {
     ) -> Vec<ExportedIdentityLease> {
         let eff_tenant = norm_tenant(tenant_id);
         if let Some(scope) = rbac {
-            if !scope.allows_tenant(eff_tenant) {
+            if !scope.allows_tenant(&eff_tenant) {
                 return Vec::new();
             }
         }
         if max_ts_ms < min_ts_ms {
             return Vec::new();
         }
-        let Some(tenant) = self.tenant_slice(eff_tenant) else {
+        let Some(tenant) = self.tenant_slice(&eff_tenant) else {
             return Vec::new();
         };
 
@@ -4506,7 +4513,7 @@ impl EntityDirectoryBuilder {
         if sidecar.is_empty() && sidecar.source_type_names.is_empty() {
             return;
         }
-        let tenant = norm_tenant(&sidecar.tenant_id).to_string();
+        let tenant = norm_tenant(&sidecar.tenant_id).into_owned();
 
         for (&id, name) in &sidecar.source_type_names {
             let trimmed = name.trim();
@@ -4782,7 +4789,7 @@ impl EntityDirectoryBuilder {
         watermark: (i64, i64),
         synced_at_ms: i64,
     ) {
-        let tenant = norm_tenant(tenant_id).to_string();
+        let tenant = norm_tenant(tenant_id).into_owned();
 
         // Remove stale directory-sourced SID bindings for this tenant (keep telemetry SIDs intact).
         if let Some(sids) = self.sid_to_user.get_mut(&tenant) {
@@ -4909,7 +4916,7 @@ impl EntityDirectoryBuilder {
         rows: Vec<PgAssetIpInput>,
         now_ms: i64,
     ) {
-        let tenant = norm_tenant(tenant_id).to_string();
+        let tenant = norm_tenant(tenant_id).into_owned();
 
         let mut incoming: BTreeMap<IpAddr, String> = BTreeMap::new();
         for row in rows {
@@ -7988,6 +7995,54 @@ mod tests {
         assert!(
             !bucket.truncated,
             "R2-23: pruning below max_intervals_per_ip must clear sticky truncated=false"
+        );
+    }
+
+    #[test]
+    fn rc3_ws3_entity_directory_matches_mixed_case_acme_tenant_and_isolates_foreign() {
+        let mut b = EntityDirectoryBuilder::new(30);
+        let ts = 1_797_300_000_000i64;
+        b.fold_sidecar(&SegmentIdentitySidecar {
+            segment_id: "seg-rc3-acme".into(),
+            tenant_id: "Acme".into(),
+            min_event_time_ms: ts,
+            max_event_time_ms: ts,
+            source_type_names: std::collections::BTreeMap::from([(1u16, "edr".into())]),
+            sid_bindings: vec![IdentitySidObservation {
+                sid: "S-1-5-21-100-200-300-1001".into(),
+                username: "alice".into(),
+                upn: Some("alice@acme.test".into()),
+                email: None,
+                source_type_id: 1,
+                observed_at_ms: ts,
+            }],
+            sensor_bindings: vec![IdentitySensorObservation {
+                sensor_id: "aid-acme-1".into(),
+                hostname: "WKSTN-ACME-1".into(),
+                fqdn: None,
+                os_name: None,
+                source_type_id: 1,
+                observed_at_ms: ts,
+            }],
+            ip_intervals: vec![],
+        });
+        let snap = b.build_snapshot(ts + 1_000, 0, "rev-rc3".into());
+        assert_eq!(
+            snap.lookup_sid("acme", "S-1-5-21-100-200-300-1001")
+                .map(|r| r.username),
+            Some("alice".into()),
+            "lowercase 'acme' must match 'Acme' SID binding"
+        );
+        assert_eq!(
+            snap.lookup_sensor("ACME", "aid-acme-1")
+                .map(|r| r.hostname),
+            Some("WKSTN-ACME-1".into()),
+            "uppercase 'ACME' must match 'Acme' sensor binding"
+        );
+        assert!(
+            snap.lookup_sid("globex", "S-1-5-21-100-200-300-1001")
+                .is_none(),
+            "foreign tenant must remain isolated"
         );
     }
 }

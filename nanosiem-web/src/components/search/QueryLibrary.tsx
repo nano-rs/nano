@@ -2,6 +2,7 @@
 
 import { useState, useMemo, useEffect, useCallback } from 'react';
 import { copyText } from '@/lib/clipboard';
+import { resolveEnclaveUrl } from '@/lib/enclave-isolation';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
@@ -103,7 +104,10 @@ export function QueryLibrary({ onSelectQuery }: QueryLibraryProps) {
       const params = new URLSearchParams();
       if (searchTerm) params.set('search', searchTerm);
       if (selectedCategory) params.set('category', selectedCategory);
-      const response = await fetch(`${API_BASE}/api/query-library?${params}`);
+      const libraryBase = API_BASE
+        ? `${API_BASE}/api/query-library`
+        : resolveEnclaveUrl('/api/query-library');
+      const response = await fetch(`${libraryBase}?${params}`);
       if (response.ok) {
         const data = await response.json();
         setQueries(data.queries || []);
@@ -118,7 +122,10 @@ export function QueryLibrary({ onSelectQuery }: QueryLibraryProps) {
   // Fetch categories
   const fetchCategories = useCallback(async () => {
     try {
-      const response = await fetch(`${API_BASE}/api/query-library/categories`);
+      const categoriesUrl = API_BASE
+        ? `${API_BASE}/api/query-library/categories`
+        : resolveEnclaveUrl('/api/query-library/categories');
+      const response = await fetch(categoriesUrl);
       if (response.ok) {
         const data = await response.json();
         setCategories(data.categories || []);

@@ -12,6 +12,7 @@ import {
   NOTIFICATION_ICONS,
   NOTIFICATION_TONE,
   NotificationBell,
+  resolveNotificationVisual,
   resolveSafeNotificationLink,
 } from '@/components/NotificationBell';
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext';
@@ -278,19 +279,19 @@ describe('AppLayout Settings RBAC derivation & ⌘B editor protection', () => {
       ['/search'],
     );
     const rail = screen.getByTestId('app-rail');
-    expect(rail.className).toContain('w-52');
+    expect(rail.className).toContain('w-[244px]');
 
     // Inside input -> ignored
     fireEvent.keyDown(screen.getByTestId('plain-input'), { key: 'b', ctrlKey: true });
-    expect(rail.className).toContain('w-52');
+    expect(rail.className).toContain('w-[244px]');
 
     // Inside CodeMirror -> ignored
     fireEvent.keyDown(screen.getByTestId('cm-inner'), { key: 'b', ctrlKey: true });
-    expect(rail.className).toContain('w-52');
+    expect(rail.className).toContain('w-[244px]');
 
     // Outside inputs (including Caps Lock uppercase B) -> toggles
     fireEvent.keyDown(document.body, { key: 'B', ctrlKey: true });
-    expect(rail.className).toContain('w-11');
+    expect(rail.className).toContain('w-[60px]');
   });
 });
 
@@ -352,6 +353,37 @@ describe('NotificationBell error state, 4 new backend types, safe links & UTC to
     expect(NOTIFICATION_TONE.disk_pressure_partition_dropped).toBe('danger');
     expect(NOTIFICATION_TONE.case_escalated).toBe('danger');
     expect(NOTIFICATION_TONE.stuck_query_detected).toBe('warn');
+
+    expect(
+      resolveNotificationVisual({
+        notification_type: 'system',
+        metadata: { kind: 'proposal_auto_promoted_clean' },
+      }).tone,
+    ).toBe('good');
+    expect(
+      resolveNotificationVisual({
+        notification_type: 'system',
+        metadata: { kind: 'etch_quarantine_auto_forged' },
+      }).tone,
+    ).toBe('good');
+    expect(
+      resolveNotificationVisual({
+        notification_type: 'system',
+        metadata: { kind: 'content_channel_auto_synced' },
+      }).tone,
+    ).toBe('good');
+    expect(
+      resolveNotificationVisual({
+        notification_type: 'system',
+        metadata: { kind: 'agent_detection_created' },
+      }).tone,
+    ).toBe('good');
+    expect(
+      resolveNotificationVisual({
+        notification_type: 'system',
+        metadata: { kind: 'agent_detection_auto_paused' },
+      }).tone,
+    ).toBe('warn');
   });
 
   test('resolveSafeNotificationLink blocks external URLs, protocol-relative URLs, and unauthorized destinations', () => {

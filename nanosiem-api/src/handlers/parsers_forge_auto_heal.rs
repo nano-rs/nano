@@ -624,6 +624,7 @@ pub(crate) async fn reap_stale_in_flight_proposals(
             state,
             &auth,
             None,
+            None,
             &fresh_proposal,
             &fresh_items,
             Some("automatic recovery of stale interrupted proposal"),
@@ -1926,11 +1927,21 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
             allow_global_builtin_override: false,
         };
 
-        let selection = if stored.use_ai_provider {
-            Some(resolve_forge_selection(state).await)
+        // Background auto-heal only invokes an LLM when meloD has a configured
+        // AI provider (`via_melod == true`). If no meloD provider is active,
+        // force `$0` offline deterministic synthesis so host env vars
+        // (`OPENAI_API_KEY`, etc.) can never leak samples on a non-AI install.
+        let melod_selection = if stored.use_ai_provider {
+            let sel = resolve_forge_selection(state).await;
+            if sel.via_melod { Some(sel) } else { None }
         } else {
             None
         };
+        let mut req = req;
+        if melod_selection.is_none() {
+            req.provider = Some("offline".to_string());
+        }
+        let selection = melod_selection;
         attempts_done += 1;
         let repair_outcome = tokio::time::timeout(
             attempt_timeout,
@@ -2209,6 +2220,7 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                                     match etch_impact::migrator::rollback_claimed_proposal_and_items(
                                         state,
                                         &auth_for_rb,
+                                        None,
                                         None,
                                         &proposal,
                                         &items,
@@ -3049,11 +3061,21 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
             backparse_all_historical: false,
         };
 
-        let selection = if stored.use_ai_provider {
-            Some(resolve_forge_selection(state).await)
+        // Background auto-heal only invokes an LLM when meloD has a configured
+        // AI provider (`via_melod == true`). If no meloD provider is active,
+        // force `$0` offline deterministic synthesis so host env vars
+        // (`OPENAI_API_KEY`, etc.) can never leak samples on a non-AI install.
+        let melod_selection = if stored.use_ai_provider {
+            let sel = resolve_forge_selection(state).await;
+            if sel.via_melod { Some(sel) } else { None }
         } else {
             None
         };
+        let mut req = req;
+        if melod_selection.is_none() {
+            req.provider = Some("offline".to_string());
+        }
+        let selection = melod_selection;
         attempts_done += 1;
         // P1-08: Use insert-only semantics (`MustNotExist`) so a concurrent operator creation or
         // disable is NEVER overwritten by an in-flight quarantine synthesis.
@@ -3122,6 +3144,37 @@ pub async fn run_etch_auto_heal_cycle_with_deadline(
                         }))
                         .build(),
                 );
+                let health_repo = nanosiem_core::health::HealthRepository::new(state.pool.clone());
+                if let Err(err) = health_repo
+                    .notify_admins_for_tenant(
+                        &tenant_id,
+                        &nanosiem_core::health::repository::HealthNotification {
+                            notification_type: nanosiem_core::models::NotificationType::System,
+                            title: format!("Log source `{source_hint}` parser auto-forged"),
+                            message: Some(format!(
+                                "Etch synthesized and promoted parser `{pname}` (rev {rev}) for quarantined log source `{source_hint}` ({} events).",
+                                entry.event_count
+                            )),
+                            link: Some("/settings/etch".to_string()),
+                            metadata: json!({
+                                "kind": "etch_quarantine_auto_forged",
+                                "tenant_id": tenant_id,
+                                "parser_name": pname,
+                                "source_hint": source_hint,
+                                "revision": rev,
+                                "quarantined_events": entry.event_count,
+                            }),
+                        },
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        tenant_id = %tenant_id,
+                        parser_name = %pname,
+                        error = %err,
+                        "failed notifying admins for etch auto-forged log source parser"
+                    );
+                }
                 tracing::info!(
                     tenant_id = %tenant_id,
                     parser_name = %pname,
@@ -4167,21 +4220,24 @@ mod tests {
         assert!(!is_pg_undefined_table_code(Some("23505")));
         assert!(!is_pg_undefined_table_code(None));
 
-        // P0-08: `north:lab` dynamic token scope round-trips identically through
-        // `system_auto_heal_auth` -> `try_derive_tenant_id`, while unsafe scopes fail closed.
-        let auth_colon = system_auto_heal_auth("north:lab");
+        // P0-08 + Phase 0 unified parser: valid `[A-Za-z0-9._-]` scopes round-trip identically
+        // through `system_auto_heal_auth` -> `try_derive_tenant_id`, while colon/traversal scopes
+        // fail closed without falling back to the deployment tenant.
+        let auth_valid = system_auto_heal_auth("north.lab");
         assert_eq!(
-            try_derive_tenant_id(&auth_colon).expect("north:lab must round-trip"),
-            "north:lab"
+            try_derive_tenant_id(&auth_valid).expect("north.lab must round-trip"),
+            "north.lab"
         );
-        assert!(is_valid_tenant_scope("north:lab"));
+        assert!(is_valid_tenant_scope("north.lab"));
 
-        let auth_bad = system_auto_heal_auth("../escape");
-        assert!(
-            matches!(try_derive_tenant_id(&auth_bad), Err(ApiError::Forbidden(_))),
-            "P0-08: unsafe tenant scope must fail closed without falling back to deployment tenant"
-        );
-        assert!(!is_valid_tenant_scope("../escape"));
+        for unsafe_scope in ["north:lab", "../escape", "..", "a b"] {
+            let auth_bad = system_auto_heal_auth(unsafe_scope);
+            assert!(
+                matches!(try_derive_tenant_id(&auth_bad), Err(ApiError::Forbidden(_))),
+                "P0-08: unsafe tenant scope `{unsafe_scope}` must fail closed without falling back to deployment tenant"
+            );
+            assert!(!is_valid_tenant_scope(unsafe_scope));
+        }
     }
 
     fn build_test_parser_yaml(name: &str, source_type: &str, vrl: &str, samples: &[&str]) -> String {

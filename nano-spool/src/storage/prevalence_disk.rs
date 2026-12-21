@@ -1128,6 +1128,19 @@ impl PrevalenceDiskLookup for PrevalenceDiskIndex {
         self.lookup_key_hash(target)
     }
 
+    fn lookup_for_tenant_exact(
+        &self,
+        tenant_id: &str,
+        kind: PrevalenceEntityKind,
+        normalized_value: &str,
+    ) -> Option<PrevalenceRecord> {
+        if normalized_value.trim().is_empty() {
+            return None;
+        }
+        let target = crate::types::prevalence_disk_key_hash_exact(tenant_id, kind, normalized_value);
+        self.lookup_key_hash(target)
+    }
+
     fn entry_count(&self) -> u64 {
         self.header.entry_count
     }

@@ -23,7 +23,7 @@
 //! against the caller's real capabilities rather than the plan's guess, while
 //! still denying anything they lack.
 
-use nanosiem_core::auth::{TargetEffect, TargetGrants};
+use nanosiem_core::auth::{permissions, TargetEffect, TargetGrants};
 
 use crate::error::ApiError;
 use crate::middleware::AuthContext;
@@ -48,18 +48,24 @@ pub fn ensure_target_effects(
     Ok(())
 }
 
-/// Snapshot the target effects this principal actually holds.
+/// Snapshot the target effects and tenant/rule-tag authority this principal
+/// actually holds.
 ///
 /// Handed to `nanosiem-core` services so they can re-check at the exact branch
 /// that mutates — the handler preflight decides *which* effects are needed, this
 /// decides *which* are available, and the service enforces the intersection at
-/// write time.
+/// write time (including detection-rule tenant tag isolation).
 pub fn held_target_grants(auth: &AuthContext) -> TargetGrants {
+    let caller_tenant = auth.explicit_tenant_id();
+    let can_manage_rule_tenant_tags =
+        auth.has_permission(permissions::SETTINGS_SYSTEM) && caller_tenant.is_none();
     TargetGrants::from_effects(
         TargetEffect::ALL
             .into_iter()
             .filter(|effect| auth.has_permission(effect.permission())),
     )
+    .with_caller_tenant(caller_tenant)
+    .with_rule_tenant_tag_authority(can_manage_rule_tenant_tags)
 }
 
 #[cfg(test)]

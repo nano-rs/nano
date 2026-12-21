@@ -3,6 +3,7 @@
 import { useState, useCallback, useEffect } from 'react';
 import type { TimeRangeValue } from '@/hooks/use-api';
 import { authenticatedFetch } from '@/lib/authenticated-fetch';
+import { resolveEnclaveUrl } from '@/lib/enclave-isolation';
 import { invalidateFieldUsageCache } from '@/lib/query-autocomplete';
 
 export interface SearchHistoryEntry {
@@ -30,6 +31,10 @@ interface ListHistoryResponse {
 }
 
 const API_BASE = import.meta.env.VITE_API_URL ?? '';
+
+function resolveHistoryUrl(path: string): string {
+  return API_BASE ? `${API_BASE}${path}` : resolveEnclaveUrl(path);
+}
 
 // NAN-2453: the bearer is attached by authenticatedFetch, which waits for an
 // in-flight refresh and never sends these protected requests without one.
@@ -69,7 +74,7 @@ export function useSearchHistory() {
   // Fetch history from API
   const fetchHistory = useCallback(async () => {
     try {
-      const response = await authenticatedFetch('/api/search/history', `${API_BASE}/api/search/history`, {
+      const response = await authenticatedFetch('/api/search/history', resolveHistoryUrl('/api/search/history'), {
         headers: getAuthHeaders(),
       });
       
@@ -92,7 +97,7 @@ export function useSearchHistory() {
 
   const toggleHistoryEnabled = useCallback(async (enabled: boolean) => {
     try {
-      const response = await authenticatedFetch('/api/search/history/settings', `${API_BASE}/api/search/history/settings`, {
+      const response = await authenticatedFetch('/api/search/history/settings', resolveHistoryUrl('/api/search/history/settings'), {
         method: 'PUT',
         headers: getAuthHeaders(),
         body: JSON.stringify({ enabled }),
@@ -108,7 +113,7 @@ export function useSearchHistory() {
 
   const clearSearchHistory = useCallback(async () => {
     try {
-      const response = await authenticatedFetch('/api/search/history', `${API_BASE}/api/search/history`, {
+      const response = await authenticatedFetch('/api/search/history', resolveHistoryUrl('/api/search/history'), {
         method: 'DELETE',
         headers: getAuthHeaders(),
       });
@@ -124,7 +129,7 @@ export function useSearchHistory() {
 
   const deleteHistoryEntry = useCallback(async (id: string) => {
     try {
-      const response = await authenticatedFetch(`/api/search/history/${id}`, `${API_BASE}/api/search/history/${id}`, {
+      const response = await authenticatedFetch(`/api/search/history/${id}`, resolveHistoryUrl(`/api/search/history/${id}`), {
         method: 'DELETE',
         headers: getAuthHeaders(),
       });
@@ -156,7 +161,7 @@ export function useSearchHistory() {
     }
 
     try {
-      const response = await authenticatedFetch('/api/search/history', `${API_BASE}/api/search/history`, {
+      const response = await authenticatedFetch('/api/search/history', resolveHistoryUrl('/api/search/history'), {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify(body),

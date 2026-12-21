@@ -107,8 +107,8 @@ export function directOcsfCurl(
   return [
     `curl -sS --fail-with-body ${endpoints.directOcsfUrl} \\`,
     `  -H "Authorization: Bearer $${env}" \\`,
-    `  -H "Content-Type: application/json" \\`,
-    `  -d '{"class_uid": 3002, "activity_id": 1, "category_uid": 3, "severity_id": 1, "time": 1700000000000, "metadata": {"version": "1.3.0"}}'`,
+    `  -H "Content-Type: application/x-ndjson" \\`,
+    `  -d '{"class_uid":3002,"category_uid":3,"activity_id":1,"type_uid":300201,"severity_id":1,"time":'"$(date +%s)000"',"metadata":{"version":"1.10.0"},"message":"hello direct ocsf"}'`,
   ].join('\n');
 }
 

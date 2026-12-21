@@ -24,115 +24,127 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+fn map_udm_alias_lowercase(lower: &str) -> Option<&'static str> {
+    Some(match lower {
+        // Engine/system timestamp & identifier aliases
+        "timestamp" | "_time" | "time" => "event_time_ms",
+        "id" | "_id" => "metadata.uid",
+        "sourcetype" => "source_type",
+        "_raw" => "raw_data",
+
+        // Network endpoints & device
+        "src_ip" => "src_endpoint.ip",
+        "dest_ip" | "dst_ip" => "dst_endpoint.ip",
+        "src_port" => "src_endpoint.port",
+        "dest_port" | "dst_port" => "dst_endpoint.port",
+        "src_host" | "dvc" | "host" | "hostname" => "device.hostname",
+        "dest_host" | "dst_host" => "dst_endpoint.hostname",
+
+        // Identity (class-dependent `user.name` on 3002/3003 auth is handled by
+        // `map_udm_to_ocsf_field_for_class` and `udm_filter_candidate_fields`).
+        "user" | "src_user" | "username" => "actor.user.name",
+        "dest_user" | "target_user" => "user.name",
+
+        // Process
+        "command_line" | "cmd_line" | "cmdline" => "process.cmd_line",
+        "process_name" => "process.name",
+        "process_id" | "pid" => "process.pid",
+        "process_path" => "process.file.path",
+        "process_guid" => "process.uid",
+        "process_hash" => "process.file.hashes.value",
+        "parent_process_name" => "process.parent_process.name",
+        "parent_process_id" | "ppid" => "process.parent_process.pid",
+        "parent_command_line" => "process.parent_process.cmd_line",
+
+        // File
+        "file_path" => "file.path",
+        "file_name" => "file.name",
+        "file_hash" => "file.hashes.value",
+
+        // HTTP / Web
+        "url" => "http_request.url.url_string",
+        "uri_path" | "url_path" => "http_request.url.path",
+        "url_domain" | "http_host" => "http_request.url.hostname",
+        "http_method" => "http_request.http_method",
+        "http_user_agent" | "user_agent" => "http_request.user_agent",
+        "http_referrer" | "referrer" => "http_request.referrer",
+        // R3-a4-7: `status_code` is a native OCSF attribute and stays as written; filters also
+        // match the legacy HTTP meaning (`udm_filter_candidate_fields`).
+        "http_status" => "http_response.code",
+
+        // DNS & Traffic
+        "domain" | "query" | "dns_query" => "query.hostname",
+        "protocol" => "connection_info.protocol_name",
+        "bytes_in" => "traffic.bytes_in",
+        "bytes_out" => "traffic.bytes_out",
+
+        // GeoIP & ASN enrichments
+        "enriched_src_country" => "src_endpoint.location.country",
+        "enriched_dest_country" | "enriched_dst_country" => "dst_endpoint.location.country",
+        "enriched_src_country_name" => "src_endpoint.location.country_name",
+        "enriched_dest_country_name" | "enriched_dst_country_name" => {
+            "dst_endpoint.location.country_name"
+        }
+        "enriched_src_asn" => "src_endpoint.autonomous_system.number",
+        "enriched_dest_asn" | "enriched_dst_asn" => "dst_endpoint.autonomous_system.number",
+        "enriched_src_as_name" => "src_endpoint.autonomous_system.name",
+        "enriched_dest_as_name" | "enriched_dst_as_name" => "dst_endpoint.autonomous_system.name",
+
+        // ClickHouse scalar prevalence column aliases -> nano-spool stamped column names
+        "prevalence_dest_ip" => "prevalence_dst_ip",
+        "prevalence_dest_domain" => "prevalence_domain",
+        "prevalence_process_hash" => "prevalence_file_hash",
+
+        // Taxonomy & Cloud — Empirical RC-4: preserve OCSF's native top-level `action` column
+        // instead of rewriting it strictly to `activity_name` (`udm_filter_candidate_fields`
+        // expands `action` to `["action", "activity_name"]` for filter predicates).
+        "action" => "action",
+        "severity" => "severity",
+        "status" => "status",
+        "cloud_provider" => "cloud.provider",
+        "cloud_region" => "cloud.region",
+        "cloud_account_id" => "cloud.account.uid",
+        "cloud_service" => "api.service.name",
+        "api_operation" => "api.operation",
+        "event_code" | "event_id" => "metadata.event_code",
+        _ => return None,
+    })
+}
+
 /// Map canonical engine/system column aliases and legacy NanoSIEM UDM field aliases onto
 /// canonical `nano-ocsf` OCSF 1.9/2.0+ column paths while passing all native OCSF dotted paths
 /// straight through untouched.
 pub fn map_udm_to_ocsf_field(field: &str) -> Cow<'_, str> {
     let trimmed = field.trim();
-    match trimmed {
-        // Engine/system timestamp & identifier aliases
-        "timestamp" | "_time" | "time" => Cow::Borrowed("event_time_ms"),
-        "id" | "_id" => Cow::Borrowed("metadata.uid"),
-        "sourcetype" => Cow::Borrowed("source_type"),
-        "_raw" => Cow::Borrowed("raw_data"),
-
-        // Network endpoints & device
-        "src_ip" => Cow::Borrowed("src_endpoint.ip"),
-        "dest_ip" | "dst_ip" => Cow::Borrowed("dst_endpoint.ip"),
-        "src_port" => Cow::Borrowed("src_endpoint.port"),
-        "dest_port" | "dst_port" => Cow::Borrowed("dst_endpoint.port"),
-        "src_host" | "dvc" | "host" | "hostname" => Cow::Borrowed("device.hostname"),
-        "dest_host" | "dst_host" => Cow::Borrowed("dst_endpoint.hostname"),
-
-        // Identity (class-dependent `user.name` on 3002/3003 auth is handled by
-        // `map_udm_to_ocsf_field_for_class` and `udm_filter_candidate_fields`).
-        "user" | "src_user" | "username" => Cow::Borrowed("actor.user.name"),
-        "dest_user" | "target_user" => Cow::Borrowed("user.name"),
-
-        // Process
-        "command_line" | "cmd_line" | "cmdline" => Cow::Borrowed("process.cmd_line"),
-        "process_name" => Cow::Borrowed("process.name"),
-        "process_id" | "pid" => Cow::Borrowed("process.pid"),
-        "process_path" => Cow::Borrowed("process.file.path"),
-        "process_guid" => Cow::Borrowed("process.uid"),
-        "process_hash" => Cow::Borrowed("process.file.hashes.value"),
-        "parent_process_name" => Cow::Borrowed("process.parent_process.name"),
-        "parent_process_id" | "ppid" => Cow::Borrowed("process.parent_process.pid"),
-        "parent_command_line" => Cow::Borrowed("process.parent_process.cmd_line"),
-
-        // File
-        "file_path" => Cow::Borrowed("file.path"),
-        "file_name" => Cow::Borrowed("file.name"),
-        "file_hash" => Cow::Borrowed("file.hashes.value"),
-
-        // HTTP / Web
-        "url" => Cow::Borrowed("http_request.url.url_string"),
-        "uri_path" | "url_path" => Cow::Borrowed("http_request.url.path"),
-        "url_domain" | "http_host" => Cow::Borrowed("http_request.url.hostname"),
-        "http_method" => Cow::Borrowed("http_request.http_method"),
-        "http_user_agent" | "user_agent" => Cow::Borrowed("http_request.user_agent"),
-        "http_referrer" | "referrer" => Cow::Borrowed("http_request.referrer"),
-        // R3-a4-7: `status_code` is a native OCSF attribute and stays as written; filters also
-        // match the legacy HTTP meaning (`udm_filter_candidate_fields`).
-        "http_status" => Cow::Borrowed("http_response.code"),
-
-        // DNS & Traffic
-        "domain" | "query" | "dns_query" => Cow::Borrowed("query.hostname"),
-        "protocol" => Cow::Borrowed("connection_info.protocol_name"),
-        "bytes_in" => Cow::Borrowed("traffic.bytes_in"),
-        "bytes_out" => Cow::Borrowed("traffic.bytes_out"),
-        // R3-a4-7: no `bytes` alias. Neither Tier-0 nor the ClickHouse alias layer has one, so
-        // `bytes>1000` matched `traffic.bytes` here and a field named `bytes` everywhere else.
-
-        // GeoIP & ASN enrichments
-        "enriched_src_country" => Cow::Borrowed("src_endpoint.location.country"),
-        "enriched_dest_country" | "enriched_dst_country" => {
-            Cow::Borrowed("dst_endpoint.location.country")
+    if let Some(mapped) = map_udm_alias_lowercase(trimmed) {
+        return Cow::Borrowed(mapped);
+    }
+    if let Some(rest) = trimmed.strip_prefix("ext.") {
+        return Cow::Owned(format!("unmapped.{rest}"));
+    }
+    if trimmed.starts_with("unmapped.") {
+        return Cow::Borrowed(field);
+    }
+    // Case-insensitive fallback for known UDM aliases & OCSF paths (`SRC_IP`, `Process.Name`)
+    // before falling through to `unmapped.*` (which preserves exact vendor key casing).
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(mapped) = map_udm_alias_lowercase(&lower) {
+            return Cow::Borrowed(mapped);
         }
-        "enriched_src_country_name" => Cow::Borrowed("src_endpoint.location.country_name"),
-        "enriched_dest_country_name" | "enriched_dst_country_name" => {
-            Cow::Borrowed("dst_endpoint.location.country_name")
+        if let Some(canon) = nanosiem_core::schema::OcsfProfile::canonical_known_ocsf_field(trimmed)
+        {
+            return Cow::Owned(canon);
         }
-        "enriched_src_asn" => Cow::Borrowed("src_endpoint.autonomous_system.number"),
-        "enriched_dest_asn" | "enriched_dst_asn" => {
-            Cow::Borrowed("dst_endpoint.autonomous_system.number")
-        }
-        "enriched_src_as_name" => Cow::Borrowed("src_endpoint.autonomous_system.name"),
-        "enriched_dest_as_name" | "enriched_dst_as_name" => {
-            Cow::Borrowed("dst_endpoint.autonomous_system.name")
-        }
-
-        // ClickHouse scalar prevalence column aliases -> nano-spool stamped column names
-        "prevalence_dest_ip" => Cow::Borrowed("prevalence_dst_ip"),
-        "prevalence_dest_domain" => Cow::Borrowed("prevalence_domain"),
-        "prevalence_process_hash" => Cow::Borrowed("prevalence_file_hash"),
-
-        // Taxonomy & Cloud
-        "action" => Cow::Borrowed("activity_name"),
-        "severity" => Cow::Borrowed("severity"),
-        "status" => Cow::Borrowed("status"),
-        "cloud_provider" => Cow::Borrowed("cloud.provider"),
-        "cloud_region" => Cow::Borrowed("cloud.region"),
-        "cloud_account_id" => Cow::Borrowed("cloud.account.uid"),
-        "cloud_service" => Cow::Borrowed("api.service.name"),
-        "api_operation" => Cow::Borrowed("api.operation"),
-        "event_code" | "event_id" => Cow::Borrowed("metadata.event_code"),
-
-        // Legacy UDM `ext.*` tail → OCSF `unmapped.*`; bare non-colliding vendor fields
-        // (e.g. `gcp_resource_type`, `jsonPayload.backendTargetProjectNumber`) also resolve
-        // to `unmapped.<field>` for full parity with ClickHouse (`OcsfProfile::resolve`);
-        // all native OCSF/operational/colliding paths pass through untouched.
-        other => {
-            if let Some(rest) = other.strip_prefix("ext.") {
-                Cow::Owned(format!("unmapped.{rest}"))
-            } else if !other.is_empty()
-                && !nanosiem_core::schema::OcsfProfile::bare_unmapped_collides(other)
-            {
-                Cow::Owned(format!("unmapped.{other}"))
-            } else {
-                Cow::Borrowed(field)
-            }
-        }
+    }
+    // Bare non-colliding vendor fields (e.g. `gcp_resource_type`,
+    // `jsonPayload.backendTargetProjectNumber`) resolve to `unmapped.<field>` for full parity
+    // with ClickHouse (`OcsfProfile::resolve`); all native OCSF/operational/colliding paths
+    // pass through untouched.
+    if !trimmed.is_empty() && !nanosiem_core::schema::OcsfProfile::bare_unmapped_collides(trimmed) {
+        Cow::Owned(format!("unmapped.{trimmed}"))
+    } else {
+        Cow::Borrowed(field)
     }
 }
 
@@ -148,11 +160,13 @@ pub fn map_udm_to_ocsf_field_for_class(
 ) -> Cow<'_, str> {
     let trimmed = field.trim();
     if matches!(class_uid_hint, Some(3002 | 3003))
-        && matches!(trimmed, "user" | "username" | "src_user")
+        && (trimmed.eq_ignore_ascii_case("user")
+            || trimmed.eq_ignore_ascii_case("username")
+            || trimmed.eq_ignore_ascii_case("src_user"))
     {
         return Cow::Borrowed("user.name");
     }
-    if matches!(class_uid_hint, Some(4002)) && trimmed == "domain" {
+    if matches!(class_uid_hint, Some(4002)) && trimmed.eq_ignore_ascii_case("domain") {
         return Cow::Borrowed("http_request.url.hostname");
     }
     map_udm_to_ocsf_field(field)
@@ -229,12 +243,19 @@ pub fn format_ocsf_row_for_ui(
 
     // 1. Copy all populated OCSF columns (skipping empty `""` fill placeholders from
     //    heterogeneous multi-class scans and internal storage columns).
+    //    Empirical RC-6: strip Dremel storage `[]` markers (`evidences[].file.hashes` ->
+    //    `evidences.file.hashes`) so UI rows never leak unqueryable bracketed column names.
     for (k, v) in row {
         if is_internal_storage_column(k) {
             continue;
         }
         if is_non_empty_value(v) {
-            obj.insert(k.clone(), v.clone());
+            if k.contains("[]") {
+                let norm = k.replace("[].", ".").replace("[]", "");
+                obj.entry(norm).or_insert_with(|| v.clone());
+            } else {
+                obj.insert(k.clone(), v.clone());
+            }
         }
     }
 
@@ -282,6 +303,7 @@ pub fn normalize_ui_column_order(columns: Vec<String>) -> Vec<String> {
     for col in columns {
         let mapped = match col.as_str() {
             "event_time_ms" => "timestamp".to_string(),
+            s if s.contains("[]") => s.replace("[].", ".").replace("[]", ""),
             _ => col,
         };
         if !out.contains(&mapped) {
@@ -342,7 +364,12 @@ pub fn format_ocsf_row_for_ui_owned(
             continue;
         }
         if is_non_empty_value(&v) {
-            obj.insert(k, v);
+            if k.contains("[]") {
+                let norm = k.replace("[].", ".").replace("[]", "");
+                obj.entry(norm).or_insert(v);
+            } else {
+                obj.insert(k, v);
+            }
         }
     }
     obj.insert("id".to_string(), Value::String(id));
@@ -419,7 +446,7 @@ mod tests {
             ("dest_host", "dst_endpoint.hostname"),
             ("process_name", "process.name"),
             ("command_line", "process.cmd_line"),
-            ("action", "activity_name"),
+            ("action", "action"),
             ("status", "status"),
             ("url", "http_request.url.url_string"),
             ("domain", "query.hostname"),
@@ -620,7 +647,7 @@ mod tests {
         // Colliding OCSF / UDM / RBA fields MUST NOT map to `unmapped.*`.
         assert_eq!(map_udm_to_ocsf_field("user"), "actor.user.name");
         assert_eq!(map_udm_to_ocsf_field("status"), "status");
-        assert_eq!(map_udm_to_ocsf_field("action"), "activity_name");
+        assert_eq!(map_udm_to_ocsf_field("action"), "action");
         assert_eq!(map_udm_to_ocsf_field("src_ip"), "src_endpoint.ip");
         assert_eq!(map_udm_to_ocsf_field("risk_score"), "risk_score");
         assert_eq!(map_udm_to_ocsf_field("user.custom_tag"), "user.custom_tag");
@@ -981,5 +1008,61 @@ mod tests {
         assert_eq!(sb.fields[0].cardinality, Some(2));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rc3_ws2_fields_action_case_insensitive_and_rc6_bracket_normalization() {
+        // 1. Empirical RC-4: native OCSF `action` is NOT hijacked to `activity_name`.
+        assert_eq!(map_udm_to_ocsf_field("action"), "action");
+        assert_eq!(map_udm_to_ocsf_field("ACTION"), "action");
+
+        // 2. Case-insensitive fallback for known UDM aliases & OCSF paths, preserving
+        //    exact casing for `unmapped.*` and bare vendor keys.
+        assert_eq!(map_udm_to_ocsf_field("SRC_IP"), "src_endpoint.ip");
+        assert_eq!(map_udm_to_ocsf_field("Process.Name"), "process.name");
+        assert_eq!(
+            map_udm_to_ocsf_field("unmapped.MixedCaseKey"),
+            "unmapped.MixedCaseKey"
+        );
+        assert_eq!(
+            map_udm_to_ocsf_field("CustomVendorKey"),
+            "unmapped.CustomVendorKey"
+        );
+
+        // 3. Empirical RC-6: `format_ocsf_row_for_ui*` & `normalize_ui_column_order` strip
+        //    Dremel storage `[]` markers (`evidences[].file.hashes.value` -> `evidences.file.hashes.value`).
+        let mut raw = BTreeMap::new();
+        raw.insert("_id".to_string(), Value::String("01960000-0000-7000-8000-000000000001".into()));
+        raw.insert("event_time_ms".to_string(), Value::Number(1_770_000_000_000i64.into()));
+        raw.insert(
+            "evidences[].file.hashes.value".to_string(),
+            Value::Array(vec![Value::String("abc123".into())]),
+        );
+        let ui = format_ocsf_row_for_ui(&raw, true);
+        let obj = ui.as_object().unwrap();
+        assert!(
+            !obj.contains_key("evidences[].file.hashes.value"),
+            "UI row must not leak literal [] keys: {obj:?}"
+        );
+        assert_eq!(
+            obj.get("evidences.file.hashes.value"),
+            Some(&Value::Array(vec![Value::String("abc123".into())]))
+        );
+
+        let ui_owned = format_ocsf_row_for_ui_owned(raw, true);
+        let obj_owned = ui_owned.as_object().unwrap();
+        assert!(!obj_owned.contains_key("evidences[].file.hashes.value"));
+        assert_eq!(
+            obj_owned.get("evidences.file.hashes.value"),
+            Some(&Value::Array(vec![Value::String("abc123".into())]))
+        );
+
+        let cols = normalize_ui_column_order(vec![
+            "event_time_ms".to_string(),
+            "evidences[].file.hashes.value".to_string(),
+        ]);
+        assert!(cols.contains(&"timestamp".to_string()));
+        assert!(cols.contains(&"evidences.file.hashes.value".to_string()));
+        assert!(!cols.iter().any(|c| c.contains("[]")));
     }
 }

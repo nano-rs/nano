@@ -636,16 +636,183 @@ fn classify_raw_inner(raw: &str) -> Option<Classification> {
 }
 
 #[inline]
+pub(crate) fn starts_with_event_open_tag(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 7
+        && b[0] == b'<'
+        && b[1..6].eq_ignore_ascii_case(b"event")
+        && matches!(b[6], b' ' | b'>' | b'\t' | b'\r' | b'\n')
+}
+
+#[inline]
 fn is_xml_event(trimmed: &str) -> bool {
-    trimmed.starts_with("<Event")
-        || trimmed.starts_with("<?xml")
-        || trimmed.starts_with("<event")
+    starts_with_event_open_tag(trimmed) || trimmed.starts_with("<?xml")
+}
+
+pub(crate) fn find_event_open_tag(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 7 <= bytes.len() {
+        let rel = bytes[i..].iter().position(|&b| b == b'<')?;
+        let pos = i + rel;
+        if pos + 7 > bytes.len() {
+            return None;
+        }
+        if bytes[pos + 1..pos + 6].eq_ignore_ascii_case(b"event")
+            && matches!(bytes[pos + 6], b' ' | b'>' | b'\t' | b'\r' | b'\n')
+        {
+            return Some(pos);
+        }
+        i = pos + 1;
+    }
+    None
+}
+
+pub(crate) fn has_valid_windows_xml_envelope(s: &str) -> bool {
+    let ev_pos = if starts_with_event_open_tag(s) {
+        0
+    } else if s.starts_with("<?xml") {
+        let Some(decl_end) = s.find("?>") else {
+            return false;
+        };
+        let after = s[decl_end + 2..].trim_start();
+        if !starts_with_event_open_tag(after) {
+            return false;
+        }
+        s.len() - after.len()
+    } else {
+        return false;
+    };
+    let tail = &s[ev_pos..];
+    let Some(close_rel) = tail.find("</Event>").or_else(|| tail.find("</event>")) else {
+        return false;
+    };
+    let inside = &tail[..close_rel];
+    inside
+        .find("<System>")
+        .or_else(|| inside.find("<System "))
+        .or_else(|| inside.find("<system>"))
+        .or_else(|| inside.find("<system "))
+        .is_some_and(|sys_pos| {
+            inside[sys_pos..].contains("<EventID") || inside[sys_pos..].contains("<eventid")
+        })
+}
+
+fn is_denied_syslog_xml_app(token: &str) -> bool {
+    let no_path = token.rsplit('/').next().unwrap_or(token);
+    let base = no_path
+        .trim_end_matches(':')
+        .split('[')
+        .next()
+        .unwrap_or(no_path)
+        .trim_end_matches(':');
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "sshd"
+            | "sshd-session"
+            | "sudo"
+            | "su"
+            | "kernel"
+            | "cron"
+            | "crond"
+            | "systemd"
+            | "systemd-journald"
+            | "systemd-logind"
+            | "nginx"
+            | "apache"
+            | "apache2"
+            | "httpd"
+            | "postfix"
+            | "dovecot"
+            | "named"
+            | "dhcpd"
+            | "auditd"
+            | "rsyslogd"
+            | "syslog-ng"
+            | "syslogd"
+            | "login"
+            | "pam"
+            | "passwd"
+            | "useradd"
+            | "groupadd"
+            | "dockerd"
+            | "containerd"
+            | "kubelet"
+            | "haproxy"
+            | "envoy"
+            | "squid"
+            | "unbound"
+            | "chronyd"
+            | "ntpd"
+            | "postgres"
+            | "mysqld"
+            | "mongod"
+            | "redis-server"
+    )
+}
+
+fn extract_syslog_wrapped_windows_xml(trimmed: &str) -> Option<&str> {
+    // Check syslog header FIRST (O(1)) so arbitrarily large non-syslog lines
+    // never scan the payload body.
+    let (app_opt, body) = if trimmed.starts_with('<') {
+        strip_syslog_pri_and_header(trimmed)?
+    } else {
+        (None, strip_priless_syslog_ts_and_host(trimmed)?)
+    };
+    if let Some(app) = app_opt {
+        if is_denied_syslog_xml_app(app) {
+            return None;
+        }
+    }
+    let mut body_trimmed = body.trim_start();
+    // Handle `<PRI>2026-08-18T12:00:00Z host [<app>:] <Event ...>` where an ISO-8601 header follows `<PRI>`.
+    if let Some(after_iso) = strip_priless_syslog_ts_and_host(body_trimmed) {
+        body_trimmed = after_iso.trim_start();
+    }
+    // Allow `<Event ...>` right after the syslog header or after a single non-denied shipper tag
+    // token (e.g., `MSWinEventLog <Event ...>` or `WinEventLog: <Event ...>`), never mid-prose
+    // and never when the tag is a standard Unix daemon (`sshd`, `sudo`, `kernel`, `nginx`, etc.).
+    let xml_slice = if starts_with_event_open_tag(body_trimmed) || body_trimmed.starts_with("<?xml")
+    {
+        body_trimmed
+    } else {
+        let ws = body_trimmed.find(char::is_whitespace)?;
+        let tag = &body_trimmed[..ws];
+        if is_denied_syslog_xml_app(tag) {
+            return None;
+        }
+        let after_tag = body_trimmed[ws..].trim_start();
+        let tag_clean = tag.trim_end_matches(':');
+        let tag_ok = !tag_clean.is_empty()
+            && tag_clean.len() <= 64
+            && !tag_clean.contains('=')
+            && tag_clean.bytes().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/' | b'[' | b']')
+            });
+        if tag_ok && (starts_with_event_open_tag(after_tag) || after_tag.starts_with("<?xml")) {
+            after_tag
+        } else {
+            return None;
+        }
+    };
+    // Guard against hostname-less syslog lines (`<38>Aug 18 12:00:00 sshd[1]: <Event ...>` or
+    // `Aug 18 12:00:00 /usr/sbin/sshd[1]: <Event ...>`) where the 4th header token IS the daemon
+    // tag: also check the token immediately preceding `xml_slice`.
+    let xml_offset = trimmed.len().saturating_sub(xml_slice.len());
+    if let Some(prev_tok) = trimmed[..xml_offset].split_whitespace().last() {
+        if is_denied_syslog_xml_app(prev_tok) {
+            return None;
+        }
+    }
+    if has_valid_windows_xml_envelope(xml_slice) {
+        Some(xml_slice)
+    } else {
+        None
+    }
 }
 
 fn classify_xml(trimmed: &str) -> Option<Classification> {
-    if !trimmed.contains("<Event") && !trimmed.contains("<event") {
-        return None;
-    }
+    find_event_open_tag(trimmed)?;
     if trimmed.contains("Linux-Sysmon") || trimmed.contains("ff032593-a8d3-4f13-b0d6-01fc615a0f97") {
         return Some(Classification::xml(
             "sysmon_linux_xml_ocsf",
@@ -663,6 +830,7 @@ fn classify_xml(trimmed: &str) -> Option<Classification> {
         ));
     }
     if trimmed.contains("<System>")
+        || trimmed.contains("<System ")
         || trimmed.contains("schemas.microsoft.com/win/2004/08/events/event")
         || trimmed.contains("<EventID")
     {
@@ -1083,8 +1251,31 @@ fn classify_json(trimmed: &str) -> Option<Classification> {
             "json_azure_activity_keys",
         ));
     }
+    // Azure Monitor Event Hub Diagnostic Settings export for Azure Activity Logs.
+    // Require an explicit Activity Log `category` (case-insensitive) so other Azure resource logs
+    // (Key Vault AuditEvent, App Gateway WAF, Entra RiskyUsers, AuditLogs) are never hijacked.
+    if s.has("time")
+        && s.has("resourceId")
+        && s.has("operationName")
+        && s.get_str_unquoted("category").is_some_and(|c| {
+            c.eq_ignore_ascii_case("Administrative")
+                || c.eq_ignore_ascii_case("Security")
+                || c.eq_ignore_ascii_case("ServiceHealth")
+                || c.eq_ignore_ascii_case("Alert")
+                || c.eq_ignore_ascii_case("Recommendation")
+                || c.eq_ignore_ascii_case("Policy")
+                || c.eq_ignore_ascii_case("Autoscale")
+                || c.eq_ignore_ascii_case("ResourceHealth")
+        })
+    {
+        return Some(Classification::json(
+            "azure_activity_ocsf",
+            "azure_activity",
+            "json_azure_activity_eventhub",
+        ));
+    }
 
-    // 8. Windows Sysmon vs Windows Event (JSON)
+    // 8. Windows Sysmon vs Windows Event (JSON: nano/flat, NXLog/EVTX PascalCase, Winlogbeat)
     if s.has("event_id")
         && (s.has("event_data") || s.has("computer") || s.has("record_id") || s.has("channel"))
     {
@@ -1118,6 +1309,88 @@ fn classify_json(trimmed: &str) -> Option<Classification> {
             "windows_event",
             "json_windows_event",
         ));
+    }
+    if s.has("EventID")
+        && (s.has("EventData")
+            || s.has("Channel")
+            || s.has("Computer")
+            || s.has("Hostname")
+            || s.has("EventRecordID")
+            || s.has("SourceName")
+            || s.has("ProviderName"))
+    {
+        let chan = s.get_str_unquoted("Channel").unwrap_or("");
+        let prov = s
+            .get_str_unquoted("ProviderName")
+            .or_else(|| s.get_str_unquoted("SourceName"))
+            .unwrap_or("");
+        let is_sysmon_channel = chan.to_ascii_lowercase().contains("sysmon")
+            || prov.to_ascii_lowercase().contains("sysmon");
+        let has_explicit_source = !chan.is_empty() || !prov.is_empty();
+        // Use the numeric EventID / EventData heuristics ONLY when both Channel and Provider are
+        // absent so non-Sysmon channels (e.g. TerminalServices-LocalSessionManager EID 21/22,
+        // Security, System, Application, PowerShell) are never misrouted into Sysmon.
+        let is_sysmon_fallback = if has_explicit_source {
+            false
+        } else {
+            let eid = s.get_int("EventID").unwrap_or(0);
+            let is_sysmon_eid = (1..=29).contains(&eid) || eid == 255;
+            let is_sysmon_data = s.get_obj_raw("EventData").is_some_and(|ed| {
+                ed.contains("\"ProcessGuid\"")
+                    || ed.contains("\"ParentImage\"")
+                    || ed.contains("\"ImageLoaded\"")
+                    || ed.contains("\"SourceImage\"")
+                    || ed.contains("\"TargetFilename\"")
+                    || ed.contains("\"TargetObject\"")
+                    || ed.contains("\"QueryName\"")
+                    || ed.contains("\"UtcTime\"")
+            }) || s.has("ProcessGuid")
+                || s.has("ParentImage");
+            is_sysmon_eid || is_sysmon_data
+        };
+        if is_sysmon_channel || is_sysmon_fallback {
+            return Some(Classification::json(
+                "windows_sysmon_ocsf",
+                "windows_sysmon",
+                "json_windows_sysmon_eventid",
+            ));
+        }
+        return Some(Classification::json(
+            "windows_event_ocsf",
+            "windows_event",
+            "json_windows_event_eventid",
+        ));
+    }
+    if let Some(wl) = s.get_obj_raw("winlog") {
+        if let Some(wls) = scan_json_top_level(wl.as_bytes()) {
+            if wls.has("event_id") {
+                let chan = wls.get_str_unquoted("channel").unwrap_or("");
+                let prov = wls.get_str_unquoted("provider_name").unwrap_or("");
+                let is_sysmon_channel = chan.to_ascii_lowercase().contains("sysmon")
+                    || prov.to_ascii_lowercase().contains("sysmon");
+                let is_sysmon_fallback = chan.is_empty()
+                    && prov.is_empty()
+                    && wls.get_obj_raw("event_data").is_some_and(|ed| {
+                        ed.contains("\"ProcessGuid\"")
+                            || ed.contains("\"ParentImage\"")
+                            || ed.contains("\"ImageLoaded\"")
+                            || ed.contains("\"TargetFilename\"")
+                            || ed.contains("\"QueryName\"")
+                    });
+                if is_sysmon_channel || is_sysmon_fallback {
+                    return Some(Classification::json(
+                        "windows_sysmon_ocsf",
+                        "windows_sysmon",
+                        "json_winlogbeat_sysmon",
+                    ));
+                }
+                return Some(Classification::json(
+                    "windows_event_ocsf",
+                    "windows_event",
+                    "json_winlogbeat_event",
+                ));
+            }
+        }
     }
 
     // 9. Google Workspace
@@ -1294,12 +1567,17 @@ fn classify_json(trimmed: &str) -> Option<Classification> {
         ));
     }
 
-    // 22. SentinelOne
+    // 22. SentinelOne (incl. v2.1 `threatInfo` nested payloads)
     if (s.has("activityType") && s.has("createdAt"))
         || (s.has("agentName") && s.has("EventType") && s.has("createdAt"))
         || s.has("threatId")
         || (s.has("threatName") && s.has("fileContentHash"))
         || (s.has("createdAt") && s.has("siteName") && s.has("accountId"))
+        || (s.has("threatInfo")
+            && (s.has("agentRealtimeInfo")
+                || s.has("agentDetectionInfo")
+                || s.has("indicators")
+                || s.has("mitigationStatus")))
     {
         return Some(Classification::json(
             "sentinelone_ocsf",
@@ -1456,10 +1734,21 @@ fn classify_json(trimmed: &str) -> Option<Classification> {
         ));
     }
 
-    // 33. Nginx JSON access log
-    if s.has("time_local")
-        && s.has("remote_addr")
-        && (s.has("body_bytes_sent") || s.has("upstream_response_time"))
+    // 33. Nginx JSON access log (`time_local` / `time_iso8601`, or `timestamp` + Nginx-specific keys)
+    if s.has("remote_addr")
+        && (((s.has("time_local") || s.has("time_iso8601"))
+            && (s.has("body_bytes_sent")
+                || s.has("upstream_response_time")
+                || s.has("request_uri")
+                || s.has("request_method")
+                || s.has("http_user_agent")))
+            || (s.has("timestamp")
+                && (s.has("body_bytes_sent")
+                    || s.has("upstream_response_time")
+                    || (s.has("request_uri")
+                        && (s.has("http_user_agent")
+                            || s.has("http_host")
+                            || s.has("http_referer"))))))
     {
         return Some(Classification::json(
             "nginx_ocsf",
@@ -1751,12 +2040,32 @@ fn classify_text(trimmed: &str) -> Option<Classification> {
         ));
     }
 
-    // 23. Generic RFC5424 / RFC3164 Syslog (only when genuine `<PRI>` header is present!)
+    // 22b. Syslog-wrapped Windows Event XML / Sysmon XML (`<PRI>... <Event ...>...</Event>`),
+    //      evaluated AFTER all vendor checks and requiring a strict syslog-framed XML envelope
+    //      so attacker-controlled text in SSH/Apache/ASA/Fortinet/CyberArk logs cannot hijack it.
+    if let Some(xml_slice) = extract_syslog_wrapped_windows_xml(trimmed) {
+        if let Some(c) = classify_xml(xml_slice) {
+            return Some(c);
+        }
+    }
+
+    // 23. Generic RFC5424 / RFC3164 Syslog with `<PRI>` header
     if b[0] == b'<' && is_syslog_pri_line(trimmed) {
         return Some(Classification::text(
             "syslog_ocsf",
             "syslog",
             "text_syslog_pri",
+        ));
+    }
+
+    // 24. PRI-less RFC3164 / ISO-8601 syslog lines (e.g. file-shipped `/var/log/auth.log` or
+    //     `/var/log/syslog`), evaluated strictly AFTER all vendor checks and with identical
+    //     vendor-payload rejection so unknown appliances still route to UnknownQuarantine.
+    if is_syslog_priless_line(trimmed) {
+        return Some(Classification::text(
+            "syslog_ocsf",
+            "syslog",
+            "text_syslog_priless",
         ));
     }
 
@@ -2154,27 +2463,18 @@ fn count_structured_kv_pairs(body: &str) -> usize {
     count
 }
 
-fn is_syslog_pri_line(s: &str) -> bool {
-    let Some((app_opt, body)) = strip_syslog_pri_and_header(s) else {
-        return false;
-    };
-    let after_pri = s.split_once('>').map(|(_, r)| r).unwrap_or("");
-    // Reject vendor structured payloads so unknown appliance syslogs route to quarantine/forge
-    // instead of being blindly swallowed by generic `syslog_ocsf`!
-    if after_pri.contains("devid=")
-        || after_pri.contains("CEF:")
-        || after_pri.contains("LEEF:")
-    {
+fn is_syslog_body_acceptable(app_opt: Option<&str>, body: &str) -> bool {
+    let body_trimmed = body.trim();
+    if body_trimmed.is_empty() {
         return false;
     }
-    let body_trimmed = body.trim();
     if body_trimmed.starts_with('{') && body_trimmed.ends_with('}') {
         return false;
     }
     if has_vendor_appliance_tag(body_trimmed) || is_structured_csv_body(body_trimmed) {
         return false;
     }
-    // Generic `syslog_ocsf` natively parses Linux `kernel:` iptables (`SRC=`/`DST=`/`PROTO=`)
+    // Generic `syslog_ocsf` natively parses Linux `kernel:` iptables/netfilter (`SRC=`/`DST=`/`PROTO=`)
     // and `sudo` (`TTY=`/`PWD=`/`USER=`/`COMMAND=`); other structured KV appliances (>= 3 k=v
     // pairs) must route to quarantine/forge.
     let kv_pairs = count_structured_kv_pairs(body_trimmed);
@@ -2191,6 +2491,138 @@ fn is_syslog_pri_line(s: &str) -> bool {
         }
     }
     true
+}
+
+fn is_syslog_pri_line(s: &str) -> bool {
+    let Some((app_opt, body)) = strip_syslog_pri_and_header(s) else {
+        return false;
+    };
+    let after_pri = s.split_once('>').map(|(_, r)| r).unwrap_or("");
+    // Reject vendor structured payloads so unknown appliance syslogs route to quarantine/forge
+    // instead of being blindly swallowed by generic `syslog_ocsf`!
+    if after_pri.contains("devid=")
+        || after_pri.contains("CEF:")
+        || after_pri.contains("LEEF:")
+    {
+        return false;
+    }
+    is_syslog_body_acceptable(app_opt, body)
+}
+
+/// Strip a PRI-less RFC 3164 (`MMM DD HH:MM:SS <host>`) or ISO-8601 (`YYYY-MM-DDTHH:MM:SS... <host>`)
+/// prefix and return the remainder after `<host>`.
+fn strip_priless_syslog_ts_and_host(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    if s.len() >= 18
+        && b.get(..4).is_some_and(|head| {
+            head[3] == b' '
+                && matches!(
+                    &head[..3],
+                    b"Jan"
+                        | b"Feb"
+                        | b"Mar"
+                        | b"Apr"
+                        | b"May"
+                        | b"Jun"
+                        | b"Jul"
+                        | b"Aug"
+                        | b"Sep"
+                        | b"Oct"
+                        | b"Nov"
+                        | b"Dec"
+                )
+        })
+    {
+        // RFC 3164: `MMM`, `DD`, `HH:MM:SS`, `<host>`
+        let mut cursor = s;
+        for idx in 0..4 {
+            let ws = cursor.find(char::is_whitespace)?;
+            let tok = &cursor[..ws];
+            if idx == 1 && !(1..=2).contains(&tok.len())
+                || (idx == 1 && !tok.bytes().all(|c| c.is_ascii_digit()))
+            {
+                return None;
+            }
+            if idx == 2 {
+                let tb = tok.as_bytes();
+                if !(tb.len() == 8
+                    && tb[0].is_ascii_digit()
+                    && tb[1].is_ascii_digit()
+                    && tb[2] == b':'
+                    && tb[3].is_ascii_digit()
+                    && tb[4].is_ascii_digit()
+                    && tb[5] == b':'
+                    && tb[6].is_ascii_digit()
+                    && tb[7].is_ascii_digit())
+                {
+                    return None;
+                }
+            }
+            cursor = cursor[ws..].trim_start();
+        }
+        Some(cursor)
+    } else if s.len() >= 24
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b'T'
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b':'
+        && b[17..19].iter().all(u8::is_ascii_digit)
+    {
+        // ISO-8601: `<iso_ts> <host> <rest>`
+        let ws1 = s.find(char::is_whitespace)?;
+        let rest = s[ws1..].trim_start();
+        let ws2 = rest.find(char::is_whitespace)?;
+        Some(rest[ws2..].trim_start())
+    } else {
+        None
+    }
+}
+
+/// Detect PRI-less RFC 3164 (`MMM DD HH:MM:SS <host> <app>[pid]: <body>`) or ISO-8601
+/// (`YYYY-MM-DDTHH:MM:SS... <host> <app>[pid]: <body>`) syslog lines (such as file-shipped
+/// `/var/log/auth.log` or `/var/log/syslog`), requiring an explicit `<app>:` tag and applying the
+/// same vendor-structured rejection rules as [`is_syslog_pri_line`].
+fn is_syslog_priless_line(s: &str) -> bool {
+    if s.contains("devid=") || s.contains("CEF:") || s.contains("LEEF:") {
+        return false;
+    }
+    let Some(after_ts_and_host) = strip_priless_syslog_ts_and_host(s) else {
+        return false;
+    };
+
+    // Require an explicit `<app>[pid]: ` tag so generic timestamped prose stays quarantined.
+    let Some(ws) = after_ts_and_host.find(char::is_whitespace) else {
+        return false;
+    };
+    let tag = &after_ts_and_host[..ws];
+    let Some(tag_no_colon) = tag.strip_suffix(':') else {
+        return false;
+    };
+    if tag_no_colon.is_empty()
+        || tag_no_colon.starts_with('%')
+        || tag_no_colon.contains('=')
+        || tag_no_colon.eq_ignore_ascii_case("CEF")
+        || tag_no_colon.eq_ignore_ascii_case("LEEF")
+    {
+        return false;
+    }
+    let app = tag_no_colon.split('[').next().unwrap_or(tag_no_colon);
+    if app.is_empty()
+        || app.len() > 64
+        || !app
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/'))
+    {
+        return false;
+    }
+    let body = after_ts_and_host[ws..].trim_start();
+    is_syslog_body_acceptable(Some(app), body)
 }
 
 // -----------------------------------------------------------------------------

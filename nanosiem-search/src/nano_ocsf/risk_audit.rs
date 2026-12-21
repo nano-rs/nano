@@ -2245,10 +2245,7 @@ impl NanoOcsfBackend {
         };
 
         let risk_scope = scope.clone().with_signals_denied(false);
-        let mut rbac = self.scope_set_to_rbac_for_snapshot(&risk_scope, &snap);
-        if let Some(tid) = tenant_id {
-            rbac.tenant_id = Some(tid.to_string());
-        }
+        let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&risk_scope, &snap, tenant_id);
         let (hot, cold) = self.risk_2004_segments_for_aggregate(&snap, &rbac, cutoff_7d_ms);
         let ids = risk_fold_segment_ids(&hot, &cold);
         let merged = self.risk_aggregate().merged(
@@ -2391,10 +2388,7 @@ impl NanoOcsfBackend {
         let cutoff_7d_ms = cutoff_7d.timestamp_millis();
 
         let risk_scope = scope.clone().with_signals_denied(false);
-        let mut rbac = self.scope_set_to_rbac_for_snapshot(&risk_scope, &snap);
-        if let Some(tid) = tenant_id {
-            rbac.tenant_id = Some(tid.to_string());
-        }
+        let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&risk_scope, &snap, tenant_id);
 
         let active_segs = self.resolve_segments_for_query(
             &snap,
@@ -2894,10 +2888,7 @@ impl NanoOcsfBackend {
         let cutoff_ms = cutoff.timestamp_millis();
 
         let risk_scope = scope.clone().with_signals_denied(false);
-        let mut rbac = self.scope_set_to_rbac_for_snapshot(&risk_scope, &snap);
-        if let Some(tid) = tenant_id {
-            rbac.tenant_id = Some(tid.to_string());
-        }
+        let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&risk_scope, &snap, tenant_id);
 
         let active_segs = self.resolve_segments_for_query(
             &snap,
@@ -3159,10 +3150,7 @@ impl NanoOcsfBackend {
         let start_ms = start.timestamp_millis();
 
         let risk_scope = scope.clone().with_signals_denied(false);
-        let mut rbac = self.scope_set_to_rbac_for_snapshot(&risk_scope, &snap);
-        if let Some(tid) = tenant_id {
-            rbac.tenant_id = Some(tid.to_string());
-        }
+        let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&risk_scope, &snap, tenant_id);
 
         let active_segs = self.resolve_segments_for_query(
             &snap,
@@ -3425,10 +3413,7 @@ impl NanoOcsfBackend {
         let anchor_ms = anchor.timestamp_millis();
 
         let risk_scope = scope.clone().with_signals_denied(false);
-        let mut rbac = self.scope_set_to_rbac_for_snapshot(&risk_scope, &snap);
-        if let Some(tid) = tenant_id {
-            rbac.tenant_id = Some(tid.to_string());
-        }
+        let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&risk_scope, &snap, tenant_id);
 
         let active_segs = self.resolve_segments_for_query(
             &snap,
@@ -4509,10 +4494,7 @@ impl NanoOcsfBackend {
     ) -> Result<NanoAuditQueryResult, SearchError> {
         let snap = self.risk_audit_snapshot();
         let risk_scope = scope.clone().with_signals_denied(false);
-        let mut rbac = self.scope_set_to_rbac_for_snapshot(&risk_scope, &snap);
-        if let Some(tid) = tenant_id {
-            rbac.tenant_id = Some(tid.to_string());
-        }
+        let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&risk_scope, &snap, tenant_id);
 
         let start = query
             .start_time
@@ -4953,10 +4935,7 @@ impl NanoOcsfBackend {
     ) -> Result<NanoAuditFacetsResult, SearchError> {
         let snap = self.risk_audit_snapshot();
         let risk_scope = scope.clone().with_signals_denied(false);
-        let mut rbac = self.scope_set_to_rbac_for_snapshot(&risk_scope, &snap);
-        if let Some(tid) = tenant_id {
-            rbac.tenant_id = Some(tid.to_string());
-        }
+        let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(&risk_scope, &snap, tenant_id);
 
         let start_ms = (now - Duration::days(90)).timestamp_millis();
         // Carbon #481 #7/#8: prune both hot AND cold segments to `source_type = "audit"` BEFORE
@@ -5209,7 +5188,8 @@ pub(crate) fn filter_cold_segments_by_source_hint(
         .iter()
         .filter(|cref| {
             let tenant_ok = rbac.tenant_id.as_deref().is_none_or(|t| {
-                cref.tenant_ids.is_empty() || cref.tenant_ids.iter().any(|x| x == t)
+                cref.tenant_ids.is_empty()
+                    || cref.tenant_ids.iter().any(|x| x.eq_ignore_ascii_case(t))
             });
             if !tenant_ok {
                 return false;

@@ -165,6 +165,42 @@ describe('RetroView truncation, partial scan, and warning banner', () => {
     );
   });
 
+  it('renders warning banner on RETRO_INDICATOR_SOURCE_EMPTY and never displays clean "0 no hits"', async () => {
+    const emptySourceResponse: RetroResponse = {
+      submode: 'list',
+      axis: 'indicator',
+      total_hosts: 250,
+      total_indicators: 0,
+      rows: [],
+      no_hits: [],
+      warnings: [
+        {
+          severity: 'warning',
+          code: 'RETRO_INDICATOR_SOURCE_EMPTY',
+          message: 'No indicators were resolved for feed("typo"); no historical events were searched',
+          impact: 'Zero indicators were hunted; zero hits must not be treated as clean',
+          suggestion: 'Verify the feed or lookup table name and ensure it has active, non-expired indicators',
+        },
+      ],
+    };
+    mock.getRetro.mockResolvedValue(emptySourceResponse);
+
+    const { container } = renderRetro({ submode: 'list' });
+
+    const banner = await screen.findByTestId('retro-truncation-banner');
+    expect(banner.getAttribute('role')).toBe('alert');
+    expect(banner.textContent).toContain('no indicators resolved');
+    expect(banner.textContent).toContain('RETRO_INDICATOR_SOURCE_EMPTY');
+    expect(banner.textContent).toContain('feed("typo")');
+    expect(screen.getByTestId('retro-no-hits-partial').textContent?.toLowerCase()).toContain(
+      'unmatched omitted (partial scan)',
+    );
+    expect(screen.queryByTestId('retro-no-hits-stat')).toBeNull();
+    expect(container.textContent).not.toMatch(/\b0\s+no hits\b/i);
+    expect(container.textContent).not.toContain('0 hit · 0 total');
+    expect(container.textContent).toContain('0 hit · partial');
+  });
+
   it('renders row-cap truncation banner and partial indicators when rows_truncated is true', async () => {
     const truncatedResponse: RetroResponse = {
       submode: 'list',

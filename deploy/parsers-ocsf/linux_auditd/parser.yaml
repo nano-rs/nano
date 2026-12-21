@@ -130,6 +130,10 @@ parser_vrl: |
       acct = ""
       acm, acerr = parse_regex(body, r'acct="?(?P<v>[^"\s]*)"?')
       if acerr == null { acct = string(acm.v) ?? "" }
+      # id=<uid/gid> inside msg='...' on USER_LOGIN / ADD_USER / ADD_GROUP
+      msg_id_num = ""
+      idm, iderr = parse_regex(body, r'\bid=(?P<v>\d+)')
+      if iderr == null { msg_id_num = string(idm.v) ?? "" }
       # res=success|failed
       res = ""
       rsm, rserr = parse_regex(body, r'\bres=(?P<v>\w+)')
@@ -182,12 +186,13 @@ parser_vrl: |
       is_user_mgmt = audit_type == "ADD_USER" || audit_type == "DEL_USER" || audit_type == "USER_MGMT" || audit_type == "USER_ACCT" || audit_type == "ROLE_ASSIGN" || audit_type == "ROLE_REMOVE"
       is_group_mgmt = audit_type == "ADD_GROUP" || audit_type == "DEL_GROUP" || audit_type == "GRP_MGMT"
 
-      if audit_type == "SYSCALL" || audit_type == "EXECVE" || audit_type == "CWD" || audit_type == "AVC" {
+      if audit_type == "SYSCALL" || audit_type == "EXECVE" || audit_type == "PROCTITLE" || audit_type == "CWD" || audit_type == "AVC" {
           # ---- Process Activity 1007 ----------------------------------
           class_uid = 1007; class_name = "Process Activity"
           category_uid = 1; category_name = "System Activity"
 
           proc = subject_process
+          execve_args_truncated = false
 
           if audit_type == "SYSCALL" {
               # execve(59) / execveat(322) on x86_64, execve(221) on aarch64 —
@@ -199,36 +204,62 @@ parser_vrl: |
               }
           } else if audit_type == "EXECVE" {
               activity_id = 1; activity_name = "Launch"
-              # EXECVE carries no pid of its own — only the argv. Rebuild the
-              # command line from a0..a9 and lean on correlation_uid to rejoin
-              # it with the SYSCALL record that does carry the pid.
+              # EXECVE carries no pid of its own — only argc + a0..aN. Iterate
+              # up to argc (capped at 64) and hex-decode unquoted even-length hex
+              # arguments (how auditd encodes spaces, quotes, and special chars).
+              argc_num = to_int(kv.argc) ?? 0
+              max_args = argc_num
+              if max_args <= 0 { max_args = 32 }
+              if max_args > 64 {
+                  max_args = 64
+                  execve_args_truncated = true
+              }
+              idx_list = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63]
+              padded_body = " " + body + " "
               args = []
-              a0 = replace(to_string(kv.a0) ?? "", "\"", "")
-              a1 = replace(to_string(kv.a1) ?? "", "\"", "")
-              a2 = replace(to_string(kv.a2) ?? "", "\"", "")
-              a3 = replace(to_string(kv.a3) ?? "", "\"", "")
-              a4 = replace(to_string(kv.a4) ?? "", "\"", "")
-              a5 = replace(to_string(kv.a5) ?? "", "\"", "")
-              a6 = replace(to_string(kv.a6) ?? "", "\"", "")
-              a7 = replace(to_string(kv.a7) ?? "", "\"", "")
-              a8 = replace(to_string(kv.a8) ?? "", "\"", "")
-              a9 = replace(to_string(kv.a9) ?? "", "\"", "")
-              if a0 != "" { args = push(args, a0) }
-              if a1 != "" { args = push(args, a1) }
-              if a2 != "" { args = push(args, a2) }
-              if a3 != "" { args = push(args, a3) }
-              if a4 != "" { args = push(args, a4) }
-              if a5 != "" { args = push(args, a5) }
-              if a6 != "" { args = push(args, a6) }
-              if a7 != "" { args = push(args, a7) }
-              if a8 != "" { args = push(args, a8) }
-              if a9 != "" { args = push(args, a9) }
+              for_each(idx_list) -> |_i, idx| {
+                  if idx < max_args {
+                      kname = "a" + to_string(idx)
+                      raw_v = get(kv, [kname]) ?? null
+                      if raw_v != null {
+                          v = to_string(raw_v) ?? ""
+                          is_unquoted = contains(padded_body, " " + kname + "=" + v + " ") && !contains(padded_body, " " + kname + "=\"")
+                          if is_unquoted && strlen(v) >= 2 && mod(strlen(v), 2) == 0 && match(v, r'^[0-9A-Fa-f]+$') {
+                              dec, derr = decode_base16(v)
+                              if derr == null { v = replace(to_string(dec), r'\x00', " ") }
+                          }
+                          if v != "" { args = push(args, v) }
+                      }
+                  }
+              }
               if length(args) > 0 {
                   proc.cmd_line = join!(args, " ")
+                  a0 = to_string(get(args, [0]) ?? "") ?? ""
                   argv0_name = ""
                   a0m, a0merr = parse_regex(a0, r'(?P<b>[^/]+)$')
                   if a0merr == null { argv0_name = string(a0m.b) ?? "" }
                   if proc.name == "" { proc.name = argv0_name }
+              }
+          } else if audit_type == "PROCTITLE" {
+              # PROCTITLE accompanies audited syscalls in general (openat, connect, etc.), not
+              # solely execve — keep activity_id=99 ("Other") so non-exec syscalls never create
+              # false Process Launch detections while preserving the decoded command line.
+              activity_id = 99; activity_name = "Other"
+              pt_raw = replace(to_string(kv.proctitle) ?? "", "\"", "")
+              pt_decoded = pt_raw
+              is_pt_quoted = contains(" " + body, " proctitle=\"")
+              if !is_pt_quoted && strlen(pt_raw) >= 2 && mod(strlen(pt_raw), 2) == 0 && match(pt_raw, r'^[0-9A-Fa-f]+$') {
+                  dec, derr = decode_base16(pt_raw)
+                  if derr == null { pt_decoded = strip_whitespace(replace(to_string(dec), r'\x00', " ")) }
+              }
+              if pt_decoded != "" {
+                  proc.cmd_line = pt_decoded
+                  pt_parts = split(pt_decoded, " ")
+                  pt0 = to_string(get(pt_parts, [0]) ?? "") ?? ""
+                  if pt0 != "" && proc.name == "" {
+                      ptm, ptmerr = parse_regex(pt0, r'(?P<b>[^/]+)$')
+                      if ptmerr == null { proc.name = string(ptm.b) ?? pt0 } else { proc.name = pt0 }
+                  }
               }
           } else if audit_type == "CWD" {
               activity_id = 99; activity_name = "Other"
@@ -276,7 +307,7 @@ parser_vrl: |
           }
 
           if audit_type != "AVC" {
-              ocsf.unmapped = {
+              u = {
                   "audit_record_type": audit_type,
                   "syscall": syscall_num,
                   "uid": uid_num,
@@ -286,8 +317,11 @@ parser_vrl: |
                   "session_id": ses,
                   "audit_key": audit_key
               }
+              if execve_args_truncated { u.execve_args_truncated = true }
+              ocsf.unmapped = u
           }
 
+          if activity_id == 1 && ppid > 0 { proc.parent_process = { "pid": ppid } }
           ocsf.process = proc
           # The launching process is the ACTOR; auditd gives only its pid (ppid).
           actor = { "process": { "pid": ppid } }
@@ -351,7 +385,11 @@ parser_vrl: |
               activity_id = 99; activity_name = "Other"
           }
           user_obj = { "name": downcase(acct) }
-          if auid_num != "" && auid_num != "4294967295" { user_obj.uid = auid_num }
+          if auid_num != "" && auid_num != "4294967295" {
+              user_obj.uid = auid_num
+          } else if msg_id_num != "" {
+              user_obj.uid = msg_id_num
+          }
           ocsf.user = user_obj
           # 3002 requires user + one of [service, dst_endpoint]. The PAM stack
           # doing the authenticating is the service; auditd never names the local
@@ -405,6 +443,7 @@ parser_vrl: |
           }
           user_obj = { "name": downcase(acct) }
           acct_id = to_string(kv.id) ?? ""
+          if acct_id == "" { acct_id = msg_id_num }
           if acct_id != "" { user_obj.uid = acct_id }
           ocsf.user = user_obj
           actor = {}
@@ -436,6 +475,7 @@ parser_vrl: |
           if grp == "" { grp = acct }
           group_obj = { "name": downcase(grp) }
           grp_id = to_string(kv.id) ?? ""
+          if grp_id == "" { grp_id = msg_id_num }
           if grp_id != "" { group_obj.uid = grp_id }
           ocsf.group = group_obj
           if acct != "" && acct != grp { ocsf.user = { "name": downcase(acct) } }

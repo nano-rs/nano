@@ -1,0 +1,21 @@
+{
+  "name": "nano-cf-mssp-edge",
+  "version": "2.7.1",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Workers + Durable Objects SQLite WAL + Scale-to-Zero Containers edge bundle for Nano Cloud MSSP enclaves",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@cloudflare/containers": "^0.3.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260401.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

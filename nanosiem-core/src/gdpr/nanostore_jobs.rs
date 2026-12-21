@@ -449,7 +449,7 @@ pub async fn scrub_erased_tombstone_subjects(pool: &PgPool, limit: i64) -> Resul
              SELECT t.id, j.id AS job_id \
              FROM gdpr_erasure_tombstones t \
              JOIN nanostore_gdpr_erase_jobs j \
-               ON j.request_id = t.request_id AND j.tenant_id = t.tenant_id \
+               ON j.request_id = t.request_id AND lower(btrim(j.tenant_id)) = lower(btrim(t.tenant_id)) \
              WHERE j.status = 'done' AND t.subject_identifier <> '' \
              ORDER BY t.created_at \
              LIMIT $1 \
@@ -484,13 +484,13 @@ pub const REQUIRED_GDPR_ERASE_STORES: &[&str] = &[
     "pg_forged_parsers",
 ];
 
-/// Normalize tenant identifier for GDPR erasure matching (empty or `"default"` -> `"default"`).
+/// Normalize tenant identifier for GDPR erasure matching (trimmed ASCII lowercase; empty -> `"default"`).
 pub fn normalize_gdpr_tenant(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         "default".to_string()
     } else {
-        trimmed.to_string()
+        trimmed.to_ascii_lowercase()
     }
 }
 
@@ -1311,10 +1311,16 @@ pub async fn load_all_tenant_gdpr_generations(
     .fetch_all(pool)
     .await
     {
-        Ok(rows) => Ok(rows
-            .into_iter()
-            .map(|(t, g)| (normalize_gdpr_tenant(&t), g))
-            .collect()),
+        Ok(rows) => {
+            let mut out: HashMap<String, i64> = HashMap::with_capacity(rows.len());
+            for (t, g) in rows {
+                let norm = normalize_gdpr_tenant(&t);
+                out.entry(norm)
+                    .and_modify(|prev| *prev = (*prev).max(g))
+                    .or_insert(g);
+            }
+            Ok(out)
+        }
         Err(err) if is_undefined_table_error(&err) => Ok(HashMap::new()),
         Err(err) => Err(err),
     }
@@ -1332,7 +1338,7 @@ pub async fn load_plaintext_subject_for_job(
         "SELECT NULLIF(BTRIM(subject_identifier), '') \
          FROM gdpr_erasure_tombstones \
          WHERE request_id = $1 \
-           AND COALESCE(NULLIF(BTRIM(tenant_id), ''), 'default') = $2 \
+           AND lower(COALESCE(NULLIF(BTRIM(tenant_id), ''), 'default')) = $2 \
          LIMIT 1",
     )
     .bind(request_id)
@@ -1368,10 +1374,10 @@ pub async fn load_active_gdpr_job_rules(
          FROM nanostore_gdpr_erase_jobs j \
          LEFT JOIN gdpr_erasure_tombstones t \
            ON t.request_id = j.request_id \
-          AND COALESCE(NULLIF(BTRIM(t.tenant_id), ''), 'default') = COALESCE(NULLIF(BTRIM(j.tenant_id), ''), 'default') \
+          AND lower(COALESCE(NULLIF(BTRIM(t.tenant_id), ''), 'default')) = lower(COALESCE(NULLIF(BTRIM(j.tenant_id), ''), 'default')) \
          WHERE (j.status = 'pending' \
                 OR (j.status = 'done' AND j.updated_at >= NOW() - make_interval(secs => $1))) \
-           AND ($2::text IS NULL OR COALESCE(NULLIF(BTRIM(j.tenant_id), ''), 'default') = $2) \
+           AND ($2::text IS NULL OR lower(COALESCE(NULLIF(BTRIM(j.tenant_id), ''), 'default')) = $2) \
          ORDER BY j.created_at ASC"
     } else {
         "SELECT j.id, j.request_id, j.tenant_id, j.subject_sha256, j.subject_len, j.mode, \
@@ -1379,7 +1385,7 @@ pub async fn load_active_gdpr_job_rules(
          FROM nanostore_gdpr_erase_jobs j \
          WHERE (j.status = 'pending' \
                 OR (j.status = 'done' AND j.updated_at >= NOW() - make_interval(secs => $1))) \
-           AND ($2::text IS NULL OR COALESCE(NULLIF(BTRIM(j.tenant_id), ''), 'default') = $2) \
+           AND ($2::text IS NULL OR lower(COALESCE(NULLIF(BTRIM(j.tenant_id), ''), 'default')) = $2) \
          ORDER BY j.created_at ASC"
     };
 
@@ -1509,7 +1515,7 @@ pub async fn scrub_pg_tier0_signals_for_gdpr_job_with_bounds(
                  FROM nanostore_tier0_signals \
                  WHERE id > $2 \
                    AND is_gap_marker = FALSE \
-                   AND COALESCE(NULLIF(BTRIM(payload_json->>'tenant_id'), ''), 'default') = $1 \
+                   AND lower(COALESCE(NULLIF(BTRIM(payload_json->>'tenant_id'), ''), 'default')) = $1 \
                  ORDER BY id ASC \
                  LIMIT $3 \
              ), bounded AS ( \
@@ -1629,7 +1635,7 @@ pub async fn scrub_pg_tier0_signals_for_gdpr_job_with_bounds(
                  FROM nanostore_tier0_signals \
                  WHERE id > $2 \
                    AND is_gap_marker = FALSE \
-                   AND COALESCE(NULLIF(BTRIM(payload_json->>'tenant_id'), ''), 'default') = $1 \
+                   AND lower(COALESCE(NULLIF(BTRIM(payload_json->>'tenant_id'), ''), 'default')) = $1 \
                  ORDER BY id ASC \
                  LIMIT $3 \
              ), bounded AS ( \
@@ -1802,7 +1808,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
                      FROM nanostore_findings_outbox \
                      WHERE id > $2 \
                        AND delivered_at IS NULL \
-                       AND COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default') = $1 \
+                       AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default')) = $1 \
                      ORDER BY id ASC \
                      LIMIT $3 \
                  ), bounded AS ( \
@@ -1848,7 +1854,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
                              SELECT id, octet_length(finding::text)::bigint AS sz \
                              FROM nanostore_findings_outbox \
                              WHERE id > $2 \
-                               AND COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default') = $1 \
+                               AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default')) = $1 \
                              ORDER BY id ASC \
                              LIMIT $3 \
                          ), bounded AS ( \
@@ -1883,7 +1889,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
                      SELECT id, octet_length(finding::text)::bigint AS sz \
                      FROM nanostore_findings_outbox \
                      WHERE id > $2 \
-                       AND COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default') = $1 \
+                       AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default')) = $1 \
                      ORDER BY id ASC \
                      LIMIT $3 \
                  ), bounded AS ( \
@@ -2010,7 +2016,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
                  FROM nanostore_findings_outbox \
                  WHERE id > $2 \
                    AND delivered_at IS NULL \
-                   AND COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default') = $1 \
+                   AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default')) = $1 \
                  ORDER BY id ASC \
                  LIMIT $3 \
              ), bounded AS ( \
@@ -2032,7 +2038,7 @@ pub async fn scrub_findings_outbox_for_gdpr_job_with_bounds(
                  SELECT id, octet_length(finding::text)::bigint AS sz \
                  FROM nanostore_findings_outbox \
                  WHERE id > $2 \
-                   AND COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default') = $1 \
+                   AND lower(COALESCE(NULLIF(BTRIM(tenant_hdr), ''), 'default')) = $1 \
                  ORDER BY id ASC \
                  LIMIT $3 \
              ), bounded AS ( \

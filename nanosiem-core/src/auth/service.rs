@@ -165,6 +165,9 @@ pub enum AuthError {
     #[error("Database error: {0}")]
     DatabaseError(String),
 
+    #[error("Token revocation status is temporarily unavailable")]
+    RevocationUnavailable,
+
     #[error("Token error: {0}")]
     TokenError(String),
 
@@ -211,9 +214,7 @@ impl From<TokenError> for AuthError {
             TokenError::ValidationFailed(_) => AuthError::InvalidToken,
             TokenError::CreationFailed(msg) => AuthError::TokenError(msg),
             TokenError::DecodingFailed(_) => AuthError::InvalidToken,
-            TokenError::RevocationUnavailable => {
-                AuthError::TokenError("token revocation status is temporarily unavailable".to_string())
-            }
+            TokenError::RevocationUnavailable => AuthError::RevocationUnavailable,
         }
     }
 }
@@ -497,7 +498,10 @@ impl AuthService {
             .token_service
             .validate_mfa_challenge_token_async(challenge_token)
             .await
-            .map_err(|_| AuthError::InvalidToken)?;
+            .map_err(|e| match e {
+                TokenError::RevocationUnavailable => AuthError::RevocationUnavailable,
+                _ => AuthError::InvalidToken,
+            })?;
         let user_id = claims.sub;
 
         // Get the user
@@ -588,8 +592,25 @@ impl AuthService {
                 .await)
         };
 
-        // Try TOTP verification first
-        let totp_valid = super::mfa::verify_totp(&secret, &user.email, code).unwrap_or(false);
+        // Try TOTP verification first. RFC 6238 replay prevention: atomically
+        // advance `users.last_totp_step` so the same 6-digit code cannot be
+        // replayed within the 90-second skew window or under concurrent calls.
+        let matched_totp_step =
+            super::mfa::verify_totp_step(&secret, &user.email, code).unwrap_or(None);
+        let totp_valid = if let Some(step) = matched_totp_step {
+            if self.user_repo.consume_totp_step(user_id, step).await? {
+                true
+            } else {
+                tracing::warn!(
+                    user_id = %user_id,
+                    step,
+                    "rejected replayed TOTP code within skew window"
+                );
+                return reject_code().await;
+            }
+        } else {
+            false
+        };
 
         let mut used_backup_code = false;
         if !totp_valid {
@@ -603,17 +624,32 @@ impl AuthService {
 
                 if let Some(idx) = super::mfa::verify_backup_code(code, &hashed_codes) {
                     used_backup_code = true;
-                    // Remove used backup code and re-encrypt
+                    // Remove used backup code, re-encrypt, and atomically CAS-update
+                    // against the previously read ciphertext+nonce so concurrent calls
+                    // cannot spend the same single-use backup code twice.
                     hashed_codes.remove(idx);
                     let new_encrypted = super::mfa::encrypt_backup_codes(&hashed_codes, encryption)
                         .map_err(|e| AuthError::InternalError(e.to_string()))?;
                     let ciphertext = base64::engine::general_purpose::STANDARD
                         .decode(&new_encrypted.ciphertext)
                         .map_err(|e| AuthError::InternalError(e.to_string()))?;
-                    let _ = self
+                    let consumed = self
                         .user_repo
-                        .update_backup_codes(user_id, &ciphertext, &new_encrypted.nonce)
-                        .await;
+                        .consume_backup_codes_cas(
+                            user_id,
+                            backup_enc,
+                            backup_nonce,
+                            &ciphertext,
+                            &new_encrypted.nonce,
+                        )
+                        .await?;
+                    if !consumed {
+                        tracing::warn!(
+                            user_id = %user_id,
+                            "rejected concurrent or stale MFA backup code spend"
+                        );
+                        return reject_code().await;
+                    }
                 } else {
                     // Neither TOTP nor backup code matched
                     return reject_code().await;
@@ -873,8 +909,8 @@ impl AuthService {
             }
         }
 
-        // Check if account is still active
-        if user.status == "disabled" {
+        // Check if account is still active (never refresh disabled or non-loginable system accounts)
+        if user.status == "disabled" || user.status == "system" {
             return Err(AuthError::AccountDisabled);
         }
 
@@ -918,6 +954,12 @@ impl AuthService {
             Err(e) => return Err(e.into()),
         };
 
+        // System service / federated MSSP audit-principal accounts are never locally loginable;
+        // return a dummy reset token without persisting so account status cannot be enumerated.
+        if user.status == "system" {
+            return Ok(generate_reset_token());
+        }
+
         // Generate reset token
         let reset_token = generate_reset_token();
         let expires_at = Utc::now() + Duration::seconds(self.config.reset_token_ttl);
@@ -947,6 +989,9 @@ impl AuthService {
 
         // Find user by reset token (this also validates expiration)
         let user = self.user_repo.get_user_by_reset_token(token).await?;
+        if user.status == "system" {
+            return Err(AuthError::AccountDisabled);
+        }
 
         // Update the password. `update_password` revokes every token and
         // session in the same transaction (NAN-5014: this path used to delete
@@ -1438,5 +1483,83 @@ mod tests {
         assert_eq!(config.lockout_threshold, 5);
         assert_eq!(config.lockout_duration, 900); // 15 minutes
         assert_eq!(config.reset_token_ttl, 3600); // 1 hour
+    }
+
+    /// Behavioral test for atomic TOTP step advancement (mirroring the SQL
+    /// `UPDATE users SET last_totp_step = $1 WHERE id = $2 AND (last_totp_step IS NULL OR last_totp_step < $1)`):
+    /// verifies that the same 6-digit code cannot be replayed across the 90s
+    /// skew window and that under N concurrent calls only ONE caller wins.
+    #[tokio::test]
+    async fn totp_step_replay_and_concurrency_rejection() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        use std::sync::Arc;
+
+        // Sentinel i64::MIN stands for SQL NULL (`last_totp_step IS NULL`).
+        let last_step = Arc::new(AtomicI64::new(i64::MIN));
+        let try_consume = |store: &AtomicI64, step: i64| -> bool {
+            store
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
+                    let prev_opt = (prev != i64::MIN).then_some(prev);
+                    super::super::mfa::is_fresh_totp_step(prev_opt, step).then_some(step)
+                })
+                .is_ok()
+        };
+
+        let (totp, secret) = super::super::mfa::generate_totp_secret("analyst@example.com").unwrap();
+        let t0 = 1_700_000_010u64;
+        let code_s0 = totp.generate(t0).to_string();
+        let code_s1 = totp.generate(t0 + 30).to_string();
+
+        // 1. Concurrent replay race with the same 6-digit code: exactly ONE wins.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = Arc::clone(&last_step);
+            let secret = secret.clone();
+            let code = code_s0.clone();
+            handles.push(tokio::spawn(async move {
+                let step = super::super::mfa::verify_totp_step_at(
+                    &secret,
+                    "analyst@example.com",
+                    &code,
+                    t0,
+                )
+                .unwrap()
+                .expect("valid code");
+                try_consume(&store, step)
+            }));
+        }
+        let mut wins = 0usize;
+        for h in handles {
+            if h.await.unwrap() {
+                wins += 1;
+            }
+        }
+        assert_eq!(wins, 1, "exactly one concurrent login may consume a TOTP step");
+
+        // 2. Replaying the same code 30s later (still inside +/-1 skew window) MUST fail.
+        let skew_step = super::super::mfa::verify_totp_step_at(
+            &secret,
+            "analyst@example.com",
+            &code_s0,
+            t0 + 30,
+        )
+        .unwrap()
+        .expect("code still valid in 90s skew window");
+        assert!(
+            !try_consume(&last_step, skew_step),
+            "replaying a used code 30s later within the skew window must be rejected"
+        );
+
+        // 3. The next 30-second code advances the step and succeeds once.
+        let next_step = super::super::mfa::verify_totp_step_at(
+            &secret,
+            "analyst@example.com",
+            &code_s1,
+            t0 + 30,
+        )
+        .unwrap()
+        .expect("next step code valid");
+        assert!(try_consume(&last_step, next_step));
+        assert!(!try_consume(&last_step, next_step), "second use of next step rejected");
     }
 }

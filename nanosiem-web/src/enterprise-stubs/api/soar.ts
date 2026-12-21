@@ -52,4 +52,12 @@ export class SoarApi {
     void _body;
     return ENTERPRISE_ONLY();
   }
+  getFlows(_q?: unknown): Promise<never> {
+    void _q;
+    return ENTERPRISE_ONLY();
+  }
+  getRunVolume(_q?: unknown): Promise<never> {
+    void _q;
+    return ENTERPRISE_ONLY();
+  }
 }

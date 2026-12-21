@@ -125,12 +125,30 @@ impl AppContentApplier {
                     Kind::Parsers => nanosiem_core::parser_repository::ParserRepositoryService::new(state.pool.clone())
                         .sync_repository(id)
                         .await
-                        .map(|_| ())
+                        .map(|s| {
+                            Some((
+                                "parsers",
+                                channel.id,
+                                s.parsers_added,
+                                s.parsers_updated,
+                                s.parsers_removed,
+                                "/ingestion/log-sources/repositories",
+                            ))
+                        })
                         .map_err(|e| e.to_string()),
                     Kind::Rules => nanosiem_core::rule_repository::RuleRepositoryService::with_dual_pool(&state.dual_pool)
                         .sync_repository(id)
                         .await
-                        .map(|_| ())
+                        .map(|s| {
+                            Some((
+                                "rules",
+                                channel.id,
+                                s.rules_added,
+                                s.rules_updated,
+                                s.rules_removed,
+                                "/rules/repositories",
+                            ))
+                        })
                         .map_err(|e| e.to_string()),
                     // NAN-5755: a synced playbook catalog is then delivered
                     // into the library. This is the only delivery on an
@@ -148,21 +166,43 @@ impl AppContentApplier {
                                 &state, &service, id,
                             )
                             .await
-                            .map(|_| ()),
+                            .map(|summary| {
+                                Some((
+                                    "playbooks",
+                                    channel.id,
+                                    summary.imported as i32,
+                                    0,
+                                    0,
+                                    "/playbooks",
+                                ))
+                            }),
                             Err(e) => Err(e.to_string()),
                         }
                     }
                     #[cfg(not(feature = "enterprise"))]
-                    Kind::Playbooks => Ok(()),
+                    Kind::Playbooks => Ok(None),
                     Kind::MarketplaceCatalog => nanosiem_core::marketplace::MarketplaceSyncService::new(state.pool.clone())
                         .sync_repository(id)
                         .await
-                        .map(|_| ())
+                        .map(|_| None)
                         .map_err(|e| e.to_string()),
-                    Kind::ModelCatalog | Kind::MitreCatalog | Kind::Extension => Ok(()),
+                    Kind::ModelCatalog | Kind::MitreCatalog | Kind::Extension => Ok(None),
                 };
                 match result {
-                    Ok(()) => tracing::info!(channel = channel.id, repository = %id, "repository synced from content channel"),
+                    Ok(Some((item_kind, source_name, added, updated, removed, link))) => {
+                        tracing::info!(channel = channel.id, repository = %id, added, updated, removed, "repository synced from content channel");
+                        notify_repo_auto_updated(
+                            &state.pool,
+                            item_kind,
+                            source_name,
+                            added,
+                            updated,
+                            removed,
+                            link,
+                        )
+                        .await;
+                    }
+                    Ok(None) => tracing::info!(channel = channel.id, repository = %id, "repository synced from content channel"),
                     Err(error) => tracing::warn!(channel = channel.id, repository = %id, %error, "repository sync from content channel failed"),
                 }
             }
@@ -522,3 +562,114 @@ pub async fn update_content_channel(
     tags((name = "content", description = "nano content channels: signed first-party content from app.nano.rs (NAN-4955)"))
 )]
 pub struct ContentChannelsApiDoc;
+
+/// Format the concise delta summary (`+3 added, ~2 updated, -1 removed`) for an
+/// automatic repository or content-channel sync, or `None` when nothing changed.
+pub(crate) fn format_repo_auto_update_summary(
+    added: i32,
+    updated: i32,
+    removed: i32,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if added > 0 {
+        parts.push(format!("{added} added"));
+    }
+    if updated > 0 {
+        parts.push(format!("{updated} updated"));
+    }
+    if removed > 0 {
+        parts.push(format!("{removed} removed"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+/// Best-effort in-app bell notification to admins when an automatic content
+/// channel or repository sync adds, updates, or removes rules, parsers, or
+/// playbooks. Stays completely silent on unchanged no-op syncs.
+pub(crate) async fn notify_repo_auto_updated(
+    pool: &sqlx::PgPool,
+    item_kind: &str,
+    source_name: &str,
+    added: i32,
+    updated: i32,
+    removed: i32,
+    link: &str,
+) {
+    let Some(delta) = format_repo_auto_update_summary(added, updated, removed) else {
+        return;
+    };
+    let (title, message) = match item_kind {
+        "playbooks" => (
+            format!("Playbooks synced ({delta})"),
+            format!("Content sync from `{source_name}` imported {delta} into the playbook library."),
+        ),
+        "rules" => (
+            format!("Detection rule updates available ({delta})"),
+            format!("Repository sync from `{source_name}` fetched {delta}. Review and apply upstream updates."),
+        ),
+        "parsers" => (
+            format!("Parser updates available ({delta})"),
+            format!("Repository sync from `{source_name}` fetched {delta}. Review and apply upstream updates."),
+        ),
+        other => (
+            format!("{other} catalog synced ({delta})"),
+            format!("Repository sync from `{source_name}` fetched {delta}."),
+        ),
+    };
+    let health_repo = nanosiem_core::health::HealthRepository::new(pool.clone());
+    if let Err(err) = health_repo
+        .notify_admins(&nanosiem_core::health::repository::HealthNotification {
+            notification_type: nanosiem_core::models::NotificationType::System,
+            title,
+            message: Some(message),
+            link: Some(link.to_string()),
+            metadata: serde_json::json!({
+                "kind": "content_channel_auto_synced",
+                "item_kind": item_kind,
+                "source_name": source_name,
+                "added": added,
+                "updated": updated,
+                "removed": removed,
+            }),
+        })
+        .await
+    {
+        tracing::warn!(
+            item_kind,
+            source_name,
+            error = %err,
+            "failed notifying admins for automatic repository sync"
+        );
+    }
+}
+
+#[cfg(test)]
+mod auto_update_notification_tests {
+    use super::format_repo_auto_update_summary;
+
+    #[test]
+    fn unchanged_sync_stays_silent() {
+        assert_eq!(format_repo_auto_update_summary(0, 0, 0), None);
+        assert_eq!(format_repo_auto_update_summary(-1, 0, 0), None);
+    }
+
+    #[test]
+    fn formats_only_nonzero_counts() {
+        assert_eq!(
+            format_repo_auto_update_summary(3, 0, 0).as_deref(),
+            Some("3 added")
+        );
+        assert_eq!(
+            format_repo_auto_update_summary(0, 5, 1).as_deref(),
+            Some("5 updated, 1 removed")
+        );
+        assert_eq!(
+            format_repo_auto_update_summary(2, 4, 1).as_deref(),
+            Some("2 added, 4 updated, 1 removed")
+        );
+    }
+}

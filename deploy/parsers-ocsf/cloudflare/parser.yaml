@@ -64,10 +64,48 @@ parser_vrl: |
       if is_dns {
           # ================= DNS Activity (4003) =================
           time_ms = 0
-          ts_str = string(p.Timestamp) ?? ""
-          if ts_str != "" {
-              t, terr = parse_timestamp(ts_str, "%+")
-              if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
+          raw_ts = p.Timestamp
+          if is_integer(raw_ts) {
+              n = int!(raw_ts)
+              if n >= 100000000000000000 {
+                  time_ms = to_int(floor(n / 1000000))
+              } else if n >= 100000000000000 {
+                  time_ms = to_int(floor(n / 1000))
+              } else if n >= 100000000000 {
+                  time_ms = n
+              } else if n > 0 {
+                  time_ms = n * 1000
+              }
+          } else if is_float(raw_ts) {
+              f = float!(raw_ts)
+              if f >= 100000000000000000.0 {
+                  time_ms = to_int(floor(f / 1000000.0))
+              } else if f >= 100000000000000.0 {
+                  time_ms = to_int(floor(f / 1000.0))
+              } else if f >= 100000000000.0 {
+                  time_ms = to_int(round(f))
+              } else if f > 0.0 {
+                  time_ms = to_int(round(f * 1000.0))
+              }
+          } else {
+              ts_str = string(raw_ts) ?? ""
+              if ts_str != "" {
+                  t, terr = parse_timestamp(ts_str, "%+")
+                  if terr == null {
+                      time_ms = to_unix_timestamp(t, unit: "milliseconds")
+                  } else {
+                      n = to_int(ts_str) ?? 0
+                      if n >= 100000000000000000 {
+                          time_ms = to_int(floor(n / 1000000))
+                      } else if n >= 100000000000000 {
+                          time_ms = to_int(floor(n / 1000))
+                      } else if n >= 100000000000 {
+                          time_ms = n
+                      } else if n > 0 {
+                          time_ms = n * 1000
+                      }
+                  }
+              }
           }
 
           qt = to_int(p.QueryType) ?? 0
@@ -129,21 +167,47 @@ parser_vrl: |
       } else {
           # ================= HTTP Activity (4002) =================
           time_ms = 0
-          if is_firewall {
-              ts_str = string(p.Datetime) ?? ""
-              if ts_str != "" {
-                  t, terr = parse_timestamp(ts_str, "%+")
-                  if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
+          raw_http_ts = p.EdgeStartTimestamp
+          if is_firewall { raw_http_ts = p.Datetime }
+          if is_integer(raw_http_ts) {
+              n = int!(raw_http_ts)
+              if n >= 100000000000000000 {
+                  time_ms = to_int(floor(n / 1000000))
+              } else if n >= 100000000000000 {
+                  time_ms = to_int(floor(n / 1000))
+              } else if n >= 100000000000 {
+                  time_ms = n
+              } else if n > 0 {
+                  time_ms = n * 1000
+              }
+          } else if is_float(raw_http_ts) {
+              f = float!(raw_http_ts)
+              if f >= 100000000000000000.0 {
+                  time_ms = to_int(floor(f / 1000000.0))
+              } else if f >= 100000000000000.0 {
+                  time_ms = to_int(floor(f / 1000.0))
+              } else if f >= 100000000000.0 {
+                  time_ms = to_int(round(f))
+              } else if f > 0.0 {
+                  time_ms = to_int(round(f * 1000.0))
               }
           } else {
-              ns = to_int(p.EdgeStartTimestamp) ?? 0
-              if ns > 0 {
-                  time_ms = to_int(floor(ns / 1000000))
-              } else {
-                  ts_str = string(p.EdgeStartTimestamp) ?? ""
-                  if ts_str != "" {
-                      t, terr = parse_timestamp(ts_str, "%+")
-                      if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
+              ts_str = string(raw_http_ts) ?? ""
+              if ts_str != "" {
+                  t, terr = parse_timestamp(ts_str, "%+")
+                  if terr == null {
+                      time_ms = to_unix_timestamp(t, unit: "milliseconds")
+                  } else {
+                      n = to_int(ts_str) ?? 0
+                      if n >= 100000000000000000 {
+                          time_ms = to_int(floor(n / 1000000))
+                      } else if n >= 100000000000000 {
+                          time_ms = to_int(floor(n / 1000))
+                      } else if n >= 100000000000 {
+                          time_ms = n
+                      } else if n > 0 {
+                          time_ms = n * 1000
+                      }
                   }
               }
           }

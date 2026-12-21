@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::handlers::parsers_forge::{
-    derive_tenant_id, resolve_deployment_tenant_id, resolve_internal_control_token,
+    resolve_deployment_tenant_id, resolve_internal_control_token, try_derive_tenant_id,
     INTERNAL_CONTROL_TOKEN_HEADER,
 };
 use crate::handlers::AuditExt;
@@ -118,7 +118,7 @@ fn ensure_migration_prioritize(auth: &AuthContext) -> Result<(), ApiError> {
 }
 
 fn ensure_deployment_tenant(auth: &AuthContext) -> Result<String, ApiError> {
-    let tenant_id = derive_tenant_id(auth);
+    let tenant_id = try_derive_tenant_id(auth)?;
     let deployment_tenant = resolve_deployment_tenant_id();
     if tenant_id != deployment_tenant {
         return Err(ApiError::Forbidden(format!(

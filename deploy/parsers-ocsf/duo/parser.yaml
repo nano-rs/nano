@@ -57,6 +57,14 @@ parser_vrl: |
       auth_device = object(p.auth_device) ?? {}
       application = object(p.application) ?? {}
       duo_user = object(p.user) ?? {}
+      desc_obj = {}
+      raw_desc_str = string(p.description) ?? ""
+      if starts_with(strip_whitespace(raw_desc_str), "{") {
+          dp, dperr = parse_json(raw_desc_str)
+          if dperr == null && is_object(dp) { desc_obj = object!(dp) }
+      }
+      resolved_factor = string(p.factor) ?? ""
+      if resolved_factor == "" { resolved_factor = string(desc_obj.factor) ?? "" }
 
       event_type = string(p.eventtype) ?? string(p.event_type) ?? ""
 
@@ -93,7 +101,7 @@ parser_vrl: |
       class_uid = 6003
       if event_type == "authentication" {
           class_uid = 3002
-      } else if event_type == "administrator" {
+      } else if event_type == "administrator" || event_type == "" {
           if action == "admin_login" || action == "admin_login_error" {
               class_uid = 3002
           } else if starts_with(action, "user_") || starts_with(action, "admin_create") || starts_with(action, "admin_delete") || starts_with(action, "admin_update") {
@@ -149,8 +157,8 @@ parser_vrl: |
 
           # Duo IS the second factor: every authentication record is an MFA
           # decision, so is_mfa is true even when the factor is a bypass code.
-          factor = string(p.factor) ?? ""
-          ocsf.is_mfa = event_type == "authentication"
+          factor = resolved_factor
+          ocsf.is_mfa = event_type == "authentication" || factor != ""
           if factor != "" {
               ocsf.auth_protocol_id = 99
               ocsf.auth_protocol = factor
@@ -219,6 +227,7 @@ parser_vrl: |
 
       # ---- source endpoint ----
       src_ip = string(access_device.ip) ?? string(p.ip) ?? string(p.ip_address) ?? ""
+      if src_ip == "" { src_ip = string(desc_obj.ip_address) ?? string(desc_obj.ip) ?? "" }
       src_ep = {}
       if src_ip != "" { src_ep = set!(src_ep, ["ip"], downcase(src_ip)) }
       acc_host = string(access_device.hostname) ?? ""
@@ -257,7 +266,7 @@ parser_vrl: |
 
       cand = {
           "duo_eventtype": event_type,
-          "factor": string(p.factor) ?? "",
+          "factor": resolved_factor,
           "integration": string(p.integration) ?? "",
           "object": target_obj,
           "auth_device_name": string(auth_device.name) ?? "",

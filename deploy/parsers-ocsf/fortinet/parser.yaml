@@ -22,12 +22,14 @@ parser_vrl: |
   raw_log = string!(.message)
 
   stripped = raw_log
-  pm, pe = parse_regex(raw_log, r'^<(?P<pri>\d+)>(?P<body>.*)$')
+  pm, pe = parse_regex(stripped, r'^<(?P<pri>\d+)>(?P<body>.*)$')
   if pe == null && pm != null { stripped = string!(pm.body) }
+  hm, he = parse_regex(stripped, r'^(?:[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\S*)\s+\S+\s+(?P<body>(?:date|devname|devid|logid)=.*)$')
+  if he == null && hm != null { stripped = string!(hm.body) }
 
   kv = parse_key_value(stripped, key_value_delimiter: "=", field_delimiter: " ") ?? {}
 
-  # ---- time: eventtime (epoch ns/us/ms/s) else date+time ----
+  # ---- time: eventtime (epoch ns/us/ms/s) else date+time (+ optional tz) ----
   time_ms = to_int(to_unix_timestamp(now(), unit: "milliseconds"))
   et = to_string(kv.eventtime) ?? ""
   if et != "" {
@@ -45,9 +47,20 @@ parser_vrl: |
   if et == "" {
       d = to_string(kv.date) ?? ""
       t = to_string(kv.time) ?? ""
+      tz = strip_whitespace(to_string(kv.tz) ?? "")
       if d != "" && t != "" {
-          ts, ts_err = parse_timestamp(d + " " + t, "%Y-%m-%d %H:%M:%S")
-          if ts_err == null { time_ms = to_int(to_unix_timestamp(ts, unit: "milliseconds")) }
+          if tz != "" {
+              ts, ts_err = parse_timestamp(d + " " + t + " " + tz, "%Y-%m-%d %H:%M:%S %z")
+              if ts_err == null {
+                  time_ms = to_int(to_unix_timestamp(ts, unit: "milliseconds"))
+              } else {
+                  ts2, ts2_err = parse_timestamp(d + " " + t, "%Y-%m-%d %H:%M:%S")
+                  if ts2_err == null { time_ms = to_int(to_unix_timestamp(ts2, unit: "milliseconds")) }
+              }
+          } else {
+              ts, ts_err = parse_timestamp(d + " " + t, "%Y-%m-%d %H:%M:%S")
+              if ts_err == null { time_ms = to_int(to_unix_timestamp(ts, unit: "milliseconds")) }
+          }
       }
   }
 
@@ -72,6 +85,14 @@ parser_vrl: |
 
   # ---- endpoints ----
   src_ip = to_string(kv.srcip) ?? ""
+  if src_ip == "" { src_ip = to_string(kv.remip) ?? "" }
+  if src_ip == "" {
+      ui_raw = to_string(kv.ui) ?? ""
+      if ui_raw != "" {
+          uim, uie = parse_regex(ui_raw, r'\((?P<ip>[0-9a-fA-F:.]+)\)')
+          if uie == null && uim != null { src_ip = string!(uim.ip) }
+      }
+  }
   dst_ip = to_string(kv.dstip) ?? ""
   src_port = to_int(to_string(kv.srcport) ?? "") ?? 0
   dst_port = to_int(to_string(kv.dstport) ?? "") ?? 0
@@ -237,21 +258,25 @@ parser_vrl: |
       }
   }
 
-  # ---- objects ----
+  # ---- objects (only validated ISO-2 country codes in location.country so GeoIP fills canonical codes) ----
+  src_cc = upcase(strip_whitespace(src_country))
+  src_cc_valid = match(src_cc, r'^[A-Z]{2}$') && src_cc != "XX" && src_cc != "ZZ" && src_cc != "R1"
   src = {}
   if src_ip != "" { src.ip = downcase(src_ip) }
   if src_port > 0 { src.port = src_port }
   if src_if != "" { src.interface_name = src_if }
   if src_mac != "" { src.mac = downcase(src_mac) }
-  if src_country != "" && src_country != "Reserved" { src.location = { "country": src_country } }
+  if src_cc_valid { src.location = { "country": src_cc } }
   if src_name != "" { src.hostname = src_name }
 
+  dst_cc = upcase(strip_whitespace(dst_country))
+  dst_cc_valid = match(dst_cc, r'^[A-Z]{2}$') && dst_cc != "XX" && dst_cc != "ZZ" && dst_cc != "R1"
   dst = {}
   if dst_ip != "" { dst.ip = downcase(dst_ip) }
   if dst_port > 0 { dst.port = dst_port }
   if dst_if != "" { dst.interface_name = dst_if }
   if dst_mac != "" { dst.mac = downcase(dst_mac) }
-  if dst_country != "" && dst_country != "Reserved" { dst.location = { "country": dst_country } }
+  if dst_cc_valid { dst.location = { "country": dst_cc } }
   if dst_name != "" { dst.hostname = dst_name }
   if service != "" { dst.svc_name = service }
 
@@ -303,6 +328,8 @@ parser_vrl: |
   if tunnel != "" { unmapped.tunnel_id = tunnel }
   tuntype = to_string(kv.tunneltype) ?? ""
   if tuntype != "" { unmapped.tunnel_type = tuntype }
+  if src_country != "" && !src_cc_valid { unmapped.src_country_raw = src_country }
+  if dst_country != "" && !dst_cc_valid { unmapped.dst_country_raw = dst_country }
   if length(kv) == 0 { unmapped.parse_status = "no_key_value_pairs" }
 
   obs = []
@@ -444,7 +471,17 @@ parser_vrl: |
       if user_name != "" { evidence.user = { "name": user_name } }
       if fname != "" {
           fobj = { "name": fname, "type_id": 1 }
-          if fhash != "" { fobj.hashes = [{ "algorithm_id": 0, "algorithm": "Unknown", "value": fhash }] }
+          if fhash != "" {
+              fh_clean = downcase(fhash)
+              hlen = strlen(fh_clean)
+              alg_id = 0
+              alg_name = "Unknown"
+              if hlen == 32 { alg_id = 1; alg_name = "MD5" }
+              if hlen == 40 { alg_id = 2; alg_name = "SHA-1" }
+              if hlen == 64 { alg_id = 3; alg_name = "SHA-256" }
+              if hlen == 128 { alg_id = 4; alg_name = "SHA-512" }
+              fobj.hashes = [{ "algorithm_id": alg_id, "algorithm": alg_name, "value": fh_clean }]
+          }
           evidence.file = fobj
       }
       evidence.name = "FortiGate " + subtype + " detection"

@@ -2559,7 +2559,7 @@ fn collect_tenant_prevalence_entries<'a>(
         prev_snap
             .tenant_entries
             .iter()
-            .filter(|((tid, _, _), _)| tid == tenant_id)
+            .filter(|((tid, _, _), _)| tid.eq_ignore_ascii_case(tenant_id))
             .map(|((_, kind, val), rec)| (*kind, val.clone(), rec))
             .collect()
     } else {

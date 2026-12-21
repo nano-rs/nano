@@ -81,6 +81,12 @@ pub async fn ip_allowlist_middleware(
         return next.run(request).await;
     }
 
+    // Opt-in MSSP Enclave Adapter internal Control Plane RPCs (enterprise only;
+    // authenticates strictly via Ed25519 mssp-cp-service+jwt and 404s when disabled).
+    if path.starts_with("/api/internal/mssp/") {
+        return next.run(request).await;
+    }
+
     // NAN-4907: the OTLP edge's auth_request. Its caller is an ingest sender
     // (like /ingest, which never reaches this API); the source-bound ingest
     // token it carries is the gate, not the UI/API allowlist.

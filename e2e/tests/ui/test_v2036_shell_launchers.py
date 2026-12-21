@@ -56,7 +56,7 @@ DRAWER = {"css": 'aside[aria-label="Recent configuration changes"]'}
 BELL = {"testid": "notification-bell"}
 PALETTE = {"role": "dialog", "name": "Command palette", "exact": True}
 MOBILE = {"role": "dialog", "name": "Navigation", "exact": True}
-TOGGLE_SIDEBAR = {"role": "button", "name": "Toggle sidebar", "exact": True}
+TOGGLE_SIDEBAR = {"testid": "nav-collapse-toggle"}
 
 
 def _menuitem(name: str, **extra: Any) -> dict[str, Any]:
@@ -66,7 +66,7 @@ def _menuitem(name: str, **extra: Any) -> dict[str, Any]:
 def _rail_settled(page: uilib.UiPage, collapsed: bool) -> None:
     eventually(lambda: page.rect(RAIL)["width"], timeout=10, interval=0.2,
                desc=f"rail {'collapsed' if collapsed else 'expanded'}",
-               ok=lambda w: (w < 60) if collapsed else (w > 150))
+               ok=lambda w: (w <= 64) if collapsed else (w > 150))
 
 
 def _home(page: uilib.UiPage, path: str = "/") -> None:
@@ -76,7 +76,7 @@ def _home(page: uilib.UiPage, path: str = "/") -> None:
 
 
 def _expand_rail(page: uilib.UiPage) -> None:
-    if page.rect(RAIL)["width"] < 60:
+    if page.rect(RAIL)["width"] <= 64:
         page.click(TOGGLE_SIDEBAR)
         _rail_settled(page, collapsed=False)
 
@@ -254,9 +254,9 @@ def test_v2036_sidebar_shortcut_and_collapse_buttons(page: uilib.UiPage, timelin
     page.wait_for(RAIL, timeout_ms=30_000)
     _rail_settled(page, collapsed=True)
     # The rail's own button says what it will do.
-    page.click({"role": "button", "name": "Expand sidebar", "exact": True, "within": RAIL})
+    page.click({"role": "button", "name": "Expand navigation", "exact": True, "within": RAIL})
     _rail_settled(page, collapsed=False)
-    page.click({"role": "button", "name": "Collapse sidebar", "exact": True, "within": RAIL})
+    page.click({"role": "button", "name": "Collapse navigation", "exact": True, "within": RAIL})
     _rail_settled(page, collapsed=True)
     page.click(TOGGLE_SIDEBAR)
     _rail_settled(page, collapsed=False)

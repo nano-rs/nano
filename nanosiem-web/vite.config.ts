@@ -21,7 +21,7 @@ const pkgVersion = JSON.parse(
 // + dev expectations); `VITE_EDITION=open` opts into the no-op stubs under
 // `src/enterprise-stubs/` for open-core releases.
 // See ~/.claude/plans/buzzing-brewing-crown.md.
-function resolveEdition(env: Record<string, string>): 'open' | 'enterprise' {
+function resolveEdition(env: Record<string, string>): 'open' | 'enterprise' | 'mssp' {
   return env.VITE_EDITION === 'enterprise' ? 'enterprise' : 'open';
 }
 
@@ -143,8 +143,15 @@ export default defineConfig(({ mode }) => {
   const edition = resolveEdition(env);
   const enterpriseTarget = path.resolve(
     __dirname,
-    edition === 'enterprise' ? './src/enterprise' : './src/enterprise-stubs',
+    edition === 'open' ? './src/enterprise-stubs' : './src/enterprise',
   );
+  // Strict MSSP edition gating: open & enterprise builds bind `@/app-entry`
+  // directly to `src/App.tsx` so zero bytes of `src/mssp/*` enter their bundle.
+  const appEntryTarget = path.resolve(
+    __dirname,
+    './src/App.tsx',
+  );
+  const msspApiTarget = (env.VITE_MSSP_API_URL ?? '').trim() || 'http://127.0.0.1:8443';
 
   // NAN-5798: opt-in Sentry (local/e2e builds). The DSN's origin joins
   // connect-src; NANO_SENTRY_SOURCEMAPS=1 emits HIDDEN source maps (no
@@ -152,10 +159,16 @@ export default defineConfig(({ mode }) => {
   // removes from the output, so .map files are never served.
   const sentryEnabled = Boolean((env.VITE_NANO_SENTRY_DSN ?? '').trim());
   const replayEnabled = isSentryReplayBuildEnabled(env);
-  const sentryOrigins = sentryConnectOrigin(env.VITE_NANO_SENTRY_DSN);
+  const sentryOrigins = [
+    ...new Set([
+      ...sentryConnectOrigin(env.VITE_NANO_SENTRY_DSN),
+      ...sentryConnectOrigin(env.VITE_SENTRY_DSN),
+    ]),
+  ];
   const hiddenSourcemaps = env.NANO_SENTRY_SOURCEMAPS === '1';
 
   return {
+  base: (env.VITE_BASE_PATH ?? '').trim() || '/',
   plugins: [
     sentryBuildStubPlugin(sentryEnabled, replayEnabled),
     cspPlugin(sentryOrigins, replayEnabled),
@@ -181,6 +194,7 @@ export default defineConfig(({ mode }) => {
     // Order matters: '@/enterprise' must come before '@' so the more
     // specific prefix wins.
     alias: [
+      { find: /^@\/app-entry$/, replacement: appEntryTarget },
       { find: /^@\/enterprise(\/|$)/, replacement: `${enterpriseTarget}$1` },
       { find: '@', replacement: path.resolve(__dirname, './src') },
     ],
@@ -201,6 +215,8 @@ export default defineConfig(({ mode }) => {
       // Mirrors nginx routing: search-specific paths → search service (3002),
       // everything else → main API (3000). This makes all requests same-origin
       // so cookie auth (Set-Cookie from login) works for Swagger UI etc.
+      '/api/mssp': msspApiTarget,
+      '/.well-known/mssp-jwks.json': msspApiTarget,
       '/api/search/history': 'http://localhost:3000',
       '/api/search/share': 'http://localhost:3000',
       '/api/search/shared': 'http://localhost:3000',

@@ -617,7 +617,7 @@ pub async fn resume_running_migration_jobs(
 
     let mut resumed = 0usize;
     for job in running_jobs {
-        if job.tenant_id != deployment_tenant {
+        if !job.tenant_id.eq_ignore_ascii_case(&deployment_tenant) {
             tracing::warn!(
                 job_id = %job.id,
                 job_tenant = %job.tenant_id,

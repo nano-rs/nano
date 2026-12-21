@@ -224,11 +224,13 @@ parser_vrl: |
       ocsf = {}
 
       if event_name == "ProcessRollup2" || event_name == "SyntheticProcessRollup2" || event_name == "WmiCreateProcess" {
-          # Process create. The NEW process is `process`; its launcher is
-          # `actor.process`.
+          # Process create. The NEW process is `process` (with `process.parent_process`
+          # populated alongside `actor.process` for parent-process search parity).
           activity_id = 1
           activity_name = "Launch"
-          ocsf.process = image_process
+          proc_out = image_process
+          if has_parent { proc_out.parent_process = parent_process }
+          ocsf.process = proc_out
           launcher = parent_process
           if !has_parent { launcher = { "pid": 0 } }
           ocsf.actor = { "process": launcher, "user": actor_user }

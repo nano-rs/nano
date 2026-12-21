@@ -92,7 +92,11 @@ pub async fn get_cloud_overview(
     );
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(mut cached) = cache.get_cached::<CloudOverview>(&cache_key).await {
+            if let Some(mut cached) = cache
+                .get_cached::<CloudOverview>(&cache_key)
+                .await
+                .filter(should_cache_cloud_overview)
+            {
                 crate::redact_gdpr_serde_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("cloud_overview_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
@@ -118,16 +122,18 @@ pub async fn get_cloud_overview(
         record_search_query("cloud_overview_nano_ocsf", duration_ms, result.is_ok());
         let mut response = result?;
         crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
-        if let Some(cache) = state.result_cache.as_ref() {
-            let cache = cache.clone();
-            let resp = response.clone();
-            let ttl_secs = super::search::nano_search_cache_ttl_secs(
-                request.time_range.end,
-                chrono::Utc::now(),
-            );
-            tokio::spawn(async move {
-                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
-            });
+        if should_cache_cloud_overview(&response) {
+            if let Some(cache) = state.result_cache.as_ref() {
+                let cache = cache.clone();
+                let resp = response.clone();
+                let ttl_secs = super::search::nano_search_cache_ttl_secs(
+                    request.time_range.end,
+                    chrono::Utc::now(),
+                );
+                tokio::spawn(async move {
+                    cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+                });
+            }
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
@@ -160,13 +166,43 @@ pub async fn get_cloud_overview(
     })?;
     crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
 
-    if let Some(cache) = state.result_cache.as_ref() {
-        let cache = cache.clone();
-        let resp = response.clone();
-        tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
-        });
+    if should_cache_cloud_overview(&response) {
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
     }
 
     Ok((crate::cache::cache_status_headers(false, None), Json(response)))
+}
+
+/// Never cache an empty cloud overview (or section with zero observed activity).
+pub(crate) fn should_cache_cloud_overview(resp: &CloudOverview) -> bool {
+    resp.header.events_total > 0
+        || !resp.header.providers.is_empty()
+        || !resp.accounts.is_empty()
+        || !resp.risky_principals.is_empty()
+        || !resp.anomalies.is_empty()
+        || !resp.service_health.is_empty()
+        || !resp.changes.is_empty()
+        || !resp.timeline.points.is_empty()
+}
+
+#[cfg(test)]
+mod cloud_overview_cache_guard_tests {
+    use super::should_cache_cloud_overview;
+    use nanosiem_core::search::CloudOverview;
+
+    #[test]
+    fn skips_empty_cloud_overview() {
+        let empty = CloudOverview::default();
+        assert!(!should_cache_cloud_overview(&empty));
+
+        let mut populated = CloudOverview::default();
+        populated.header.events_total = 42;
+        assert!(should_cache_cloud_overview(&populated));
+    }
 }

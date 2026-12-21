@@ -12,8 +12,11 @@
  * both React code (AuthContext) and non-React code (ApiClient, hooks).
  */
 
+import { enclaveStorageKey, registerEnclaveCleanup } from './enclave-isolation.ts';
+
 let accessToken: string | null = null;
 let expiresAt: number = 0;
+let cookieOnlySession = false;
 // NAN-5729: who the in-memory token belongs to, and a generation bumped
 // synchronously whenever that owner changes (user switch, logout). Async
 // work started under one session compares the generation after each await,
@@ -47,7 +50,22 @@ const DEMO_SESSION_KEY = 'nano_demo_session';
 export function setAccessToken(token: string, expiresInSeconds: number, ownerId: string): void {
   accessToken = token;
   expiresAt = Date.now() + expiresInSeconds * 1000;
+  cookieOnlySession = false;
   if (ownerId !== tokenOwnerId) changeOwner(ownerId);
+}
+
+/** Mark the active tab as authenticated strictly via an enclave HttpOnly cookie
+ * (e.g. MSSP pivot sessions issued on `Path=/t/<slug>/api` with no refresh token). */
+export function setCookieOnlySession(ownerId: string): void {
+  accessToken = null;
+  expiresAt = 0;
+  cookieOnlySession = true;
+  if (ownerId !== tokenOwnerId) changeOwner(ownerId);
+}
+
+/** True when the active session authenticates via an HttpOnly cookie rather than an in-memory bearer. */
+export function isCookieOnlySession(): boolean {
+  return cookieOnlySession;
 }
 
 /** Bumped whenever the token's user changes or the token is cleared. */
@@ -79,9 +97,12 @@ export function getAccessToken(): string | null {
 export function clearAccessToken(): void {
   accessToken = null;
   expiresAt = 0;
+  cookieOnlySession = false;
   if (tokenOwnerId !== null) changeOwner(null);
-  try { localStorage.removeItem(DEMO_SESSION_KEY); } catch { /* noop */ }
+  try { localStorage.removeItem(enclaveStorageKey(DEMO_SESSION_KEY)); } catch { /* noop */ }
 }
+
+registerEnclaveCleanup(clearAccessToken);
 
 // -- Demo session persistence (localStorage) --
 // Demo users don't have HttpOnly refresh cookies, so we persist their
@@ -101,8 +122,9 @@ const DEMO_SESSION_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
 /** Persist a demo session so it survives page reloads and tab closes. */
 export function persistDemoSession(token: string, refreshToken: string, _expiresInSeconds: number, user: unknown): void {
   try {
+    const key = enclaveStorageKey(DEMO_SESSION_KEY);
     // Preserve the original session expiry if resuming, otherwise set 72h from now
-    const existing = localStorage.getItem(DEMO_SESSION_KEY);
+    const existing = localStorage.getItem(key);
     const sessionExpiresAt = existing
       ? (JSON.parse(existing) as DemoSessionData).sessionExpiresAt || (Date.now() + DEMO_SESSION_TTL_MS)
       : Date.now() + DEMO_SESSION_TTL_MS;
@@ -113,18 +135,19 @@ export function persistDemoSession(token: string, refreshToken: string, _expires
       sessionExpiresAt,
       user,
     };
-    localStorage.setItem(DEMO_SESSION_KEY, JSON.stringify(data));
+    localStorage.setItem(key, JSON.stringify(data));
   } catch { /* noop — localStorage may be unavailable */ }
 }
 
 /** Restore a demo session from localStorage. Returns null if session expired or missing. */
 export function restoreDemoSession(): { accessToken: string; refreshToken: string; user: unknown } | null {
   try {
-    const raw = localStorage.getItem(DEMO_SESSION_KEY);
+    const key = enclaveStorageKey(DEMO_SESSION_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const data: DemoSessionData = JSON.parse(raw);
     if (Date.now() >= (data.sessionExpiresAt || 0)) {
-      localStorage.removeItem(DEMO_SESSION_KEY);
+      localStorage.removeItem(key);
       return null;
     }
     return { accessToken: data.accessToken, refreshToken: data.refreshToken, user: data.user };
@@ -136,7 +159,7 @@ export function restoreDemoSession(): { accessToken: string; refreshToken: strin
 /** Get the demo refresh token from localStorage for token refresh requests. */
 export function getDemoRefreshToken(): string | null {
   try {
-    const raw = localStorage.getItem(DEMO_SESSION_KEY);
+    const raw = localStorage.getItem(enclaveStorageKey(DEMO_SESSION_KEY));
     if (!raw) return null;
     const data: DemoSessionData = JSON.parse(raw);
     return data.refreshToken || null;

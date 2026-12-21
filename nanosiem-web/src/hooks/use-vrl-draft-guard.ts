@@ -19,6 +19,7 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
+import { enclaveStorageKey } from '@/lib/enclave-isolation';
 
 interface StoredDraft {
   base: string;
@@ -26,7 +27,7 @@ interface StoredDraft {
 }
 
 export function vrlDraftKey(id: string): string {
-  return `nano:log-source-vrl-draft:${id}`;
+  return enclaveStorageKey(`nano:log-source-vrl-draft:${id}`);
 }
 
 export function writeVrlDraft(id: string, base: string, vrl: string): void {

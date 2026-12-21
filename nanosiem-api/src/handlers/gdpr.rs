@@ -335,8 +335,17 @@ fn build_service(
     auth: &AuthContext,
 ) -> Result<AnonymizationService, (StatusCode, Json<GdprApiError>)> {
     // Carbon-17 P0-1: derive authoritative tenant scope from server-verified AuthContext
-    // so multi-tenant GDPR submissions, listings, and executions never cross tenant boundaries.
-    let tenant_id = crate::handlers::parsers_forge::derive_tenant_id(auth);
+    // so multi-tenant GDPR submissions, listings, and executions never cross tenant boundaries,
+    // failing closed with 403 Forbidden on malformed or conflicting `tenant:*` claims.
+    let tenant_id = crate::handlers::parsers_forge::try_derive_tenant_id(auth).map_err(|_| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(GdprApiError::new(
+                "invalid_tenant_scope",
+                "Invalid or conflicting tenant scope claim in authentication token",
+            )),
+        )
+    })?;
     Ok(
         AnonymizationService::new(state.pool.clone(), state.dual_pool.clone())
             .with_tenant_id(tenant_id),
@@ -414,7 +423,7 @@ impl TenantScope {
                 WHEN EXISTS (SELECT 1 FROM gdpr_erasure_tombstones t WHERE t.request_id = r.id)
                 THEN NOT EXISTS (
                     SELECT 1 FROM gdpr_erasure_tombstones t
-                     WHERE t.request_id = r.id AND btrim(t.tenant_id) <> $1)
+                     WHERE t.request_id = r.id AND lower(btrim(t.tenant_id)) <> $1)
                 ELSE $2
             END
         "#;
@@ -474,8 +483,10 @@ fn request_visible_to(
     if tombstone_tenants.is_empty() {
         return caller_is_deployment;
     }
+    let normalized_caller =
+        nanosiem_core::search::external_executor::normalize_gdpr_tenant_id(caller);
     tombstone_tenants.iter().all(|t| {
-        nanosiem_core::search::external_executor::normalize_gdpr_tenant_id(t) == caller
+        nanosiem_core::search::external_executor::normalize_gdpr_tenant_id(t) == normalized_caller
     })
 }
 
@@ -497,6 +508,13 @@ mod tenant_scope_tests {
     #[test]
     fn f016_own_tenant_request_is_visible() {
         assert!(request_visible_to("acme", false, &[" acme ".into()]));
+    }
+
+    #[test]
+    fn rc3_ws3_mixed_case_tombstone_and_caller_tenant_match() {
+        assert!(request_visible_to("acme", false, &[" Acme ".into()]));
+        assert!(request_visible_to("Acme", false, &["acme".into()]));
+        assert!(!request_visible_to("Acme", false, &["Globex".into()]));
     }
 
     #[test]

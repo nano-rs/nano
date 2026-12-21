@@ -1203,13 +1203,16 @@ pub async fn notify_proposal_event(
 
     let health_repo = HealthRepository::new(pool.clone());
     if let Err(err) = health_repo
-        .notify_admins(&HealthNotification {
-            notification_type: NotificationType::System,
-            title: title.clone(),
-            message: Some(message.clone()),
-            link: link.clone(),
-            metadata: metadata.clone(),
-        })
+        .notify_admins_for_tenant(
+            &proposal.tenant_id,
+            &HealthNotification {
+                notification_type: NotificationType::System,
+                title: title.clone(),
+                message: Some(message.clone()),
+                link: link.clone(),
+                metadata: metadata.clone(),
+            },
+        )
         .await
     {
         tracing::warn!(

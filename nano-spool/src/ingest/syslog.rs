@@ -133,7 +133,7 @@ where
 }
 
 /// Resolve the default syslog tenant ID from `NANO_OCSF_SYSLOG_TENANT_ID`, falling back to
-/// `NANO_TENANT_ID` and finally `"default"`.
+/// `NANO_ENCLAVE_ID`, then `NANO_TENANT_ID`, and finally `"default"`.
 pub fn resolve_syslog_tenant_id() -> String {
     resolve_syslog_tenant_id_from_lookup(|k| std::env::var(k).ok())
 }
@@ -144,11 +144,16 @@ where
     F: Fn(&str) -> Option<String>,
 {
     lookup(SYSLOG_TENANT_ID_ENV)
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .or_else(|| {
+            lookup("NANO_ENCLAVE_ID")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
             lookup(FALLBACK_TENANT_ID_ENV)
-                .map(|s| s.trim().to_string())
+                .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
@@ -5020,5 +5025,36 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), task_a1).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), task_a2).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), task_b).await;
+    }
+
+    #[test]
+    fn rc3_ws3_syslog_tenant_precedence_prefers_enclave_id_over_generic_tenant_id() {
+        let enclave = "11111111-2222-3333-4444-555555555555";
+        assert_eq!(
+            resolve_syslog_tenant_id_from_lookup(|k| match k {
+                "NANO_OCSF_SYSLOG_TENANT_ID" => Some("syslog-explicit".to_string()),
+                "NANO_ENCLAVE_ID" => Some(enclave.to_string()),
+                "NANO_TENANT_ID" => Some("default".to_string()),
+                _ => None,
+            }),
+            "syslog-explicit"
+        );
+        assert_eq!(
+            resolve_syslog_tenant_id_from_lookup(|k| match k {
+                "NANO_ENCLAVE_ID" => Some(format!("  {enclave}  ")),
+                "NANO_TENANT_ID" => Some("default".to_string()),
+                _ => None,
+            }),
+            enclave
+        );
+        assert_eq!(
+            resolve_syslog_tenant_id_from_lookup(|k| match k {
+                "NANO_ENCLAVE_ID" => Some("   ".to_string()),
+                "NANO_TENANT_ID" => Some("acme".to_string()),
+                _ => None,
+            }),
+            "acme"
+        );
+        assert_eq!(resolve_syslog_tenant_id_from_lookup(|_| None), DEFAULT_TENANT_ID);
     }
 }

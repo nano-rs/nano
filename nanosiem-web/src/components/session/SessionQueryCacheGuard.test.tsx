@@ -13,6 +13,12 @@ vi.mock('@/contexts/AuthContext', () => ({ useAuth: () => ({ user: auth.user }) 
 
 import { SessionQueryCacheGuard } from './SessionQueryCacheGuard';
 import { clearAccessToken, setAccessToken } from '@/lib/auth-token';
+import {
+  buildSearchCacheKey,
+  clearSearchResultCache,
+  getSearchResultCache,
+  setSearchResultCache,
+} from '@/lib/search-result-cache';
 
 afterEach(cleanup);
 
@@ -101,5 +107,35 @@ describe('SessionQueryCacheGuard', () => {
     expect(client.getQueryData(PRIVATE_LIST_KEY)).toEqual([{ id: 'nb_private' }]);
     expect(client.getQueryData(['detections'])).toEqual(['rules']);
     clearAccessToken();
+  });
+
+  it('clears the in-memory searchResultCache on logout and user switch (RC3 P1-1)', () => {
+    clearSearchResultCache();
+    const key = buildSearchCacheKey('*', {
+      type: 'custom',
+      start: new Date('2026-12-20T00:00:00.000Z'),
+      end: new Date('2026-12-20T01:00:00.000Z'),
+    }, 'piped', 'logs', { userId: 'u_a' });
+    setSearchResultCache(key, {
+      results: [{ id: 'ev-1' }],
+      histogramData: [],
+      serverFieldStats: null,
+      fieldStatsReduced: null,
+      totalCount: 1,
+      executionTimeMs: 5,
+      displayType: undefined,
+      columnOrder: undefined,
+      generatedSql: null,
+      costScore: null,
+      executedQuery: '*',
+      isAggregateQuery: false,
+      peakRowsScanned: 0,
+      cachedAt: Date.now(),
+    });
+    expect(getSearchResultCache(key)).toBeDefined();
+
+    const { rerenderAs } = setup('u_a');
+    rerenderAs('u_b');
+    expect(getSearchResultCache(key)).toBeUndefined();
   });
 });

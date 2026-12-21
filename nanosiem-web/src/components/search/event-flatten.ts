@@ -258,6 +258,29 @@ export function flattenUnmapped(
 }
 
 /**
+ * Return the deduplicated non-empty string representations of a primitive-only
+ * array (e.g. ClickHouse `Array(String)` columns such as `tags` or
+ * `http_request.url.categories`), or `null` when `value` is not a primitive
+ * array (scalars, plain objects, or arrays containing nested objects/arrays).
+ */
+export function extractDistinctPrimitiveArrayValues(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  if (!value.every((item) => item === null || item === undefined || typeof item !== 'object')) {
+    return null;
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (item === null || item === undefined) continue;
+    const str = String(item);
+    if (str === '' || seen.has(str)) continue;
+    seen.add(str);
+    out.push(str);
+  }
+  return out;
+}
+
+/**
  * Flatten a result row's field map into sorted `[key, value]` leaf entries,
  * expanding the OCSF `event` record and `unmapped` spill into dotted leaf paths,
  * dropping ClickHouse defaults / internal helper columns, and sorting by the
@@ -277,7 +300,8 @@ export function flattenEventFields(
   const topLevelKeys = prefix === '' ? new Set(Object.keys(fields)) : new Set<string>();
 
   for (const [key, value] of Object.entries(fields)) {
-    const fullKey = prefix ? `${prefix}_${key}` : key;
+    const isOcsfMetadata = isOcsf && (prefix === 'metadata' || prefix.startsWith('metadata.'));
+    const fullKey = prefix ? `${prefix}${isOcsfMetadata ? '.' : '_'}${key}` : key;
 
     if (prefix === '' && isOcsf && key === 'event') {
       const eventObj = getEventObject(fields);
@@ -369,6 +393,16 @@ export function flattenEventFields(
         }
       }
       result.push([displayKey, value]);
+    } else if (
+      isOcsfMetadata &&
+      value !== null &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      prefix.split('.').length < 6
+    ) {
+      result.push(
+        ...flattenEventFields(value as Record<string, unknown>, isOcsf, fullKey, promotedNames),
+      );
     } else {
       result.push([fullKey, value]);
     }

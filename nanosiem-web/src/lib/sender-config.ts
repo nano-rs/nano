@@ -313,12 +313,12 @@ every 5s {
 ` }),
   t({ id: 'curl-direct-ocsf', sender: 'curl', sender_name: 'curl', protocol: 'direct_ocsf', format: 'shell',
     title: 'Send a Direct OCSF 1.x test event',
-    description: 'Posts one pre-normalized OCSF 1.x JSON event directly to /v1/direct-ocsf using a direct_ocsf bearer token.',
+    description: 'Posts one pre-normalized OCSF 1.x Base Event directly to /v1/direct-ocsf using a direct_ocsf bearer token and current epoch-ms timestamp.',
     body: `
 curl -sS --fail-with-body "{{direct_ocsf_url}}" \\
   -H "Authorization: Bearer {{token}}" \\
   -H "Content-Type: application/x-ndjson" \\
-  -d '{"class_uid":0,"category_uid":0,"activity_id":0,"type_uid":0,"severity_id":1,"time":1700000000000,"metadata":{"version":"1.10.0"},"message":"hello direct ocsf"}'
+  -d '{"class_uid":0,"category_uid":0,"activity_id":0,"type_uid":0,"severity_id":1,"time":'"$(date +%s)000"',"metadata":{"version":"1.10.0"},"message":"hello direct ocsf"}'
 ` }),
   t({ id: 'cribl-direct-ocsf', sender: 'cribl', sender_name: 'Cribl Stream', protocol: 'direct_ocsf', format: 'text',
     title: 'Cribl Stream: Direct OCSF destination',

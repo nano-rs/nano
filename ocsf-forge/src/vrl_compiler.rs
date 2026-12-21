@@ -6080,6 +6080,8 @@ struct ParserYamlDoc<'a> {
     match_values: Vec<&'a str>,
     vendor: &'a str,
     product: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ocsf_auto_normalize: bool,
     parser_vrl: &'a str,
     samples: Vec<ParserYamlSample<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6089,6 +6091,15 @@ struct ParserYamlDoc<'a> {
 /// Render a full `parser.yaml` document (including deterministically sanitized golden
 /// `samples:` & `expect:` plus optional IR) via `serde_yaml`.
 pub fn render_parser_yaml(ir: &OcsfParserIr, parser_vrl: &str) -> Result<String> {
+    render_parser_yaml_with_auto_normalize(ir, parser_vrl, false)
+}
+
+/// Render a full `parser.yaml` document with optional `ocsf_auto_normalize: true` post-pass flag.
+pub fn render_parser_yaml_with_auto_normalize(
+    ir: &OcsfParserIr,
+    parser_vrl: &str,
+    ocsf_auto_normalize: bool,
+) -> Result<String> {
     let display_name = if ir.product_name.trim().is_empty() {
         format!("{} (OCSF)", ir.source_type)
     } else {
@@ -6124,6 +6135,7 @@ pub fn render_parser_yaml(ir: &OcsfParserIr, parser_vrl: &str) -> Result<String>
         match_values: vec![sanitized_ir.source_type.as_str()],
         vendor: &sanitized_ir.vendor_name,
         product: &sanitized_ir.product_name,
+        ocsf_auto_normalize,
         parser_vrl,
         samples,
         ir: Some(&sanitized_ir),

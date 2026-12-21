@@ -58,14 +58,40 @@ parser_vrl: |
       }
   }
 
-  # ---- time: Zeek ts is epoch seconds with fractional part ----
+  # ---- time: Zeek ts is epoch seconds (float) or ISO-8601 string ----
   time_ms = to_int(to_unix_timestamp(now(), unit: "milliseconds"))
   tsf = to_float(to_string(ev.ts) ?? "") ?? 0.0
-  if tsf > 0.0 { time_ms = to_int(floor(tsf * 1000.0)) }
+  if tsf > 0.0 {
+      time_ms = to_int(floor(tsf * 1000.0))
+  } else {
+      ts_s = string(ev.ts) ?? ""
+      if ts_s != "" {
+          t_iso, t_iso_err = parse_timestamp(ts_s, "%+")
+          if t_iso_err == null { time_ms = to_int(to_unix_timestamp(t_iso, unit: "milliseconds")) }
+      }
+  }
 
-  # ---- connection 5-tuple ----
+  # ---- connection 5-tuple (with files tx_hosts/rx_hosts and dhcp client_addr/server_addr fallbacks) ----
   src_ip = to_string(ev."id.orig_h") ?? ""
+  if src_ip == "" {
+      if is_array(ev.tx_hosts) {
+          src_ip = to_string(get(array!(ev.tx_hosts), [0]) ?? "") ?? ""
+      } else {
+          src_ip = to_string(ev.tx_hosts) ?? ""
+      }
+  }
+  if src_ip == "" { src_ip = to_string(ev.client_addr) ?? "" }
+
   dst_ip = to_string(ev."id.resp_h") ?? ""
+  if dst_ip == "" {
+      if is_array(ev.rx_hosts) {
+          dst_ip = to_string(get(array!(ev.rx_hosts), [0]) ?? "") ?? ""
+      } else {
+          dst_ip = to_string(ev.rx_hosts) ?? ""
+      }
+  }
+  if dst_ip == "" { dst_ip = to_string(ev.server_addr) ?? "" }
+
   src_port = to_int(to_string(ev."id.orig_p") ?? "") ?? 0
   dst_port = to_int(to_string(ev."id.resp_p") ?? "") ?? 0
   proto = downcase(to_string(ev.proto) ?? "")
@@ -86,8 +112,19 @@ parser_vrl: |
   pkts_out = to_int(to_string(ev.orig_pkts) ?? "") ?? 0
   pkts_in = to_int(to_string(ev.resp_pkts) ?? "") ?? 0
   dur_f = to_float(to_string(ev.duration) ?? "") ?? 0.0
-  duration_s = to_int(floor(dur_f))
+  duration_ms = to_int(round(dur_f * 1000.0))
   conn_state = to_string(ev.conn_state) ?? ""
+
+  # ---- file hashes with inferred algorithm_id (shared across files/pe/smb/ftp) ----
+  fhashes = []
+  fmd5 = downcase(to_string(ev.md5) ?? "")
+  fsha1 = downcase(to_string(ev.sha1) ?? "")
+  fsha256 = downcase(to_string(ev.sha256) ?? "")
+  fsha512 = downcase(to_string(ev.sha512) ?? "")
+  if fmd5 != "" { fhashes = push(fhashes, { "algorithm_id": 1, "algorithm": "MD5", "value": fmd5 }) }
+  if fsha1 != "" { fhashes = push(fhashes, { "algorithm_id": 2, "algorithm": "SHA-1", "value": fsha1 }) }
+  if fsha256 != "" { fhashes = push(fhashes, { "algorithm_id": 3, "algorithm": "SHA-256", "value": fsha256 }) }
+  if fsha512 != "" { fhashes = push(fhashes, { "algorithm_id": 4, "algorithm": "SHA-512", "value": fsha512 }) }
 
   severity_id = 1
   severity = "Informational"
@@ -207,26 +244,67 @@ parser_vrl: |
       }
       if length(dst) > 0 { .dst_endpoint = dst }
       if length(traffic) > 0 { .traffic = traffic }
-      if duration_s > 0 { .duration = duration_s }
+      if duration_ms > 0 { .duration = duration_ms }
       if service != "" && service != "-" { .app_protocol_name = service }
       if has_device { .device = device }
-      # TLS / certificate detail
+      # TLS / certificate detail -> OCSF 4001 `tls` object + unmapped breadcrumbs
       sni = to_string(ev.server_name) ?? ""
       if sni != "" { unmapped.tls_sni = sni }
       tlsv = to_string(ev.version) ?? ""
       if tlsv != "" && log_type == "ssl" { unmapped.tls_version = tlsv }
-      ja3 = to_string(ev.ja3) ?? ""
+      cipher = to_string(ev.cipher) ?? ""
+      ja3 = downcase(to_string(ev.ja3) ?? "")
       if ja3 != "" { unmapped.ja3 = ja3 }
-      subj = to_string(ev."certificate.subject") ?? ""
+      ja3s = downcase(to_string(ev.ja3s) ?? "")
+      subj = string(ev."certificate.subject") ?? ""
+      if subj == "" { subj = string(ev.subject) ?? "" }
       if subj != "" { unmapped.cert_subject = subj }
-      # file detail (files / pe) — 4001 defines no `file` attribute
+      issuer = string(ev."certificate.issuer") ?? ""
+      if issuer == "" { issuer = string(ev.issuer) ?? "" }
+      cserial = string(ev."certificate.serial") ?? ""
+      if cserial == "" { cserial = string(ev.serial) ?? "" }
+      if log_type == "ssl" || (tlsv != "" && log_type == "x509") || cipher != "" || ja3 != "" || ja3s != "" {
+          tls_ver = tlsv
+          if tls_ver == "" { tls_ver = "Unknown" }
+          tls_obj = { "version": tls_ver }
+          if cipher != "" { tls_obj.cipher = cipher }
+          if sni != "" { tls_obj.sni = sni }
+          if ja3 != "" { tls_obj.ja3_hash = { "algorithm_id": 1, "algorithm": "MD5", "value": ja3 } }
+          if ja3s != "" { tls_obj.ja3s_hash = { "algorithm_id": 1, "algorithm": "MD5", "value": ja3s } }
+          if subj != "" || issuer != "" {
+              cert_issuer = issuer
+              if cert_issuer == "" { cert_issuer = "unknown" }
+              cert_serial = cserial
+              if cert_serial == "" { cert_serial = "unknown" }
+              tls_obj.certificate = {
+                  "issuer": cert_issuer,
+                  "serial_number": cert_serial,
+                  "subject": subj
+              }
+          }
+          .tls = tls_obj
+      }
+      # file detail (files / pe) — 4001 defines no top-level `file` attribute,
+      # so preserve structured hashes + observables for searchability.
       fname = to_string(ev.filename) ?? ""
       if fname != "" { unmapped.file_name = fname }
-      fsha = to_string(ev.sha256) ?? ""
-      if fsha != "" {
-          unmapped.file_sha256 = fsha
-          obs = push(obs, { "name": "file.hashes.value", "type": "Fingerprint", "type_id": 30, "value": fsha })
+      if fmd5 != "" {
+          unmapped.file_md5 = fmd5
+          obs = push(obs, { "name": "file.hashes.value", "type": "Fingerprint", "type_id": 30, "value": fmd5 })
       }
+      if fsha1 != "" {
+          unmapped.file_sha1 = fsha1
+          obs = push(obs, { "name": "file.hashes.value", "type": "Fingerprint", "type_id": 30, "value": fsha1 })
+      }
+      if fsha256 != "" {
+          unmapped.file_sha256 = fsha256
+          obs = push(obs, { "name": "file.hashes.value", "type": "Fingerprint", "type_id": 30, "value": fsha256 })
+      }
+      if fsha512 != "" {
+          unmapped.file_sha512 = fsha512
+          obs = push(obs, { "name": "file.hashes.value", "type": "Fingerprint", "type_id": 30, "value": fsha512 })
+      }
+      if length(fhashes) > 0 { unmapped.file_hashes = fhashes }
       fmime = to_string(ev.mime_type) ?? ""
       if fmime != "" { unmapped.file_mime_type = fmime }
 
@@ -357,7 +435,12 @@ parser_vrl: |
           resp = { "code": code, "status": hstatus }
           rl = to_int(to_string(ev.response_body_len) ?? "") ?? 0
           if rl > 0 { resp.length = rl }
-          ct = to_string(ev.resp_mime_types) ?? ""
+          ct = ""
+          if is_array(ev.resp_mime_types) {
+              ct = to_string(get(array!(ev.resp_mime_types), [0]) ?? "") ?? ""
+          } else {
+              ct = to_string(ev.resp_mime_types) ?? ""
+          }
           if ct != "" { resp.content_type = ct }
           .http_response = resp
       }
@@ -559,7 +642,11 @@ parser_vrl: |
       st = to_string(ev.share_type) ?? ""
       if st != "" { .share_type = st }
       fname = to_string(ev.name) ?? ""
-      if fname != "" { .file = { "name": fname, "path": fname, "type_id": 1 } }
+      if fname != "" {
+          f_smb = { "name": fname, "path": fname, "type_id": 1 }
+          if length(fhashes) > 0 { f_smb.hashes = fhashes }
+          .file = f_smb
+      }
       if zaction != "" { unmapped.smb_action = zaction }
       if has_device { .device = device }
 
@@ -604,7 +691,11 @@ parser_vrl: |
       if cmd != "" { .command = cmd }
       if rcode > 0 { .codes = [rcode] }
       arg = to_string(ev.arg) ?? ""
-      if arg != "" { .file = { "name": arg, "path": arg, "type_id": 1 } }
+      if arg != "" {
+          f_ftp = { "name": arg, "path": arg, "type_id": 1 }
+          if length(fhashes) > 0 { f_ftp.hashes = fhashes }
+          .file = f_ftp
+      }
       zuser = to_string(ev.user) ?? ""
       if zuser != "" { .actor = { "user": { "name": zuser } } }
       rmsg = to_string(ev.reply_msg) ?? ""
@@ -709,6 +800,22 @@ parser_vrl: |
       zuser = to_string(ev.client) ?? ""
       if log_type == "ntlm" { zuser = to_string(ev.username) ?? "" }
       udomain = to_string(ev.domainname) ?? ""
+      if log_type == "kerberos" && zuser != "" {
+          if contains(zuser, "@") {
+              kp = split(zuser, "@", limit: 2)
+              zuser = string(kp[0]) ?? zuser
+              if udomain == "" && length(kp) == 2 { udomain = string(kp[1]) ?? "" }
+          } else if contains(zuser, "/") {
+              # Split on the LAST '/' so multi-component service principals like
+              # `host/dc01.corp.local/CORP.LOCAL` preserve `host/dc01.corp.local` as name
+              # and `CORP.LOCAL` as domain.
+              km, kmerr = parse_regex(zuser, r'^(?P<u>.+)/(?P<d>[^/]+)$')
+              if kmerr == null && km != null {
+                  zuser = string!(km.u)
+                  if udomain == "" { udomain = string!(km.d) }
+              }
+          }
+      }
       svc = to_string(ev.service) ?? ""
       success = to_string(ev.success) ?? ""
       auth_activity = 1
@@ -823,7 +930,17 @@ parser_vrl: |
           unmapped.intel_indicator = iv
           obs = push(obs, { "name": "finding_info.uid", "type": "Hostname", "type_id": 1, "value": iv })
       }
-      isrc = to_string(ev.sources) ?? ""
+      isrc = ""
+      if is_array(ev.sources) {
+          srcs = []
+          for_each(array!(ev.sources)) -> |_i, sv| {
+              sstr = to_string(sv) ?? ""
+              if sstr != "" { srcs = push(srcs, sstr) }
+          }
+          if length(srcs) > 0 { isrc = join!(srcs, ",") }
+      } else {
+          isrc = to_string(ev.sources) ?? ""
+      }
       if isrc != "" { unmapped.intel_sources = isrc }
       if has_device { .device = device }
 
@@ -941,7 +1058,8 @@ samples:
     activity_id: 4
     src_endpoint.ip: 10.10.1.55
     dst_endpoint.ip: 10.10.1.5
-    user.name: jsmith/CORP.LOCAL
+    user.name: jsmith
+    user.domain: CORP.LOCAL
     disposition_id: 1
 - raw: '{"_path":"notice","ts":1730281607.0,"uid":"CxNo333","id.orig_h":"203.0.113.9","id.orig_p":44001,"id.resp_h":"10.10.1.7","id.resp_p":445,"proto":"tcp","note":"Scan::Port_Scan","msg":"203.0.113.9 scanned at least 15 unique ports","sub":"remote","src":"203.0.113.9","dst":"10.10.1.7","peer_descr":"zeek-sensor-1","actions":["Notice::ACTION_LOG"],"suppress_for":3600.0,"node":"zeek-sensor-1"}
 

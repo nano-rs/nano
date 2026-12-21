@@ -12,6 +12,7 @@ import { sourceOnboardingPermission } from '@/lib/add-data-sources';
 import { reloadRouteChunk } from '@/lib/reload-route-chunk';
 import { inboxPathForLegacyCases } from '@/lib/inbox-links';
 import { QueryPreservingRedirect } from '@/components/routing/QueryPreservingRedirect';
+import { getEnclaveBasePath, registerEnclaveQueryClient } from '@/lib/enclave-isolation';
 
 // Helper to handle chunk load failures after deployments
 // When a new version is deployed, old chunk files may no longer exist
@@ -51,9 +52,9 @@ function LegacyAddDataRedirect() {
 // Previously this silently resolved to `{ default: undefined }`, which paints
 // a blank page with React error #306 at render time — hard to trace.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function lazyWithRetryNamed<T extends ComponentType<any>>(
-  importFn: () => Promise<{ [key: string]: T }>,
-  namedExport: string
+function lazyWithRetryNamed<K extends string, T extends ComponentType<any>>(
+  importFn: () => Promise<Record<K, T>>,
+  namedExport: K
 ): React.LazyExoticComponent<T> {
   return lazy(() =>
     importFn()
@@ -87,6 +88,10 @@ const queryClient = new QueryClient({
       retry: 1,
     },
   },
+});
+
+registerEnclaveQueryClient(() => {
+  queryClient.clear();
 });
 
 // Context providers and core components - keep eager
@@ -306,7 +311,7 @@ function SetupRedirect({ children }: { children: React.ReactNode }) {
 
     const checkSetupStatus = async () => {
       try {
-        const response = await fetch(`${API_BASE_URL}/api/setup/status`);
+        const response = await fetch(`${API_BASE_URL || getEnclaveBasePath()}/api/setup/status`);
         if (response.ok) {
           const status: SetupStatus = await response.json();
           // Need setup if not initialized AND no users exist
@@ -1422,7 +1427,7 @@ function App() {
       <ThemeProvider>
         {/* NAN-5698: one app-wide provider so no Tooltip can crash a route. */}
         <TooltipProvider>
-        <BrowserRouter>
+        <BrowserRouter basename={getEnclaveBasePath() || undefined}>
           <CapabilitiesProvider>
           <AuthProvider>
             {/* NAN-4606: pivt runs and action cards never outlive the session. */}

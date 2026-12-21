@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "./components/layout/left-nav.css";
 
 /* `dark:` utilities must fire under EVERY dark-appearance theme, not just
    `.dark`. Without `.matte` here, the ~395 `dark:` classes across the app would
@@ -279,6 +280,24 @@
   --pivt-accent-dim: color-mix(in srgb, var(--primary) 70%, var(--muted-foreground));
   --pivt-accent-bg: color-mix(in srgb, var(--pivt-accent) 10%, transparent);
   --pivt-accent-border: color-mix(in srgb, var(--pivt-accent) 28%, transparent);
+
+  /* MSSP Enclave Session Strip tokens — derived strictly from each theme's
+     --background, --foreground, --primary, --warning, and --destructive so the
+     strip follows all 11 themes with verified >= 4.5:1 text contrast. */
+  --mssp-strip-bg: color-mix(in srgb, var(--primary) 8%, var(--background));
+  --mssp-strip-bg-low: color-mix(in srgb, var(--warning) 12%, var(--background));
+  --mssp-strip-bg-ended: color-mix(in srgb, var(--destructive) 12%, var(--background));
+  --mssp-strip-fg2: color-mix(in srgb, var(--foreground) 94%, var(--background));
+  --mssp-strip-warn-fg: color-mix(in srgb, var(--warning) 48%, var(--foreground));
+  --mssp-strip-divider: color-mix(in srgb, var(--foreground) 20%, transparent);
+  --mssp-strip-border: color-mix(in srgb, var(--foreground) 10%, transparent);
+  --mssp-strip-btn-border: color-mix(in srgb, var(--foreground) 22%, transparent);
+  --mssp-strip-chip-bg: color-mix(in srgb, var(--foreground) 10%, transparent);
+}
+
+:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) {
+  --mssp-strip-fg2: color-mix(in srgb, var(--foreground) 80%, var(--background));
+  --mssp-strip-warn-fg: var(--warning);
 }
 
 @keyframes pivt-summon-pulse {

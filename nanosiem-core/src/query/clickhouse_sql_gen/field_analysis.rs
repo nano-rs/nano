@@ -10,16 +10,11 @@ use crate::query::ast::*;
 use std::collections::HashSet;
 
 /// NAN-1555: profile-aware field-name canonicalization for the collection
-/// helpers. Spans/metrics canonicalize through the profile (so `service_name`
-/// stays itself rather than becoming the UDM `cloud_service` alias); logs
-/// (UDM/OCSF) keep the exact free `normalize_field_name` alias map, byte-identical.
+/// helpers. Always delegates to `profile.canonicalize(field)` across all profiles
+/// (UDM, OCSF, Spans, Metrics) so dotted OCSF columns like `cloud.provider` are
+/// never mangled into UDM `cloud_provider`.
 fn canon_collect(field: &str, profile: &dyn crate::schema::SchemaProfile) -> String {
-    match profile.id() {
-        crate::schema::SchemaId::Spans | crate::schema::SchemaId::Metrics => {
-            profile.canonicalize(field).into_owned()
-        }
-        _ => normalize_field_name(field).to_string(),
-    }
+    profile.canonicalize(field).into_owned()
 }
 
 /// Analyze query to determine which fields are actually needed
@@ -705,10 +700,19 @@ fn collect_fields_from_command(
         }
         Command::Spath { input, path, .. } => {
             *needs_all = true;
-            // NAN-3327: JSON text in a scalar column — project the column.
-            if let Some(path) = path {
-                if super::helpers::spath_reads_column_text(profile, input.as_deref(), path) {
-                    fields.insert(canon_collect(input.as_deref().unwrap_or_default(), profile));
+            // NAN-3327 + 3.3: declare explicit `input=` field (promoted scalar or `unmapped.*`
+            // subcolumn) so slim / table-view projection preserves its backing column.
+            if let Some(inp) = input.as_deref() {
+                if !inp.is_empty() && !matches!(inp, "ext" | "event" | "unmapped") {
+                    if path.is_some()
+                        || super::helpers::spath_reads_column_text(
+                            profile,
+                            Some(inp),
+                            path.as_deref().unwrap_or_default(),
+                        )
+                    {
+                        fields.insert(canon_collect(inp, profile));
+                    }
                 }
             }
         }

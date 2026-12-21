@@ -206,9 +206,9 @@ impl ClickHouseSqlGenerator {
             return None;
         }
         let canonical = self.canonicalize_field(name);
-        (self.profile.is_array_field(canonical) || super::is_array_column(canonical)).then(|| {
+        (self.profile.is_array_field(canonical.as_ref()) || super::is_array_column(canonical.as_ref())).then(|| {
             UpstreamArray {
-                source: canonical.to_string(),
+                source: canonical.into_owned(),
                 split_by: self.stats_by_field_is_array(name),
             }
         })

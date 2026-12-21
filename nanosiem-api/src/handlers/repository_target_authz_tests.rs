@@ -542,4 +542,51 @@ mod held_grants {
             );
         }
     }
+
+    #[test]
+    fn grants_propagate_caller_tenant_and_rule_tag_authority_fail_closed() {
+        let jwt_with_roles = |roles: &[&str], perms: &[&str]| {
+            AuthContext::from_jwt(TokenClaims {
+                sid: None,
+                iss: DEFAULT_TOKEN_ISSUER.to_string(),
+                aud: DEFAULT_TOKEN_AUDIENCE.to_string(),
+                sub: Uuid::now_v7(),
+                roles: roles.iter().map(ToString::to_string).collect(),
+                permissions: perms.iter().map(ToString::to_string).collect(),
+                exp: chrono::Utc::now().timestamp() + 60,
+                iat: chrono::Utc::now().timestamp(),
+                jti: Uuid::now_v7(),
+                purpose: "access".to_string(),
+            })
+        };
+
+        // Unscoped settings:system admin -> rule tenant tag authority granted.
+        let platform = held_target_grants(&jwt_with_roles(&["admin"], &[permissions::SETTINGS_SYSTEM]));
+        assert_eq!(platform.caller_tenant(), None);
+        assert!(platform.can_manage_rule_tenant_tags());
+
+        // Unscoped editor without settings:system -> NO rule tenant tag authority.
+        let editor = held_target_grants(&jwt_with_roles(&["editor"], &[permissions::DETECTIONS_CREATE]));
+        assert_eq!(editor.caller_tenant(), None);
+        assert!(!editor.can_manage_rule_tenant_tags());
+
+        // Scoped tenant caller EVEN WITH settings:system -> NO rule tenant tag authority!
+        let scoped = held_target_grants(&jwt_with_roles(
+            &["tenant:acme"],
+            &[permissions::SETTINGS_SYSTEM, permissions::DETECTIONS_CREATE],
+        ));
+        assert_eq!(scoped.caller_tenant(), Some("acme"));
+        assert!(!scoped.can_manage_rule_tenant_tags());
+
+        // Conflicting/malformed tenant claim -> sentinel propagated, authority denied.
+        let malformed = held_target_grants(&jwt_with_roles(
+            &["tenant:acme", "tenant:globex"],
+            &[permissions::SETTINGS_SYSTEM],
+        ));
+        assert_eq!(
+            malformed.caller_tenant(),
+            Some(nanosiem_core::auth::INVALID_TENANT_SENTINEL)
+        );
+        assert!(!malformed.can_manage_rule_tenant_tags());
+    }
 }

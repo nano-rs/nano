@@ -12,6 +12,7 @@
 
 import { ORIGIN_HEADER, takeRequestOrigin } from './request-origin';
 import { getServiceUrl, API_BASE_URL } from './utils';
+import { resolveEnclaveUrl } from '../enclave-isolation';
 import { getAccessToken as getInMemoryToken } from '../auth-token';
 import { sessionCredentials } from '../session-credentials';
 import { authenticatedFetch } from '../authenticated-fetch';
@@ -367,7 +368,7 @@ class ApiClient {
     this._melod = new MelodApi(
       this.request.bind(this),
       this.getAccessToken.bind(this),
-      this.baseUrl
+      baseUrl === API_BASE_URL ? getServiceUrl('/api/melod') : this.baseUrl
     );
     this._core = new CoreApi(this.request.bind(this));
     this._tuning = new TuningAPI();
@@ -377,7 +378,7 @@ class ApiClient {
     this._notebooks = new NotebooksApi(
       this.request.bind(this),
       this.getAccessToken.bind(this),
-      this.baseUrl
+      baseUrl === API_BASE_URL ? getServiceUrl('/api/notebooks') : this.baseUrl
     );
     // NAN-5131: deploys outlast the default 60 s client timeout.
     const longRequest = <T,>(endpoint: string, options: RequestInit, timeoutMs: number) =>
@@ -724,7 +725,7 @@ class ApiClient {
 
         // Handle IP_DENIED — redirect to deny page instead of login
         if (error.code === 'IP_DENIED' && typeof window !== 'undefined') {
-          window.location.href = '/denied';
+          window.location.href = resolveEnclaveUrl('/denied');
           // Throw to halt further execution
           throw new ApiClientError(error.message || fallbackMsg, 'IP_DENIED');
         }
@@ -2069,8 +2070,15 @@ class ApiClient {
     sampleLog: string,
     extensionVrl?: string,
     logSourceId?: string,
+    ocsfAutoNormalize?: boolean,
   ): Promise<import('./types').LogSourceTestResult> {
-    return this._logSources.testLogSourceVrl(vrlCode, sampleLog, extensionVrl, logSourceId);
+    return this._logSources.testLogSourceVrl(
+      vrlCode,
+      sampleLog,
+      extensionVrl,
+      logSourceId,
+      ocsfAutoNormalize,
+    );
   }
 
   async testLogSourceVrlLive(vrlCode: string, sourceType: string, currentVrl?: string, limit?: number): Promise<import('./types').LiveTestResult[]> {

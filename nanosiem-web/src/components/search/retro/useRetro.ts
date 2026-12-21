@@ -19,6 +19,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '@/lib/api';
+import { registerEnclaveCleanup } from '@/lib/enclave-isolation';
 import type { CacheMeta } from '@/lib/api';
 import { useReportPhase2Status } from '../footer-reporter';
 import { useIsLiveRun } from '../live-run-context';
@@ -72,11 +73,13 @@ interface CachedPage {
 const pageCache = new Map<string, CachedPage>();
 const inflight = new Map<string, Promise<RetroResponse>>();
 
-/** Clear the module-level page-0 cache (used by unit tests for clean isolation). */
+/** Clear the module-level page-0 cache (used by unit tests and enclave resets for clean isolation). */
 export function clearRetroPageCache(): void {
   pageCache.clear();
   inflight.clear();
 }
+
+registerEnclaveCleanup(clearRetroPageCache);
 
 /** Bound the cache so a long session with many distinct retro queries can't
  * grow it without limit. Entries are evicted on stale-read (TTL) but ones never

@@ -169,6 +169,11 @@ pub struct ParserYaml {
     /// offset (D10; e.g. `"+02:00"`, `"-05:00"`, `"America/New_York"`, `"EST"`, `"UTC"`).
     #[serde(default)]
     pub default_timezone: Option<String>,
+    /// Opt-in automatic Rust post-VRL OCSF normalization (`ocsf_derive` + `ocsf_cast` +
+    /// `unmapped` spill) so custom parsers only map core fields without enum/profile/cleanup
+    /// boilerplate.
+    #[serde(default)]
+    pub ocsf_auto_normalize: bool,
 }
 
 fn parser_yaml_allows_base_event(yaml: &ParserYaml) -> bool {
@@ -303,6 +308,10 @@ pub struct ParserInfo {
     /// `"v<rev>:<sha256_8>"` for forged/hot-swapped parsers; B7/D15).
     #[serde(default)]
     pub parser_revision: String,
+    /// True when automatic Rust post-VRL OCSF normalization (`ocsf_derive` + `ocsf_cast` +
+    /// `unmapped` spill) is enabled for this parser.
+    #[serde(default)]
+    pub ocsf_auto_normalize: bool,
 }
 
 /// Optional metadata supplied when hot-swapping a compiled parser (used by `forge_bridge` and `pipeline_control`).
@@ -328,6 +337,9 @@ pub struct HotSwapParserMetadata {
     /// MUST stay `false` for all non-repair auto-forged parser creations/promotions so `P0-4`
     /// built-in collision protection remains strictly enforced.
     pub allow_tenant_builtin_override: bool,
+    /// Enable automatic Rust post-VRL OCSF normalization (`ocsf_derive` + `ocsf_cast` +
+    /// `unmapped` spill) on events produced by this parser.
+    pub ocsf_auto_normalize: bool,
 }
 
 /// Rolling per-parser schema-drift telemetry snapshot exposed by [`ParserRegistry`].
@@ -1945,11 +1957,11 @@ impl RegistrySnapshot {
     /// an earlier version of the same `(tenant_id, name)` so removed aliases never linger.
     fn insert_tenant_pipeline(&mut self, tenant_id: &str, parser: Arc<CompiledParser>) {
         let name_key = parser.info.name.to_ascii_lowercase();
-        let tid = tenant_id.to_string();
+        let tid = tenant_id.trim().to_ascii_lowercase();
 
         // Purge any previous match aliases owned by this `(tenant_id, name_key)`.
         self.by_tenant_pipeline_match.retain(|(t, _), bucket| {
-            if t != tenant_id {
+            if t != &tid {
                 return true;
             }
             bucket.retain(|p| !p.info.name.eq_ignore_ascii_case(&name_key));
@@ -1998,10 +2010,11 @@ impl RegistrySnapshot {
         tenant_id: &str,
         name_lc: &str,
     ) -> Option<Arc<CompiledParser>> {
-        let key = (tenant_id.to_string(), name_lc.to_string());
+        let tid = tenant_id.trim().to_ascii_lowercase();
+        let key = (tid.clone(), name_lc.to_string());
         let removed = self.by_tenant_pipeline_name.remove(&key)?;
         self.by_tenant_pipeline_match.retain(|(t, _), bucket| {
-            if t != tenant_id {
+            if t != &tid {
                 return true;
             }
             bucket.retain(|p| !p.info.name.eq_ignore_ascii_case(name_lc));
@@ -2010,16 +2023,21 @@ impl RegistrySnapshot {
         let still_has = self
             .by_tenant_pipeline_name
             .keys()
-            .any(|(t, _)| t == tenant_id);
+            .any(|(t, _)| t == &tid);
         if !still_has {
-            self.pipeline_tenants.remove(tenant_id);
+            self.pipeline_tenants.remove(&tid);
         }
         Some(removed)
     }
 
     #[inline]
     fn tenant_has_any_pipeline(&self, tenant_id: &str) -> bool {
-        self.pipeline_tenants.contains(tenant_id)
+        let tid = tenant_id.trim();
+        if tid.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.pipeline_tenants.contains(&tid.to_ascii_lowercase())
+        } else {
+            self.pipeline_tenants.contains(tid)
+        }
     }
 
     /// Look up an active tenant-scoped pipeline override for `(tenant_id, hint)`, also matching
@@ -2031,14 +2049,14 @@ impl RegistrySnapshot {
         hint: &str,
         raw: &str,
     ) -> Option<&Arc<CompiledParser>> {
-        if !self.pipeline_tenants.contains(tenant_id) {
+        if !self.tenant_has_any_pipeline(tenant_id) {
             return None;
         }
         let key = hint.trim().to_ascii_lowercase();
         if key.is_empty() {
             return None;
         }
-        let tid = tenant_id.to_string();
+        let tid = tenant_id.trim().to_ascii_lowercase();
         if let Some(exact) = self.by_tenant_pipeline_name.get(&(tid.clone(), key.clone())) {
             return Some(exact);
         }
@@ -2084,10 +2102,11 @@ impl RegistrySnapshot {
         tenant_id: &str,
         name_lc: &str,
     ) -> Option<(Arc<CompiledParser>, Vec<(String, FingerprintBinding)>)> {
-        let key = (tenant_id.to_string(), name_lc.to_string());
+        let tid = tenant_id.trim().to_ascii_lowercase();
+        let key = (tid.clone(), name_lc.to_string());
         let parser = self.by_tenant_name.remove(&key)?;
         self.by_tenant_match.retain(|(t, _), bucket| {
-            if t != tenant_id {
+            if t != &tid {
                 return true;
             }
             bucket.retain(|p| !p.info.name.eq_ignore_ascii_case(name_lc));
@@ -2095,7 +2114,7 @@ impl RegistrySnapshot {
         });
         let mut removed_fps = Vec::new();
         self.by_tenant_fingerprint.retain(|(t, fp), bindings| {
-            if t != tenant_id {
+            if t != &tid {
                 return true;
             }
             bindings.retain(|b| {
@@ -2213,7 +2232,7 @@ impl RegistrySnapshot {
 
     fn insert_tenant_parser(&mut self, tenant_id: &str, parser: Arc<CompiledParser>) {
         let name_key = parser.info.name.to_ascii_lowercase();
-        let tid = tenant_id.to_string();
+        let tid = tenant_id.trim().to_ascii_lowercase();
         self.by_tenant_name
             .insert((tid.clone(), name_key.clone()), Arc::clone(&parser));
 
@@ -2363,7 +2382,7 @@ impl RegistrySnapshot {
         if let Some(pipe) = self.resolve_tenant_pipeline(tenant_id, &key, raw) {
             return Some(pipe);
         }
-        let tid = tenant_id.to_string();
+        let tid = tenant_id.trim().to_ascii_lowercase();
         if let Some(exact) = self.by_tenant_name.get(&(tid.clone(), key.clone())) {
             return Some(exact);
         }
@@ -2467,10 +2486,16 @@ fn disambiguate_candidates<'a>(
     raw: &str,
 ) -> Option<&'a Arc<CompiledParser>> {
     let trimmed = raw.trim_start();
-    let is_xml = trimmed.starts_with("<Event")
-        || trimmed.starts_with("<?xml")
-        || trimmed.starts_with("<event");
     let is_json = trimmed.starts_with('{');
+    let has_xml_envelope = |s: &str| {
+        crate::ingest::fingerprint::find_event_open_tag(s).is_some_and(|ev_pos| {
+            crate::ingest::fingerprint::has_valid_windows_xml_envelope(&s[ev_pos..])
+        })
+    };
+    let is_xml = !is_json
+        && (crate::ingest::fingerprint::starts_with_event_open_tag(trimmed)
+            || trimmed.starts_with("<?xml")
+            || has_xml_envelope(trimmed));
 
     if is_xml {
         if let Some(c) = candidates
@@ -2869,6 +2894,7 @@ impl ParserRegistry {
                         tenant_scope: None,
                         default_timezone,
                         parser_revision,
+                        ocsf_auto_normalize: parsed_yaml.ocsf_auto_normalize,
                     };
                     let warmup_target = self.baseline_warmup_events();
                     let compiled = Arc::new(CompiledParser {
@@ -3203,20 +3229,20 @@ impl ParserRegistry {
     ///
     /// Returns `Some(new_generation)` if a pipeline entry was removed, or `None` if absent.
     pub fn remove_pipeline_parser(&self, tenant_id: &str, name: &str) -> Option<u64> {
-        let tid = tenant_id.trim();
+        let tid = tenant_id.trim().to_ascii_lowercase();
         let name_lc = name.trim().to_ascii_lowercase();
         if tid.is_empty() || name_lc.is_empty() {
             return None;
         }
         let mut removed_gen: Option<u64> = None;
         self.snapshot.rcu(|current| {
-            let key = (tid.to_string(), name_lc.clone());
+            let key = (tid.clone(), name_lc.clone());
             if !current.by_tenant_pipeline_name.contains_key(&key) {
                 removed_gen = None;
                 return Arc::clone(current);
             }
             let mut next = (**current).clone();
-            let _ = next.remove_tenant_pipeline(tid, &name_lc);
+            let _ = next.remove_tenant_pipeline(&tid, &name_lc);
             next.generation += 1;
             removed_gen = Some(next.generation);
             Arc::new(next)
@@ -3236,12 +3262,15 @@ impl ParserRegistry {
     /// List active tenant-scoped pipeline overrides (optionally filtered to `tenant_filter`),
     /// sorted by `(tenant_scope, name)`.
     pub fn list_pipeline_parsers(&self, tenant_filter: Option<&str>) -> Vec<ParserInfo> {
-        let filter = tenant_filter.map(str::trim).filter(|s| !s.is_empty());
+        let filter = tenant_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
         let snap = self.snapshot.load();
         let mut out: Vec<ParserInfo> = snap
             .by_tenant_pipeline_name
             .iter()
-            .filter(|((tid, _), _)| filter.is_none_or(|f| f == tid))
+            .filter(|((tid, _), _)| filter.as_deref().is_none_or(|f| f == tid))
             .map(|(_, p)| p.info.clone())
             .collect();
         out.sort_by(|a, b| a.tenant_scope.cmp(&b.tenant_scope).then_with(|| a.name.cmp(&b.name)));
@@ -3301,7 +3330,7 @@ impl ParserRegistry {
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .map(str::to_owned);
+            .map(str::to_ascii_lowercase);
         if meta.is_pipeline && explicit_tenant_scope.is_none() {
             return Err("tenant_scope is required for pipeline overrides".to_string());
         }
@@ -3471,6 +3500,7 @@ impl ParserRegistry {
                     tenant_scope: effective_tenant_scope.clone(),
                     default_timezone,
                     parser_revision,
+                    ocsf_auto_normalize: meta.ocsf_auto_normalize,
                 },
                 ocsf_version: parsed_ver,
                 default_tz_offset,
@@ -3642,10 +3672,11 @@ impl ParserRegistry {
         parser_name: &str,
     ) -> Result<u64, String> {
         let name_lc = parser_name.to_ascii_lowercase();
+        let tid_lc = tenant_id.trim().to_ascii_lowercase();
         let snap = self.snapshot.load();
         let Some(parser) = snap
             .by_tenant_name
-            .get(&(tenant_id.to_string(), name_lc.clone()))
+            .get(&(tid_lc.clone(), name_lc.clone()))
             .or_else(|| snap.by_name.get(&name_lc))
         else {
             return Err(format!("parser `{parser_name}` is not loaded in registry"));
@@ -3661,7 +3692,7 @@ impl ParserRegistry {
             new_gen = next.generation;
             let entry = next
                 .by_tenant_fingerprint
-                .entry((tenant_id.to_string(), fingerprint.to_string()))
+                .entry((tid_lc.clone(), fingerprint.to_string()))
                 .or_default();
             entry.insert(binding.clone());
             distinct_parsers = entry
@@ -3699,7 +3730,7 @@ impl ParserRegistry {
             if t.is_empty() {
                 DEFAULT_TENANT_ID.to_string()
             } else {
-                t.to_string()
+                t.to_ascii_lowercase()
             }
         };
         let name_lc = parser_name.trim().to_ascii_lowercase();
@@ -3787,7 +3818,7 @@ impl ParserRegistry {
             if t.is_empty() {
                 DEFAULT_TENANT_ID.to_string()
             } else {
-                t.to_string()
+                t.to_ascii_lowercase()
             }
         };
         let name_lc = parser_name.trim().to_ascii_lowercase();
@@ -3820,16 +3851,16 @@ impl ParserRegistry {
         let tid = {
             let t = tenant_id.trim();
             if t.is_empty() {
-                DEFAULT_TENANT_ID
+                DEFAULT_TENANT_ID.to_string()
             } else {
-                t
+                t.to_ascii_lowercase()
             }
         };
         let name_lc = parser_name.trim().to_ascii_lowercase();
         self.snapshot
             .load()
             .disabled_tenant_parsers
-            .contains_key(&(tid.to_string(), name_lc))
+            .contains_key(&(tid, name_lc))
     }
 
     /// Returns `true` if `(tenant_id, parser_name)` is currently loaded and active in the
@@ -3838,9 +3869,9 @@ impl ParserRegistry {
         let tid = {
             let t = tenant_id.trim();
             if t.is_empty() {
-                DEFAULT_TENANT_ID
+                DEFAULT_TENANT_ID.to_string()
             } else {
-                t
+                t.to_ascii_lowercase()
             }
         };
         let name_lc = parser_name.trim().to_ascii_lowercase();
@@ -3850,7 +3881,7 @@ impl ParserRegistry {
         self.snapshot
             .load()
             .by_tenant_name
-            .get(&(tid.to_string(), name_lc))
+            .get(&(tid, name_lc))
             .is_some_and(|p| p.info.auto_forged && !p.info.is_pipeline)
     }
 
@@ -4525,8 +4556,10 @@ impl ParserRegistry {
                                     let cand = snap
                                         .resolve_tenant_pipeline(tenant_id, pname, &effective_raw)
                                         .or_else(|| {
-                                            snap.by_tenant_name
-                                                .get(&(tenant_id.to_string(), pname.to_string()))
+                                            snap.by_tenant_name.get(&(
+                                                tenant_id.trim().to_ascii_lowercase(),
+                                                pname.to_string(),
+                                            ))
                                         })
                                         .or_else(|| snap.by_name.get(pname));
                                     if let Some(p) = cand {
@@ -4546,7 +4579,7 @@ impl ParserRegistry {
 
                             if let Some(bindings) = snap
                                 .by_tenant_fingerprint
-                                .get(&(tenant_id.to_string(), fp.clone()))
+                                .get(&(tenant_id.trim().to_ascii_lowercase(), fp.clone()))
                             {
                                 // If tenant has active bindings for this fingerprint, resolve
                                 // strictly within the tenant scope (do NOT fall through to global
@@ -4766,6 +4799,23 @@ impl ParserRegistry {
             Ok(mut payload) => {
                 compiled.parsed_count.fetch_add(1, Ordering::Relaxed);
                 self.vrl_events.fetch_add(1, Ordering::Relaxed);
+
+                if compiled.info.ocsf_auto_normalize {
+                    let contract = if compiled.info.ocsf_version.starts_with("1.9") {
+                        ocsf_forge::OcsfContract::v1_9_0()
+                    } else {
+                        ocsf_forge::OcsfContract::v1_10_0()
+                    };
+                    ocsf_forge::ocsf_normalize::normalize_ocsf_event_in_place_with_hints(
+                        &mut payload,
+                        contract,
+                        ocsf_forge::OcsfNormalizeOptions::all(),
+                        ocsf_forge::OcsfNormalizeHints {
+                            vendor_name: compiled.info.vendor.as_deref(),
+                            product_name: compiled.info.product.as_deref(),
+                        },
+                    );
+                }
 
                 let class_uid = extract_class_uid(&payload);
                 // Never push raw unredacted inputs into drift sample buffers for tenant pipelines
@@ -6220,17 +6270,30 @@ impl IngestTimeZone {
     }
 
     /// The VRL runtime zone, so `parse_timestamp` inside a parser also reads zone-less input in
-    /// this zone. Fixed offsets map to `Etc/GMT` names when whole hours; others fall back to UTC.
+    /// this zone. Fixed offsets map to `Etc/GMT` names when whole hours, or permanent non-DST IANA
+    /// zones for common half/quarter-hour offsets (`+05:30`, `+05:45`, `+06:30`, `+04:30`, `+09:30`,
+    /// `+08:45`, `+03:30`, `-09:30`); unsupported sub-hour offsets fall back to UTC.
     pub fn vrl_timezone(&self) -> Option<TimeZone> {
         match self {
             Self::Named(tz) => Some(TimeZone::Named(*tz)),
             Self::Fixed(o) => {
                 let secs = o.local_minus_utc();
                 if secs == 0 {
-                    return None;
+                    return Some(TimeZone::Named(chrono_tz::Tz::UTC));
                 }
                 if secs % 3600 != 0 {
-                    return None;
+                    let tz = match secs {
+                        12_600 => chrono_tz::Asia::Tehran,       // +03:30 (fixed since 2022)
+                        16_200 => chrono_tz::Asia::Kabul,        // +04:30
+                        19_800 => chrono_tz::Asia::Kolkata,      // +05:30 (IST)
+                        20_700 => chrono_tz::Asia::Kathmandu,    // +05:45 (NPT)
+                        23_400 => chrono_tz::Asia::Yangon,       // +06:30 (MMT)
+                        31_500 => chrono_tz::Australia::Eucla,   // +08:45
+                        34_200 => chrono_tz::Australia::Darwin,  // +09:30 (ACST, no DST)
+                        -34_200 => chrono_tz::Pacific::Marquesas, // -09:30
+                        _ => return None,
+                    };
+                    return Some(TimeZone::Named(tz));
                 }
                 // POSIX Etc/GMT names have the inverted sign: UTC+9 is Etc/GMT-9.
                 let name = format!("Etc/GMT{:+}", -(secs / 3600));
@@ -6606,9 +6669,19 @@ fn extract_and_repair_time_with_offset(
     fallback_time_ms: i64,
     default_offset: Option<IngestTimeZone>,
 ) -> i64 {
-    // Unix-seconds heuristic window: 1990-01-01 .. 2100-01-01.
+    // Epoch-magnitude heuristic windows covering 1990-01-01 .. 2100-01-01:
+    //   seconds:      10^9   -> * 1_000
+    //   milliseconds: 10^12  -> as-is
+    //   microseconds: 10^15  -> / 1_000
+    //   nanoseconds:  10^18  -> / 1_000_000
+    // Values outside these windows (e.g. 1970 or 2099 clock-skew traps) pass through untouched for
+    // `enforce_clock_skew`.
     const MIN_VALID_SECS: i64 = 631_152_000;
     const MAX_VALID_SECS: i64 = 4_102_444_800;
+    const MIN_VALID_US: i64 = MIN_VALID_SECS * 1_000_000;
+    const MAX_VALID_US: i64 = MAX_VALID_SECS * 1_000_000;
+    const MIN_VALID_NS: i64 = MIN_VALID_SECS * 1_000_000_000;
+    const MAX_VALID_NS: i64 = MAX_VALID_SECS * 1_000_000_000;
 
     // A string or fractional `time` is always rewritten as integer epoch ms.
     let had_non_integer_time = payload
@@ -6622,6 +6695,10 @@ fn extract_and_repair_time_with_offset(
                     if (MIN_VALID_SECS as f64..=MAX_VALID_SECS as f64).contains(&f) {
                         // Scale before rounding so fractional seconds keep their milliseconds.
                         (f * 1_000.0).round() as i64
+                    } else if (MIN_VALID_US as f64..=MAX_VALID_US as f64).contains(&f) {
+                        (f / 1_000.0).round() as i64
+                    } else if (MIN_VALID_NS as f64..=MAX_VALID_NS as f64).contains(&f) {
+                        (f / 1_000_000.0).round() as i64
                     } else {
                         f as i64
                     }
@@ -6636,6 +6713,8 @@ fn extract_and_repair_time_with_offset(
     let repaired = match raw_t {
         None | Some(0) => fallback_time_ms,
         Some(t) if (MIN_VALID_SECS..=MAX_VALID_SECS).contains(&t) => t.saturating_mul(1_000),
+        Some(t) if (MIN_VALID_US..=MAX_VALID_US).contains(&t) => t / 1_000,
+        Some(t) if (MIN_VALID_NS..=MAX_VALID_NS).contains(&t) => t / 1_000_000,
         Some(t) => t,
     };
 
@@ -8034,6 +8113,7 @@ parser_vrl: |
                 baseline_unmapped_keys: Some(HashSet::from(["base_ok".to_string()])),
                 baseline_warmup_events: Some(1),
                 allow_tenant_builtin_override: false,
+                ocsf_auto_normalize: false,
             },
         )
         .expect("register");
@@ -8072,5 +8152,70 @@ parser_vrl: |
 
         // 3. Zero budget returns empty immediately without panicking.
         assert!(reg.drift_snapshots_for_tenant(None, 0).is_empty());
+    }
+
+    #[test]
+    fn ocsf_auto_normalize_minimal_vrl_end_to_end() {
+        let reg = ParserRegistry::new();
+        let vrl = r#"
+. = parse_json!(.message)
+.class_uid = 3002
+.activity_id = 1
+.status = if .result == "ok" { "Success" } else { "Failure" }
+.disposition = "allow"
+.user.name = del(.username)
+.service.name = "acme-vpn"
+.src_endpoint.ip = del(.client_ip)
+.src_endpoint.port = del(.client_port)
+.time = del(.ts)
+"#;
+        let prog = compile_vrl(vrl).expect("compile minimal VRL");
+        reg.try_hot_swap_compiled_parser_with_metadata(
+            "acme_vpn_minimal_ocsf",
+            prog,
+            vrl.len(),
+            "1.10.0",
+            &["acme_vpn_minimal".to_string()],
+            None,
+            HotSwapParserMetadata {
+                tenant_scope: Some("default".to_string()),
+                category: Some("iam".to_string()),
+                vendor: Some("Acme".to_string()),
+                product: Some("VPN".to_string()),
+                auto_forged: true,
+                ocsf_auto_normalize: true,
+                ..HotSwapParserMetadata::default()
+            },
+        )
+        .expect("register minimal parser");
+
+        let raw = r#"{"ts":"2026-12-18T15:00:00Z","username":"jdoe","client_ip":"10.1.2.3","client_port":"51422","result":"ok","tenant_tag":"prod-us"}"#;
+        let rec = reg.parse_raw_for_tenant(
+            "default",
+            Some("acme_vpn_minimal"),
+            raw,
+            1_797_606_005_000,
+            1,
+        );
+
+        assert_eq!(rec.class_uid, 3002);
+        assert_eq!(rec.event_time_ms, 1_797_606_000_000);
+        assert_eq!(rec.payload["category_uid"], 3);
+        assert_eq!(rec.payload["class_name"], "Authentication");
+        assert_eq!(rec.payload["activity_name"], "Logon");
+        assert_eq!(rec.payload["type_uid"], 300201);
+        assert_eq!(rec.payload["status_id"], 1);
+        assert_eq!(rec.payload["disposition_id"], 1);
+        assert_eq!(rec.payload["src_endpoint"]["port"], 51422);
+        assert_eq!(rec.payload["metadata"]["product"]["vendor_name"], "Acme");
+        assert_eq!(rec.payload["metadata"]["product"]["name"], "VPN");
+        assert!(rec.payload["metadata"]["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "security_control"));
+        assert_eq!(rec.payload["unmapped"]["tenant_tag"], "prod-us");
+        assert_eq!(rec.payload["unmapped"]["result"], "ok");
+        assert!(rec.payload.get("tenant_tag").is_none());
     }
 }

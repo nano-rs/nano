@@ -8,24 +8,82 @@
 
 use axum::http::HeaderMap;
 
+/// Parse and validate an optional `NANO_PUBLIC_BASE_PATH` cookie prefix.
+///
+/// Only strictly canonical `/t/<slug>` paths are accepted (matching the enclave
+/// slug regex `^[a-z0-9][a-z0-9-]{1,31}$` with no `--` or trailing `-`).
+/// Returns `""` when unset, empty, or invalid so standard open/enterprise
+/// deployments keep root `Path=/` and `Path=/api/auth` with zero behavior change,
+/// while path-mounted customer enclaves natively scope all cookies to `/t/<slug>`
+/// (preventing cross-enclave cookie bleed regardless of ingress controller).
+pub(crate) fn parse_cookie_base_path(raw: Option<&str>) -> String {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let trimmed = raw.trim_end_matches('/');
+    let Some(slug) = trimmed.strip_prefix("/t/") else {
+        return String::new();
+    };
+    if slug.len() < 2
+        || slug.len() > 32
+        || slug.starts_with('-')
+        || slug.ends_with('-')
+        || slug.contains("--")
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return String::new();
+    }
+    format!("/t/{slug}")
+}
+
+fn cookie_base_path() -> String {
+    parse_cookie_base_path(std::env::var("NANO_PUBLIC_BASE_PATH").ok().as_deref())
+}
+
+pub(crate) fn build_access_token_cookie_with_base(
+    token: &str,
+    max_age_seconds: i64,
+    base_path: &str,
+) -> String {
+    let secure = if is_dev_mode() { "" } else { "; Secure" };
+    format!(
+        "access_token={}; HttpOnly; SameSite=Lax; Path={}/; Max-Age={}{}",
+        token, base_path, max_age_seconds, secure
+    )
+}
+
 /// Build a Set-Cookie header value for the access_token JWT cookie.
 /// HttpOnly prevents XSS access, SameSite=Lax prevents CSRF while allowing
 /// top-level navigations (needed for Swagger UI opening in new tabs).
 /// `Secure` is set in production (omitted only when NANOSIEM_DEV_MODE=true for http://localhost).
 pub fn build_access_token_cookie(token: &str, max_age_seconds: i64) -> String {
+    build_access_token_cookie_with_base(token, max_age_seconds, &cookie_base_path())
+}
+
+pub(crate) fn clear_access_token_cookie_with_base(base_path: &str) -> String {
     let secure = if is_dev_mode() { "" } else { "; Secure" };
     format!(
-        "access_token={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{}",
-        token, max_age_seconds, secure
+        "access_token=; HttpOnly; SameSite=Lax; Path={}/; Max-Age=0{}",
+        base_path, secure
     )
 }
 
 /// Build a Set-Cookie header value that clears the access_token cookie.
 pub fn clear_access_token_cookie() -> String {
+    clear_access_token_cookie_with_base(&cookie_base_path())
+}
+
+pub(crate) fn build_refresh_token_cookie_with_base(
+    token: &str,
+    max_age_seconds: i64,
+    base_path: &str,
+) -> String {
     let secure = if is_dev_mode() { "" } else { "; Secure" };
     format!(
-        "access_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
-        secure
+        "refresh_token={}; HttpOnly; SameSite=Strict; Path={}/api/auth; Max-Age={}{}",
+        token, base_path, max_age_seconds, secure
     )
 }
 
@@ -35,25 +93,26 @@ pub fn clear_access_token_cookie() -> String {
 /// [`append_refresh_token_cookies`], which also sets the `nano_session`
 /// presence cookie. A refresh cookie issued without it would make every
 /// reload skip the silent refresh and drop the user on /login.
-/// - `Path=/api/auth` scopes cookie to only refresh/logout endpoints
+/// - `Path=/api/auth` (or `/t/<slug>/api/auth` under `NANO_PUBLIC_BASE_PATH`)
+///   scopes cookie to only refresh/logout endpoints
 /// - `SameSite=Strict` is stronger than Lax — refresh tokens never needed on navigations
 /// - `Secure` is set in production (omitted only when NANOSIEM_DEV_MODE=true for http://localhost)
 pub(crate) fn build_refresh_token_cookie(token: &str, max_age_seconds: i64) -> String {
+    build_refresh_token_cookie_with_base(token, max_age_seconds, &cookie_base_path())
+}
+
+pub(crate) fn clear_refresh_token_cookie_with_base(base_path: &str) -> String {
     let secure = if is_dev_mode() { "" } else { "; Secure" };
     format!(
-        "refresh_token={}; HttpOnly; SameSite=Strict; Path=/api/auth; Max-Age={}{}",
-        token, max_age_seconds, secure
+        "refresh_token=; HttpOnly; SameSite=Strict; Path={}/api/auth; Max-Age=0{}",
+        base_path, secure
     )
 }
 
 /// Build a Set-Cookie header value that clears the refresh_token cookie.
 /// Crate-private: callers use [`append_clear_refresh_token_cookies`].
 pub(crate) fn clear_refresh_token_cookie() -> String {
-    let secure = if is_dev_mode() { "" } else { "; Secure" };
-    format!(
-        "refresh_token=; HttpOnly; SameSite=Strict; Path=/api/auth; Max-Age=0{}",
-        secure
-    )
+    clear_refresh_token_cookie_with_base(&cookie_base_path())
 }
 
 /// Name of the non-secret session-presence cookie (NAN-5483).
@@ -67,27 +126,38 @@ pub(crate) fn clear_refresh_token_cookie() -> String {
 /// not cleared", absent means the probe can be skipped.
 pub const SESSION_PRESENCE_COOKIE: &str = "nano_session";
 
+pub(crate) fn build_session_presence_cookie_with_base(
+    max_age_seconds: i64,
+    base_path: &str,
+) -> String {
+    let secure = if is_dev_mode() { "" } else { "; Secure" };
+    format!(
+        "{}=1; SameSite=Strict; Path={}/; Max-Age={}{}",
+        SESSION_PRESENCE_COOKIE, base_path, max_age_seconds, secure
+    )
+}
+
 /// Build a Set-Cookie header value for the session-presence cookie.
 ///
 /// Same `SameSite`, `Secure` and `Max-Age` as the refresh cookie it shadows.
-/// `Path=/` rather than `/api/auth`: `document.cookie` only lists cookies
-/// whose path matches the page, and the SPA reads it from `/login` and
-/// friends. Deliberately NOT HttpOnly — it holds no secret.
+/// `Path=/` (or `/t/<slug>/` under `NANO_PUBLIC_BASE_PATH`) rather than `/api/auth`:
+/// `document.cookie` only lists cookies whose path matches the page, and the SPA
+/// reads it from `/login` and friends. Deliberately NOT HttpOnly — it holds no secret.
 pub(crate) fn build_session_presence_cookie(max_age_seconds: i64) -> String {
+    build_session_presence_cookie_with_base(max_age_seconds, &cookie_base_path())
+}
+
+pub(crate) fn clear_session_presence_cookie_with_base(base_path: &str) -> String {
     let secure = if is_dev_mode() { "" } else { "; Secure" };
     format!(
-        "{}=1; SameSite=Strict; Path=/; Max-Age={}{}",
-        SESSION_PRESENCE_COOKIE, max_age_seconds, secure
+        "{}=; SameSite=Strict; Path={}/; Max-Age=0{}",
+        SESSION_PRESENCE_COOKIE, base_path, secure
     )
 }
 
 /// Build a Set-Cookie header value that clears the session-presence cookie.
 pub(crate) fn clear_session_presence_cookie() -> String {
-    let secure = if is_dev_mode() { "" } else { "; Secure" };
-    format!(
-        "{}=; SameSite=Strict; Path=/; Max-Age=0{}",
-        SESSION_PRESENCE_COOKIE, secure
-    )
+    clear_session_presence_cookie_with_base(&cookie_base_path())
 }
 
 /// Append the refresh-token cookie and its presence cookie to a response.

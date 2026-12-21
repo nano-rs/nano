@@ -44,8 +44,12 @@ pub async fn import_detections(
     Json(request): Json<ImportRulesRequest>,
 ) -> Result<Json<ImportResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_CREATE)?;
-    let rules = resolve_import_rules(request.rules, request.data.as_deref(), request.format)
+    let mut rules = resolve_import_rules(request.rules, request.data.as_deref(), request.format)
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    for rule in &mut rules {
+        rule.tags = super::crud::reconcile_rule_tags_for_create_caller(&auth, rule.tags.take())?;
+    }
 
     let mut imported = 0;
     let mut failed = 0;

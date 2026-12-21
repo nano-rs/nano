@@ -31,13 +31,21 @@ parser_vrl: |
   jsn = {}
   have_json = false
 
-  if starts_with(raw_log, "CEF:") {
-      c, cerr = parse_cef(raw_log)
-      if cerr == null { cef = object!(c); have_cef = true }
-  }
-  if !have_cef {
-      j, jerr = parse_json(raw_log)
+  trimmed_raw = strip_whitespace(raw_log)
+  if starts_with(trimmed_raw, "{") {
+      j, jerr = parse_json(trimmed_raw)
       if jerr == null && is_object(j) { jsn = object!(j); have_json = true }
+  }
+  if !have_json {
+      cef_src = trimmed_raw
+      if !starts_with(cef_src, "CEF:") && contains(cef_src, "CEF:") {
+          cm, cmerr = parse_regex(cef_src, r'(?s)(?P<cef>CEF:.*)$')
+          if cmerr == null { cef_src = string(cm.cef) ?? trimmed_raw }
+      }
+      if starts_with(cef_src, "CEF:") {
+          c, cerr = parse_cef(cef_src)
+          if cerr == null { cef = object!(c); have_cef = true }
+      }
   }
 
   if !have_cef && !have_json {
@@ -268,6 +276,19 @@ parser_vrl: |
       ocsf.message = final_msg
       ocsf.raw_data = raw_log
 
+      cn1_raw = get(cef, ["cn1"]) ?? null
+      cn1_label = string(cef.cn1Label) ?? ""
+      cn1_label_l = downcase(strip_whitespace(cn1_label))
+      has_risk = false
+      risk_num = 0
+      if cn1_raw != null && contains(cn1_label_l, "risk") {
+          rn, rerr = to_int(cn1_raw)
+          if rerr == null && rn >= 0 && rn <= 100 {
+              risk_num = rn
+              has_risk = true
+          }
+      }
+
       meta = {
           "version": "1.10.0",
           "uid": uuid_v4(),
@@ -276,6 +297,7 @@ parser_vrl: |
           "product": { "name": "PAM", "vendor_name": "CyberArk" }
       }
       if event_code != "" { meta = set!(meta, ["event_code"], event_code) }
+      if has_risk { meta = set!(meta, ["profiles"], ["security_control"]) }
       ocsf.metadata = meta
 
       cand = {
@@ -297,8 +319,13 @@ parser_vrl: |
       for_each(cand) -> |k, v| {
           if v != "" { unmapped = set!(unmapped, [k], v) }
       }
-      risk = string(cef.cn1) ?? ""
-      if risk != "" { unmapped = set!(unmapped, ["risk_score"], risk) }
+      if has_risk {
+          ocsf.risk_score = risk_num
+      } else if cn1_raw != null {
+          cn1_s = to_string(cn1_raw) ?? ""
+          if cn1_s != "" { unmapped = set!(unmapped, ["cef_cn1"], cn1_s) }
+          if cn1_label != "" { unmapped = set!(unmapped, ["cef_cn1_label"], cn1_label) }
+      }
       if length(unmapped) > 0 { ocsf.unmapped = unmapped }
 
       . = ocsf

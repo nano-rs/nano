@@ -13,6 +13,7 @@
  * another component started.
  */
 import type { DeployJob, DeployJobPhase, DeployJobState } from '@/lib/api/types';
+import { registerEnclaveCleanup } from '@/lib/enclave-isolation';
 
 export const TERMINAL_STATES: ReadonlySet<DeployJobState> = new Set([
   'succeeded',
@@ -123,11 +124,13 @@ export function latestDeployJob(target: string): DeployJob | undefined {
   return latest.get(target);
 }
 
-/** Test hook. */
+/** Test / enclave-reset hook. */
 export function resetDeployJobBus(): void {
   listeners.clear();
   latest.clear();
 }
+
+registerEnclaveCleanup(resetDeployJobBus);
 
 // ---------------------------------------------------------------------------
 // Polling

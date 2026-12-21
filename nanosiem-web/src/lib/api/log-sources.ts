@@ -227,6 +227,7 @@ export class LogSourcesApi {
     sampleLog: string,
     extensionVrl?: string,
     logSourceId?: string,
+    ocsfAutoNormalize?: boolean,
   ): Promise<LogSourceTestResult> {
     return this.request('/api/log-sources/test-vrl', {
       method: 'POST',
@@ -238,6 +239,7 @@ export class LogSourcesApi {
           ? { extension_vrl: extensionVrl }
           : {}),
         ...(logSourceId ? { log_source_id: logSourceId } : {}),
+        ...(ocsfAutoNormalize ? { ocsf_auto_normalize: true } : {}),
       }),
     });
   }

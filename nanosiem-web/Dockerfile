@@ -8,6 +8,12 @@ WORKDIR /app
 ARG VITE_API_URL=
 ENV VITE_API_URL=$VITE_API_URL
 
+ARG VITE_SENTRY_DSN=""
+ENV VITE_SENTRY_DSN=$VITE_SENTRY_DSN
+
+ARG VITE_BASE_PATH=/
+ENV VITE_BASE_PATH=$VITE_BASE_PATH
+
 # Edition flag (NAN-745). `enterprise` (default) keeps the @/enterprise/*
 # alias pointed at the real implementations under src/enterprise/. `open`
 # swaps it to the no-op stubs under src/enterprise-stubs/ for the open-core
@@ -84,10 +90,23 @@ http { \
         location = /index.html { \
             try_files $uri =404; \
         } \
+        location ^~ /enclave-assets/assets/ { \
+            alias /usr/share/nginx/html/assets/; \
+            add_header Cache-Control "public, max-age=31536000, immutable"; \
+            add_header X-Content-Type-Options "nosniff" always; \
+            try_files $uri =404; \
+        } \
+        location ^~ /enclave-assets/ { \
+            alias /usr/share/nginx/html/; \
+            try_files $uri =404; \
+        } \
         location ^~ /assets/ { \
             add_header Cache-Control "public, max-age=31536000, immutable"; \
             add_header X-Content-Type-Options "nosniff" always; \
             try_files $uri =404; \
+        } \
+        location ~ "^/t/[a-z0-9][a-z0-9-]{1,31}(/.*)?$" { \
+            try_files /index.html =404; \
         } \
         location / { \
             try_files $uri $uri/ /index.html; \

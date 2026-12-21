@@ -78,6 +78,8 @@ describe('field suggestions use recent + popular + common order (NAN-3812)', () 
       ['status', 'recent'],
       ['src_endpoint.ip', 'popular'],
       ['src_endpoint.mac', 'other'],
+      ['src_ip_first_seen', 'other'],
+      ['src_ip_prevalence', 'other'],
     ]);
   });
 

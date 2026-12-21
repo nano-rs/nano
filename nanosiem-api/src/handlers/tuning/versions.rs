@@ -110,6 +110,7 @@ pub(crate) fn validate_realtime_revert_for_nano(query: &str) -> Result<(), ApiEr
 /// Alerting prevalence constraints must fail before the durable state changes.
 pub(crate) async fn validate_revert_target(
     state: &AppState,
+    auth: &AuthContext,
     rule_id: Uuid,
     version_id: i32,
 ) -> Result<(RuleVersion, RuleMode, DetectionMode), ApiError> {
@@ -124,6 +125,10 @@ pub(crate) async fn validate_revert_target(
     // A deleted (archived) rule is a 404 (NAN-5672); the revert itself
     // re-checks under the row lock.
     let mut prospective = state.detection_service.get_active_rule(rule_id).await?;
+    crate::handlers::detections::crud::ensure_caller_can_mutate_rule_scope(
+        auth,
+        &prospective.tags,
+    )?;
     let parsed = nanosiem_core::parse_query(&target.query)
         .map_err(|error| ApiError::ValidationError(format!("Invalid query: {error}")))?;
     // NAN-1691 P1-C: prevalence-pushdown safety is a ClickHouse-only restriction;
@@ -295,7 +300,7 @@ pub async fn activate_version(
     ensure_revert_permissions(&auth)?;
 
     let (_, rule_mode, detection_mode) =
-        validate_revert_target(&state, *rule_id, version_id).await?;
+        validate_revert_target(&state, &auth, *rule_id, version_id).await?;
     let sync_owner = format!("{}:{}", state.node_id, Uuid::now_v7());
     let result = RuleVersionManager::new(state.pool.clone())
         .revert_to_version_claimed(
@@ -466,7 +471,7 @@ pub async fn revert_to_version(
     ensure_revert_permissions(&auth)?;
 
     let (_, rule_mode, detection_mode) =
-        validate_revert_target(&state, *rule_id, version_id).await?;
+        validate_revert_target(&state, &auth, *rule_id, version_id).await?;
     let sync_owner = format!("{}:{}", state.node_id, Uuid::now_v7());
     let result = RuleVersionManager::new(state.pool.clone())
         .revert_to_version_claimed(

@@ -102,6 +102,13 @@ fn normalize_source_type(raw: &str) -> Result<String, ApiError> {
     Ok(normalized)
 }
 
+/// Decode a caller-supplied group identifier, accepting both canonical `group_…`
+/// TypeIDs (as returned by `GET /api/groups`) and raw UUIDs as a fallback.
+fn parse_group_id(raw: &str) -> Result<Uuid, ApiError> {
+    nanosiem_core::typeid::decode(nanosiem_core::typeid::group::PREFIX, raw.trim())
+        .map_err(|e| ApiError::BadRequest(format!("Invalid group_id: {e}")))
+}
+
 // =============================================================================
 // Request / response DTOs
 // =============================================================================
@@ -124,11 +131,12 @@ pub struct AddGrantRequest {
     /// (restricted) — a grant on an unregistered value is rejected. Normalized
     /// to `trim().to_lowercase()`.
     pub source_type: String,
-    /// The group to grant. Granting the "Everyone" system group
-    /// (`00000000-0000-0000-0000-000000000001`) un-restricts the value for all
-    /// users without deleting the registry row. Rendered as a UUID string
-    /// (utoipa `uuid` feature).
-    pub group_id: Uuid,
+    /// The group to grant. Accepts a `group_…` TypeID (as returned by
+    /// `GET /api/groups`) or a raw UUID string fallback. Granting the "Everyone"
+    /// system group (`group_00000000000000000000000001` /
+    /// `00000000-0000-0000-0000-000000000001`) un-restricts the value for all
+    /// users without deleting the registry row.
+    pub group_id: String,
 }
 
 /// Response listing the restricted-source registry.
@@ -343,7 +351,7 @@ pub async fn list_grants(
     request_body = AddGrantRequest,
     responses(
         (status = 200, description = "Grant created", body = SourceTypeGrant),
-        (status = 400, description = "Invalid source_type"),
+        (status = 400, description = "Invalid source_type or group_id"),
         (status = 403, description = "Forbidden - missing source_scopes:manage"),
         (status = 409, description = "Grant authority changed; retry the request"),
         (status = 500, description = "source_type is not registered as restricted"),
@@ -359,6 +367,7 @@ pub async fn add_grant(
     ensure_permission(&auth, permissions::SOURCE_SCOPES_MANAGE)?;
 
     let source_type = normalize_source_type(&req.source_type)?;
+    let group_id = parse_group_id(&req.group_id)?;
     let grant_stamp =
         crate::handlers::grant_authz::ensure_can_mutate_source(&auth, &state.pool, &source_type)
             .await
@@ -368,7 +377,7 @@ pub async fn add_grant(
         .source_scope_repo
         .add_grant_authorized(
             &source_type,
-            req.group_id,
+            group_id,
             Some(auth.user_id()),
             grant_stamp,
         )
@@ -383,12 +392,12 @@ pub async fn add_grant(
             .api_key(auth.api_key_id, auth.api_key_name.clone())
             .resource(
                 "source_scope",
-                Some(req.group_id),
+                Some(group_id),
                 Some(source_type.clone()),
             )
             .details(serde_json::json!({
                 "source_type": source_type,
-                "group_id": req.group_id,
+                "group_id": group_id,
             }))
             .client_context(&client)
             .build(),
@@ -410,6 +419,7 @@ pub async fn add_grant(
     ),
     responses(
         (status = 204, description = "Grant revoked"),
+        (status = 400, description = "Invalid source_type or group_id"),
         (status = 403, description = "Forbidden - missing source_scopes:manage"),
         (status = 404, description = "No such grant"),
         (status = 409, description = "Grant authority changed; retry the request"),
@@ -420,11 +430,12 @@ pub async fn remove_grant(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Extension(client): Extension<ClientContext>,
-    Path((source_type, group_id)): Path<(String, Uuid)>,
+    Path((source_type, group_id_raw)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     ensure_permission(&auth, permissions::SOURCE_SCOPES_MANAGE)?;
 
     let source_type = normalize_source_type(&source_type)?;
+    let group_id = parse_group_id(&group_id_raw)?;
     // Carbon-22 P1-2: match `add_grant` / `set_grants` — caller must be permitted to mutate
     // this source_type (prevents strip-then-takeover chain).
     crate::handlers::grant_authz::ensure_can_mutate_source(&auth, &state.pool, &source_type)
@@ -519,3 +530,127 @@ pub fn source_scopes_routes() -> Router<AppState> {
     )
 )]
 pub struct SourceScopesApiDoc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    const EVERYONE_UUID_STR: &str = "00000000-0000-0000-0000-000000000001";
+    const EVERYONE_TYPEID: &str = "group_00000000000000000000000001";
+
+    #[test]
+    fn add_grant_request_accepts_group_typeid_and_raw_uuid() {
+        let everyone = Uuid::parse_str(EVERYONE_UUID_STR).unwrap();
+
+        let from_typeid: AddGrantRequest = serde_json::from_value(serde_json::json!({
+            "source_type": "aws_cloudtrail",
+            "group_id": EVERYONE_TYPEID,
+        }))
+        .expect("AddGrantRequest must deserialize group_ TypeID");
+        assert_eq!(parse_group_id(&from_typeid.group_id).unwrap(), everyone);
+
+        let from_uuid: AddGrantRequest = serde_json::from_value(serde_json::json!({
+            "source_type": "aws_cloudtrail",
+            "group_id": EVERYONE_UUID_STR,
+        }))
+        .expect("AddGrantRequest must deserialize raw UUID fallback");
+        assert_eq!(parse_group_id(&from_uuid.group_id).unwrap(), everyone);
+
+        let random = Uuid::now_v7();
+        let random_typeid = nanosiem_core::typeid::encode(nanosiem_core::typeid::group::PREFIX, &random);
+        let from_random: AddGrantRequest = serde_json::from_value(serde_json::json!({
+            "source_type": "okta",
+            "group_id": random_typeid,
+        }))
+        .expect("AddGrantRequest must deserialize arbitrary group_ TypeID");
+        assert_eq!(parse_group_id(&from_random.group_id).unwrap(), random);
+    }
+
+    #[test]
+    fn add_grant_request_rejects_wrong_prefix_and_garbage() {
+        let user_id = nanosiem_core::typeid::encode(nanosiem_core::typeid::user::PREFIX, &Uuid::now_v7());
+        let bad_prefix: AddGrantRequest = serde_json::from_value(serde_json::json!({
+            "source_type": "aws_cloudtrail",
+            "group_id": user_id,
+        }))
+        .unwrap();
+        assert!(
+            matches!(parse_group_id(&bad_prefix.group_id), Err(ApiError::BadRequest(_))),
+            "user_ TypeID must be rejected as 400 BadRequest"
+        );
+
+        let garbage: AddGrantRequest = serde_json::from_value(serde_json::json!({
+            "source_type": "aws_cloudtrail",
+            "group_id": "not-an-id",
+        }))
+        .unwrap();
+        assert!(matches!(parse_group_id(&garbage.group_id), Err(ApiError::BadRequest(_))));
+    }
+
+    #[test]
+    fn parse_group_id_accepts_typeid_and_raw_uuid_and_rejects_wrong_prefix() {
+        let everyone = Uuid::parse_str(EVERYONE_UUID_STR).unwrap();
+        assert_eq!(parse_group_id(EVERYONE_TYPEID).unwrap(), everyone);
+        assert_eq!(parse_group_id(EVERYONE_UUID_STR).unwrap(), everyone);
+        assert_eq!(parse_group_id(&format!("  {EVERYONE_TYPEID}  ")).unwrap(), everyone);
+
+        let user_id = nanosiem_core::typeid::encode(nanosiem_core::typeid::user::PREFIX, &Uuid::now_v7());
+        assert!(matches!(parse_group_id(&user_id), Err(ApiError::BadRequest(_))));
+        assert!(matches!(parse_group_id("garbage"), Err(ApiError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn delete_grant_path_extractor_accepts_group_typeid_and_raw_uuid() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let everyone = Uuid::parse_str(EVERYONE_UUID_STR).unwrap();
+        let router = Router::new().route(
+            "/api/source-scopes/grants/{source_type}/{group_id}",
+            delete(
+                |Path((source_type, group_id_raw)): Path<(String, String)>| async move {
+                    let st = normalize_source_type(&source_type)?;
+                    let gid = parse_group_id(&group_id_raw)?;
+                    Ok::<_, ApiError>((StatusCode::OK, format!("{st}:{gid}")))
+                },
+            ),
+        );
+
+        for (seg, expected_status) in [
+            (EVERYONE_TYPEID, StatusCode::OK),
+            (EVERYONE_UUID_STR, StatusCode::OK),
+            ("user_00000000000000000000000001", StatusCode::BAD_REQUEST),
+            ("not-a-group", StatusCode::BAD_REQUEST),
+        ] {
+            let req = Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/source-scopes/grants/aws_cloudtrail/{seg}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), expected_status, "segment={seg}");
+            if expected_status == StatusCode::OK {
+                let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+                assert_eq!(body.as_ref(), format!("aws_cloudtrail:{everyone}").as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn source_type_grant_serializes_group_id_as_group_typeid() {
+        let everyone = Uuid::parse_str(EVERYONE_UUID_STR).unwrap();
+        let grant = SourceTypeGrant {
+            source_type: "aws_cloudtrail".to_string(),
+            group_id: everyone,
+            group_name: Some("Everyone".to_string()),
+            created_by: None,
+            created_at: Utc::now(),
+        };
+        let val = serde_json::to_value(&grant).unwrap();
+        assert_eq!(val["group_id"], EVERYONE_TYPEID);
+        let roundtrip: SourceTypeGrant = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip.group_id, everyone);
+    }
+}

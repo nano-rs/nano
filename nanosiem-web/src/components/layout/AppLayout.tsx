@@ -3,6 +3,7 @@
 import { ReactNode, useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from 'react';
 import ReactDOM from 'react-dom';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useTheme } from 'next-themes';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -11,25 +12,32 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import {
-  ChevronDown,
+  AlertTriangle,
   Book,
   Bell,
-  Table,
-  List,
-  FolderInput,
-  LogOut,
-  User,
-  PenTool,
-  ExternalLink,
-  Code,
-  Inbox,
-  Target,
-  ShieldCheck,
-  Menu,
-  Siren,
-  Flag,
   BookOpen,
+  ChevronDown,
+  ChevronRight,
+  ChevronsUpDown,
+  Code,
+  ExternalLink,
+  Flag,
+  FolderInput,
+  Inbox,
   Lightbulb,
+  List,
+  LogOut,
+  Menu,
+  Moon,
+  PenTool,
+  Plus,
+  Server,
+  ShieldCheck,
+  Siren,
+  Sun,
+  Table,
+  Target,
+  User,
 } from 'lucide-react';
 import {
   NavHome,
@@ -53,8 +61,16 @@ import { PivtIcon } from '@/components/icons/PivtIcon';
 import { ingestionNavigation } from './ingestion-navigation';
 import { isHuntsNavItemActive, isUnder } from './hunts-navigation';
 import { pivtShortcutFor } from './pivt-shortcut';
+import { useNavReadouts, type MitreNavReadout } from './use-nav-readouts';
 import { LOG_SOURCES_PATH, ingestionHomeFor } from '@/lib/ingestion-paths';
 import { cn } from '@/lib/utils';
+import { isDarkAppearance } from '@/lib/theme';
+import {
+  getEnclaveSessionContext,
+  getEnclaveSlug,
+  loadEnclaveBannerContext,
+  subscribeEnclaveSessionContext,
+} from '@/lib/enclave-isolation';
 import { useAuth } from '@/contexts/AuthContext';
 import { INSTANCE_SETUP_PERMISSION } from '@/lib/onboarding-access';
 import { useOnboardingProgress } from '@/hooks/use-api';
@@ -67,6 +83,7 @@ import { UpdateAvailableBanner } from '@/components/UpdateAvailableBanner';
 import { BackupStatusBanner } from '@/components/BackupStatusBanner';
 import { DiskSpaceBanner } from '@/components/DiskSpaceBanner';
 import { CapacityWarningBanner } from '@/components/CapacityWarningBanner';
+import { EnclaveContextBanner } from '@/components/enclave/EnclaveContextBanner';
 import { AppBreadcrumbs, useCurrentPageTitle } from '@/components/layout/AppBreadcrumbs';
 import { useNotebookOptional } from '@/enterprise/contexts/NotebookContext';
 import { usePivtState, type PivtState } from '@/enterprise/hooks/use-pivt-state';
@@ -86,17 +103,123 @@ import {
   isSectionVisible,
   settingsHomeHref,
 } from '@/components/layout/settings/sections';
-const CommandPalette = lazy(() => import('@/components/shared/CommandPalette').then(m => ({ default: m.CommandPalette })));
+const CommandPalette = lazy(() =>
+  import('@/components/shared/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
 import { Button } from '@/components/ui/button';
 import { BetaBadge } from '@/components/ui/beta-badge';
 import { StatusBar } from './StatusBar';
 import { Logo } from '@/components/ui/logo';
-import { RailThemeFlyout, RailThemeStrip } from './RailThemeSwitcher';
-import {
-  Sheet,
-  SheetContent,
-  SheetTitle,
-} from '@/components/ui/sheet';
+import { ThemeSwatches } from '@/components/ui/theme-swatches';
+import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
+
+type NavSection = 'cases' | 'detections' | 'hunts' | 'automation' | 'ingestion' | null;
+
+const OPEN_SECTION_STORAGE_KEY = 'nanosiem-nav-open-section';
+const VALID_SECTIONS = new Set<string>(['cases', 'detections', 'hunts', 'automation', 'ingestion']);
+const ROW_STRIDE_PX = 28;
+const ROW_CENTER_OFFSET_PX = 14;
+
+export interface NavItemReadout {
+  /** Compact monospace text shown right-aligned (e.g. "4 mine", "2 waiting", "7"). */
+  text?: string;
+  /** Yellow emphasis: reserved strictly for items requiring human action. */
+  warn?: boolean;
+  /** Optional `data-testid` for test hooks (e.g. `nav-count` on Hunts/Rule ideas). */
+  testId?: string;
+  /** Accessible phrase appended to the item's aria-label (e.g. "2 waiting"). */
+  accessibleText?: string;
+  /** 12-hour sparkline bars. */
+  bars?: { values: number[]; label: string };
+  /** MITRE tactic coverage ticks. */
+  mitre?: MitreNavReadout;
+}
+
+/** Resolve a concise environment/enclave label for the bottom environment card. */
+function resolveEnvironmentLabel(): string {
+  const ctx = getEnclaveSessionContext() ?? loadEnclaveBannerContext();
+  if (ctx?.enclaveDisplayName?.trim()) return ctx.enclaveDisplayName.trim();
+  const slug = ctx?.enclaveSlug ?? getEnclaveSlug();
+  if (slug) return slug;
+  if (typeof window !== 'undefined' && window.location?.hostname) {
+    const host = window.location.hostname.trim();
+    if (host && host !== 'localhost' && host !== '127.0.0.1' && !/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+      return host.split('.')[0] || host;
+    }
+  }
+  return 'nano';
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  const tag = el.tagName?.toLowerCase();
+  return (
+    tag === 'input' ||
+    tag === 'textarea' ||
+    tag === 'select' ||
+    el.isContentEditable === true ||
+    Boolean(el.closest?.('.cm-editor'))
+  );
+}
+
+function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '');
+}
+
+function hasOpenModalDialog(): boolean {
+  if (typeof document === 'undefined') return false;
+  return Boolean(document.querySelector('[role="dialog"], [aria-modal="true"]'));
+}
+
+function formatWarnRollup(count: number, capped: boolean): string | undefined {
+  if (count <= 0) return undefined;
+  return capped ? `${count}+` : String(count);
+}
+
+function MiniBars({ values, label }: { values: number[]; label: string }) {
+  const max = Math.max(...values, 1);
+  return (
+    <span className="nano-nav-bars" role="img" aria-label={label} title={label}>
+      {values.map((v, i) => {
+        const px = v <= 0 ? 2 : Math.max(3, Math.round((v / max) * 12));
+        return <b key={i} style={{ height: `${px}px` }} />;
+      })}
+    </span>
+  );
+}
+
+function MitreTicks({ readout }: { readout: MitreNavReadout }) {
+  const label = `${readout.coveredCount} of ${readout.totalCount} tactics covered`;
+  return (
+    <span className="nano-nav-bars is-cov" role="img" aria-label={label} title={label}>
+      {readout.ticks.map((state, i) => (
+        <b
+          key={i}
+          className={state === 'gap' ? 'is-gap' : state === 'partial' ? 'is-partial' : undefined}
+        />
+      ))}
+    </span>
+  );
+}
+
+function SubItemReadout({ readout }: { readout?: NavItemReadout }) {
+  if (!readout) return null;
+  if (readout.mitre) return <MitreTicks readout={readout.mitre} />;
+  if (readout.bars) return <MiniBars values={readout.bars.values} label={readout.bars.label} />;
+  if (readout.text) {
+    return (
+      <span
+        className={cn('nano-nav-end', readout.warn && 'is-warn')}
+        data-testid={readout.testId}
+      >
+        {readout.text}
+      </span>
+    );
+  }
+  return null;
+}
 
 /**
  * Flyout menu for collapsed sidebar sections.
@@ -113,10 +236,13 @@ function CollapsedSectionFlyout({
   isActive,
   location,
   handleNavClick,
-  iconSize = 'w-5 h-5',
+  iconSize = 'w-4 h-4',
   beta = false,
   isItemActive,
   badges,
+  readouts,
+  hasAlertDot = false,
+  dotWarn = false,
   testId,
   onOpenChange,
 }: {
@@ -133,6 +259,12 @@ function CollapsedSectionFlyout({
   isItemActive?: (pathname: string, item: NavItem) => boolean;
   /** Count shown beside an item, keyed by href (NAN-5844). */
   badges?: Partial<Record<string, string>>;
+  /** Structured per-item readouts (counts, yellow warning indicators). */
+  readouts?: Partial<Record<string, NavItemReadout>>;
+  /** Show compact indicator dot on the collapsed icon button. */
+  hasAlertDot?: boolean;
+  /** Color the indicator dot yellow for human-action items. */
+  dotWarn?: boolean;
   /** `data-testid` on the trigger's wrapper and (with `-flyout`) the open panel. */
   testId?: string;
   /** Told whenever the flyout opens or closes (NAN-5844: Hunts fetches its counts while open). */
@@ -144,7 +276,6 @@ function CollapsedSectionFlyout({
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Focus the first item once the menu mounts (keyboard open only).
   const focusFirstRef = useRef(false);
   const accessibleLabel = beta ? `${label} (beta)` : label;
   const menuId = `rail-flyout-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
@@ -161,14 +292,13 @@ function CollapsedSectionFlyout({
   }, [open]);
   useEffect(() => () => {
     if (timeoutRef.current) clearTimeout(timeoutRef.current);
-    // Unmounted (the rail expanded): nothing is open any more.
     if (reported.current) onOpenChangeRef.current?.(false);
   }, []);
 
   const place = () => {
     if (triggerRef.current) {
       const rect = triggerRef.current.getBoundingClientRect();
-      setPos({ top: rect.top, left: rect.right + 4 });
+      setPos({ top: rect.top, left: rect.right + 6 });
     }
   };
   const handleEnter = () => {
@@ -177,12 +307,12 @@ function CollapsedSectionFlyout({
     setOpen(true);
   };
   const handleLeave = () => {
-    // A keyboard user inside the menu keeps it open when the pointer wanders off.
     if (menuRef.current?.contains(document.activeElement)) return;
     timeoutRef.current = setTimeout(() => setOpen(false), 150);
   };
 
-  const menuItems = () => Array.from(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
+  const menuItems = () =>
+    Array.from(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
   useEffect(() => {
     if (open && focusFirstRef.current) {
       focusFirstRef.current = false;
@@ -232,7 +362,6 @@ function CollapsedSectionFlyout({
       list[next].focus();
     }
   };
-  // Focus moving outside both the trigger and the (portaled) menu closes it.
   const onBlurWithin = (e: React.FocusEvent) => {
     const to = e.relatedTarget as Node | null;
     if (to && (triggerRef.current?.contains(to) || menuRef.current?.contains(to))) return;
@@ -253,73 +382,228 @@ function CollapsedSectionFlyout({
           onClick={() => (open ? setOpen(false) : handleEnter())}
           onKeyDown={onTriggerKeyDown}
           onBlur={onBlurWithin}
-          className={cn(
-            'relative flex items-center justify-center h-8 w-8 mx-auto rounded-md transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring',
-            isActive
-              ? 'bg-primary/10 text-primary'
-              : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
-          )}
+          className={cn('nano-nav-row', isActive && 'is-active')}
+          data-active={isActive ? 'true' : undefined}
         >
           <Icon className={iconSize} />
+          {hasAlertDot && (
+            <span className={cn('nano-nav-dot', dotWarn && 'is-warn')} aria-hidden="true" />
+          )}
         </button>
       </div>
-      {open && ReactDOM.createPortal(
+      {open &&
+        ReactDOM.createPortal(
+          <div
+            ref={menuRef}
+            id={menuId}
+            role="menu"
+            aria-label={accessibleLabel}
+            style={{ position: 'fixed', top: pos.top, left: pos.left }}
+            className="z-[9999] min-w-[200px] rounded-xl border border-border bg-popover p-1.5 shadow-lg animate-in fade-in-0 zoom-in-95 slide-in-from-left-2"
+            data-testid={testId ? `${testId}-flyout` : undefined}
+            onMouseEnter={handleEnter}
+            onMouseLeave={handleLeave}
+            onKeyDown={onMenuKeyDown}
+            onBlur={onBlurWithin}
+          >
+            <div
+              role="presentation"
+              aria-hidden="true"
+              className="flex items-center gap-2 px-2.5 py-1.5 font-mono text-[11px] font-medium uppercase tracking-[0.06em] text-muted-foreground"
+            >
+              {label}
+              {beta && <BetaBadge />}
+            </div>
+            {items.map((item) => {
+              const matchesPath =
+                location.pathname === item.href || location.pathname.startsWith(item.href + '/');
+              const hasMoreSpecificMatch = items.some(
+                (sibling) =>
+                  sibling.href !== item.href &&
+                  sibling.href.startsWith(item.href) &&
+                  (location.pathname === sibling.href ||
+                    location.pathname.startsWith(sibling.href + '/')),
+              );
+              const itemActive = isItemActive
+                ? isItemActive(location.pathname, item)
+                : matchesPath && !hasMoreSpecificMatch;
+              const readout = readouts?.[item.href];
+              const count = readout?.text ?? badges?.[item.href];
+              return (
+                <Link
+                  key={item.name}
+                  to={item.href}
+                  role="menuitem"
+                  tabIndex={-1}
+                  aria-current={itemActive ? 'page' : undefined}
+                  aria-label={readout?.accessibleText ? `${item.name}, ${readout.accessibleText}` : undefined}
+                  onClick={(e) => {
+                    handleNavClick(e, item.href);
+                    setOpen(false);
+                  }}
+                  className={cn(
+                    'flex items-center gap-2 rounded-lg px-2.5 h-7 text-[13px] transition-colors outline-none focus-visible:bg-accent focus-visible:text-foreground',
+                    itemActive
+                      ? 'bg-accent text-foreground font-medium'
+                      : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground',
+                  )}
+                >
+                  <span className="flex-1 truncate">{item.name}</span>
+                  {count && (
+                    <span
+                      className={cn(
+                        'font-mono text-[11px] tabular-nums',
+                        readout?.warn ? 'text-warn font-medium' : 'text-muted-foreground',
+                      )}
+                    >
+                      {count}
+                    </span>
+                  )}
+                </Link>
+              );
+            })}
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+
+/**
+ * Expandable navigation group with dynamic trace line tracking active,
+ * hovered, and keyboard-focused child rows.
+ */
+function NavGroup({
+  icon: Icon,
+  label,
+  items,
+  isOpen,
+  isGroupActive,
+  onToggle,
+  pathname,
+  handleNavClick,
+  isItemActive,
+  readouts,
+  closedWarnLabel,
+  beta = false,
+  testId,
+  itemsTestId,
+  iconStrokeWidth,
+}: {
+  icon: React.ComponentType<React.SVGProps<SVGSVGElement>>;
+  label: string;
+  items: NavItem[];
+  isOpen: boolean;
+  isGroupActive: boolean;
+  onToggle: () => void;
+  pathname: string;
+  handleNavClick: (e: React.MouseEvent<HTMLAnchorElement>, href: string) => void;
+  isItemActive: (pathname: string, item: NavItem) => boolean;
+  readouts?: Partial<Record<string, NavItemReadout>>;
+  /** Sum of yellow human-action counts inside this group (shown ONLY while closed). */
+  closedWarnLabel?: string;
+  beta?: boolean;
+  testId?: string;
+  itemsTestId?: string;
+  iconStrokeWidth?: number;
+}) {
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setHoveredIndex(null);
+      setFocusedIndex(null);
+    }
+  }, [isOpen]);
+
+  const activeIndex = useMemo(
+    () => items.findIndex((item) => isItemActive(pathname, item)),
+    [items, isItemActive, pathname],
+  );
+  const traceIndex = hoveredIndex ?? focusedIndex ?? (activeIndex >= 0 ? activeIndex : null);
+  const traceY = traceIndex !== null ? ROW_CENTER_OFFSET_PX + traceIndex * ROW_STRIDE_PX : 0;
+
+  // Closing a group that holds the current page highlights the parent.
+  const parentHighlighted = !isOpen && isGroupActive;
+  const baseLabel = beta ? `${label} (beta)` : label;
+  const accessibleName = !isOpen && closedWarnLabel ? `${baseLabel}, ${closedWarnLabel} waiting` : baseLabel;
+  const groupListId = `nav-group-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+
+  return (
+    <div data-testid={testId}>
+      <button
+        type="button"
+        onClick={onToggle}
+        data-nav-group-toggle="true"
+        aria-label={accessibleName}
+        aria-expanded={isOpen}
+        aria-controls={isOpen ? groupListId : undefined}
+        data-active={parentHighlighted ? 'true' : undefined}
+        className={cn('nano-nav-row', parentHighlighted && 'is-active')}
+      >
+        <Icon className="w-4 h-4" strokeWidth={iconStrokeWidth} />
+        <span className="truncate">{label}</span>
+        {beta && <BetaBadge />}
+        <span className="nano-nav-end">
+          {!isOpen && closedWarnLabel && (
+            <span
+              className="nano-nav-warn-count"
+              data-testid={testId ? `${testId}-warn-sum` : undefined}
+              title={`${closedWarnLabel} waiting for action`}
+            >
+              {closedWarnLabel}
+            </span>
+          )}
+          {isOpen ? (
+            <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+          )}
+        </span>
+      </button>
+
+      {isOpen && (
         <div
-          ref={menuRef}
-          id={menuId}
-          role="menu"
-          aria-label={accessibleLabel}
-          style={{ position: 'fixed', top: pos.top, left: pos.left }}
-          className="z-[9999] min-w-[180px] rounded-md border bg-popover p-1 shadow-md animate-in fade-in-0 zoom-in-95 slide-in-from-left-2"
-          data-testid={testId ? `${testId}-flyout` : undefined}
-          onMouseEnter={handleEnter}
-          onMouseLeave={handleLeave}
-          onKeyDown={onMenuKeyDown}
-          onBlur={onBlurWithin}
+          id={groupListId}
+          className="nano-nav-group-items"
+          data-testid={itemsTestId}
+          onMouseLeave={() => setHoveredIndex(null)}
         >
-          <div role="presentation" aria-hidden="true" className="flex items-center gap-2 px-2 py-1.5 text-xs font-semibold text-muted-foreground">
-            {label}
-            {beta && <BetaBadge />}
-          </div>
-          {items.map((item) => {
-            const SubIcon = item.icon;
-            const matchesPath = location.pathname === item.href ||
-              location.pathname.startsWith(item.href + '/');
-            const hasMoreSpecificMatch = items.some(
-              sibling => sibling.href !== item.href &&
-                sibling.href.startsWith(item.href) &&
-                (location.pathname === sibling.href || location.pathname.startsWith(sibling.href + '/'))
-            );
-            const itemActive = isItemActive ? isItemActive(location.pathname, item) : matchesPath && !hasMoreSpecificMatch;
-            const count = badges?.[item.href];
+          {items.map((item, idx) => {
+            const itemActive = isItemActive(pathname, item);
+            const readout = readouts?.[item.href];
+            const linkAriaLabel = readout?.accessibleText
+              ? `${item.name}, ${readout.accessibleText}`
+              : undefined;
             return (
               <Link
                 key={item.name}
                 to={item.href}
-                role="menuitem"
-                tabIndex={-1}
+                onClick={(e) => handleNavClick(e, item.href)}
+                onMouseEnter={() => setHoveredIndex(idx)}
+                onFocus={() => setFocusedIndex(idx)}
+                onBlur={() => setFocusedIndex((prev) => (prev === idx ? null : prev))}
                 aria-current={itemActive ? 'page' : undefined}
-                onClick={(e) => {
-                  handleNavClick(e, item.href);
-                  setOpen(false);
-                }}
-                className={cn(
-                  'flex items-center gap-2 rounded-sm px-2 py-1.5 text-[12px] transition-colors outline-none focus-visible:bg-accent focus-visible:text-foreground',
-                  itemActive
-                    ? 'text-primary bg-primary/10'
-                    : 'text-muted-foreground hover:bg-accent hover:text-foreground',
-                )}
+                aria-label={linkAriaLabel}
+                data-active={itemActive ? 'true' : undefined}
+                className={cn('nano-nav-subrow', itemActive && 'is-active')}
               >
-                <SubIcon className="w-3.5 h-3.5" />
-                <span className="flex-1">{item.name}</span>
-                {count && <span className="font-mono text-[10px] tabular-nums text-muted-foreground">{count}</span>}
+                <span className="truncate flex-1">{item.name}</span>
+                <SubItemReadout readout={readout} />
               </Link>
             );
           })}
-        </div>,
-        document.body
+          <span
+            className={cn('nano-nav-trace', traceIndex !== null && 'is-visible')}
+            style={{ '--trace-y': `${traceY}px` } as React.CSSProperties}
+            data-testid={testId ? `${testId}-trace` : undefined}
+            data-trace-index={traceIndex !== null ? String(traceIndex) : ''}
+            aria-hidden="true"
+          />
+        </div>
       )}
-    </>
+    </div>
   );
 }
 
@@ -359,7 +643,8 @@ function navItemLabel(item: NavItem): string {
 /**
  * Main navigation items with permission requirements
  * Requirements: 5.3
- * Order: Home > Search > Dashboards > Alerts
+ * Kept as static declarations for e2e coverage parsing; grouped visually
+ * into Top (unlabeled) / Respond / Detect / Platform below.
  */
 const navigation: NavItem[] = [
   { name: 'Home', href: '/', icon: NavHome }, // Always visible
@@ -371,19 +656,12 @@ const navigation: NavItem[] = [
   // downloadable CSV/HTML artifacts. Gated on search:view (same as Search).
   { name: 'Reports', href: '/reports', icon: NavList, permissions: 'search:view' },
   // NAN-746: Alerts is the open-core triage surface — core, no capability gate.
-  // The /alerts/:id detail page is also core; Cases (when on) keeps its own
-  // /inbox + /cases entries below.
   { name: 'Alerts', href: '/alerts', icon: Bell, permissions: 'alerts:view' },
-  // Observability is a single top-level entry (NAN-1536) routing to the tabbed
-  // console at /observability (Services · Traces · Metrics · Alerts · SLOs).
-  // Gated on search:execute matching all backend OTel/SLO/Synthetics/Signals handlers.
+  // Observability is a single top-level entry (NAN-1536) routing to /observability.
   { name: 'Observability', href: '/observability', icon: NavActivity, permissions: 'search:execute' },
 ];
 
-// Cases is an expandable group (per design-ref/shadcn/playbook-new-app.jsx)
-// with Investigate (the SignalInbox workspace) + Case search + Playbooks as
-// children. NAN-1070 dropped the legacy `/cases` table route in favor of the
-// inbox; NAN-1071 added the search surface for cross-cutting queries.
+// Cases is an expandable group with Investigate (SignalInbox) + Case search + Playbooks.
 const casesNavigation: NavItem[] = [
   { name: 'Investigate', href: '/inbox', icon: Inbox, permissions: 'cases:view', capability: 'cases' },
   { name: 'Case search', href: '/cases/search', icon: NavSearch, permissions: 'cases:view', capability: 'cases' },
@@ -391,25 +669,18 @@ const casesNavigation: NavItem[] = [
 ];
 
 /**
- * Secondary navigation items (after Detections)
- * Order: Notebooks > Prevalence > Risk > Health (Hunts is its own group, NAN-5844)
+ * Secondary navigation items placed into Respond / Detect / Platform sections.
  */
 const secondaryMainNavigation: NavItem[] = [
   { name: 'Notebooks', href: '/notebooks', icon: NavList, permissions: 'notebooks:view', capability: 'notebooks' },
-  { name: 'Prevalence', href: '/prevalence', icon: NavChart, permissions: 'prevalence:view' },
   { name: 'Risk', href: '/risk', icon: NavBars, permissions: 'risk:view', capability: 'risk' },
-  // NAN-2357: every /api/siem-health handler requires SETTINGS_SYSTEM, so the
-  // nav must too — otherwise settings:view holders get a menu item that leads
-  // to an empty page (the 403 renders as "No health reports yet").
+  { name: 'Prevalence', href: '/prevalence', icon: NavChart, permissions: 'prevalence:view' },
+  // NAN-2357: every /api/siem-health handler requires SETTINGS_SYSTEM.
   { name: 'Health', href: '/platform/health', icon: NavInfo, permissions: 'settings:system' },
 ];
 
 /**
- * Hunts navigation items (expandable section, NAN-5844). The enterprise hunts
- * workspace (NAN-5545); the capability is off in open builds, so the whole
- * group disappears there. NAN-5850: "Hunt settings" is gone; Knowledge takes
- * its slot (Runners and the charter live in Settings > Hunting, Rule ideas in
- * Detections, Decisions is a Findings tab).
+ * Hunts navigation items (expandable section, NAN-5844). Enterprise-only.
  */
 const huntsNavigation: NavItem[] = [
   { name: 'Hunts', href: '/hunts', icon: NavCrosshair, permissions: 'hunts:view', capability: 'hunts' },
@@ -427,7 +698,7 @@ function isHuntsItemActive(pathname: string, item: NavItem): boolean {
 const RULE_IDEAS_PATH = '/rules/ideas';
 
 /**
- * Detection navigation items (expandable section)
+ * Detection / Rules navigation items (expandable section)
  */
 const detectionNavigation: NavItem[] = [
   { name: 'All Rules', href: '/rules', icon: List, permissions: 'detections:view' },
@@ -438,12 +709,9 @@ const detectionNavigation: NavItem[] = [
   { name: 'IOC Lists', href: '/rules/ioc-lists', icon: ShieldCheck, permissions: 'enrichments:view', capability: 'iocLists' },
   { name: 'MITRE Coverage', href: '/rules/coverage', icon: Target, permissions: 'detections:view' },
   { name: 'AI Tuning', href: '/rules/tuning', icon: PivtIcon, permissions: 'detections:view', capability: 'aiTuning' },
-  // NAN-5850: hunt-proposed rules, beside AI Tuning; badge = ideas ready to send.
-  // Literal href: the e2e rail parser reads it (nano_e2e/rbac_matrix.py).
+  // Literal href: the e2e rail parser reads it (scripts/release/check-e2e-coverage.py).
   { name: 'Rule ideas', href: '/rules/ideas', icon: Lightbulb, permissions: 'hunts:view', capability: 'hunts' },
 ];
-
-
 
 /** Rail active rule for a Cases entry (Investigate owns /inbox and /cases/:id, never /cases/search). */
 function isCasesItemActive(pathname: string, item: NavItem): boolean {
@@ -452,19 +720,31 @@ function isCasesItemActive(pathname: string, item: NavItem): boolean {
     : pathname.startsWith(item.href);
 }
 
+function isDetectionItemActive(pathname: string, item: NavItem): boolean {
+  return item.href === '/rules' ? pathname === '/rules' : pathname.startsWith(item.href);
+}
+
+function isAutomationItemActive(pathname: string, item: NavItem): boolean {
+  return pathname === item.href || pathname.startsWith(item.href + '/');
+}
+
+function isTopLevelItemActive(pathname: string, item: NavItem): boolean {
+  return (
+    pathname === item.href ||
+    (item.href !== '/' && pathname.startsWith(item.href + '/') && !pathname.includes('/settings')) ||
+    (item.activePrefixes?.some((p) => pathname === p || pathname.startsWith(p + '/')) ?? false)
+  );
+}
 
 /**
  * Top bar — compact 42px-tall strip on --panel bg.
- * Layout: [sidebar toggle] [breadcrumb: title · trail] ··· [notebook] [notifications]
+ * Desktop collapse lives in the rail header; topbar keeps mobile drawer toggle,
+ * breadcrumbs, and right-hand utility actions.
  */
 function TopBar({
-  sidebarCollapsed,
-  onToggleSidebar,
   onMobileMenuOpen,
   pivt,
 }: {
-  sidebarCollapsed: boolean;
-  onToggleSidebar: () => void;
   onMobileMenuOpen: () => void;
   pivt: PivtState;
 }) {
@@ -472,7 +752,7 @@ function TopBar({
   const { hasPermission } = useAuth();
   const { capabilities } = useCapabilities();
   const melodEnabled = capabilities.melod;
-  void hasPermission; // kept for future per-action gating in the topbar
+  void hasPermission;
 
   return (
     <div
@@ -491,24 +771,11 @@ function TopBar({
         <Menu className="h-[15px] w-[15px]" />
       </Button>
 
-      {/* Desktop sidebar toggle — custom collapse icon (rotates 180° when collapsed).
-          Uses a generic "Toggle sidebar" aria-label to avoid colliding with the
-          rail's own collapse button (NAN-915 F-7); the rail button carries the
-          state-specific Expand/Collapse wording. */}
-      <Button
-        variant="ghost"
-        size="icon"
-        onClick={onToggleSidebar}
-        className="h-[22px] w-[22px] shrink-0 hidden md:inline-flex"
-        aria-label="Toggle sidebar"
-        title={sidebarCollapsed ? 'Expand sidebar (⌘B)' : 'Collapse sidebar (⌘B)'}
-      >
-        <NavCollapse className={cn('h-[15px] w-[15px]', sidebarCollapsed && 'rotate-180')} />
-      </Button>
-
       {/* Breadcrumb: current page title + trail */}
       <div className="text-[13px] flex items-center gap-2 whitespace-nowrap min-w-0 overflow-hidden">
-        <span aria-current="page" className="font-medium text-foreground truncate shrink-0">{currentTitle}</span>
+        <span aria-current="page" className="font-medium text-foreground truncate shrink-0">
+          {currentTitle}
+        </span>
         <div className="hidden md:flex items-center gap-2.5 min-w-0 text-muted-foreground">
           <AppBreadcrumbs />
         </div>
@@ -516,13 +783,7 @@ function TopBar({
 
       <div className="flex-1 min-w-0" />
 
-      {/* Right actions — PIVT is the new home for notebook interaction;
-          the legacy `Start a new notebook` icon (which opened the
-          deprecated NotebookSidebar via toggleSidebar) is gone. PIVT's
-          @-commands cover notebook creation; the floating PIVT panel
-          owns the read surface. */}
       <div className="flex items-center gap-1 shrink-0">
-        {/* NAN-4546: automation approvals waiting on you (renders nothing while automation is off). */}
         <ApprovalsBell />
         {melodEnabled && <PivtSummon state={pivt} />}
         <NotificationBell />
@@ -537,24 +798,20 @@ interface AppLayoutProps {
 }
 
 /**
- * Routes under /settings get their own dedicated shell (NAN-537). This
- * top-level dispatcher swaps `MainAppShell` for `SettingsLayout` on those
- * routes — done before the main shell's hooks fire so we don't violate
- * rules-of-hooks when navigating in/out of settings.
+ * Routes under /settings get their own dedicated shell (NAN-537).
  */
 export function AppLayout({ children }: AppLayoutProps) {
   const location = useLocation();
-  const isSettingsRoute = location.pathname === '/settings' || location.pathname.startsWith('/settings/');
+  const isSettingsRoute =
+    location.pathname === '/settings' || location.pathname.startsWith('/settings/');
   if (isSettingsRoute) {
     return <SettingsLayout>{children}</SettingsLayout>;
   }
   return <MainAppShell>{children}</MainAppShell>;
 }
 
-// User-avatar dropdown content shared by the desktop sidebar + mobile drawer
-// triggers. Density matches the redesign cookbook (11.5px body, 12px icons,
-// h-7 rows) — shadcn DropdownMenuItem defaults to text-sm/14px which dwarfed
-// everything else in the app.
+// Account dropdown menu holding theme swatches, light/dark mode toggle,
+// User Settings, Docs, API, Sign out, and VersionBadge.
 function UserMenuContent({
   onLogout,
   onUserSettings,
@@ -562,26 +819,43 @@ function UserMenuContent({
   onLogout: () => void | Promise<void>;
   onUserSettings: () => void;
 }) {
-  const itemCls = 'text-[11.5px] py-1.5 gap-2';
-  // Pops up from the avatar trigger with a small lift, then shifts right
-  // via `alignOffset` so the menu straddles the sidebar / content edge —
-  // the floating-overlay feel the redesign goes for, vs. either flush-left
-  // (default `align="end"` with no offset) or fully-detached-right
-  // (`side="right"`).
+  const { resolvedTheme, setTheme } = useTheme();
+  const dark = isDarkAppearance(resolvedTheme);
+  const itemCls = 'text-[12px] py-1.5 gap-2';
+
   return (
     <DropdownMenuContent
       side="top"
-      align="end"
+      align="start"
       sideOffset={8}
-      alignOffset={72}
-      className="w-52"
+      className="w-[228px] rounded-xl p-1.5"
     >
+      <div className="px-2 pt-1 pb-1" data-testid="user-menu-theme">
+        <div className="font-mono text-[10.5px] font-medium uppercase tracking-[0.06em] text-muted-foreground mb-1.5">
+          Theme
+        </div>
+        <ThemeSwatches size="sm" />
+      </div>
+      <DropdownMenuItem
+        data-testid="user-menu-appearance-toggle"
+        onSelect={(e) => {
+          e.preventDefault();
+          setTheme(dark ? 'light' : 'dark');
+        }}
+        className={itemCls}
+      >
+        {dark ? (
+          <Sun className="w-3.5 h-3.5" />
+        ) : (
+          <Moon className="w-3.5 h-3.5" />
+        )}
+        {dark ? 'Light mode' : 'Dark mode'}
+      </DropdownMenuItem>
+      <DropdownMenuSeparator />
       <DropdownMenuItem onClick={onUserSettings} className={itemCls}>
         <User className="w-3.5 h-3.5" />
         User Settings
       </DropdownMenuItem>
-      {/* NAN-5858: no Theme submenu here. The theme has one home, the rail
-          footer (light/dark toggle plus theme strip), on every route. */}
       <DropdownMenuSeparator />
       <DropdownMenuItem asChild className={itemCls}>
         <a href="https://nano.rs/docs/" target="_blank" rel="noopener noreferrer">
@@ -617,30 +891,17 @@ function MainAppShell({ children }: AppLayoutProps) {
   const { data: onboardingProgress } = useOnboardingProgress();
   const notebook = useNotebookOptional();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const desktopNavRef = useRef<HTMLElement>(null);
   const pivt = usePivtState();
-
   const { capabilities, edition } = useCapabilities();
 
-  // ── PIVT keyboard shortcuts ─────────────────────────────────────────────
-  // ⌘. / ctrl+.            → toggle open/close
-  // ⌘⇧. / ctrl+shift+.     → switch dock ↔ float (and open if closed)
-  // Escape hatch: don't fire while the user is typing into an input /
-  // textarea / contenteditable / CodeMirror — ⌘. is a common shortcut in
-  // those contexts, and hijacking it while typing would be surprising.
+  // ── PIVT keyboard shortcuts (⌘. / ⌘⇧.) ────────────────────────────────
   useEffect(() => {
     if (!capabilities.melod) return;
     const handler = (e: KeyboardEvent) => {
       const action = pivtShortcutFor(e);
       if (!action) return;
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName?.toLowerCase();
-      const isEditable =
-        tag === 'input' ||
-        tag === 'textarea' ||
-        tag === 'select' ||
-        target?.isContentEditable === true ||
-        Boolean(target?.closest?.('.cm-editor'));
-      if (isEditable) return;
+      if (isEditableElement(e.target)) return;
       e.preventDefault();
       if (action === 'switch') {
         pivt.switchDockFloat();
@@ -652,92 +913,139 @@ function MainAppShell({ children }: AppLayoutProps) {
     return () => document.removeEventListener('keydown', handler);
   }, [capabilities.melod, pivt]);
 
+  /** Filter navigation items based on build capabilities and user permissions. */
+  const filterNavItems = useCallback(
+    (items: NavItem[]): NavItem[] =>
+      items.filter((item) => {
+        if (item.capability && !capabilities[item.capability]) return false;
+        if (!item.permissions) return true;
+        if (Array.isArray(item.permissions)) return hasAnyPermission(item.permissions);
+        return hasPermission(item.permissions);
+      }),
+    [hasPermission, hasAnyPermission, capabilities],
+  );
 
-  /**
-   * Filter navigation items based on user permissions
-   * Requirements: 5.3 - Hide menu items user cannot access
-   */
-  const filterNavItems = useCallback((items: NavItem[]): NavItem[] => {
-    return items.filter(item => {
-      // Build-time capability gate — open-core builds drop enterprise items.
-      if (item.capability && !capabilities[item.capability]) return false;
-
-      // No permission required - always show
-      if (!item.permissions) return true;
-
-      // Check permission(s)
-      if (Array.isArray(item.permissions)) {
-        return hasAnyPermission(item.permissions);
-      }
-      return hasPermission(item.permissions);
-    });
-  }, [hasPermission, hasAnyPermission, capabilities]);
-
-  // Filtered navigation arrays based on user permissions
+  // Filtered navigation arrays
   const filteredNavigation = useMemo(() => {
     const items = filterNavItems(navigation);
-    // Hide "Getting Started" for demo users, or once the user has opted out
-    // (Dismiss / Finish Early / Skip for now → dismissed=true) or completed
-    // the wizard. The rail entry is for users still working through setup;
-    // the recovery path for everyone else is User Settings → Reopen
-    // Getting Started.
     if (isDemoUser || onboardingProgress?.dismissed || onboardingProgress?.completed_at) {
-      return items.filter(item => item.href !== '/getting-started');
+      return items.filter((item) => item.href !== '/getting-started');
     }
     return items;
   }, [filterNavItems, onboardingProgress, isDemoUser]);
-  const filteredSecondaryMainNavigation = useMemo(() => filterNavItems(secondaryMainNavigation), [filterNavItems]);
+
+  const filteredSecondaryMainNavigation = useMemo(
+    () => filterNavItems(secondaryMainNavigation),
+    [filterNavItems],
+  );
   const filteredCasesNavigation = useMemo(() => filterNavItems(casesNavigation), [filterNavItems]);
-  const filteredDetectionNavigation = useMemo(() => filterNavItems(detectionNavigation), [filterNavItems]);
+  const filteredDetectionNavigation = useMemo(
+    () => filterNavItems(detectionNavigation),
+    [filterNavItems],
+  );
   const filteredHuntsNavigation = useMemo(() => filterNavItems(huntsNavigation), [filterNavItems]);
   const filteredIngestionNavigation = useMemo(
-    () => filterNavItems(ingestionNavigation).map((item) =>
-      item.href === LOG_SOURCES_PATH ? { ...item, href: ingestionHomeFor(hasPermission) } : item),
+    () =>
+      filterNavItems(ingestionNavigation).map((item) =>
+        item.href === LOG_SOURCES_PATH ? { ...item, href: ingestionHomeFor(hasPermission) } : item,
+      ),
     [filterNavItems, hasPermission],
   );
-  // Derive Settings rail visibility directly from SETTINGS_SECTIONS so every
-  // Settings section (source_scopes:view, agentlane:manage, compliance:export,
-  // soar:view, hunts:view, etc.) stays in lockstep with SettingsRail and never
-  // drifts or misroutes non-settings pages into Settings.
   const filteredSettingsNavigation = useMemo(
-    () => SETTINGS_SECTIONS.filter((s) =>
-      isSectionVisible(s, {
-        capabilities,
-        edition,
-        isDemoUser,
-        isAirGap: false,
-        hasPermission,
-        hasAnyPermission,
-      })),
+    () =>
+      SETTINGS_SECTIONS.filter((s) =>
+        isSectionVisible(s, {
+          capabilities,
+          edition,
+          isDemoUser,
+          isAirGap: false,
+          hasPermission,
+          hasAnyPermission,
+        }),
+      ),
     [capabilities, edition, isDemoUser, hasPermission, hasAnyPermission],
   );
-  // NAN-4540 / NAN-4925: empty unless automation is enabled; flips live with its setting.
+
   const automationNav = useAutomationNav();
   const automationItems = automationNav.items;
   const automationBadges = useMemo(
-    () => (automationNav.pendingApprovals ? { '/automation/approvals': automationNav.pendingApprovals } : undefined),
+    () =>
+      automationNav.pendingApprovals
+        ? { '/automation/approvals': `${automationNav.pendingApprovals} waiting` }
+        : undefined,
     [automationNav.pendingApprovals],
   );
 
+  // Organize filtered items into the 4 handoff sections:
+  // Top (unlabeled), Respond, Detect, Platform.
+  const topUnlabeledItems = useMemo(
+    () => filteredNavigation.filter((item) => item.href !== '/alerts' && item.href !== '/observability'),
+    [filteredNavigation],
+  );
+  const alertsItem = useMemo(
+    () => filteredNavigation.find((item) => item.href === '/alerts') ?? null,
+    [filteredNavigation],
+  );
+  const observabilityItem = useMemo(
+    () => filteredNavigation.find((item) => item.href === '/observability') ?? null,
+    [filteredNavigation],
+  );
+  const notebooksItem = useMemo(
+    () => filteredSecondaryMainNavigation.find((item) => item.href === '/notebooks') ?? null,
+    [filteredSecondaryMainNavigation],
+  );
+  const riskItem = useMemo(
+    () => filteredSecondaryMainNavigation.find((item) => item.href === '/risk') ?? null,
+    [filteredSecondaryMainNavigation],
+  );
+  const prevalenceItem = useMemo(
+    () => filteredSecondaryMainNavigation.find((item) => item.href === '/prevalence') ?? null,
+    [filteredSecondaryMainNavigation],
+  );
+  const healthItem = useMemo(
+    () => filteredSecondaryMainNavigation.find((item) => item.href === '/platform/health') ?? null,
+    [filteredSecondaryMainNavigation],
+  );
 
-  const isCasesActive = location.pathname.startsWith('/inbox')
-    || location.pathname.startsWith('/cases')
-    || location.pathname.startsWith('/playbooks');
+  const canMarketplace = hasPermission('enrichments:view');
+  const canSearch = hasPermission('search:view');
+  const isCasesActive =
+    location.pathname.startsWith('/inbox') ||
+    location.pathname.startsWith('/cases') ||
+    location.pathname.startsWith('/playbooks');
   const isDetectionActive = location.pathname.startsWith('/rules');
   const isHuntsActive = isUnder(location.pathname, '/hunts');
   const isAutomationActive = location.pathname.startsWith('/automation');
-  const isIngestionActive = filteredIngestionNavigation.some(item => location.pathname.startsWith(item.href));
-  const isSettingsActive = location.pathname === '/settings' || location.pathname.startsWith('/settings/');
-  // NAN-5850: a role that cannot open the /settings landing (hunts:view,
-  // source_scopes:view, agentlane:manage, compliance:export, soar:view only)
-  // enters Settings at the first section it can see.
-  const settingsHome = settingsHomeHref(hasAnyPermission([...SETTINGS_LANDING_PERMISSIONS]), filteredSettingsNavigation[0]?.href);
+  const isIngestionActive = filteredIngestionNavigation.some((item) =>
+    location.pathname.startsWith(item.href),
+  );
+  const isSettingsActive =
+    location.pathname === '/settings' || location.pathname.startsWith('/settings/');
+  const isMarketplaceActive =
+    location.pathname.startsWith('/marketplace') || location.pathname.startsWith('/enrichments');
+  const settingsHome = settingsHomeHref(
+    hasAnyPermission([...SETTINGS_LANDING_PERMISSIONS]),
+    filteredSettingsNavigation[0]?.href,
+  );
 
-  // Accordion state - only one section can be open at a time.
-  // Settings is no longer part of the accordion (NAN-537) — it's a single
-  // top-level link that hands off to the dedicated /settings shell.
-  type NavSection = 'cases' | 'detections' | 'hunts' | 'automation' | 'ingestion' | null;
-  const getInitialOpenSection = (): NavSection => {
+  const hasRespondItems =
+    Boolean(alertsItem) ||
+    filteredCasesNavigation.length > 0 ||
+    automationItems.length > 0 ||
+    filteredHuntsNavigation.length > 0 ||
+    Boolean(notebooksItem);
+  const hasDetectItems =
+    filteredDetectionNavigation.length > 0 || Boolean(riskItem) || Boolean(prevalenceItem);
+  const hasPlatformItems =
+    Boolean(observabilityItem) ||
+    Boolean(healthItem) ||
+    filteredIngestionNavigation.length > 0 ||
+    canMarketplace ||
+    filteredSettingsNavigation.length > 0;
+
+  // Accordion state — one group open at a time, persisted in localStorage,
+  // auto-opened when loading a route inside a group.
+  const routeActiveSection = (): NavSection => {
     if (isCasesActive) return 'cases';
     if (isDetectionActive) return 'detections';
     if (isHuntsActive) return 'hunts';
@@ -745,74 +1053,227 @@ function MainAppShell({ children }: AppLayoutProps) {
     if (isIngestionActive) return 'ingestion';
     return null;
   };
-  const [openSection, setOpenSection] = useState<NavSection>(getInitialOpenSection);
+  const [openSection, setOpenSection] = useState<NavSection>(() => {
+    const active = routeActiveSection();
+    if (active) return active;
+    try {
+      const saved = localStorage.getItem(OPEN_SECTION_STORAGE_KEY);
+      if (saved && VALID_SECTIONS.has(saved)) return saved as NavSection;
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  });
 
-  // Toggle section - clicking open section closes it, clicking closed section opens it (and closes others)
-  const toggleSection = (section: NavSection) => {
-    setOpenSection(prev => prev === section ? null : section);
-  };
+  const toggleSection = useCallback((section: NavSection) => {
+    setOpenSection((prev) => {
+      const next = prev === section ? null : section;
+      try {
+        if (next) localStorage.setItem(OPEN_SECTION_STORAGE_KEY, next);
+        else localStorage.removeItem(OPEN_SECTION_STORAGE_KEY);
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
-  // Derived state for each section
   const casesOpen = openSection === 'cases';
   const detectionsOpen = openSection === 'detections';
   const huntsOpen = openSection === 'hunts';
-  // NAN-5844: Findings / Escalations counts. Fetched only for a viewer who sees
-  // the group, while on a hunts route or with the group or its collapsed-rail
-  // flyout open (empty in open builds).
-  // NAN-5850: the same summary feeds the Rule ideas badge in Detections, so it
-  // is also fetched while that group (or its flyout) is open for a viewer who
-  // sees the entry.
+  const ingestionOpen = openSection === 'ingestion';
+  const automationOpen = openSection === 'automation';
+
+  // Auto-expand section when navigating into one of its pages.
+  useEffect(() => {
+    if (isCasesActive) setOpenSection('cases');
+    else if (isDetectionActive) setOpenSection('detections');
+    else if (isHuntsActive) setOpenSection('hunts');
+    else if (isAutomationActive) setOpenSection('automation');
+    else if (isIngestionActive) setOpenSection('ingestion');
+  }, [isCasesActive, isDetectionActive, isHuntsActive, isAutomationActive, isIngestionActive]);
+
+  // Lazy hunts counts — preserved exact NAN-5844 / NAN-5850 fetch contract.
   const [huntsFlyoutOpen, setHuntsFlyoutOpen] = useState(false);
   const [detectionsFlyoutOpen, setDetectionsFlyoutOpen] = useState(false);
   const ruleIdeasVisible = filteredDetectionNavigation.some((item) => item.href === RULE_IDEAS_PATH);
   const huntsCounts: HuntsNavCounts = useHuntsNavCounts(
-    (filteredHuntsNavigation.length > 0 && (isHuntsActive || huntsOpen || huntsFlyoutOpen))
-      || (ruleIdeasVisible && (detectionsOpen || detectionsFlyoutOpen)),
+    (filteredHuntsNavigation.length > 0 && (isHuntsActive || huntsOpen || huntsFlyoutOpen)) ||
+      (ruleIdeasVisible && (detectionsOpen || detectionsFlyoutOpen)),
   );
-  const ingestionOpen = openSection === 'ingestion';
-  const automationOpen = openSection === 'automation';
 
-  // Auto-expand section when navigating to a page within it
-  useEffect(() => {
-    if (isCasesActive && openSection !== 'cases') {
-      setOpenSection('cases');
-    } else if (isDetectionActive && openSection !== 'detections') {
-      setOpenSection('detections');
-    } else if (isHuntsActive && openSection !== 'hunts') {
-      setOpenSection('hunts');
-    } else if (isAutomationActive && openSection !== 'automation') {
-      setOpenSection('automation');
-    } else if (isIngestionActive && openSection !== 'ingestion') {
-      setOpenSection('ingestion');
+  // Live async readouts (strictly permission + capability gated; zero 403s).
+  const readouts = useNavReadouts({
+    hasPermission,
+    capabilities,
+    openSection,
+    automationEnabled: automationItems.length > 0,
+    isDemoUser,
+    enabled: Boolean(user),
+  });
+
+  // Per-group readout maps & closed yellow action-count rollups.
+  const casesReadouts = useMemo<Partial<Record<string, NavItemReadout>>>(() => {
+    if (!readouts.myCasesLabel) return {};
+    return {
+      '/inbox': {
+        text: `${readouts.myCasesLabel} mine`,
+        accessibleText: `${readouts.myCasesLabel} assigned to you`,
+      },
+    };
+  }, [readouts.myCasesLabel]);
+
+  const automationReadouts = useMemo<Partial<Record<string, NavItemReadout>>>(() => {
+    const map: Partial<Record<string, NavItemReadout>> = {};
+    if (automationNav.pendingApprovals) {
+      map['/automation/approvals'] = {
+        text: `${automationNav.pendingApprovals} waiting`,
+        warn: true,
+        accessibleText: `${automationNav.pendingApprovals} waiting`,
+      };
     }
-  }, [isCasesActive, isDetectionActive, isHuntsActive, isAutomationActive, isIngestionActive]);
+    if (readouts.automationRuns12h) {
+      map['/automation/runs'] = {
+        bars: { values: readouts.automationRuns12h, label: 'Runs, last 12 hours' },
+      };
+    }
+    if (readouts.automationFlowsCount) {
+      map['/automation/flows'] = {
+        text: String(readouts.automationFlowsCount),
+        accessibleText: `${readouts.automationFlowsCount} flows`,
+      };
+    }
+    return map;
+  }, [automationNav.pendingApprovals, readouts.automationRuns12h, readouts.automationFlowsCount]);
+  const automationClosedWarn = automationNav.pendingApprovals || undefined;
+
+  const huntsReadouts = useMemo<Partial<Record<string, NavItemReadout>>>(() => {
+    const map: Partial<Record<string, NavItemReadout>> = {};
+    if (huntsCounts['/hunts/leads']) {
+      map['/hunts/leads'] = {
+        text: huntsCounts['/hunts/leads'],
+        testId: 'nav-count',
+        accessibleText: `${huntsCounts['/hunts/leads']} open`,
+      };
+    }
+    if (huntsCounts['/hunts/escalations']) {
+      map['/hunts/escalations'] = {
+        text: huntsCounts['/hunts/escalations'],
+        warn: true,
+        testId: 'nav-count',
+        accessibleText: `${huntsCounts['/hunts/escalations']} unacknowledged`,
+      };
+    }
+    return map;
+  }, [huntsCounts]);
+  const huntsClosedWarn = huntsCounts['/hunts/escalations'] || undefined;
+
+  const rulesReadouts = useMemo<Partial<Record<string, NavItemReadout>>>(() => {
+    const map: Partial<Record<string, NavItemReadout>> = {};
+    if (readouts.ruleHits12h) {
+      map['/rules'] = {
+        bars: { values: readouts.ruleHits12h, label: 'Rule hits, last 12 hours' },
+      };
+    }
+    if (readouts.lookupTablesCount) {
+      map['/rules/lookup-tables'] = {
+        text: String(readouts.lookupTablesCount),
+        accessibleText: `${readouts.lookupTablesCount} tables`,
+      };
+    }
+    if (readouts.iocIndicatorsCount) {
+      map['/rules/ioc-lists'] = {
+        text: String(readouts.iocIndicatorsCount),
+        accessibleText: `${readouts.iocIndicatorsCount} indicators`,
+      };
+    }
+    if (readouts.mitreCoverage) {
+      map['/rules/coverage'] = {
+        mitre: readouts.mitreCoverage,
+      };
+    }
+    if (readouts.tuningPendingLabel) {
+      map['/rules/tuning'] = {
+        text: `${readouts.tuningPendingLabel} to review`,
+        warn: true,
+        accessibleText: `${readouts.tuningPendingLabel} to review`,
+      };
+    }
+    if (huntsCounts[RULE_IDEAS_PATH]) {
+      map[RULE_IDEAS_PATH] = {
+        text: huntsCounts[RULE_IDEAS_PATH],
+        testId: 'nav-count',
+        accessibleText: `${huntsCounts[RULE_IDEAS_PATH]} ready`,
+      };
+    }
+    return map;
+  }, [
+    readouts.ruleHits12h,
+    readouts.lookupTablesCount,
+    readouts.iocIndicatorsCount,
+    readouts.mitreCoverage,
+    readouts.tuningPendingLabel,
+    huntsCounts,
+  ]);
+  const rulesClosedWarn = readouts.tuningPendingLabel;
+
+  const logSourcesHref = ingestionHomeFor(hasPermission);
+  const ingestionReadouts = useMemo<Partial<Record<string, NavItemReadout>>>(() => {
+    const map: Partial<Record<string, NavItemReadout>> = {};
+    if (readouts.silentSourcesCount) {
+      map[logSourcesHref] = {
+        text: `${readouts.silentSourcesCount} silent`,
+        warn: true,
+        accessibleText: `${readouts.silentSourcesCount} silent`,
+      };
+    }
+    if (readouts.pipelineEvents12h) {
+      map['/ingestion/pipelines'] = {
+        bars: { values: readouts.pipelineEvents12h, label: 'Events, last 12 hours' },
+      };
+    }
+    return map;
+  }, [logSourcesHref, readouts.silentSourcesCount, readouts.pipelineEvents12h]);
+  const ingestionClosedWarn = formatWarnRollup(readouts.silentSourcesCount ?? 0, false);
+
+  const isIngestionItemActive = useCallback(
+    (pathname: string, item: NavItem): boolean => {
+      const matchesPath = pathname === item.href || pathname.startsWith(item.href + '/');
+      const hasMoreSpecificMatch = filteredIngestionNavigation.some(
+        (sibling) =>
+          sibling.href !== item.href &&
+          sibling.href.startsWith(item.href) &&
+          (pathname === sibling.href || pathname.startsWith(sibling.href + '/')),
+      );
+      return matchesPath && !hasMoreSpecificMatch;
+    },
+    [filteredIngestionNavigation],
+  );
 
   // Mobile menu state
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Initialize sidebar state from localStorage
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
-    const saved = localStorage.getItem('nanosiem-sidebar-collapsed');
-    return saved ? JSON.parse(saved) : false;
+  // Collapsed sidebar state (persisted in localStorage)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('nanosiem-sidebar-collapsed');
+      return saved ? Boolean(JSON.parse(saved)) : false;
+    } catch {
+      return false;
+    }
   });
 
-  // Smart sidebar: auto-collapse when notebook opens, restore when it closes
-  // Persist the auto-collapsed flag so it survives page refreshes — without this,
-  // the ref resets to false on mount while sidebarCollapsed stays true from localStorage,
-  // so closing the notebook never restores the left nav.
   const autoCollapsedRef = useRef(
-    localStorage.getItem('nanosiem-sidebar-auto-collapsed') === 'true'
+    localStorage.getItem('nanosiem-sidebar-auto-collapsed') === 'true',
   );
 
   useEffect(() => {
-    const enabled = localStorage.getItem('nanosiem-smart-sidebar') !== 'false'; // default: true
+    const enabled = localStorage.getItem('nanosiem-smart-sidebar') !== 'false';
     if (!enabled) return;
 
     const notebookVisible = notebook?.isOpen && !notebook?.isMinimized;
-
     if (notebookVisible) {
-      // Notebook just opened — collapse sidebar if it's expanded
-      setSidebarCollapsed((prev: boolean) => {
+      setSidebarCollapsed((prev) => {
         if (!prev) {
           autoCollapsedRef.current = true;
           localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'true');
@@ -821,1032 +1282,688 @@ function MainAppShell({ children }: AppLayoutProps) {
         return prev;
       });
     } else if (autoCollapsedRef.current) {
-      // Notebook closed — restore sidebar if we auto-collapsed it
       autoCollapsedRef.current = false;
       localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'false');
       setSidebarCollapsed(false);
     }
   }, [notebook?.isOpen, notebook?.isMinimized]);
 
-  // Handle navigation with state reset for same-route clicks
-  const handleNavClick = useCallback((e: React.MouseEvent<HTMLAnchorElement>, href: string) => {
-    // Close mobile menu on any navigation
-    setMobileMenuOpen(false);
-    // If clicking on the same route, force a fresh page by using state
-    if (location.pathname === href) {
-      e.preventDefault();
-      navigate(href, { replace: true, state: { resetKey: Date.now() } });
-    }
-    // Otherwise, let the Link handle it normally
-  }, [location.pathname, navigate]);
+  useEffect(() => {
+    localStorage.setItem('nanosiem-sidebar-collapsed', JSON.stringify(sidebarCollapsed));
+  }, [sidebarCollapsed]);
 
-  // Handle logout
+  const toggleSidebar = useCallback(() => {
+    autoCollapsedRef.current = false;
+    localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'false');
+    setSidebarCollapsed((prev) => !prev);
+  }, []);
+
+  // Scroll current page into view inside the nav list on route change or group open.
+  useEffect(() => {
+    const navEl = desktopNavRef.current;
+    if (!navEl) return;
+    const activeEl = navEl.querySelector<HTMLElement>('[aria-current="page"]');
+    if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+      activeEl.scrollIntoView({ block: 'nearest' });
+    }
+  }, [location.pathname, openSection, sidebarCollapsed]);
+
+  const handleNavClick = useCallback(
+    (e: React.MouseEvent<HTMLAnchorElement>, href: string) => {
+      setMobileMenuOpen(false);
+      if (location.pathname === href) {
+        e.preventDefault();
+        navigate(href, { replace: true, state: { resetKey: Date.now() } });
+      }
+    },
+    [location.pathname, navigate],
+  );
+
+  const handleNewSearch = useCallback(() => {
+    setMobileMenuOpen(false);
+    navigate('/search', { state: { resetKey: Date.now() } });
+  }, [navigate]);
+
   const handleLogout = useCallback(async () => {
     await logout();
     navigate('/login', { replace: true });
   }, [logout, navigate]);
 
-  // Get user initials for avatar
   const getUserInitials = () => {
     const name = user?.name?.trim();
     if (!name) return 'U';
-    const parts = name.split(/\s+/).filter(p => p.length > 0);
+    const parts = name.split(/\s+/).filter((p) => p.length > 0);
     if (parts.length >= 2 && parts[0].length > 0 && parts[1].length > 0) {
       return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
     }
-    const initials = name.substring(0, 2).toUpperCase();
-    return initials || 'U';
+    return name.substring(0, 2).toUpperCase() || 'U';
   };
 
-  // Get primary role for display
   const getPrimaryRole = () => {
     if (!user?.roles || user.roles.length === 0) return 'User';
     return user.roles[0];
   };
 
-  // Save sidebar state to localStorage
-  useEffect(() => {
-    localStorage.setItem('nanosiem-sidebar-collapsed', JSON.stringify(sidebarCollapsed));
-  }, [sidebarCollapsed]);
-
-  // Keyboard shortcut to toggle sidebar (Ctrl/Cmd + B)
+  // Keyboard shortcuts:
+  // - Cmd/Ctrl + B toggles sidebar collapse
+  // - Cmd/Ctrl + / starts a New search (Cmd/Ctrl + K stays owned by CommandPalette)
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'b') {
-        const target = event.target as HTMLElement | null;
-        const tag = target?.tagName?.toLowerCase();
-        const isEditable =
-          tag === 'input' ||
-          tag === 'textarea' ||
-          tag === 'select' ||
-          target?.isContentEditable === true ||
-          Boolean(target?.closest?.('.cm-editor'));
-        if (isEditable) return;
+        if (isEditableElement(event.target)) return;
         event.preventDefault();
-        autoCollapsedRef.current = false;
-        localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'false');
-        setSidebarCollapsed((prev: boolean) => !prev);
+        toggleSidebar();
+      } else if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key === '/') {
+        if (!canSearch || isEditableElement(event.target) || hasOpenModalDialog()) return;
+        event.preventDefault();
+        handleNewSearch();
       }
     };
-
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [toggleSidebar, canSearch, handleNewSearch]);
+
+  const [environmentLabel, setEnvironmentLabel] = useState<string>(() => resolveEnvironmentLabel());
+  useEffect(() => {
+    setEnvironmentLabel(resolveEnvironmentLabel());
+    return subscribeEnclaveSessionContext(() => {
+      setEnvironmentLabel(resolveEnvironmentLabel());
+    });
   }, []);
+
+  const modGlyph = useMemo(() => (isMacPlatform() ? '⌘' : 'Ctrl'), []);
+  const platformProblem = readouts.platformProblemStatus;
+  const platformWarningLabel =
+    platformProblem === 'critical' ? 'Platform issue' : 'Platform warning';
+
+  /** Render one flat top-level nav link (desktop rail or mobile drawer). */
+  const renderFlatLink = (
+    item: NavItem,
+    opts?: {
+      collapsed?: boolean;
+      chip?: string;
+      activeOverride?: boolean;
+    },
+  ) => {
+    const Icon = item.icon;
+    const isActive = opts?.activeOverride ?? isTopLevelItemActive(location.pathname, item);
+    const collapsed = opts?.collapsed ?? false;
+    const baseLabel = navItemLabel(item);
+    const ariaLabel = opts?.chip ? `${baseLabel}, ${opts.chip} open` : baseLabel;
+
+    return (
+      <Link
+        key={item.name}
+        to={item.href}
+        onClick={(e) => handleNavClick(e, item.href)}
+        aria-current={isActive ? 'page' : undefined}
+        aria-label={ariaLabel}
+        title={collapsed ? ariaLabel : undefined}
+        data-active={isActive ? 'true' : undefined}
+        className={cn('nano-nav-row', isActive && 'is-active')}
+      >
+        <Icon className="w-4 h-4" />
+        {!collapsed && <span className="truncate">{item.name}</span>}
+        {!collapsed && item.beta && <BetaBadge className="ml-auto" />}
+        {!collapsed && opts?.chip && (
+          <span className="nano-nav-end is-chip" data-testid="nav-alerts-chip">
+            {opts.chip}
+          </span>
+        )}
+        {collapsed && opts?.chip && <span className="nano-nav-dot" aria-hidden="true" />}
+      </Link>
+    );
+  };
+
+  /** Shared nav items list for expanded desktop rail and mobile sheet. */
+  const renderExpandedSections = (isMobile = false) => (
+    <>
+      {topUnlabeledItems.map((item) => renderFlatLink(item))}
+
+      {hasRespondItems && (
+        <>
+          <span className="nano-nav-section-label">Respond</span>
+          {alertsItem && renderFlatLink(alertsItem, { chip: readouts.alertsChip })}
+
+          {filteredCasesNavigation.length > 0 && (
+            <NavGroup
+              icon={NavLayers}
+              label="Cases"
+              items={filteredCasesNavigation}
+              isOpen={casesOpen}
+              isGroupActive={isCasesActive}
+              onToggle={() => toggleSection('cases')}
+              pathname={location.pathname}
+              handleNavClick={handleNavClick}
+              isItemActive={isCasesItemActive}
+              readouts={casesReadouts}
+              testId={isMobile ? undefined : 'nav-cases'}
+              itemsTestId={isMobile ? undefined : 'nav-cases-items'}
+            />
+          )}
+
+          {automationItems.length > 0 && (
+            <NavGroup
+              icon={AUTOMATION_SECTION_ICON}
+              iconStrokeWidth={1.5}
+              label="Automation"
+              items={automationItems}
+              isOpen={automationOpen}
+              isGroupActive={isAutomationActive}
+              onToggle={() => toggleSection('automation')}
+              pathname={location.pathname}
+              handleNavClick={handleNavClick}
+              isItemActive={isAutomationItemActive}
+              readouts={automationReadouts}
+              closedWarnLabel={automationClosedWarn}
+              beta
+              testId={isMobile ? undefined : 'nav-automation'}
+              itemsTestId={isMobile ? undefined : 'nav-automation-items'}
+            />
+          )}
+
+          {filteredHuntsNavigation.length > 0 && (
+            <NavGroup
+              icon={NavCrosshair}
+              label="Hunts"
+              items={filteredHuntsNavigation}
+              isOpen={huntsOpen}
+              isGroupActive={isHuntsActive}
+              onToggle={() => toggleSection('hunts')}
+              pathname={location.pathname}
+              handleNavClick={handleNavClick}
+              isItemActive={isHuntsItemActive}
+              readouts={huntsReadouts}
+              closedWarnLabel={huntsClosedWarn}
+              beta
+              testId={isMobile ? undefined : 'nav-hunts'}
+              itemsTestId={isMobile ? undefined : 'nav-hunts-items'}
+            />
+          )}
+
+          {notebooksItem && renderFlatLink(notebooksItem)}
+        </>
+      )}
+
+      {hasDetectItems && (
+        <>
+          <span className="nano-nav-section-label">Detect</span>
+          {filteredDetectionNavigation.length > 0 && (
+            <NavGroup
+              icon={NavShield}
+              label="Rules"
+              items={filteredDetectionNavigation}
+              isOpen={detectionsOpen}
+              isGroupActive={isDetectionActive}
+              onToggle={() => toggleSection('detections')}
+              pathname={location.pathname}
+              handleNavClick={handleNavClick}
+              isItemActive={isDetectionItemActive}
+              readouts={rulesReadouts}
+              closedWarnLabel={rulesClosedWarn}
+              testId={isMobile ? undefined : 'nav-rules'}
+              itemsTestId={isMobile ? undefined : 'nav-rules-items'}
+            />
+          )}
+          {riskItem && renderFlatLink(riskItem)}
+          {prevalenceItem && renderFlatLink(prevalenceItem)}
+        </>
+      )}
+
+      {hasPlatformItems && (
+        <>
+          <span className="nano-nav-section-label">Platform</span>
+          {observabilityItem && renderFlatLink(observabilityItem)}
+          {healthItem && renderFlatLink(healthItem)}
+
+          {filteredIngestionNavigation.length > 0 && (
+            <NavGroup
+              icon={NavDownload}
+              label="Ingestion"
+              items={filteredIngestionNavigation}
+              isOpen={ingestionOpen}
+              isGroupActive={isIngestionActive}
+              onToggle={() => toggleSection('ingestion')}
+              pathname={location.pathname}
+              handleNavClick={handleNavClick}
+              isItemActive={isIngestionItemActive}
+              readouts={ingestionReadouts}
+              closedWarnLabel={ingestionClosedWarn}
+              testId={isMobile ? undefined : 'nav-ingestion'}
+              itemsTestId={isMobile ? undefined : 'nav-ingestion-items'}
+            />
+          )}
+
+          {canMarketplace &&
+            renderFlatLink(
+              { name: 'Marketplace', href: '/marketplace', icon: NavSquares },
+              { activeOverride: isMarketplaceActive },
+            )}
+
+          {filteredSettingsNavigation.length > 0 &&
+            renderFlatLink(
+              { name: 'Settings', href: settingsHome, icon: NavGear },
+              { activeOverride: isSettingsActive },
+            )}
+        </>
+      )}
+    </>
+  );
 
   return (
     <div
-      className="h-screen text-foreground flex overflow-hidden"
+      className="h-screen text-foreground flex flex-col overflow-hidden"
       style={{ background: 'var(--background)' }}
     >
-      {/* Left rail — bg matches main content; 1px border separates. */}
-      <aside
-        data-testid="app-rail"
-        className={cn(
-          'hidden md:flex flex-col transition-[width] duration-200 border-r border-border shrink-0',
-          sidebarCollapsed ? 'w-11' : 'w-52',
-        )}
-        style={{ background: 'var(--background)' }}
-      >
-        {/* Compact 42px header with the real Logo, sized to fit. No underline. */}
-        <div
+      <EnclaveContextBanner />
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        {/* Desktop left rail: fixed header + New search, scrollable nav list, fixed env card + account */}
+        <aside
+          data-testid="app-rail"
+          data-collapsed={sidebarCollapsed ? 'true' : 'false'}
           className={cn(
-            'h-[42px] flex items-center shrink-0',
-            sidebarCollapsed ? 'justify-center px-0' : 'justify-start pl-3',
+            'nano-left-nav hidden md:flex',
+            sidebarCollapsed ? 'is-collapsed w-[60px]' : 'w-[244px]',
           )}
         >
-          {sidebarCollapsed ? (
-            <Logo className="w-3.5 h-3.5" size="small" />
-          ) : (
-            <Logo className="h-3.5" size="normal" />
-          )}
-        </div>
-
-        <nav
-          className={cn(
-            'flex-1 overflow-y-auto overflow-x-hidden scrollbar-thin flex flex-col gap-0.5',
-            sidebarCollapsed ? 'px-0 py-1.5 items-center' : 'px-2.5 py-1',
-          )}
-        >
-          {filteredNavigation.map((item) => {
-            const Icon = item.icon;
-            // Check for exact match OR if it's a parent route (e.g., /cases matches /cases/123)
-            // But exclude /settings paths from parent matching to avoid double-highlighting.
-            // NAN-437: `activePrefixes` covers cross-URL surfaces (e.g. Cases
-            // nav points at /inbox but should light up on /cases too).
-            const isActive =
-              location.pathname === item.href ||
-              (item.href !== '/' && location.pathname.startsWith(item.href + '/') && !location.pathname.includes('/settings')) ||
-              (item.activePrefixes?.some(p => location.pathname === p || location.pathname.startsWith(p + '/')) ?? false);
-            return (
+          {/* Fixed top: Logo + Collapse button + New search */}
+          <div className="nano-nav-top">
+            <div className="nano-nav-header">
               <Link
-                key={item.name}
-                to={item.href}
-                onClick={(e) => handleNavClick(e, item.href)}
+                to="/"
+                onClick={(e) => handleNavClick(e, '/')}
+                aria-label="nano home"
+                data-testid={sidebarCollapsed ? 'nav-collapsed-logo' : 'nav-logo'}
                 className={cn(
-                  'relative flex items-center gap-2.5 h-8 px-2 rounded-md text-[12.5px] font-medium transition-colors',
-                  isActive
-                    ? 'bg-primary/10 text-primary'
-                    : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
-                  sidebarCollapsed && 'w-8 !px-0 !gap-0 mx-auto justify-center'
+                  'nano-nav-logo-link',
+                  sidebarCollapsed ? 'nano-nav-sq' : 'inline-flex items-center rounded-md',
                 )}
-                aria-label={item.name}
-                title={sidebarCollapsed ? item.name : undefined}
+                title={sidebarCollapsed ? 'nano' : undefined}
               >
-                <Icon className="w-[15px] h-[15px]" />
-                {!sidebarCollapsed && item.name}
-              </Link>
-            );
-          })}
-
-          {/* Cases Section - expandable with Investigate + Playbooks sub-items */}
-          {filteredCasesNavigation.length > 0 && (
-            <div>
-              {sidebarCollapsed ? (
-                <CollapsedSectionFlyout
-                  icon={NavLayers}
-                  label="Cases"
-                  items={filteredCasesNavigation}
-                  isActive={isCasesActive}
-                  location={location}
-                  handleNavClick={handleNavClick}
-                  isItemActive={isCasesItemActive}
-                />
-              ) : (
-                <button
-                  onClick={() => toggleSection('cases')}
-                  className={cn(
-                    'relative flex items-center w-full h-8 px-2 gap-2.5 rounded-md text-[12.5px] font-medium transition-colors justify-between',
-                    isCasesActive
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                  )}
-                >
-                  <div className="flex items-center gap-3">
-                    <NavLayers className="w-[15px] h-[15px]" />
-                    Cases
-                  </div>
-                  <ChevronDown
-                    className={cn('w-4 h-4 transition-transform', casesOpen && 'rotate-180')}
-                  />
-                </button>
-              )}
-              {casesOpen && !sidebarCollapsed && (
-                <div className="mt-1 ml-6 space-y-0.5 border-l border-border/40 pl-2">
-                  {filteredCasesNavigation.map((item) => {
-                    const Icon = item.icon;
-                    const isActive = isCasesItemActive(location.pathname, item);
-                    return (
-                      <Link
-                        key={item.name}
-                        to={item.href}
-                        onClick={(e) => handleNavClick(e, item.href)}
-                        className={cn(
-                          'flex items-center h-7 gap-2 rounded-md px-2 text-[12px] transition-colors',
-                          isActive
-                            ? 'bg-primary/10 text-primary'
-                            : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                        )}
-                      >
-                        <Icon className="w-3 h-3" />
-                        {item.name}
-                      </Link>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Rules Section - expandable with sub-items */}
-          {filteredDetectionNavigation.length > 0 && (
-            <div>
-              {sidebarCollapsed ? (
-                <CollapsedSectionFlyout
-                  icon={NavShield}
-                  label="Rules"
-                  items={filteredDetectionNavigation}
-                  isActive={isDetectionActive}
-                  location={location}
-                  handleNavClick={handleNavClick}
-                  badges={huntsCounts}
-                  onOpenChange={setDetectionsFlyoutOpen}
-                />
-              ) : (
-                <button
-                  onClick={() => toggleSection('detections')}
-                  className={cn(
-                  'relative flex items-center w-full h-8 px-2 gap-2.5 rounded-md text-[12.5px] font-medium transition-colors justify-between',
-                  isDetectionActive
-                    ? 'bg-primary/10 text-primary'
-                    : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                  )}
-                >
-                  <div className="flex items-center gap-3">
-                    <NavShield className="w-[15px] h-[15px]" />
-                    Rules
-                  </div>
-                  <ChevronDown
-                    className={cn(
-                      'w-4 h-4 transition-transform',
-                      detectionsOpen && 'rotate-180'
-                    )}
-                  />
-                </button>
-              )}
-              {detectionsOpen && !sidebarCollapsed && (
-                <div className="mt-1 ml-6 space-y-0.5 border-l border-border/40 pl-2">
-                  {filteredDetectionNavigation.map((item) => {
-                    const Icon = item.icon;
-                    // For "All Rules", only highlight on exact match
-                    // For others, use startsWith but exclude other sub-routes
-                    const isActive = item.href === '/rules'
-                      ? location.pathname === '/rules'
-                      : location.pathname.startsWith(item.href);
-                    const count = huntsCounts[item.href];
-                    return (
-                      <Link
-                        key={item.name}
-                        to={item.href}
-                        onClick={(e) => handleNavClick(e, item.href)}
-                        className={cn(
-                          'flex items-center h-7 gap-2 rounded-md px-2 text-[12px] transition-colors',
-                          isActive
-                            ? 'bg-primary/10 text-primary'
-                            : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                        )}
-                      >
-                        <Icon className="w-3 h-3" />
-                        <span className="flex-1">{item.name}</span>
-                        {count && <span className="font-mono text-[10px] tabular-nums text-muted-foreground" data-testid="nav-count">{count}</span>}
-                      </Link>
-                    );
-                  })}
-                </div>
-              )}
-
-            </div>
-          )}
-
-          {/* Hunts Section (NAN-5844) - expandable; enterprise + hunts:view only */}
-          {filteredHuntsNavigation.length > 0 && (
-            <div data-testid="nav-hunts">
-              {sidebarCollapsed ? (
-                <CollapsedSectionFlyout
-                  icon={NavCrosshair}
-                  label="Hunts"
-                  items={filteredHuntsNavigation}
-                  isActive={isHuntsActive}
-                  location={location}
-                  handleNavClick={handleNavClick}
-                  iconSize="w-[15px] h-[15px]"
-                  beta
-                  isItemActive={isHuntsItemActive}
-                  badges={huntsCounts}
-                  testId="nav-hunts-trigger"
-                  onOpenChange={setHuntsFlyoutOpen}
-                />
-              ) : (
-                <button
-                  onClick={() => toggleSection('hunts')}
-                  aria-label="Hunts (beta)"
-                  aria-expanded={huntsOpen}
-                  className={cn(
-                    'relative flex items-center w-full h-8 px-2 gap-2.5 rounded-md text-[12.5px] font-medium transition-colors justify-between',
-                    isHuntsActive
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                  )}
-                >
-                  <div className="flex items-center gap-3">
-                    <NavCrosshair className="w-[15px] h-[15px]" />
-                    Hunts
-                    <BetaBadge />
-                  </div>
-                  <ChevronDown className={cn('w-4 h-4 transition-transform', huntsOpen && 'rotate-180')} />
-                </button>
-              )}
-              {huntsOpen && !sidebarCollapsed && (
-                <div className="mt-1 ml-6 space-y-0.5 border-l border-border/40 pl-2" data-testid="nav-hunts-items">
-                  {filteredHuntsNavigation.map((item) => {
-                    const Icon = item.icon;
-                    const isActive = isHuntsItemActive(location.pathname, item);
-                    const count = huntsCounts[item.href];
-                    return (
-                      <Link
-                        key={item.name}
-                        to={item.href}
-                        onClick={(e) => handleNavClick(e, item.href)}
-                        aria-current={isActive ? 'page' : undefined}
-                        className={cn(
-                          'flex items-center h-7 gap-2 rounded-md px-2 text-[12px] transition-colors',
-                          isActive
-                            ? 'bg-primary/10 text-primary'
-                            : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                        )}
-                      >
-                        <Icon className="w-3 h-3" />
-                        <span className="flex-1">{item.name}</span>
-                        {count && <span className="font-mono text-[10px] tabular-nums text-muted-foreground" data-testid="nav-count">{count}</span>}
-                      </Link>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Secondary Main Navigation - Notebooks, Prevalence, Risk */}
-          {filteredSecondaryMainNavigation.map((item) => {
-            const Icon = item.icon;
-            // Exclude /settings paths to avoid double-highlighting with settings nav
-            const isActive = location.pathname === item.href ||
-              (location.pathname.startsWith(item.href + '/') && !location.pathname.includes('/settings'));
-            return (
-              <Link
-                key={item.name}
-                to={item.href}
-                onClick={(e) => handleNavClick(e, item.href)}
-                className={cn(
-                  'relative flex items-center gap-2.5 h-8 px-2 rounded-md text-[12.5px] font-medium transition-colors',
-                  isActive
-                    ? 'bg-primary/10 text-primary'
-                    : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
-                  sidebarCollapsed && 'w-8 !px-0 !gap-0 mx-auto justify-center'
+                {sidebarCollapsed ? (
+                  <Logo className="w-[17px] h-[17px]" size="small" />
+                ) : (
+                  <Logo className="h-[17px]" size="normal" />
                 )}
-                aria-label={navItemLabel(item)}
-                title={sidebarCollapsed ? navItemLabel(item) : undefined}
-              >
-                <Icon className="w-[15px] h-[15px]" />
-                {!sidebarCollapsed && item.name}
-                {!sidebarCollapsed && item.beta && <BetaBadge className="ml-auto" />}
               </Link>
-            );
-          })}
-
-          {/* Marketplace - top-level */}
-          {hasPermission('enrichments:view') && (
-            <Link
-              to="/marketplace"
-              onClick={(e) => handleNavClick(e, '/marketplace')}
-              className={cn(
-                'relative flex items-center gap-2.5 h-8 px-2 rounded-md text-[12.5px] font-medium transition-colors',
-                location.pathname.startsWith('/marketplace') || location.pathname.startsWith('/enrichments')
-                  ? 'bg-primary/10 text-primary'
-                  : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
-                sidebarCollapsed && 'w-8 !px-0 !gap-0 mx-auto justify-center'
-              )}
-              aria-label="Marketplace"
-              title={sidebarCollapsed ? 'Marketplace' : undefined}
-            >
-              <NavSquares className="w-[15px] h-[15px]" />
-              {!sidebarCollapsed && 'Marketplace'}
-            </Link>
-          )}
-
-          {/* Automation Section (NAN-4540) — only while automation is enabled */}
-          {automationItems.length > 0 && (
-            <div className="pt-2" data-testid="nav-automation">
-              {sidebarCollapsed ? (
-                <CollapsedSectionFlyout
-                  icon={AUTOMATION_SECTION_ICON}
-                  label="Automation"
-                  items={automationItems}
-                  isActive={isAutomationActive}
-                  location={location}
-                  handleNavClick={handleNavClick}
-                  iconSize="w-[15px] h-[15px]"
-                  badges={automationBadges}
-                  beta
-                />
-              ) : (
-                <button
-                  onClick={() => toggleSection('automation')}
-                  aria-label="Automation (beta)"
-                  className={cn(
-                    'relative flex items-center w-full h-8 px-2 gap-2.5 rounded-md text-[12.5px] font-medium transition-colors justify-between',
-                    isAutomationActive
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                  )}
-                >
-                  <div className="flex items-center gap-3">
-                    <AUTOMATION_SECTION_ICON className="w-[15px] h-[15px]" strokeWidth={1.5} />
-                    Automation
-                    <BetaBadge />
-                  </div>
-                  <span className="flex items-center gap-1.5">
-                    {automationNav.pendingApprovals && (
-                      <span className="font-mono text-[10px] tabular-nums text-warn" title="Pending approvals">
-                        {automationNav.pendingApprovals}
-                      </span>
-                    )}
-                    <ChevronDown className={cn('w-4 h-4 transition-transform', automationOpen && 'rotate-180')} />
-                  </span>
-                </button>
-              )}
-              {automationOpen && !sidebarCollapsed && (
-                <div className="mt-1 ml-6 space-y-0.5 border-l border-border/40 pl-2">
-                  {automationItems.map((item) => {
-                    const Icon = item.icon;
-                    const isActive = location.pathname === item.href || location.pathname.startsWith(item.href + '/');
-                    return (
-                      <Link
-                        key={item.name}
-                        to={item.href}
-                        onClick={(e) => handleNavClick(e, item.href)}
-                        className={cn(
-                          'flex items-center h-7 gap-2 rounded-md px-2 text-[12px] transition-colors',
-                          isActive
-                            ? 'bg-primary/10 text-primary'
-                            : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                        )}
-                      >
-                        <Icon className="w-3 h-3" />
-                        <span className="flex-1">{item.name}</span>
-                        {item.href === '/automation/approvals' && automationNav.pendingApprovals && (
-                          <span className="font-mono text-[10px] tabular-nums text-warn">{automationNav.pendingApprovals}</span>
-                        )}
-                      </Link>
-                    );
-                  })}
-                </div>
-              )}
+              <button
+                type="button"
+                data-testid="nav-collapse-toggle"
+                onClick={toggleSidebar}
+                className="nano-nav-sq"
+                aria-label={sidebarCollapsed ? 'Expand navigation' : 'Collapse navigation'}
+                title={sidebarCollapsed ? `Expand navigation (${modGlyph}B)` : `Collapse navigation (${modGlyph}B)`}
+              >
+                <NavCollapse className={cn('w-4 h-4', sidebarCollapsed && 'rotate-180')} />
+              </button>
             </div>
-          )}
 
-          {/* Ingestion Section - feeds, parsers, credentials */}
-          {filteredIngestionNavigation.length > 0 && (
-            <div className="pt-2">
-              {sidebarCollapsed ? (
-                <CollapsedSectionFlyout
-                  icon={NavDownload}
-                  label="Ingestion"
-                  items={filteredIngestionNavigation}
-                  isActive={isIngestionActive}
-                  location={location}
-                  handleNavClick={handleNavClick}
-                />
-              ) : (
-                <button
-                  onClick={() => toggleSection('ingestion')}
-                  className={cn(
-                    'relative flex items-center w-full h-8 px-2 gap-2.5 rounded-md text-[12.5px] font-medium transition-colors justify-between',
-                    isIngestionActive
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                  )}
-                >
-                  <div className="flex items-center gap-3">
-                    <NavDownload className="w-[15px] h-[15px]" />
-                    Ingestion
-                  </div>
-                  <ChevronDown
-                    className={cn(
-                      'w-4 h-4 transition-transform',
-                      ingestionOpen && 'rotate-180'
-                    )}
-                  />
-                </button>
-              )}
-              {ingestionOpen && !sidebarCollapsed && (
-                <div className="mt-1 ml-6 space-y-0.5 border-l border-border/40 pl-2">
-                  {filteredIngestionNavigation.map((item) => {
-                    const Icon = item.icon;
-                    // Check if this item matches the current path
-                    const matchesPath = location.pathname === item.href ||
-                      location.pathname.startsWith(item.href + '/');
-                    // Don't highlight if a more specific sibling item also matches
-                    // (e.g., don't highlight /log-sources when on /log-sources/wizard)
-                    const hasMoreSpecificMatch = filteredIngestionNavigation.some(
-                      sibling => sibling.href !== item.href &&
-                        sibling.href.startsWith(item.href) &&
-                        (location.pathname === sibling.href || location.pathname.startsWith(sibling.href + '/'))
-                    );
-                    const isActive = matchesPath && !hasMoreSpecificMatch;
-                    return (
-                      <Link
-                        key={item.name}
-                        to={item.href}
-                        onClick={(e) => handleNavClick(e, item.href)}
-                        className={cn(
-                          'flex items-center h-7 gap-2 rounded-md px-2 text-[12px] transition-colors',
-                          isActive
-                            ? 'bg-primary/10 text-primary'
-                            : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                        )}
-                      >
-                        <Icon className="w-3 h-3" />
-                        {item.name}
-                      </Link>
-                    );
-                  })}
-                </div>
-              )}
-
-            </div>
-          )}
-
-          {/* Settings — single top-level link into the dedicated /settings shell (NAN-537).
-               NAN-841: now visible to demo users too (SETTINGS_VIEW is in DEMO_PERMISSIONS).
-               Sub-page handlers are still blocked by demo_guard until NAN-842 lands. */}
-          {filteredSettingsNavigation.length > 0 && (
-            <div className="mt-2 border-t border-border/40 pt-3">
-              <Link
-                to={settingsHome}
-                onClick={(e) => handleNavClick(e, settingsHome)}
-                className={cn(
-                  'relative flex items-center gap-2.5 h-8 px-2 rounded-md text-[12.5px] font-medium transition-colors',
-                  isSettingsActive
-                    ? 'bg-primary/10 text-primary'
-                    : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
-                  sidebarCollapsed && 'w-8 !px-0 !gap-0 mx-auto justify-center',
+            {canSearch && (
+              <button
+                type="button"
+                data-testid="nav-new-search"
+                onClick={handleNewSearch}
+                className="nano-nav-go"
+                aria-label={sidebarCollapsed ? 'New search' : undefined}
+                title={sidebarCollapsed ? `New search (${modGlyph}/)` : `Start a new search (${modGlyph}/)`}
+              >
+                <Plus className="w-4 h-4" strokeWidth={1.8} aria-hidden="true" />
+                {!sidebarCollapsed && (
+                  <>
+                    <span>New search</span>
+                    <span className="nano-nav-end" aria-hidden="true">
+                      {modGlyph} /
+                    </span>
+                  </>
                 )}
-                aria-label="Settings"
-                title={sidebarCollapsed ? 'Settings' : undefined}
-              >
-                <NavGear className="w-[15px] h-[15px]" />
-                {!sidebarCollapsed && 'Settings'}
-              </Link>
-            </div>
-          )}
-        </nav>
-
-        <div
-          className={cn(
-            'mt-auto border-t border-border shrink-0',
-            sidebarCollapsed ? 'px-0 py-2 flex flex-col items-center gap-1.5' : 'px-2.5 py-2',
-          )}
-        >
-          {/* NAN-5858: the one light/dark toggle plus the sideways theme strip
-              (the lake-era rail scroller, on today's ThemeSwatches). Collapsed,
-              it folds into one theme button with a popover strip. */}
-          {sidebarCollapsed ? <RailThemeFlyout /> : <RailThemeStrip className="mb-1.5 px-0.5" />}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              {!sidebarCollapsed ? (
-                <button data-testid="user-menu" className="w-full h-10 px-1.5 rounded-md hover:bg-foreground/5 flex items-center gap-2.5 text-left transition-colors">
-                  <div className="w-7 h-7 rounded-full bg-primary/15 text-primary flex items-center justify-center font-mono font-semibold text-[10.5px] shrink-0">
-                    {getUserInitials()}
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <p className="text-[12px] font-medium text-foreground truncate leading-tight">{user?.name || 'User'}</p>
-                    <p className="text-[10.5px] text-muted-foreground truncate">{getPrimaryRole()}</p>
-                  </div>
-                  <ChevronDown className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                </button>
-              ) : (
-                <button
-                  data-testid="user-menu"
-                  className="w-7 h-7 rounded-full bg-primary/15 text-primary flex items-center justify-center font-mono font-semibold text-[10px] hover:bg-primary/25 transition-colors"
-                  title={user?.name || 'User'}
-                >
-                  {getUserInitials()}
-                </button>
-              )}
-            </DropdownMenuTrigger>
-            <UserMenuContent onLogout={handleLogout} onUserSettings={() => navigate('/settings/user')} />
-          </DropdownMenu>
-
-          {/* Collapse toggle below the user pill (mirrors topbar button). Mockup:
-              full-width "Collapse" text+icon when expanded, centered icon rotated
-              180° when collapsed. */}
-          <button
-            onClick={() => { autoCollapsedRef.current = false; localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'false'); setSidebarCollapsed(!sidebarCollapsed); }}
-            className={cn(
-              'rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5 transition-colors',
-              sidebarCollapsed ? 'w-7 h-7 mt-0.5' : 'w-full h-7 mt-1 gap-1.5 px-2 text-[11px]',
+              </button>
             )}
-            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            title={sidebarCollapsed ? 'Expand sidebar (⌘B)' : 'Collapse sidebar (⌘B)'}
+          </div>
+
+          {/* Scrollable middle navigation list */}
+          <nav
+            ref={desktopNavRef}
+            aria-label="Main"
+            className="nano-nav-scroll scrollbar-thin"
           >
-            <NavCollapse className={cn('w-[14px] h-[14px]', sidebarCollapsed && 'rotate-180')} />
-            {!sidebarCollapsed && <span>Collapse</span>}
-          </button>
-        </div>
-      </aside>
+            {sidebarCollapsed ? (
+              <>
+                {topUnlabeledItems.map((item) => renderFlatLink(item, { collapsed: true }))}
 
-      {/* Main column — flat flex-col (no card wrapper, no outer padding) */}
-      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        <BreadcrumbProvider>
-          {/* Topbar: 42px, --panel bg */}
-          <TopBar
-            sidebarCollapsed={sidebarCollapsed}
-            onToggleSidebar={() => { autoCollapsedRef.current = false; localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'false'); setSidebarCollapsed(!sidebarCollapsed); }}
-            onMobileMenuOpen={() => setMobileMenuOpen(true)}
-            pivt={pivt}
-          />
+                {hasRespondItems && (
+                  <>
+                    {topUnlabeledItems.length > 0 && <hr className="nano-nav-divider" />}
+                    {alertsItem &&
+                      renderFlatLink(alertsItem, { collapsed: true, chip: readouts.alertsChip })}
 
-          {/* Main area + notebook sidebar + PIVT dock share this 1fr row.
-              PivtShellOverlay renders the docked panel as a flex sibling
-              after NotebookSidebar (so they can coexist until NAN-405
-              consolidates NotebookChat into PIVT). Float + rail are absolute
-              positioned and don't affect this layout.
-              Open-core builds skip the overlay entirely; the main content is
-              rendered as a flex child directly. */}
-          <div className="flex-1 flex min-w-0 overflow-hidden">
-            {(() => {
-              const mainContent = (
-                <main className="flex-1 flex flex-col min-w-0 overflow-x-hidden md:[overflow-x:clip]">
-                  <DiskSpaceBanner />
-                  <LicenseBanner />
-                  <UpdateAvailableBanner />
-                  <BackupStatusBanner />
-                  <CapacityWarningBanner />
-                  <DemoBanner />
-                  <div
-                    ref={scrollContainerRef}
-                    style={{ scrollbarGutter: 'stable both-edges' }}
-                    className="flex-1 overflow-y-auto overflow-x-hidden md:[overflow-x:clip] p-3 min-w-0"
-                  >
-                    <ScrollContainerProvider value={scrollContainerRef}>
-                      {children}
-                    </ScrollContainerProvider>
-                  </div>
-                </main>
-              );
-              return capabilities.melod ? (
-                <PivtShellOverlay state={pivt}>{mainContent}</PivtShellOverlay>
-              ) : (
-                mainContent
-              );
-            })()}
-          </div>
+                    {filteredCasesNavigation.length > 0 && (
+                      <CollapsedSectionFlyout
+                        icon={NavLayers}
+                        label="Cases"
+                        items={filteredCasesNavigation}
+                        isActive={isCasesActive}
+                        location={location}
+                        handleNavClick={handleNavClick}
+                        isItemActive={isCasesItemActive}
+                        readouts={casesReadouts}
+                      />
+                    )}
 
-          {/* Status strip: 22px, --panel bg */}
-          <StatusBar />
-        </BreadcrumbProvider>
-      </div>
+                    {automationItems.length > 0 && (
+                      <div data-testid="nav-automation">
+                        <CollapsedSectionFlyout
+                          icon={AUTOMATION_SECTION_ICON}
+                          label="Automation"
+                          items={automationItems}
+                          isActive={isAutomationActive}
+                          location={location}
+                          handleNavClick={handleNavClick}
+                          badges={automationBadges}
+                          readouts={automationReadouts}
+                          hasAlertDot={Boolean(automationClosedWarn)}
+                          dotWarn
+                          beta
+                        />
+                      </div>
+                    )}
 
-      {/* Mobile navigation drawer */}
-      <Sheet open={mobileMenuOpen} onOpenChange={setMobileMenuOpen}>
-        <SheetContent side="left" className="w-72 bg-sidebar p-0 flex flex-col">
-          <SheetTitle className="sr-only">Navigation</SheetTitle>
-          <div className="p-4 pb-2">
-            <div className="flex items-center justify-center">
-              <Logo className="w-20 h-20" size="normal" />
-            </div>
-          </div>
+                    {filteredHuntsNavigation.length > 0 && (
+                      <div data-testid="nav-hunts">
+                        <CollapsedSectionFlyout
+                          icon={NavCrosshair}
+                          label="Hunts"
+                          items={filteredHuntsNavigation}
+                          isActive={isHuntsActive}
+                          location={location}
+                          handleNavClick={handleNavClick}
+                          beta
+                          isItemActive={isHuntsItemActive}
+                          badges={huntsCounts}
+                          readouts={huntsReadouts}
+                          hasAlertDot={Boolean(huntsClosedWarn)}
+                          dotWarn
+                          testId="nav-hunts-trigger"
+                          onOpenChange={setHuntsFlyoutOpen}
+                        />
+                      </div>
+                    )}
 
-          <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
-            {filteredNavigation.map((item) => {
-              const Icon = item.icon;
-              // NAN-437: honor `activePrefixes` so the Cases nav item
-              // stays lit on /cases paths even though its href is /inbox.
-              const isActive =
-                location.pathname === item.href ||
-                (item.href !== '/' && location.pathname.startsWith(item.href + '/') && !location.pathname.includes('/settings')) ||
-                (item.activePrefixes?.some(p => location.pathname === p || location.pathname.startsWith(p + '/')) ?? false);
-              return (
-                <Link
-                  key={item.name}
-                  to={item.href}
-                  onClick={(e) => handleNavClick(e, item.href)}
-                  className={cn(
-                    'relative flex items-center gap-2.5 h-8 px-2 rounded-md text-[12.5px] font-medium transition-colors',
-                    isActive
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                  )}
-                >
-                  <Icon className="w-[15px] h-[15px]" />
-                  {item.name}
-                </Link>
-              );
-            })}
-
-            {/* Cases Section (mobile) */}
-            {filteredCasesNavigation.length > 0 && (
-              <div>
-                <button
-                  onClick={() => toggleSection('cases')}
-                  className={cn(
-                    'relative flex items-center w-full h-8 px-2 gap-2.5 rounded-md text-[12.5px] font-medium transition-colors justify-between',
-                    isCasesActive
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                  )}
-                >
-                  <div className="flex items-center gap-3">
-                    <NavLayers className="w-[15px] h-[15px]" />
-                    Cases
-                  </div>
-                  <ChevronDown className={cn('w-4 h-4 transition-transform', casesOpen && 'rotate-180')} />
-                </button>
-                {casesOpen && (
-                  <div className="mt-1 ml-4 space-y-1">
-                    {filteredCasesNavigation.map((item) => {
-                      const Icon = item.icon;
-                      const isActive = isCasesItemActive(location.pathname, item);
-                      return (
-                        <Link
-                          key={item.name}
-                          to={item.href}
-                          onClick={(e) => handleNavClick(e, item.href)}
-                          className={cn(
-                            'flex items-center gap-3 px-3 py-2 text-sm font-medium transition-all border-l-2',
-                            isActive
-                              ? 'bg-primary/10 text-primary'
-                              : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                          )}
-                        >
-                          <Icon className="w-3.5 h-3.5" />
-                          {item.name}
-                        </Link>
-                      );
-                    })}
-                  </div>
+                    {notebooksItem && renderFlatLink(notebooksItem, { collapsed: true })}
+                  </>
                 )}
-              </div>
-            )}
 
-            {/* Rules Section */}
-            {filteredDetectionNavigation.length > 0 && (
-              <div>
-                <button
-                  onClick={() => toggleSection('detections')}
-                  className={cn(
-                    'relative flex items-center w-full h-8 px-2 gap-2.5 rounded-md text-[12.5px] font-medium transition-colors justify-between',
-                    isDetectionActive
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                  )}
-                >
-                  <div className="flex items-center gap-3">
-                    <NavShield className="w-[15px] h-[15px]" />
-                    Rules
-                  </div>
-                  <ChevronDown className={cn('w-4 h-4 transition-transform', detectionsOpen && 'rotate-180')} />
-                </button>
-                {detectionsOpen && (
-                  <div className="mt-1 ml-4 space-y-1">
-                    {filteredDetectionNavigation.map((item) => {
-                      const Icon = item.icon;
-                      const isActive = item.href === '/rules'
-                        ? location.pathname === '/rules'
-                        : location.pathname.startsWith(item.href);
-                      const count = huntsCounts[item.href];
-                      return (
-                        <Link
-                          key={item.name}
-                          to={item.href}
-                          onClick={(e) => handleNavClick(e, item.href)}
-                          className={cn(
-                            'flex items-center gap-3 px-3 py-2 text-sm font-medium transition-all border-l-2',
-                            isActive
-                              ? 'bg-primary/10 text-primary'
-                              : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                          )}
-                        >
-                          <Icon className="w-3.5 h-3.5" />
-                          <span className="flex-1">{item.name}</span>
-                          {count && <span className="font-mono text-[10px] tabular-nums text-muted-foreground">{count}</span>}
-                        </Link>
-                      );
-                    })}
-                  </div>
+                {hasDetectItems && (
+                  <>
+                    <hr className="nano-nav-divider" />
+                    {filteredDetectionNavigation.length > 0 && (
+                      <CollapsedSectionFlyout
+                        icon={NavShield}
+                        label="Rules"
+                        items={filteredDetectionNavigation}
+                        isActive={isDetectionActive}
+                        location={location}
+                        handleNavClick={handleNavClick}
+                        isItemActive={isDetectionItemActive}
+                        badges={huntsCounts}
+                        readouts={rulesReadouts}
+                        hasAlertDot={Boolean(rulesClosedWarn)}
+                        dotWarn
+                        onOpenChange={setDetectionsFlyoutOpen}
+                      />
+                    )}
+                    {riskItem && renderFlatLink(riskItem, { collapsed: true })}
+                    {prevalenceItem && renderFlatLink(prevalenceItem, { collapsed: true })}
+                  </>
                 )}
-              </div>
-            )}
 
-            {/* Hunts Section (NAN-5844) */}
-            {filteredHuntsNavigation.length > 0 && (
-              <div>
-                <button
-                  onClick={() => toggleSection('hunts')}
-                  aria-label="Hunts (beta)"
-                  aria-expanded={huntsOpen}
-                  className={cn(
-                    'relative flex items-center w-full h-8 px-2 gap-2.5 rounded-md text-[12.5px] font-medium transition-colors justify-between',
-                    isHuntsActive
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                  )}
-                >
-                  <div className="flex items-center gap-3">
-                    <NavCrosshair className="w-[15px] h-[15px]" />
-                    Hunts
-                    <BetaBadge />
-                  </div>
-                  <ChevronDown className={cn('w-4 h-4 transition-transform', huntsOpen && 'rotate-180')} />
-                </button>
-                {huntsOpen && (
-                  <div className="mt-1 ml-4 space-y-1">
-                    {filteredHuntsNavigation.map((item) => {
-                      const Icon = item.icon;
-                      const isActive = isHuntsItemActive(location.pathname, item);
-                      const count = huntsCounts[item.href];
-                      return (
-                        <Link
-                          key={item.name}
-                          to={item.href}
-                          onClick={(e) => handleNavClick(e, item.href)}
-                          aria-current={isActive ? 'page' : undefined}
-                          className={cn(
-                            'flex items-center gap-3 px-3 py-2 text-sm font-medium transition-all border-l-2',
-                            isActive
-                              ? 'bg-primary/10 text-primary'
-                              : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                          )}
-                        >
-                          <Icon className="w-3.5 h-3.5" />
-                          <span className="flex-1">{item.name}</span>
-                          {count && <span className="font-mono text-[10px] tabular-nums text-muted-foreground">{count}</span>}
-                        </Link>
-                      );
-                    })}
-                  </div>
+                {hasPlatformItems && (
+                  <>
+                    <hr className="nano-nav-divider" />
+                    {observabilityItem && renderFlatLink(observabilityItem, { collapsed: true })}
+                    {healthItem && renderFlatLink(healthItem, { collapsed: true })}
+                    {filteredIngestionNavigation.length > 0 && (
+                      <CollapsedSectionFlyout
+                        icon={NavDownload}
+                        label="Ingestion"
+                        items={filteredIngestionNavigation}
+                        isActive={isIngestionActive}
+                        location={location}
+                        handleNavClick={handleNavClick}
+                        isItemActive={isIngestionItemActive}
+                        readouts={ingestionReadouts}
+                        hasAlertDot={Boolean(ingestionClosedWarn)}
+                        dotWarn
+                      />
+                    )}
+                    {canMarketplace &&
+                      renderFlatLink(
+                        { name: 'Marketplace', href: '/marketplace', icon: NavSquares },
+                        { collapsed: true, activeOverride: isMarketplaceActive },
+                      )}
+                    {filteredSettingsNavigation.length > 0 &&
+                      renderFlatLink(
+                        { name: 'Settings', href: settingsHome, icon: NavGear },
+                        { collapsed: true, activeOverride: isSettingsActive },
+                      )}
+                  </>
                 )}
-              </div>
-            )}
-
-            {/* Secondary Nav */}
-            {filteredSecondaryMainNavigation.map((item) => {
-              const Icon = item.icon;
-              const isActive = location.pathname === item.href ||
-                (location.pathname.startsWith(item.href + '/') && !location.pathname.includes('/settings'));
-              return (
-                <Link
-                  key={item.name}
-                  to={item.href}
-                  onClick={(e) => handleNavClick(e, item.href)}
-                  aria-label={navItemLabel(item)}
-                  className={cn(
-                    'relative flex items-center gap-2.5 h-8 px-2 rounded-md text-[12.5px] font-medium transition-colors',
-                    isActive
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                  )}
-                >
-                  <Icon className="w-[15px] h-[15px]" />
-                  {item.name}
-                  {item.beta && <BetaBadge className="ml-auto" />}
-                </Link>
-              );
-            })}
-
-            {/* Marketplace */}
-            {hasPermission('enrichments:view') && (
-              <Link
-                to="/marketplace"
-                onClick={(e) => handleNavClick(e, '/marketplace')}
-                className={cn(
-                  'relative flex items-center gap-2.5 h-8 px-2 rounded-md text-[12.5px] font-medium transition-colors',
-                  location.pathname.startsWith('/marketplace') || location.pathname.startsWith('/enrichments')
-                    ? 'bg-primary/10 text-primary'
-                    : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                )}
-              >
-                <NavSquares className="w-[15px] h-[15px]" />
-                Marketplace
-              </Link>
-            )}
-
-            {/* Automation Section (NAN-4540) */}
-            {automationItems.length > 0 && (
-              <div className="pt-2">
-                <button
-                  onClick={() => toggleSection('automation')}
-                  aria-label="Automation (beta)"
-                  className={cn(
-                    'relative flex items-center w-full h-8 px-2 gap-2.5 rounded-md text-[12.5px] font-medium transition-colors justify-between',
-                    isAutomationActive
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                  )}
-                >
-                  <div className="flex items-center gap-3">
-                    <AUTOMATION_SECTION_ICON className="w-[15px] h-[15px]" strokeWidth={1.5} />
-                    Automation
-                    <BetaBadge />
-                  </div>
-                  <ChevronDown className={cn('w-4 h-4 transition-transform', automationOpen && 'rotate-180')} />
-                </button>
-                {automationOpen && (
-                  <div className="mt-1 ml-4 space-y-1">
-                    {automationItems.map((item) => {
-                      const Icon = item.icon;
-                      const isActive = location.pathname === item.href || location.pathname.startsWith(item.href + '/');
-                      return (
-                        <Link
-                          key={item.name}
-                          to={item.href}
-                          onClick={(e) => handleNavClick(e, item.href)}
-                          className={cn(
-                            'flex items-center gap-3 px-3 py-2 text-sm font-medium transition-all border-l-2',
-                            isActive
-                              ? 'bg-primary/10 text-primary'
-                              : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                          )}
-                        >
-                          <Icon className="w-3.5 h-3.5" />
-                          <span className="flex-1">{item.name}</span>
-                          {item.href === '/automation/approvals' && automationNav.pendingApprovals && (
-                            <span className="font-mono text-[10px] tabular-nums text-warn">{automationNav.pendingApprovals}</span>
-                          )}
-                        </Link>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Ingestion Section */}
-            {filteredIngestionNavigation.length > 0 && (
-              <div className="pt-2">
-                <button
-                  onClick={() => toggleSection('ingestion')}
-                  className={cn(
-                    'relative flex items-center w-full h-8 px-2 gap-2.5 rounded-md text-[12.5px] font-medium transition-colors justify-between',
-                    isIngestionActive
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                  )}
-                >
-                  <div className="flex items-center gap-3">
-                    <NavDownload className="w-[15px] h-[15px]" />
-                    Ingestion
-                  </div>
-                  <ChevronDown className={cn('w-4 h-4 transition-transform', ingestionOpen && 'rotate-180')} />
-                </button>
-                {ingestionOpen && (
-                  <div className="mt-1 ml-4 space-y-1">
-                    {filteredIngestionNavigation.map((item) => {
-                      const Icon = item.icon;
-                      const matchesPath = location.pathname === item.href ||
-                        location.pathname.startsWith(item.href + '/');
-                      const hasMoreSpecificMatch = filteredIngestionNavigation.some(
-                        sibling => sibling.href !== item.href &&
-                          sibling.href.startsWith(item.href) &&
-                          (location.pathname === sibling.href || location.pathname.startsWith(sibling.href + '/'))
-                      );
-                      const isActive = matchesPath && !hasMoreSpecificMatch;
-                      return (
-                        <Link
-                          key={item.name}
-                          to={item.href}
-                          onClick={(e) => handleNavClick(e, item.href)}
-                          className={cn(
-                            'flex items-center gap-3 px-3 py-2 text-sm font-medium transition-all border-l-2',
-                            isActive
-                              ? 'bg-primary/10 text-primary'
-                              : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground'
-                          )}
-                        >
-                          <Icon className="w-3.5 h-3.5" />
-                          {item.name}
-                        </Link>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Settings — single top-level link to /settings (NAN-537). NAN-841: demo users see it too. */}
-            {filteredSettingsNavigation.length > 0 && (
-              <div className="pt-2">
-                <Link
-                  to={settingsHome}
-                  onClick={(e) => handleNavClick(e, settingsHome)}
-                  className={cn(
-                    'relative flex items-center gap-3 px-3 py-2 text-sm font-medium transition-all',
-                    isSettingsActive
-                      ? 'bg-primary/10 text-primary'
-                      : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
-                  )}
-                >
-                  <NavGear className="w-[15px] h-[15px]" />
-                  Settings
-                </Link>
-              </div>
+              </>
+            ) : (
+              renderExpandedSections(false)
             )}
           </nav>
 
-          {/* User menu in mobile drawer */}
-          <div className="mt-auto p-4">
-            <RailThemeStrip className="mb-3" testId="mobile-rail-theme" />
+          {/* Fixed footer: Environment card + Account button */}
+          <div className="nano-nav-footer">
+            {(!sidebarCollapsed || platformProblem) && (
+              <div className="nano-nav-env-card" data-testid="nav-environment-card">
+                {!sidebarCollapsed && (
+                  <div className="nano-nav-env-row" title={`Environment: ${environmentLabel}`}>
+                    <Server
+                      className="w-4 h-4 shrink-0"
+                      style={{ color: 'var(--nav-t3)' }}
+                      strokeWidth={1.6}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate" data-testid="nav-environment-name">
+                      {environmentLabel}
+                    </span>
+                  </div>
+                )}
+                {platformProblem && (
+                  <Link
+                    to="/platform/health"
+                    onClick={(e) => handleNavClick(e, '/platform/health')}
+                    className="nano-nav-env-row"
+                    data-testid="nav-platform-warning"
+                    aria-label={platformWarningLabel}
+                    title={sidebarCollapsed ? platformWarningLabel : undefined}
+                  >
+                    <AlertTriangle
+                      className="w-4 h-4 shrink-0"
+                      style={{
+                        color: platformProblem === 'critical' ? 'var(--nav-bad)' : 'var(--nav-warn)',
+                      }}
+                      strokeWidth={1.7}
+                      aria-hidden="true"
+                    />
+                    {!sidebarCollapsed && (
+                      <>
+                        <span className="truncate">{platformWarningLabel}</span>
+                        <span className="nano-nav-end" aria-hidden="true">
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </span>
+                      </>
+                    )}
+                  </Link>
+                )}
+              </div>
+            )}
+
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <button data-testid="mobile-user-menu" className="flex items-center gap-3 w-full hover:bg-accent/50 rounded-md p-2 -m-2 transition-colors">
-                  <div className="w-8 h-8 bg-primary/20 rounded-full flex items-center justify-center">
-                    <span className="text-xs font-medium text-primary">{getUserInitials()}</span>
-                  </div>
-                  <div className="flex-1 min-w-0 text-left">
-                    <p className="text-sm font-medium truncate">{user?.name || 'User'}</p>
-                    <p className="text-xs text-muted-foreground truncate">{getPrimaryRole()}</p>
-                  </div>
-                  <ChevronDown className="w-4 h-4 text-muted-foreground" />
-                </button>
+                {!sidebarCollapsed ? (
+                  <button
+                    type="button"
+                    data-testid="user-menu"
+                    className="nano-nav-user"
+                  >
+                    <i className="nano-nav-user-avatar" aria-hidden="true">
+                      {getUserInitials()}
+                    </i>
+                    <span className="nano-nav-user-meta">
+                      <span className="nano-nav-user-name">{user?.name || 'User'}</span>
+                      <span className="nano-nav-user-role">{getPrimaryRole()}</span>
+                    </span>
+                    <span className="nano-nav-end" aria-hidden="true">
+                      <ChevronsUpDown className="w-4 h-4" />
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="user-menu"
+                    className="nano-nav-user"
+                    aria-label={`Account: ${user?.name || 'User'}`}
+                    title={user?.name || 'User'}
+                  >
+                    <i className="nano-nav-user-avatar" aria-hidden="true">
+                      {getUserInitials()}
+                    </i>
+                  </button>
+                )}
               </DropdownMenuTrigger>
               <UserMenuContent
                 onLogout={handleLogout}
-                onUserSettings={() => {
-                  setMobileMenuOpen(false);
-                  navigate('/settings/user');
-                }}
+                onUserSettings={() => navigate('/settings/user')}
               />
             </DropdownMenu>
+          </div>
+        </aside>
+
+        {/* Main column */}
+        <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+          <BreadcrumbProvider>
+            <TopBar onMobileMenuOpen={() => setMobileMenuOpen(true)} pivt={pivt} />
+
+            <div className="flex-1 flex min-w-0 overflow-hidden">
+              {(() => {
+                const mainContent = (
+                  <main className="flex-1 flex flex-col min-w-0 overflow-x-hidden md:[overflow-x:clip]">
+                    <DiskSpaceBanner />
+                    <LicenseBanner />
+                    <UpdateAvailableBanner />
+                    <BackupStatusBanner />
+                    <CapacityWarningBanner />
+                    <DemoBanner />
+                    <div
+                      ref={scrollContainerRef}
+                      style={{ scrollbarGutter: 'stable both-edges' }}
+                      className="flex-1 overflow-y-auto overflow-x-hidden md:[overflow-x:clip] p-3 min-w-0"
+                    >
+                      <ScrollContainerProvider value={scrollContainerRef}>
+                        {children}
+                      </ScrollContainerProvider>
+                    </div>
+                  </main>
+                );
+                return capabilities.melod ? (
+                  <PivtShellOverlay state={pivt}>{mainContent}</PivtShellOverlay>
+                ) : (
+                  mainContent
+                );
+              })()}
+            </div>
+
+            <StatusBar />
+          </BreadcrumbProvider>
+        </div>
+      </div>
+
+      {/* Mobile navigation drawer — mirrors the redesigned desktop left nav */}
+      <Sheet open={mobileMenuOpen} onOpenChange={setMobileMenuOpen}>
+        <SheetContent side="left" className="w-[264px] p-0 flex flex-col border-r border-border">
+          <SheetTitle className="sr-only">Navigation</SheetTitle>
+          <div className="nano-left-nav !w-full !border-r-0 flex-1">
+            <div className="nano-nav-top">
+              <div className="nano-nav-header">
+                <Link
+                  to="/"
+                  onClick={(e) => handleNavClick(e, '/')}
+                  className="inline-flex items-center"
+                >
+                  <Logo className="h-[17px]" size="normal" />
+                </Link>
+              </div>
+              {canSearch && (
+                <button type="button" onClick={handleNewSearch} className="nano-nav-go">
+                  <Plus className="w-4 h-4" strokeWidth={1.8} aria-hidden="true" />
+                  <span>New search</span>
+                </button>
+              )}
+            </div>
+
+            <nav aria-label="Mobile navigation" className="nano-nav-scroll scrollbar-thin">
+              {renderExpandedSections(true)}
+            </nav>
+
+            <div className="nano-nav-footer">
+              <div className="nano-nav-env-card">
+                <div className="nano-nav-env-row">
+                  <Server
+                    className="w-4 h-4 shrink-0"
+                    style={{ color: 'var(--nav-t3)' }}
+                    strokeWidth={1.6}
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">{environmentLabel}</span>
+                </div>
+                {platformProblem && (
+                  <Link
+                    to="/platform/health"
+                    onClick={(e) => handleNavClick(e, '/platform/health')}
+                    className="nano-nav-env-row"
+                  >
+                    <AlertTriangle
+                      className="w-4 h-4 shrink-0"
+                      style={{
+                        color: platformProblem === 'critical' ? 'var(--nav-bad)' : 'var(--nav-warn)',
+                      }}
+                      strokeWidth={1.7}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">{platformWarningLabel}</span>
+                    <span className="nano-nav-end" aria-hidden="true">
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </span>
+                  </Link>
+                )}
+              </div>
+
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button type="button" data-testid="mobile-user-menu" className="nano-nav-user">
+                    <i className="nano-nav-user-avatar" aria-hidden="true">
+                      {getUserInitials()}
+                    </i>
+                    <span className="nano-nav-user-meta">
+                      <span className="nano-nav-user-name">{user?.name || 'User'}</span>
+                      <span className="nano-nav-user-role">{getPrimaryRole()}</span>
+                    </span>
+                    <span className="nano-nav-end" aria-hidden="true">
+                      <ChevronsUpDown className="w-4 h-4" />
+                    </span>
+                  </button>
+                </DropdownMenuTrigger>
+                <UserMenuContent
+                  onLogout={handleLogout}
+                  onUserSettings={() => {
+                    setMobileMenuOpen(false);
+                    navigate('/settings/user');
+                  }}
+                />
+              </DropdownMenu>
+            </div>
           </div>
         </SheetContent>
       </Sheet>
@@ -1855,13 +1972,6 @@ function MainAppShell({ children }: AppLayoutProps) {
       <Suspense fallback={null}>
         <CommandPalette />
       </Suspense>
-
-      {/* The floating "Back to Setup" button was removed: with the sidebar
-          entry persisting until completion (NAN-912 F-22), the floating
-          chrome was redundant intrusion on every non-getting-started page
-          while onboarding was still in progress. Users have the rail link
-          for discovery and `/getting-started` as a direct URL. */}
-
     </div>
   );
 }

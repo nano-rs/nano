@@ -772,7 +772,10 @@ const usersFlow = {
       await ui.goto(c, '/settings/source-scopes');
       await ui.text(c, c.secretRoute);
       const g = await c.api.get(`/api/source-scopes/restricted/${c.secretRoute}/grants`);
-      c.must(g.status === 200 && JSON.stringify(g.body).includes(typeidToUuid(c.users.analyst.group).slice(0, 8)), `grant list -> ${g.status} ${j(g.body)}`);
+      c.must(
+        g.status === 200 && Array.isArray(g.body?.grants) && g.body.grants.some((x) => x.group_id === c.users.analyst.group),
+        `grant list -> ${g.status} ${j(g.body)}`,
+      );
     });
   },
 };

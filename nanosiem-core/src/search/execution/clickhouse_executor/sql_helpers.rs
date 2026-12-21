@@ -30,28 +30,136 @@ pub(crate) fn is_aggregation_query(sql: &str) -> bool {
         || sql_upper.contains("MEDIAN(")
 }
 
+/// Find the byte index of the first top-level (unquoted, non-comment) occurrence of an ASCII
+/// keyword bounded by ASCII whitespace. Also reports whether the input ended inside an
+/// unterminated `-- ...` line comment so callers appending clauses can insert a newline first.
+fn scan_unquoted_sql_keyword(sql: &str, keyword: &str) -> (Option<usize>, bool) {
+    let bytes = sql.as_bytes();
+    let kw = keyword.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        // Single-quoted string literal (`'...'` with `''` or `\'` escapes)
+        if b == b'\'' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    if i + 1 < n && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Double-quoted identifier (`"..."` with `""` or `\"` escapes)
+        if b == b'"' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    if i + 1 < n && bytes[i + 1] == b'"' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Backtick-quoted identifier (`` `...` `` with `` `` `` escapes)
+        if b == b'`' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'`' {
+                    if i + 1 < n && bytes[i + 1] == b'`' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Line comment `-- ... \n` or ClickHouse `# ... \n`
+        if (b == b'-' && i + 1 < n && bytes[i + 1] == b'-') || b == b'#' {
+            i += if b == b'#' { 1 } else { 2 };
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i == n {
+                return (None, true);
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i - start == kw.len() && bytes[start..i].eq_ignore_ascii_case(kw) {
+                let prev_ws = start > 0 && bytes[start - 1].is_ascii_whitespace();
+                let next_ws = i < n && bytes[i].is_ascii_whitespace();
+                if prev_ws && next_ws {
+                    return (Some(start), false);
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    (None, false)
+}
+
 /// Inject LIMIT and OFFSET into a SQL query before the SETTINGS clause
 /// This allows ClickHouse to stop reading early for non-aggregation queries
 pub fn inject_limit_offset(sql: &str, limit: usize, offset: usize) -> String {
-    // If the query already carries a LIMIT anywhere (a user `| head N`, a
-    // subsearch cap inside a CTE, …), paginate structurally by wrapping it in
-    // a subquery instead. Returning the SQL unchanged here (the pre-NAN-1410
-    // behavior) silently dropped the offset — every page re-served page 1 —
-    // and string-replacing a trailing LIMIT would corrupt the semantics of a
-    // user-level `head` (pages past the head cap must be empty, and a LIMIT
-    // inside a subquery/CTE must never be touched). The outer LIMIT/OFFSET
-    // slices *within* whatever the inner query yields, which preserves those
-    // semantics in every case.
-    let sql_upper = sql.to_uppercase();
-    if sql_upper.contains(" LIMIT ") {
-        return wrap_query_with_pagination(sql, limit, offset);
+    // If the query already carries an unquoted LIMIT clause anywhere (a user `| head N`,
+    // a subsearch cap inside a CTE, …), paginate structurally by wrapping it in a subquery
+    // instead. Use a quote- and comment-aware scanner so search string literals containing
+    // `" limit "` or `" settings "` are never mistaken for SQL clauses!
+    if scan_unquoted_sql_keyword(sql, "LIMIT").0.is_some() {
+        let (_, ends_in_line_comment) = scan_unquoted_sql_keyword(sql, "");
+        return if ends_in_line_comment {
+            wrap_query_with_pagination(&format!("{sql}\n"), limit, offset)
+        } else {
+            wrap_query_with_pagination(sql, limit, offset)
+        };
     }
 
-    // Find SETTINGS clause position (case-insensitive)
-    if let Some(settings_pos) = sql_upper.find(" SETTINGS ") {
-        // Insert LIMIT/OFFSET before SETTINGS
-        let (before, after) = sql.split_at(settings_pos);
-        format!("{} LIMIT {} OFFSET {}{}", before, limit, offset, after)
+    // Find unquoted SETTINGS clause position (case-insensitive)
+    let (settings_pos, ends_in_line_comment) = scan_unquoted_sql_keyword(sql, "SETTINGS");
+    if let Some(settings_pos) = settings_pos {
+        // Insert LIMIT/OFFSET before SETTINGS while preserving any terminating `\n`
+        // after a `-- ...` line comment so `LIMIT` is never swallowed into the comment.
+        let before = sql[..settings_pos].trim_end_matches([' ', '\t']);
+        let after = &sql[settings_pos..];
+        format!("{} LIMIT {} OFFSET {} {}", before, limit, offset, after)
+    } else if ends_in_line_comment {
+        format!("{}\nLIMIT {} OFFSET {}", sql, limit, offset)
     } else {
         // No SETTINGS clause, append at end
         format!("{} LIMIT {} OFFSET {}", sql, limit, offset)
@@ -754,5 +862,60 @@ mod tests {
         assert!(!obj.contains_key("src_ip"), "empty columns should still be pruned");
         assert!(!obj.contains_key("user"));
         assert_eq!(obj.get("message").unwrap(), "hello");
+    }
+
+    #[test]
+    fn rc3_ws2_inject_limit_offset_ignores_keywords_in_literals_and_comments() {
+        // 1. `" settings "` inside a string literal must NEVER be split/rewritten!
+        let sql_literal =
+            "SELECT * FROM logs WHERE lower(message) LIKE '%user settings successfully%'";
+        let injected = inject_limit_offset(sql_literal, 100, 0);
+        assert_eq!(
+            injected,
+            "SELECT * FROM logs WHERE lower(message) LIKE '%user settings successfully%' LIMIT 100 OFFSET 0"
+        );
+
+        // 2. `" limit "` inside a string literal must NOT suppress pagination injection,
+        //    and real trailing `SETTINGS` clause must still follow `LIMIT ... OFFSET ...`.
+        let sql_both = "SELECT * FROM logs WHERE lower(message) LIKE '%limit 5 settings%' SETTINGS max_threads=8";
+        let injected_both = inject_limit_offset(sql_both, 50, 25);
+        assert_eq!(
+            injected_both,
+            "SELECT * FROM logs WHERE lower(message) LIKE '%limit 5 settings%' LIMIT 50 OFFSET 25 SETTINGS max_threads=8"
+        );
+
+        // 3. Doubled SQL quote escapes (`''`), line comments (`-- settings`), and nested block
+        //    comments (`/* settings */`) must all be skipped safely.
+        let sql_comments = "SELECT * FROM logs WHERE message = 'it''s settings' /* settings limit */ -- settings\nSETTINGS max_threads=4";
+        let injected_comments = inject_limit_offset(sql_comments, 10, 5);
+        assert_eq!(
+            injected_comments,
+            "SELECT * FROM logs WHERE message = 'it''s settings' /* settings limit */ -- settings\n LIMIT 10 OFFSET 5 SETTINGS max_threads=4"
+        );
+
+        // 4. Genuine top-level LIMIT wraps structurally in a subquery rather than injecting a second LIMIT.
+        let sql_existing = "SELECT * FROM logs LIMIT 10 SETTINGS max_threads=4";
+        assert_eq!(
+            inject_limit_offset(sql_existing, 100, 0),
+            "SELECT * FROM (SELECT * FROM logs LIMIT 10 SETTINGS max_threads=4) AS subquery LIMIT 100 OFFSET 0"
+        );
+
+        // 5. Trailing unterminated `-- comment` or `# comment` inserts a newline so LIMIT / `)`
+        //    is never swallowed into the comment.
+        let sql_trailing_comment = "SELECT * FROM logs -- trailing comment";
+        assert_eq!(
+            inject_limit_offset(sql_trailing_comment, 20, 0),
+            "SELECT * FROM logs -- trailing comment\nLIMIT 20 OFFSET 0"
+        );
+        let sql_limit_trailing_comment = "SELECT * FROM logs LIMIT 10 -- trailing comment";
+        assert_eq!(
+            inject_limit_offset(sql_limit_trailing_comment, 20, 0),
+            "SELECT * FROM (SELECT * FROM logs LIMIT 10 -- trailing comment\n) AS subquery LIMIT 20 OFFSET 0"
+        );
+        let sql_hash_comment = "SELECT * FROM logs # settings\nSETTINGS max_threads=4";
+        assert_eq!(
+            inject_limit_offset(sql_hash_comment, 10, 0),
+            "SELECT * FROM logs # settings\n LIMIT 10 OFFSET 0 SETTINGS max_threads=4"
+        );
     }
 }

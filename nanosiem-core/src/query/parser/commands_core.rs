@@ -103,12 +103,15 @@ fn stats_command(input: &str) -> ParseResult<'_, Command> {
     let (input, _) = tag_no_case("stats").parse(input)?;
     let (input, _) = multispace1(input)?;
     let (input, mut aggregations) = aggregation_list(input)?;
-    Aggregation::disambiguate_default_aliases(&mut aggregations);
     let (input, group_by) = opt(preceded(
         delimited(multispace1, tag_no_case("by"), multispace1),
         field_list_fn,
     ))
     .parse(input)?;
+    Aggregation::disambiguate_default_aliases_against(
+        &mut aggregations,
+        group_by.as_deref().unwrap_or(&[]),
+    );
 
     Ok((
         input,
@@ -128,7 +131,6 @@ fn chart_command(input: &str) -> ParseResult<'_, Command> {
     let (input, _) = tag_no_case("chart").parse(input)?;
     let (input, _) = multispace1(input)?;
     let (input, mut aggregations) = aggregation_list(input)?;
-    Aggregation::disambiguate_default_aliases(&mut aggregations);
 
     // Try "over" first, then "by"
     let (input, over_fields) = opt(preceded(
@@ -153,6 +155,10 @@ fn chart_command(input: &str) -> ParseResult<'_, Command> {
         (None, Some(by)) => Some(by),
         (None, None) => None,
     };
+    Aggregation::disambiguate_default_aliases_against(
+        &mut aggregations,
+        group_by.as_deref().unwrap_or(&[]),
+    );
 
     Ok((
         input,

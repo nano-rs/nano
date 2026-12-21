@@ -5548,30 +5548,51 @@ impl PrevalenceSnapshotIndex {
         snapshot: &PrevalenceSnapshot,
         source_map: Option<&HashMap<(&str, PrevalenceEntityKind, &str), &[u32]>>,
     ) -> Self {
-        let mut tenant_intern: HashMap<&str, Arc<str>> = HashMap::new();
+        let mut tenant_intern: HashMap<String, Arc<str>> = HashMap::new();
         let mut entries: Vec<PrevalenceIndexedEntry> = if !snapshot.tenant_entries.is_empty() {
-            let mut v = Vec::with_capacity(snapshot.tenant_entries.len());
+            let mut merged: HashMap<(String, PrevalenceEntityKind, String), (PrevalenceRecord, Vec<u32>)> =
+                HashMap::with_capacity(snapshot.tenant_entries.len());
             for ((tenant_id, kind, value), rec) in &snapshot.tenant_entries {
-                let interned_tid = match tenant_intern.get(tenant_id.as_str()) {
-                    Some(shared) => Arc::clone(shared),
-                    None => {
-                        let shared: Arc<str> = Arc::from(tenant_id.as_str());
-                        tenant_intern.insert(tenant_id.as_str(), Arc::clone(&shared));
-                        shared
-                    }
+                let t_trimmed = tenant_id.trim();
+                let norm_tid = if t_trimmed.is_empty() {
+                    DEFAULT_TENANT_ID.to_string()
+                } else {
+                    t_trimmed.to_ascii_lowercase()
                 };
-                let mut st_ids = source_map
+                let st_ids = source_map
                     .and_then(|m| m.get(&(tenant_id.as_str(), *kind, value.as_str())))
                     .map(|s| s.to_vec())
                     .unwrap_or_default();
+                let key = (norm_tid, *kind, value.clone());
+                match merged.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert((rec.clone(), st_ids));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        let (prev_rec, prev_st) = o.get_mut();
+                        *prev_rec = PrevalenceSnapshot::merge_tier_records(prev_rec, rec);
+                        prev_st.extend(st_ids);
+                    }
+                }
+            }
+            let mut v = Vec::with_capacity(merged.len());
+            for ((norm_tid, kind, value), (rec, mut st_ids)) in merged {
+                let interned_tid = match tenant_intern.get(&norm_tid) {
+                    Some(shared) => Arc::clone(shared),
+                    None => {
+                        let shared: Arc<str> = Arc::from(norm_tid.as_str());
+                        tenant_intern.insert(norm_tid, Arc::clone(&shared));
+                        shared
+                    }
+                };
                 st_ids.sort_unstable();
                 st_ids.dedup();
                 st_ids.shrink_to_fit();
                 v.push(PrevalenceIndexedEntry {
                     tenant_id: interned_tid,
-                    kind: *kind,
+                    kind,
                     value: Arc::from(value.as_str()),
-                    record: rec.clone(),
+                    record: rec,
                     source_type_ids: st_ids,
                 });
             }
@@ -5684,12 +5705,21 @@ impl PrevalenceSnapshotIndex {
                 std::borrow::Cow::Borrowed(trimmed)
             };
         let key = lowered.as_ref();
+        let t_trimmed = tenant_id.trim();
+        let tenant_lowered: std::borrow::Cow<'_, str> = if t_trimmed.is_empty() {
+            std::borrow::Cow::Borrowed(DEFAULT_TENANT_ID)
+        } else if t_trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(t_trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(t_trimmed)
+        };
+        let t_key = tenant_lowered.as_ref();
         let pos = self
             .entries
             .binary_search_by(|e| {
                 e.tenant_id
                     .as_ref()
-                    .cmp(tenant_id)
+                    .cmp(t_key)
                     .then_with(|| e.kind.cmp(&kind))
                     .then_with(|| e.value.as_ref().cmp(key))
             })
@@ -8528,6 +8558,10 @@ struct RefreshState {
     entity_directory: Option<Arc<EntityDirectorySnapshot>>,
     /// Currently quarantined corrupt/unreadable manifest-listed `.seg` file names.
     quarantined_segments: BTreeSet<String>,
+    /// Last manifest generation that already deferred fingerprint advancement once due to an
+    /// unresolved `NotFound` race (prevents permanent 3x-per-query reload loops if a file was
+    /// permanently deleted from disk without updating the manifest).
+    not_found_deferred_generation: Option<u64>,
     /// Segment handles in the current snapshot keyed by file name (or cold cache key), reused on
     /// refresh so a refresh does not reopen footers it already read (A-1). Handles hold metadata only.
     snapshot_segments: HashMap<String, Arc<LiveSegment>>,
@@ -8569,6 +8603,13 @@ pub struct LiveOcsfStore {
     unreadable_segments_total: AtomicU64,
     /// Sorted snapshot of currently quarantined unreadable `.seg` file names.
     unreadable_segments: Mutex<BTreeSet<String>>,
+    /// Count of manifest-listed `.seg` files currently missing (`NotFound`) without quarantine.
+    missing_segments_count: AtomicUsize,
+    /// Sorted snapshot of currently missing (`NotFound`) `.seg` file names.
+    missing_segments: Mutex<BTreeSet<String>>,
+    /// Lightweight manifest metadata for currently quarantined or missing `.seg` files so search
+    /// warnings can filter by RBAC/tenant/class/window directly from RAM without re-reading disk.
+    unavailable_manifest_entries: ArcSwap<Vec<ManifestSegmentEntry>>,
 }
 
 impl std::fmt::Debug for LiveOcsfStore {
@@ -8713,6 +8754,7 @@ impl LiveOcsfStore {
                 entity_dir_file: None,
                 entity_directory: None,
                 quarantined_segments: BTreeSet::new(),
+                not_found_deferred_generation: None,
                 snapshot_segments: HashMap::new(),
                 prev_cold_seg_versions: HashMap::new(),
                 manifest_tail: None,
@@ -8726,6 +8768,9 @@ impl LiveOcsfStore {
             unreadable_segments_count: AtomicUsize::new(0),
             unreadable_segments_total: AtomicU64::new(0),
             unreadable_segments: Mutex::new(BTreeSet::new()),
+            missing_segments_count: AtomicUsize::new(0),
+            missing_segments: Mutex::new(BTreeSet::new()),
+            unavailable_manifest_entries: ArcSwap::from_pointee(Vec::new()),
         };
 
         let _ = store.refresh_if_changed()?;
@@ -8813,6 +8858,13 @@ impl LiveOcsfStore {
         self.manifest_entries.load_full()
     }
 
+    /// Snapshot of lightweight [`ManifestSegmentEntry`] metadata for currently quarantined or
+    /// missing (`NotFound`) manifest segments (cached in RAM during `refresh_if_changed`).
+    #[inline]
+    pub fn unavailable_manifest_entries(&self) -> Arc<Vec<ManifestSegmentEntry>> {
+        self.unavailable_manifest_entries.load_full()
+    }
+
     /// Distinct column layouts shared by the hot segment handles (A-1 schema interning).
     #[inline]
     pub fn distinct_segment_schemas(&self) -> usize {
@@ -8844,11 +8896,19 @@ impl LiveOcsfStore {
                 Ok(arc)
             }
             Err(err) => {
-                if let Ok(mut q) = self.unreadable_segments.lock() {
-                    if q.insert(file_name.to_string()) {
-                        self.unreadable_segments_total.fetch_add(1, Ordering::Relaxed);
-                        self.unreadable_segments_count
-                            .store(q.len(), Ordering::Release);
+                // RC3 WS3: never quarantine a segment that vanished (`NotFound`) during concurrent
+                // compaction or TTL eviction; still return Err so callers can refresh and retry.
+                if !matches!(
+                    err,
+                    crate::storage::StorageError::Io(ref io_err)
+                        if io_err.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    if let Ok(mut q) = self.unreadable_segments.lock() {
+                        if q.insert(file_name.to_string()) {
+                            self.unreadable_segments_total.fetch_add(1, Ordering::Relaxed);
+                            self.unreadable_segments_count
+                                .store(q.len(), Ordering::Release);
+                        }
                     }
                 }
                 Err(anyhow!("open segment {file_name}: {err}"))
@@ -8869,7 +8929,7 @@ impl LiveOcsfStore {
             .iter()
             .filter(|e| {
                 if let Some(ref req_t) = rbac.tenant_id {
-                    if e.tenant_id != *req_t {
+                    if !e.tenant_id.eq_ignore_ascii_case(req_t) {
                         return false;
                     }
                 }
@@ -9178,7 +9238,9 @@ impl LiveOcsfStore {
                     Vec::with_capacity(manifest.segments.len());
                 let mut healthy_entries: Vec<ManifestSegmentEntry> =
                     Vec::with_capacity(manifest.segments.len());
+                let mut unavailable_entries: Vec<ManifestSegmentEntry> = Vec::new();
                 let mut next_quarantined: BTreeSet<String> = BTreeSet::new();
+                let mut next_missing: BTreeSet<String> = BTreeSet::new();
                 let mut hit_not_found_race = false;
 
                 for entry in manifest.segments.iter() {
@@ -9226,10 +9288,25 @@ impl LiveOcsfStore {
                             healthy_entries.push(entry.clone());
                         }
                         Err(crate::storage::StorageError::Io(ref io_err))
-                            if io_err.kind() == std::io::ErrorKind::NotFound && attempt < 2 =>
+                            if io_err.kind() == std::io::ErrorKind::NotFound =>
                         {
-                            hit_not_found_race = true;
-                            break;
+                            if attempt < 2 {
+                                hit_not_found_race = true;
+                                break;
+                            }
+                            // RC3 WS3: NEVER quarantine a segment on `ErrorKind::NotFound` during
+                            // concurrent compaction/TTL GC. Track it separately in `next_missing`
+                            // so search/tuning can observe permanently missing files without
+                            // falsely marking them corrupt, and defer advancing `manifest_fp` once
+                            // so the very next query immediately reloads the current manifest!
+                            next_missing.insert(entry.file_name.clone());
+                            unavailable_entries.push(entry.clone());
+                            tracing::warn!(
+                                segment_id = %entry.segment_id,
+                                file_name = %entry.file_name,
+                                path = %self.data_dir.join(&entry.file_name).display(),
+                                "manifest segment vanished (NotFound) during concurrent compaction/GC; skipping without quarantine"
+                            );
                         }
                         Err(err) => {
                             // Isolate corrupt/unreadable manifest segments instead of bricking
@@ -9243,12 +9320,14 @@ impl LiveOcsfStore {
                                 "corrupt or unreadable manifest segment quarantined; continuing with healthy segments"
                             );
                             next_quarantined.insert(entry.file_name.clone());
+                            unavailable_entries.push(entry.clone());
                         }
                     }
                 }
 
                 if hit_not_found_race {
                     state.snapshot_segments = prev_segments;
+                    state.manifest_tail = None;
                     continue;
                 }
 
@@ -9267,6 +9346,11 @@ impl LiveOcsfStore {
                     *q = next_quarantined.clone();
                 }
                 state.quarantined_segments = next_quarantined;
+                self.missing_segments_count
+                    .store(next_missing.len(), Ordering::Release);
+                if let Ok(mut m) = self.missing_segments.lock() {
+                    *m = next_missing.clone();
+                }
 
                 // Incrementally reload PrevalenceSnapshot ONLY if file name or fingerprint changed.
                 if !same_prev {
@@ -9424,9 +9508,29 @@ impl LiveOcsfStore {
                 });
 
                 self.manifest_entries.store(Arc::new(healthy_entries));
-                state.manifest_fp = cur_m_fp;
-                state.deltas_fp = cur_d_fp;
-                state.manifest_generation = manifest.generation;
+                self.unavailable_manifest_entries
+                    .store(Arc::new(unavailable_entries));
+                if next_missing.is_empty() {
+                    state.manifest_fp = cur_m_fp;
+                    state.deltas_fp = cur_d_fp;
+                    state.manifest_generation = manifest.generation;
+                    state.not_found_deferred_generation = None;
+                } else if state.not_found_deferred_generation != Some(manifest.generation) {
+                    // First unresolved `NotFound` at this generation: do NOT advance
+                    // `manifest_fp`/`deltas_fp` (and drop tail cache) so the very next query
+                    // immediately reloads the manifest instead of short-circuiting.
+                    state.manifest_fp = None;
+                    state.deltas_fp = None;
+                    state.manifest_tail = None;
+                    state.not_found_deferred_generation = Some(manifest.generation);
+                } else {
+                    // Same manifest generation still missing after retry: advance fingerprints to
+                    // stop 3x-per-query reload loops while keeping the file visible in
+                    // `missing_segments()` until the manifest moves to a newer generation.
+                    state.manifest_fp = cur_m_fp;
+                    state.deltas_fp = cur_d_fp;
+                    state.manifest_generation = manifest.generation;
+                }
                 state.dir_scan_fps.clear();
                 self.snapshot.store(new_snap);
                 let active_paths: HashSet<PathBuf> = active_file_set
@@ -9556,6 +9660,15 @@ impl LiveOcsfStore {
                     segments.push(handle);
                     accepted_fps.push((file_name, fp));
                 }
+                Err(crate::storage::StorageError::Io(ref io_err))
+                    if io_err.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    tracing::warn!(
+                        file_name = %file_name,
+                        path = %seg_path.display(),
+                        "LiveOcsfStore fallback skipped segment that vanished (NotFound) during scan without quarantine"
+                    );
+                }
                 Err(err) => {
                     tracing::error!(
                         file_name = %file_name,
@@ -9674,6 +9787,8 @@ impl LiveOcsfStore {
         let mut invalidated_cold_keys: HashSet<String> = prev_cold_versions.into_keys().collect();
 
         self.manifest_entries.store(Arc::new(fallback_entries));
+        self.unavailable_manifest_entries
+            .store(Arc::new(Vec::new()));
         state.manifest_fp = None;
         state.deltas_fp = None;
         state.manifest_generation = next_gen;
@@ -9780,6 +9895,20 @@ impl LiveOcsfStore {
         self.unreadable_segments
             .lock()
             .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Number of manifest-listed `.seg` files currently missing (`NotFound`) without quarantine.
+    #[inline]
+    pub fn missing_segment_count(&self) -> usize {
+        self.missing_segments_count.load(Ordering::Acquire)
+    }
+
+    /// Sorted file names of manifest-listed `.seg` files currently missing (`NotFound`).
+    pub fn missing_segments(&self) -> Vec<String> {
+        self.missing_segments
+            .lock()
+            .map(|m| m.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -11058,7 +11187,8 @@ impl GdprMemoryScrubber {
 
     /// Redact every leaf of `v` naming an erased subject of `tenant_id`. True when changed.
     pub fn scrub_json(&self, tenant_id: &str, v: &mut Value) -> bool {
-        let Some(ms) = self.0.by_tenant.get(tenant_id) else {
+        let key = CompiledGdprRules::normalize_tenant_key(tenant_id);
+        let Some(ms) = self.0.by_tenant.get(key.as_ref()) else {
             return false;
         };
         let mut changed = false;
@@ -11173,14 +11303,14 @@ impl CompiledGdprRules {
         let mut keyed_without_key = 0usize;
         let mut grouped: HashMap<(String, Option<i64>), TenantGdprMatcher> = HashMap::new();
         for rule in rules {
-            let tenant = rule.tenant_id.trim();
+            let tenant = rule.tenant_id.trim().to_ascii_lowercase();
             // Fail closed: ignore rules with an empty tenant_id so they can NEVER affect all tenants!
             if tenant.is_empty() {
                 continue;
             }
             let cutoff = (rule.created_at_ms > 0).then_some(rule.created_at_ms);
             let entry = grouped
-                .entry((tenant.to_string(), cutoff))
+                .entry((tenant, cutoff))
                 .or_insert_with(|| TenantGdprMatcher {
                     cutoff_ms: cutoff,
                     ..TenantGdprMatcher::default()
@@ -11246,8 +11376,19 @@ impl CompiledGdprRules {
     }
 
     #[inline]
+    fn normalize_tenant_key(tenant_id: &str) -> std::borrow::Cow<'_, str> {
+        let trimmed = tenant_id.trim();
+        if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        }
+    }
+
+    #[inline]
     pub(crate) fn has_tenant(&self, tenant_id: &str) -> bool {
-        self.by_tenant.contains_key(tenant_id)
+        let key = Self::normalize_tenant_key(tenant_id);
+        self.by_tenant.contains_key(key.as_ref())
     }
 
     /// Matchers of `tenant_id` whose cutoff covers an event ingested at `ingest_time_ms`.
@@ -11256,8 +11397,9 @@ impl CompiledGdprRules {
         tenant_id: &str,
         ingest_time_ms: i64,
     ) -> impl Iterator<Item = &'a TenantGdprMatcher> {
+        let key = Self::normalize_tenant_key(tenant_id);
         self.by_tenant
-            .get(tenant_id)
+            .get(key.as_ref())
             .into_iter()
             .flatten()
             .filter(move |m| m.cutoff_ms.is_none_or(|c| ingest_time_ms <= c))
@@ -11267,14 +11409,19 @@ impl CompiledGdprRules {
     /// `tenant_id` under either mode. Prevalence entities aggregate past events, so every rule
     /// of the tenant applies regardless of cutoff.
     pub(crate) fn value_matches(&self, tenant_id: &str, value: &str) -> bool {
-        self.by_tenant.get(tenant_id).into_iter().flatten().any(|m| {
-            TenantGdprMatcher::matches_text_value(value, &m.drop_values_lower, &m.drop_hashes)
-                || TenantGdprMatcher::matches_text_value(
-                    value,
-                    &m.redact_values_lower,
-                    &m.redact_hashes,
-                )
-        })
+        let key = Self::normalize_tenant_key(tenant_id);
+        self.by_tenant
+            .get(key.as_ref())
+            .into_iter()
+            .flatten()
+            .any(|m| {
+                TenantGdprMatcher::matches_text_value(value, &m.drop_values_lower, &m.drop_hashes)
+                    || TenantGdprMatcher::matches_text_value(
+                        value,
+                        &m.redact_values_lower,
+                        &m.redact_hashes,
+                    )
+            })
     }
 
     /// True if any field of `rec` names an erased subject of `tenant_id` under either mode.
@@ -17995,7 +18142,7 @@ pub fn reparse_segments_coordinated(
                 }
             }
             if let Some(tid) = target_tenant {
-                if entry.tenant_id != tid {
+                if !entry.tenant_id.eq_ignore_ascii_case(tid) {
                     continue;
                 }
             }
@@ -18401,6 +18548,17 @@ pub fn reparse_segments_coordinated(
                         }
                         continue;
                     }
+                }
+                // Direct OCSF events (`POST /v1/direct-ocsf`) are already OCSF-normalized by the
+                // upstream pipeline (e.g. Tenzir / Cribl) and carry no raw vendor log for VRL
+                // back-parse. Skipping them preserves structured fields, timestamps, and
+                // `skip_pipelines=true` semantics.
+                if crate::types::is_direct_ocsf_marked_payload(&orig.payload) {
+                    seg_rows_unchanged += 1;
+                    if !opts.dry_run {
+                        stripe_updated.push(orig);
+                    }
+                    continue;
                 }
                 seg_dry_matching += 1;
 
@@ -36512,5 +36670,195 @@ mod rc17_ws1_compaction_tests {
         );
         let _ = seg99.open().unwrap();
         assert_eq!(*bypass_flags.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn rc3_ws3_not_found_compaction_race_never_quarantines_and_reloads_next_refresh() {
+        use crate::storage::live_store::tests::make_record;
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let coord = ManifestCoordinator::open(data_dir).unwrap();
+        let now = 1_767_400_000_000i64;
+
+        let write_seg = |sid: &str, rand: u64| {
+            let fname = format!("{sid}.seg");
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                data_dir.join(&fname),
+                vec![make_record(
+                    now + rand as i64 * 100,
+                    1007,
+                    11,
+                    "windows_sysmon_ocsf",
+                    rand,
+                    "wks-nf",
+                    "10.0.0.1",
+                    &format!("ev-{sid}"),
+                )],
+                WriterConfig {
+                    segment_id: sid.into(),
+                    ..WriterConfig::default()
+                },
+            )
+            .unwrap();
+            (fname, meta)
+        };
+
+        // 1. Seed store with 1 healthy segment.
+        let (f1, m1) = write_seg("rc3_nf_ok_1", 1);
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&m1, f1, TIER_L0), None)
+            .unwrap();
+        let store = LiveOcsfStore::open(data_dir).unwrap();
+        assert_eq!(store.segment_count(), 1);
+        assert_eq!(store.unreadable_segment_count(), 0);
+
+        // 2. Commit a 2nd segment to the manifest and IMMEDIATELY unlink its file before refresh
+        //    to simulate a concurrent compaction/TTL GC `NotFound` race persisting across all 3 attempts.
+        let (f2, m2) = write_seg("rc3_nf_vanished", 2);
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&m2, f2.clone(), TIER_L0), None)
+            .unwrap();
+        fs::remove_file(data_dir.join(&f2)).unwrap();
+
+        let changed = store.refresh_if_changed().unwrap();
+        assert!(changed);
+        assert_eq!(
+            store.unreadable_segment_count(),
+            0,
+            "NotFound compaction race MUST NEVER quarantine a segment"
+        );
+        assert_eq!(
+            store.unreadable_segments_total(),
+            0,
+            "NotFound compaction race MUST NEVER increment unreadable_segments_total"
+        );
+        assert!(
+            store.unreadable_segments().is_empty(),
+            "NotFound compaction race MUST NOT add vanished file to unreadable_segments"
+        );
+        assert_eq!(
+            store.missing_segments(),
+            vec![f2.clone()],
+            "vanished file must be tracked separately in missing_segments so callers can observe persistent loss"
+        );
+        assert_eq!(store.segment_count(), 1);
+
+        // 3. Because `manifest_fp` / `deltas_fp` were NOT advanced on the first unresolved NotFound race,
+        //    restoring the segment file reloads immediately on the very next `refresh_if_changed()`!
+        let (f2_recreated, _m2_recreated) = write_seg("rc3_nf_vanished", 2);
+        assert_eq!(f2_recreated, f2);
+        let reloaded = store.refresh_if_changed().unwrap();
+        assert!(
+            reloaded,
+            "next refresh_if_changed MUST NOT short-circuit on stale manifest_fp after unresolved NotFound race"
+        );
+        assert_eq!(store.segment_count(), 2);
+        assert_eq!(store.unreadable_segment_count(), 0);
+        assert_eq!(store.missing_segment_count(), 0);
+
+        // 4. Permanently missing file: first miss defers fp advance for 1 immediate retry; second
+        //    miss at the same manifest generation records fps so subsequent refreshes don't spin 3x!
+        let (f3, m3) = write_seg("rc3_nf_perm_missing", 3);
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&m3, f3.clone(), TIER_L0), None)
+            .unwrap();
+        fs::remove_file(data_dir.join(&f3)).unwrap();
+
+        assert!(store.refresh_if_changed().unwrap(), "first miss refreshes & defers fp");
+        assert_eq!(store.unreadable_segment_count(), 0);
+        assert_eq!(store.missing_segments(), vec![f3.clone()]);
+
+        assert!(store.refresh_if_changed().unwrap(), "second miss retries once at same generation");
+        assert_eq!(store.unreadable_segment_count(), 0);
+        assert_eq!(store.missing_segments(), vec![f3]);
+
+        assert!(
+            !store.refresh_if_changed().unwrap(),
+            "third refresh at unchanged generation must short-circuit instead of spinning 3x per query"
+        );
+    }
+
+    #[test]
+    fn rc3_ws3_gdpr_erasure_purges_mixed_case_acme_segment_for_lowercase_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let coord = ManifestCoordinator::open(data_dir).unwrap();
+        let base_ts = 1_765_500_000_000i64;
+
+        let victim = OcsfRecord {
+            id: crate::types::mint_uuidv8(base_ts, 1007, 1, 1),
+            event_time_ms: base_ts,
+            ingest_time_ms: base_ts,
+            class_uid: 1007,
+            ocsf_version: crate::types::OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "sysmon".to_string(),
+            payload: serde_json::json!({
+                "class_uid": 1007,
+                "actor": { "user": { "email_addr": "victim@acme.test" } },
+                "message": "login by victim@acme.test on Acme tenant"
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        let survivor = OcsfRecord {
+            id: crate::types::mint_uuidv8(base_ts + 1_000, 1007, 1, 2),
+            event_time_ms: base_ts + 1_000,
+            ingest_time_ms: base_ts + 1_000,
+            class_uid: 1007,
+            ocsf_version: crate::types::OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "sysmon".to_string(),
+            payload: serde_json::json!({
+                "class_uid": 1007,
+                "actor": { "user": { "email_addr": "other@acme.test" } },
+                "message": "unrelated activity"
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+
+        let seg_file = "rc3_ws3_gdpr_acme_mixed.seg".to_string();
+        let seg_path = data_dir.join(&seg_file);
+        let cfg = WriterConfig {
+            segment_id: "rc3_ws3_gdpr_acme_mixed".to_string(),
+            tenant_id: "Acme".to_string(),
+            ..WriterConfig::default()
+        };
+        let meta = SegmentWriter::write_to_file(&seg_path, vec![victim, survivor], cfg).unwrap();
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, seg_file, TIER_L1), None)
+            .unwrap();
+
+        // Lowercased rule (produced by `normalize_gdpr_tenant_id("Acme") -> "acme"`).
+        let rule = GdprErasureRule {
+            rule_id: "rc3-mixed-case-1".to_string(),
+            tenant_id: "acme".to_string(),
+            subject_values: vec!["victim@acme.test".to_string()],
+            subject_hashes: Vec::new(),
+            subject_lengths: Vec::new(),
+            created_at_ms: base_ts + 60_000,
+            mode: GdprErasureMode::DropMatchingRows,
+            subject_hash_alg: None,
+        };
+
+        let purge = LiveOcsfStore::purge_gdpr_erased_segments(&coord, &[rule], 0).unwrap();
+        assert!(
+            purge.errors.is_empty(),
+            "GDPR purge must succeed with zero errors: {:?}",
+            purge.errors
+        );
+        assert_eq!(purge.segments_scanned, 1, "legacy mixed-case 'Acme' segment MUST be scanned");
+        assert_eq!(purge.segments_rewritten, 1, "legacy mixed-case 'Acme' segment MUST be rewritten");
+        assert_eq!(purge.rows_dropped, 1, "matching PII row in legacy 'Acme' segment MUST be dropped");
+
+        let snap = coord.snapshot();
+        assert_eq!(snap.segments.len(), 1);
+        assert_eq!(snap.segments[0].row_count, 1);
+        let raw_bytes = fs::read(data_dir.join(&snap.segments[0].file_name)).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&raw_bytes).contains("victim@acme.test"),
+            "rewritten segment must contain zero residual erased PII"
+        );
     }
 }

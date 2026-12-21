@@ -412,7 +412,7 @@ def _main_rail_shown(page: uilib.UiPage, items: list[rm.NavItem]) -> set[str]:
     """Rail links across every collapsible group. The groups are an accordion
     (one open at a time) and render their links only while open, so open each
     group in turn and collect what it shows."""
-    toggles = {"css": '[data-testid="app-rail"] nav button:has(svg.lucide-chevron-down)'}
+    toggles = {"css": '[data-testid="app-rail"] nav button[data-nav-group-toggle="true"]'}
     shown = _shown(page, items, "app-rail")
     # The open group's links are already counted; clicking it closes it and
     # clicking a closed one opens it, so clicking every toggle once visits all.

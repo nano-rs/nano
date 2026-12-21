@@ -318,11 +318,17 @@ fn a_numeric_literal_against_a_json_path_in_a_piped_where_is_typed() {
     let text_eval = piped("* | eval s = lower(status) | where s = 7");
     assert!(text_eval.contains("'7'") && !text_eval.contains("accurateCastOrNull"), "{text_eval}");
 
-    // Strings, IN lists and typed columns are unchanged.
+    // Strings, numeric IN on unmapped JSON paths (stringified + array-wrapped to avoid
+    // ClickHouse String-vs-UInt8 NO_COMMON_TYPE), and typed columns.
     let text = piped(r#"* | where unmapped.x="abc""#);
     assert!(text.contains("= 'abc'") && !text.contains("accurateCastOrNull"), "{text}");
     let list = piped("* | where unmapped.x IN (5, 7)");
-    assert!(list.contains("IN (5, 7)") && !list.contains("accurateCastOrNull"), "{list}");
+    assert!(
+        list.contains("IN ('5', '7')")
+            && list.contains("arrayExists")
+            && !list.contains("accurateCastOrNull"),
+        "{list}"
+    );
     let typed = piped("* | where src_endpoint.port>5");
     assert!(!typed.contains("accurateCastOrNull"), "{typed}");
     // A stage-computed name keeps the bare compare.

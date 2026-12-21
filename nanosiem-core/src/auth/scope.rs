@@ -220,40 +220,467 @@ pub struct ScopeSet {
 }
 
 /// Fail-closed sentinel for a `tenant:` role claim that is present but
-/// malformed: it never matches a real tenant, and it never falls back to the
-/// dedicated (no-tenant) scope.
+/// malformed or conflicting: it never matches a real tenant, and it never falls
+/// back to the dedicated (no-tenant) scope.
 pub const INVALID_TENANT_SENTINEL: &str = "__invalid_tenant__";
+
+/// Internal `risk_tenant_clears.tenant_id` key for unscoped / single-tenant callers.
+/// Contains `$`, which is outside [`is_valid_tenant_id`]'s `[A-Za-z0-9._-]` charset,
+/// so no explicit `tenant:<id>` role claim (including `tenant:default`) can ever
+/// collide with unscoped rows.
+pub const UNSCOPED_RISK_CLEAR_TENANT: &str = "$unscoped";
+
+/// Validate a single tenant identifier extracted after a `tenant:` / `tenant=` prefix.
+///
+/// Permits `[A-Za-z0-9._-]` up to 64 bytes, rejecting empty strings, `.`, `..`,
+/// [`INVALID_TENANT_SENTINEL`] (case-insensitively), colons (`:`), whitespace,
+/// path separators, and control characters.
+pub fn is_valid_tenant_id(tenant: &str) -> bool {
+    !tenant.is_empty()
+        && tenant != "."
+        && tenant != ".."
+        && !tenant.eq_ignore_ascii_case(INVALID_TENANT_SENTINEL)
+        && tenant.len() <= 64
+        && tenant
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Returns `true` when `tenant_id` matches this process's configured MSSP customer enclave ID
+/// (`NANO_ENCLAVE_ID`, which must be a valid UUID).
+///
+/// In a single-customer MSSP enclave deployment, local customer users have no `tenant:` role
+/// claim (unscoped) — so customer detection rules are untagged and risk clears live under
+/// [`UNSCOPED_RISK_CLEAR_TENANT`]. Meanwhile, MSSP enclave JWTs carry `tenant:<enclave_id>` so
+/// search/ingest/dashboards always align with enclave edge ingest. Treating the local enclave's
+/// own UUID identically to unscoped customer ownership for rule-tag mutation and risk clears
+/// ensures MSSP `enclave_admin` sessions can manage local customer rules (and local editors can
+/// edit rules created by MSSP admins) while still failing closed on any foreign tenant tag.
+pub fn is_local_enclave_tenant(tenant_id: &str) -> bool {
+    is_local_enclave_tenant_from_lookup(tenant_id, |k| std::env::var(k).ok())
+}
+
+/// Deterministic lookup-driven variant of [`is_local_enclave_tenant`] for unit tests.
+pub fn is_local_enclave_tenant_from_lookup<F>(tenant_id: &str, lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = lookup("NANO_ENCLAVE_ID") else {
+        return false;
+    };
+    let enclave = raw.trim();
+    if enclave.is_empty() || uuid::Uuid::parse_str(enclave).is_err() {
+        return false;
+    }
+    tenant_id.trim().eq_ignore_ascii_case(enclave)
+}
+
+/// Normalize an optional caller explicit tenant (`AuthContext::explicit_tenant_id()`)
+/// into a `risk_tenant_clears.tenant_id` partition key.
+///
+/// - `None` (unscoped / single-tenant) → [`UNSCOPED_RISK_CLEAR_TENANT`] (`"$unscoped"`)
+/// - `Some(local_enclave_id)` (matching valid UUID `NANO_ENCLAVE_ID`) → [`UNSCOPED_RISK_CLEAR_TENANT`]
+///   so MSSP enclave operators and local customer users share one risk-clear partition.
+/// - `Some(INVALID_TENANT_SENTINEL)` or malformed → [`INVALID_TENANT_SENTINEL`] (fail closed)
+/// - `Some(valid)` → ASCII-lowercased `valid` (e.g. `tenant:default` → `"default"`,
+///   distinct from `"$unscoped"`).
+pub fn risk_clear_tenant_key(explicit_tenant: Option<&str>) -> String {
+    risk_clear_tenant_key_with_lookup(explicit_tenant, |k| std::env::var(k).ok())
+}
+
+pub fn risk_clear_tenant_key_with_lookup<F>(explicit_tenant: Option<&str>, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match explicit_tenant {
+        None => UNSCOPED_RISK_CLEAR_TENANT.to_string(),
+        Some(t) => {
+            let trimmed = t.trim();
+            if is_valid_tenant_id(trimmed) {
+                if is_local_enclave_tenant_from_lookup(trimmed, lookup) {
+                    UNSCOPED_RISK_CLEAR_TENANT.to_string()
+                } else {
+                    trimmed.to_ascii_lowercase()
+                }
+            } else {
+                INVALID_TENANT_SENTINEL.to_string()
+            }
+        }
+    }
+}
+
+/// Split a reserved tenant-routing detection-rule tag into its raw trimmed value.
+///
+/// Canonical grammar shared by EVERY producer (API/repo tag validation) and
+/// consumer (`nanosiem-search::nano_ocsf::signals::rule_tenant_scope*`):
+/// case-insensitive `"tenant"`, optional whitespace, then `:` or `=`, then trimmed value.
+fn split_reserved_tenant_tag(tag: &str) -> Option<&str> {
+    let trimmed = tag.trim();
+    let after_keyword = trimmed
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("tenant"))
+        .map(|_| trimmed[6..].trim_start())?;
+    let value = after_keyword
+        .strip_prefix(':')
+        .or_else(|| after_keyword.strip_prefix('='))?
+        .trim();
+    Some(value)
+}
+
+/// Returns `true` when `tag` matches the reserved tenant-routing tag syntax:
+/// case-insensitive `"tenant"` followed by optional whitespace and `:` or `=`
+/// (e.g. `"tenant:x"`, `"tenant :x"`, `"tenant\t=x"`, `"TENANT  :x"`, `"tenant:"`, `"tenant="`).
+pub fn is_reserved_tenant_tag(tag: &str) -> bool {
+    split_reserved_tenant_tag(tag).is_some()
+}
+
+/// Parse a single detection-rule tag for a reserved tenant-routing claim.
+///
+/// - `None` — ordinary tag (not reserved tenant syntax).
+/// - `Some(Ok(tenant_id))` — reserved tag carrying a valid [`is_valid_tenant_id`].
+/// - `Some(Err(INVALID_TENANT_SENTINEL))` — reserved tag carrying an empty,
+///   sentinel, or malformed tenant identifier (fail closed).
+pub fn parse_rule_tenant_tag(tag: &str) -> Option<Result<String, &'static str>> {
+    let value = split_reserved_tenant_tag(tag)?;
+    if is_valid_tenant_id(value) {
+        Some(Ok(value.to_ascii_lowercase()))
+    } else {
+        Some(Err(INVALID_TENANT_SENTINEL))
+    }
+}
+
+/// Extract the authoritative tenant scope from a detection rule's `tags`.
+///
+/// - `None` — zero reserved tenant tags present.
+/// - `Some(tenant_id)` — 1+ reserved tenant tags present, all valid and agreeing on
+///   the exact same tenant identifier.
+/// - `Some(INVALID_TENANT_SENTINEL)` — ANY reserved tenant tag is empty/malformed
+///   OR 2+ reserved tenant tags disagree on the tenant identifier (fail closed).
+pub fn rule_tenant_scope_from_tags(tags: &[String]) -> Option<String> {
+    let mut tenants = BTreeSet::new();
+    let mut saw_reserved = false;
+    for tag in tags {
+        let Some(parsed) = parse_rule_tenant_tag(tag) else {
+            continue;
+        };
+        saw_reserved = true;
+        match parsed {
+            Ok(tid) => {
+                tenants.insert(tid);
+            }
+            Err(_) => {
+                return Some(INVALID_TENANT_SENTINEL.to_string());
+            }
+        }
+    }
+    if !saw_reserved {
+        None
+    } else if tenants.len() == 1 {
+        tenants.into_iter().next()
+    } else {
+        Some(INVALID_TENANT_SENTINEL.to_string())
+    }
+}
+
+/// Authorization / validation refusal for detection-rule tenant-routing tags.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RuleTenantTagError {
+    #[error("Invalid or conflicting tenant scope claim in authentication token")]
+    InvalidCallerTenant,
+    #[error("Malformed or conflicting 'tenant:' / 'tenant=' tag on detection rule")]
+    MalformedRuleTenantTag,
+    #[error("Tags starting with 'tenant:' or 'tenant=' are reserved for unscoped system administrators")]
+    ForbiddenReservedTenantTag,
+    #[error("Cannot assign or modify a detection rule for a different tenant")]
+    CrossTenantTagForbidden,
+    #[error("Cannot add, modify, or remove a detection rule's tenant scope tag")]
+    TenantScopeMutationForbidden,
+}
+
+/// Validate and canonicalize detection-rule tags on CREATE / IMPORT.
+///
+/// - Malformed/conflicting `caller_tenant` (`INVALID_TENANT_SENTINEL`) always fails closed.
+/// - Tenant-scoped callers (`caller_tenant == Some(tid)`):
+///   - Reject any malformed reserved tenant tag or any reserved tenant tag naming a
+///     different tenant.
+///   - Server-stamp canonical `format!("tenant:{tid}")` (deduping any whitespace/`=`
+///     self-tag variants) so rules created by a tenant-scoped author are ALWAYS pinned
+///     to that tenant and never silently fall back to the deployment default.
+/// - Unscoped callers without `settings:system`: reject any reserved tenant tag.
+/// - Unscoped `settings:system` admins: allow valid non-conflicting reserved tenant tags;
+///   reject malformed or conflicting ones.
+pub fn reconcile_rule_tags_for_create(
+    tags: Option<Vec<String>>,
+    caller_tenant: Option<&str>,
+    is_unscoped_system_admin: bool,
+) -> Result<Option<Vec<String>>, RuleTenantTagError> {
+    reconcile_rule_tags_for_create_with_lookup(
+        tags,
+        caller_tenant,
+        is_unscoped_system_admin,
+        |k| std::env::var(k).ok(),
+    )
+}
+
+fn reconcile_rule_tags_for_create_with_lookup<F>(
+    tags: Option<Vec<String>>,
+    caller_tenant: Option<&str>,
+    is_unscoped_system_admin: bool,
+    lookup: F,
+) -> Result<Option<Vec<String>>, RuleTenantTagError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(caller_tid) = caller_tenant {
+        if !is_valid_tenant_id(caller_tid) {
+            return Err(RuleTenantTagError::InvalidCallerTenant);
+        }
+        let caller_tid = caller_tid.to_ascii_lowercase();
+        let is_local_enclave = is_local_enclave_tenant_from_lookup(&caller_tid, lookup);
+        let mut out = Vec::new();
+        for tag in tags.unwrap_or_default() {
+            match parse_rule_tenant_tag(&tag) {
+                None => out.push(tag),
+                Some(Err(_)) => return Err(RuleTenantTagError::MalformedRuleTenantTag),
+                Some(Ok(tag_tid)) if tag_tid != caller_tid => {
+                    return Err(RuleTenantTagError::CrossTenantTagForbidden);
+                }
+                Some(Ok(_)) => {
+                    // Own matching tenant tag — canonicalized (or omitted for local enclave
+                    // single-customer rules so local customer editors remain able to edit them).
+                }
+            }
+        }
+        if !is_local_enclave {
+            out.push(format!("tenant:{caller_tid}"));
+        }
+        return Ok(Some(out));
+    }
+
+    let Some(req_tags) = tags else {
+        return Ok(None);
+    };
+    let has_reserved = req_tags.iter().any(|t| is_reserved_tenant_tag(t));
+    if !has_reserved {
+        return Ok(Some(req_tags));
+    }
+    if !is_unscoped_system_admin {
+        return Err(RuleTenantTagError::ForbiddenReservedTenantTag);
+    }
+    if rule_tenant_scope_from_tags(&req_tags).as_deref() == Some(INVALID_TENANT_SENTINEL) {
+        return Err(RuleTenantTagError::MalformedRuleTenantTag);
+    }
+    Ok(Some(req_tags))
+}
+
+/// Authorize whether a caller may mutate an existing detection rule carrying
+/// `existing_tags` (used across PUT, DELETE, lifecycle pause/resume/promote/demote,
+/// circuit-breaker reset, bulk-update, version revert, retro-hunt update, trigger,
+/// and repository sync update).
+///
+/// Fail-closed policy:
+/// - Malformed/conflicting `caller_tenant` (`INVALID_TENANT_SENTINEL` or invalid) -> `Err(InvalidCallerTenant)`.
+/// - Tenant-scoped caller (`caller_tenant == Some(caller_tid)`): allowed ONLY when
+///   `rule_tenant_scope_from_tags(existing_tags) == Some(caller_tid)`. Rejects
+///   foreign-pinned (`Some(other)`), unpinned/default-tenant (`None`), AND malformed
+///   (`Some(INVALID_TENANT_SENTINEL)`) rules with `Err(CrossTenantTagForbidden)`.
+/// - Unscoped caller (`caller_tenant == None`) without `settings:system`: allowed
+///   ONLY when `rule_tenant_scope_from_tags(existing_tags).is_none()` (cannot mutate
+///   tenant-pinned or malformed-sentinel rules).
+/// - Unscoped `settings:system` admin: allowed.
+pub fn check_caller_can_mutate_rule_scope(
+    existing_tags: &[String],
+    caller_tenant: Option<&str>,
+    is_unscoped_system_admin: bool,
+) -> Result<(), RuleTenantTagError> {
+    check_caller_can_mutate_rule_scope_with_lookup(
+        existing_tags,
+        caller_tenant,
+        is_unscoped_system_admin,
+        |k| std::env::var(k).ok(),
+    )
+}
+
+fn check_caller_can_mutate_rule_scope_with_lookup<F>(
+    existing_tags: &[String],
+    caller_tenant: Option<&str>,
+    is_unscoped_system_admin: bool,
+    lookup: F,
+) -> Result<(), RuleTenantTagError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let existing_scope = rule_tenant_scope_from_tags(existing_tags);
+
+    if let Some(caller_tid) = caller_tenant {
+        if !is_valid_tenant_id(caller_tid) {
+            return Err(RuleTenantTagError::InvalidCallerTenant);
+        }
+        let caller_tid = caller_tid.to_ascii_lowercase();
+        let is_local_enclave = is_local_enclave_tenant_from_lookup(&caller_tid, lookup);
+        return match existing_scope.as_deref() {
+            Some(existing_tid) if existing_tid == caller_tid => Ok(()),
+            // Local MSSP enclave operator (`tenant:<NANO_ENCLAVE_ID>`) may manage ordinary
+            // untagged customer rules on this single-customer enclave.
+            None if is_local_enclave => Ok(()),
+            _ => Err(RuleTenantTagError::CrossTenantTagForbidden),
+        };
+    }
+
+    if is_unscoped_system_admin {
+        return Ok(());
+    }
+
+    match existing_scope {
+        None => Ok(()),
+        Some(_) => Err(RuleTenantTagError::TenantScopeMutationForbidden),
+    }
+}
+
+/// Validate and reconcile detection-rule tags on UPDATE so no non-platform caller
+/// can ever mutate a rule outside its tenant scope or add, change, or strip a
+/// rule's `rule_tenant_scope`.
+///
+/// - Enforces [`check_caller_can_mutate_rule_scope`] first:
+///   - Malformed/conflicting `caller_tenant` always fails closed.
+///   - Tenant-scoped callers (`caller_tenant == Some(tid)`) may ONLY update rules
+///     already pinned to `tid` (both foreign-pinned AND unpinned default-tenant
+///     rules are rejected with `CrossTenantTagForbidden`).
+///   - Unscoped callers without `settings:system` may ONLY update unpinned rules
+///     (tenant-pinned and malformed-sentinel rules are rejected with
+///     `TenantScopeMutationForbidden`).
+/// - For tenant-scoped callers updating their own `tid`-pinned rule:
+///   - Foreign or malformed reserved tags are rejected, and canonical `tenant:{tid}`
+///     is preserved automatically even if omitted from `requested_tags`.
+/// - For unscoped non-`settings:system` callers updating an unpinned rule:
+///   - Adding any reserved tenant tag is rejected (`ForbiddenReservedTenantTag` /
+///     `MalformedRuleTenantTag`).
+/// - For unscoped `settings:system` admins:
+///   - May set valid non-conflicting tenant tags; malformed/conflicting tags are rejected.
+pub fn reconcile_rule_tags_for_update(
+    existing_tags: &[String],
+    requested_tags: Option<Vec<String>>,
+    caller_tenant: Option<&str>,
+    is_unscoped_system_admin: bool,
+) -> Result<Option<Vec<String>>, RuleTenantTagError> {
+    reconcile_rule_tags_for_update_with_lookup(
+        existing_tags,
+        requested_tags,
+        caller_tenant,
+        is_unscoped_system_admin,
+        |k| std::env::var(k).ok(),
+    )
+}
+
+fn reconcile_rule_tags_for_update_with_lookup<F>(
+    existing_tags: &[String],
+    requested_tags: Option<Vec<String>>,
+    caller_tenant: Option<&str>,
+    is_unscoped_system_admin: bool,
+    lookup: F,
+) -> Result<Option<Vec<String>>, RuleTenantTagError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    check_caller_can_mutate_rule_scope_with_lookup(
+        existing_tags,
+        caller_tenant,
+        is_unscoped_system_admin,
+        &lookup,
+    )?;
+
+    let Some(req_tags) = requested_tags else {
+        return Ok(None);
+    };
+
+    if let Some(caller_tid) = caller_tenant {
+        let caller_tid = caller_tid.to_ascii_lowercase();
+        let is_local_enclave = is_local_enclave_tenant_from_lookup(&caller_tid, &lookup);
+        let existing_was_pinned = rule_tenant_scope_from_tags(existing_tags).is_some();
+        let mut out = Vec::new();
+        for tag in req_tags {
+            match parse_rule_tenant_tag(&tag) {
+                None => out.push(tag),
+                Some(Err(_)) => return Err(RuleTenantTagError::MalformedRuleTenantTag),
+                Some(Ok(tag_tid)) if tag_tid != caller_tid => {
+                    return Err(RuleTenantTagError::CrossTenantTagForbidden);
+                }
+                Some(Ok(_)) => {
+                    // Matching own tag — canonicalized below when pinned.
+                }
+            }
+        }
+        // Preserve untagged local customer rules as untagged when updated by the local enclave's
+        // MSSP operator so local customer editors remain able to manage them; pin all other
+        // tenant-scoped callers (or rules that were already pinned).
+        if !is_local_enclave || existing_was_pinned {
+            out.push(format!("tenant:{caller_tid}"));
+        }
+        return Ok(Some(out));
+    }
+
+    if is_unscoped_system_admin {
+        if rule_tenant_scope_from_tags(&req_tags).as_deref() == Some(INVALID_TENANT_SENTINEL) {
+            return Err(RuleTenantTagError::MalformedRuleTenantTag);
+        }
+        return Ok(Some(req_tags));
+    }
+
+    // Unscoped caller without `settings:system` on an unpinned rule: never allow
+    // attaching any reserved tenant tag (valid or malformed).
+    for tag in &req_tags {
+        match parse_rule_tenant_tag(tag) {
+            None => {}
+            Some(Err(_)) => return Err(RuleTenantTagError::MalformedRuleTenantTag),
+            Some(Ok(_)) => return Err(RuleTenantTagError::ForbiddenReservedTenantTag),
+        }
+    }
+    Ok(Some(req_tags))
+}
 
 /// The caller's explicit tenant from its `tenant:<id>` role claims
 /// (case-insensitive prefix, `[A-Za-z0-9._-]` up to 64 bytes, not `.`/`..`).
-/// `None` when no `tenant:` claim is present; [`INVALID_TENANT_SENTINEL`]
-/// when one is present but malformed. Same contract as the api-lib
-/// `AuthContext::explicit_tenant_id`; this is the ONE definition every
-/// surface keys tenant-scoped risk watchlists on.
+///
+/// Fail-closed semantics:
+/// - Returns `None` ONLY when zero `tenant:` roles are present.
+/// - Inspects EVERY matching `tenant:` role in `roles`.
+/// - Returns `Some(INVALID_TENANT_SENTINEL)` if ANY `tenant:` role is empty or
+///   malformed (invalid charset, `.` or `..`, contains `:`, whitespace, or `> 64`
+///   bytes) OR if 2+ distinct conflicting `tenant:` values are present.
+/// - Returns `Some(tenant)` (ASCII-lowercased) only when 1+ `tenant:` roles are
+///   present, all are valid, and all agree case-insensitively on the same tenant
+///   identifier (so `"Tenant: Acme"` consistently resolves to `"acme"`).
+///
+/// This is the ONE canonical definition shared across `nanosiem-api`,
+/// `nanosiem-search`, `nanosiem-enterprise`, reports, and SOAR.
 pub fn explicit_tenant_from_roles<'a, I>(roles: I) -> Option<String>
 where
     I: IntoIterator<Item = &'a String>,
 {
+    let mut tenants = BTreeSet::new();
     let mut saw_tenant_claim = false;
     for role in roles {
         let trimmed = role.trim();
-        if !trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("tenant:")) {
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("tenant:"))
+        {
             continue;
         }
         saw_tenant_claim = true;
         let tenant = trimmed[7..].trim();
-        if !tenant.is_empty()
-            && tenant != "."
-            && tenant != ".."
-            && tenant.len() <= 64
-            && tenant
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return Some(tenant.to_string());
+        if !is_valid_tenant_id(tenant) {
+            return Some(INVALID_TENANT_SENTINEL.to_string());
         }
+        tenants.insert(tenant.to_ascii_lowercase());
     }
-    saw_tenant_claim.then(|| INVALID_TENANT_SENTINEL.to_string())
+    if !saw_tenant_claim {
+        None
+    } else if tenants.len() == 1 {
+        tenants.into_iter().next()
+    } else {
+        Some(INVALID_TENANT_SENTINEL.to_string())
+    }
 }
 
 impl ScopeSet {
@@ -390,6 +817,13 @@ impl ScopeSet {
 /// A tenant that genuinely wants `audit` restricted registers it in
 /// `restricted_source_types`, which puts it in `source_scope` and therefore in
 /// BOTH halves.
+///
+/// Search/storage RBAC translation (`scope_set_to_rbac_*`) also reads
+/// [`ScopeSet::is_artifact_restricted`] (i.e. `!artifact_deny_set().is_empty()`)
+/// to decide whether genuine per-source RBAC restrictions are active — so the
+/// admin-only `audit:view` row-filter gate still excludes `"audit"` logs
+/// without failing closed on unparsed (`source_type_id == 0` / `"unknown"`) or
+/// legacy unattributed customer segments.
 pub fn compose_viewer_scope(source_scope: &ScopeSet, has_audit_view: bool) -> ScopeSet {
     let mut row_filter_only = BTreeSet::new();
     if !has_audit_view {
@@ -409,17 +843,384 @@ mod tests {
     #[test]
     fn explicit_tenant_from_roles_matches_the_api_lib_contract() {
         let roles = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(explicit_tenant_from_roles(&roles(&[])), None);
         assert_eq!(explicit_tenant_from_roles(&roles(&["analyst"])), None);
+        // Tenant ID casing is normalized to lowercase so `"Tenant: Acme "` matches `"acme"`.
         assert_eq!(
             explicit_tenant_from_roles(&roles(&["analyst", "Tenant: Acme "])).as_deref(),
-            Some("Acme")
+            Some("acme")
+        );
+        // Duplicate identical (including mixed-case) tenant roles collapse to the single normalized tenant.
+        assert_eq!(
+            explicit_tenant_from_roles(&roles(&["tenant:acme", "TENANT: acme"])).as_deref(),
+            Some("acme")
         );
         assert_eq!(
-            explicit_tenant_from_roles(&roles(&["tenant:a/b"])).as_deref(),
-            Some(INVALID_TENANT_SENTINEL),
-            "a malformed claim fails closed, never to the dedicated scope"
+            explicit_tenant_from_roles(&roles(&["tenant:acme", "TENANT:Acme"])).as_deref(),
+            Some("acme")
         );
-        assert_eq!(explicit_tenant_from_roles(&roles(&["tenant:.."])).as_deref(), Some(INVALID_TENANT_SENTINEL));
+        // Maximum 64-byte tenant id is accepted; 65 bytes fails closed.
+        let max_len = format!("tenant:{}", "a".repeat(64));
+        let over_len = format!("tenant:{}", "a".repeat(65));
+        assert_eq!(
+            explicit_tenant_from_roles(&roles(&[&max_len])).as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+        assert_eq!(
+            explicit_tenant_from_roles(&roles(&[&over_len])).as_deref(),
+            Some(INVALID_TENANT_SENTINEL),
+            "overlong (>64 bytes) tenant claim must fail closed"
+        );
+        // Every malformed claim shape fails closed to INVALID_TENANT_SENTINEL.
+        for bad in [
+            "tenant:",
+            "TENANT:   ",
+            "tenant:.",
+            "tenant:..",
+            "tenant:a/b",
+            "tenant:a\\b",
+            "tenant:north:lab",
+            "tenant:a b",
+            "tenant:acme\tcorp",
+        ] {
+            assert_eq!(
+                explicit_tenant_from_roles(&roles(&[bad])).as_deref(),
+                Some(INVALID_TENANT_SENTINEL),
+                "malformed claim {bad:?} must fail closed, never to None"
+            );
+        }
+        // Conflicting distinct tenant claims MUST fail closed.
+        assert_eq!(
+            explicit_tenant_from_roles(&roles(&["tenant:acme", "tenant:globex"])).as_deref(),
+            Some(INVALID_TENANT_SENTINEL),
+            "conflicting tenant claims must fail closed"
+        );
+        assert_eq!(
+            explicit_tenant_from_roles(&roles(&["tenant:acme", "TENANT:Globex"])).as_deref(),
+            Some(INVALID_TENANT_SENTINEL),
+            "conflicting distinct tenant claims must fail closed regardless of case"
+        );
+        // Valid + malformed claim in any order MUST fail closed (never short-circuit on the valid one).
+        assert_eq!(
+            explicit_tenant_from_roles(&roles(&["tenant:acme", "tenant:../bad"])).as_deref(),
+            Some(INVALID_TENANT_SENTINEL),
+            "valid followed by malformed claim must fail closed"
+        );
+        assert_eq!(
+            explicit_tenant_from_roles(&roles(&["tenant:../bad", "tenant:acme"])).as_deref(),
+            Some(INVALID_TENANT_SENTINEL),
+            "malformed followed by valid claim must fail closed"
+        );
+        // P2-1: the sentinel itself must never pass `is_valid_tenant_id`.
+        assert!(!is_valid_tenant_id(INVALID_TENANT_SENTINEL));
+        assert!(!is_valid_tenant_id("__INVALID_TENANT__"));
+        assert_eq!(
+            explicit_tenant_from_roles(&roles(&[&format!("tenant:{INVALID_TENANT_SENTINEL}")]))
+                .as_deref(),
+            Some(INVALID_TENANT_SENTINEL)
+        );
+    }
+
+    #[test]
+    fn risk_clear_tenant_key_separates_unscoped_from_explicit_default_and_fails_closed() {
+        assert_eq!(risk_clear_tenant_key(None), UNSCOPED_RISK_CLEAR_TENANT);
+        assert_eq!(risk_clear_tenant_key(Some("default")), "default");
+        assert_ne!(
+            risk_clear_tenant_key(None),
+            risk_clear_tenant_key(Some("default")),
+            "explicit tenant:default must never collide with unscoped rows"
+        );
+        assert_eq!(risk_clear_tenant_key(Some("Acme-Prod")), "acme-prod");
+        assert_eq!(
+            risk_clear_tenant_key(Some(INVALID_TENANT_SENTINEL)),
+            INVALID_TENANT_SENTINEL
+        );
+        assert_eq!(risk_clear_tenant_key(Some("")), INVALID_TENANT_SENTINEL);
+        assert_eq!(risk_clear_tenant_key(Some("../bad")), INVALID_TENANT_SENTINEL);
+        assert!(!is_valid_tenant_id(UNSCOPED_RISK_CLEAR_TENANT));
+    }
+
+    #[test]
+    fn rule_tenant_tag_parser_handles_whitespace_before_delimiter_and_conflicts() {
+        for (raw, expected) in [
+            ("tenant:victim", Some(Ok("victim"))),
+            ("tenant=victim", Some(Ok("victim"))),
+            ("tenant :victim", Some(Ok("victim"))),
+            ("tenant  =victim", Some(Ok("victim"))),
+            ("TENANT\t:victim", Some(Ok("victim"))),
+            ("  TeNaNt \t =  acme-1  ", Some(Ok("acme-1"))),
+            ("tenant:", Some(Err(INVALID_TENANT_SENTINEL))),
+            ("tenant=", Some(Err(INVALID_TENANT_SENTINEL))),
+            ("tenant : ", Some(Err(INVALID_TENANT_SENTINEL))),
+            ("tenant=..", Some(Err(INVALID_TENANT_SENTINEL))),
+            ("tenant:a/b", Some(Err(INVALID_TENANT_SENTINEL))),
+            ("tenant:a:b", Some(Err(INVALID_TENANT_SENTINEL))),
+            ("tenant:__invalid_tenant__", Some(Err(INVALID_TENANT_SENTINEL))),
+            ("tenants:list", None),
+            ("tenant_id:foo", None),
+            ("my_tenant:foo", None),
+            ("tenant", None),
+            ("mitre:T1059", None),
+        ] {
+            assert_eq!(
+                is_reserved_tenant_tag(raw),
+                expected.is_some(),
+                "is_reserved_tenant_tag({raw:?})"
+            );
+            assert_eq!(
+                parse_rule_tenant_tag(raw)
+                    .as_ref()
+                    .map(|r| r.as_deref().map_err(|e| *e)),
+                expected,
+                "parse_rule_tenant_tag({raw:?})"
+            );
+        }
+
+        let tags = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(rule_tenant_scope_from_tags(&tags(&["mitre"])), None);
+        assert_eq!(
+            rule_tenant_scope_from_tags(&tags(&["tenant :acme", "TENANT=acme"])).as_deref(),
+            Some("acme")
+        );
+        assert_eq!(
+            rule_tenant_scope_from_tags(&tags(&["tenant:acme", "tenant :globex"])).as_deref(),
+            Some(INVALID_TENANT_SENTINEL)
+        );
+        assert_eq!(
+            rule_tenant_scope_from_tags(&tags(&["tenant:acme", "tenant=.."])).as_deref(),
+            Some(INVALID_TENANT_SENTINEL)
+        );
+    }
+
+    #[test]
+    fn reconcile_rule_tags_pins_scoped_authors_and_prevents_stripping_or_spoofing() {
+        let tags = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // Scoped author creating untagged rule -> server stamps tenant:acme.
+        let created = reconcile_rule_tags_for_create(None, Some("acme"), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rule_tenant_scope_from_tags(&created).as_deref(), Some("acme"));
+        assert_eq!(created, vec!["tenant:acme".to_string()]);
+
+        // Scoped author supplying matching whitespace/= variant -> canonicalized to single tenant:acme.
+        let created_self = reconcile_rule_tags_for_create(
+            Some(tags(&["mitre", "TENANT = acme"])),
+            Some("acme"),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(created_self, vec!["mitre".to_string(), "tenant:acme".to_string()]);
+
+        // Scoped author spoofing another tenant (including whitespace-before-delimiter) -> rejected.
+        for spoof in ["tenant:victim", "tenant :victim", "tenant\t=victim"] {
+            assert_eq!(
+                reconcile_rule_tags_for_create(Some(tags(&[spoof])), Some("acme"), false),
+                Err(RuleTenantTagError::CrossTenantTagForbidden)
+            );
+        }
+
+        // Scoped author updating own acme-pinned rule with `tags: ["foo"]` preserves tenant:acme.
+        let updated = reconcile_rule_tags_for_update(
+            &tags(&["existing", "tenant:acme"]),
+            Some(tags(&["foo"])),
+            Some("acme"),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rule_tenant_scope_from_tags(&updated).as_deref(), Some("acme"));
+        assert!(updated.contains(&"foo".to_string()));
+
+        // Scoped author cannot update another tenant's pinned rule, an unpinned
+        // default-tenant rule, OR a malformed-sentinel rule!
+        for forbidden_existing in [
+            tags(&["tenant:globex"]),
+            tags(&["mitre"]),
+            Vec::new(),
+            tags(&["tenant:acme", "tenant:globex"]),
+            tags(&["tenant:"]),
+        ] {
+            assert_eq!(
+                check_caller_can_mutate_rule_scope(&forbidden_existing, Some("acme"), false),
+                Err(RuleTenantTagError::CrossTenantTagForbidden),
+                "acme caller must be forbidden from mutating {forbidden_existing:?}"
+            );
+            assert_eq!(
+                reconcile_rule_tags_for_update(
+                    &forbidden_existing,
+                    None,
+                    Some("acme"),
+                    false,
+                ),
+                Err(RuleTenantTagError::CrossTenantTagForbidden),
+                "acme caller must be forbidden from updating {forbidden_existing:?}"
+            );
+        }
+
+        // Unscoped non-platform editor cannot mutate a tenant-pinned rule at all
+        // (even with `requested_tags: None` or keeping the tag) and cannot strip it.
+        assert_eq!(
+            check_caller_can_mutate_rule_scope(&tags(&["tenant:acme"]), None, false),
+            Err(RuleTenantTagError::TenantScopeMutationForbidden)
+        );
+        assert_eq!(
+            reconcile_rule_tags_for_update(&tags(&["tenant:acme"]), None, None, false),
+            Err(RuleTenantTagError::TenantScopeMutationForbidden)
+        );
+        assert_eq!(
+            reconcile_rule_tags_for_update(
+                &tags(&["tenant:acme"]),
+                Some(tags(&["foo"])),
+                None,
+                false,
+            ),
+            Err(RuleTenantTagError::TenantScopeMutationForbidden)
+        );
+        // Unscoped non-platform editor CAN mutate an unpinned rule with benign tags.
+        assert!(check_caller_can_mutate_rule_scope(&tags(&["mitre"]), None, false).is_ok());
+
+        // Unscoped platform admin CAN mutate pinned, unpinned, or sentinel rules.
+        assert!(check_caller_can_mutate_rule_scope(&tags(&["tenant:acme"]), None, true).is_ok());
+        assert!(check_caller_can_mutate_rule_scope(&tags(&["mitre"]), None, true).is_ok());
+        assert!(check_caller_can_mutate_rule_scope(&tags(&["tenant:"]), None, true).is_ok());
+
+        // Malformed caller tenant always fails closed.
+        assert_eq!(
+            check_caller_can_mutate_rule_scope(
+                &tags(&["tenant:acme"]),
+                Some(INVALID_TENANT_SENTINEL),
+                false,
+            ),
+            Err(RuleTenantTagError::InvalidCallerTenant)
+        );
+
+        // Unscoped non-platform editor cannot add reserved tag (with or without space).
+        assert_eq!(
+            reconcile_rule_tags_for_update(
+                &tags(&["mitre"]),
+                Some(tags(&["mitre", "tenant :victim"])),
+                None,
+                false,
+            ),
+            Err(RuleTenantTagError::ForbiddenReservedTenantTag)
+        );
+
+        // Unscoped platform admin may set valid tags, but not malformed/conflicting ones.
+        assert!(
+            reconcile_rule_tags_for_create(Some(tags(&["tenant:acme"])), None, true).is_ok()
+        );
+        assert_eq!(
+            reconcile_rule_tags_for_create(Some(tags(&["tenant:"])), None, true),
+            Err(RuleTenantTagError::MalformedRuleTenantTag)
+        );
+        assert_eq!(
+            reconcile_rule_tags_for_create(
+                Some(tags(&["tenant:acme", "tenant:globex"])),
+                None,
+                true,
+            ),
+            Err(RuleTenantTagError::MalformedRuleTenantTag)
+        );
+    }
+
+    #[test]
+    fn rc3_ws3_local_enclave_mssp_operator_shares_untagged_rules_and_unscoped_risk_clears_with_local_editors() {
+        let tags = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let enclave_id = "0195a1b2-c3d4-7e5f-8901-23456789abcd";
+        let env_enclave = |k: &str| match k {
+            "NANO_ENCLAVE_ID" => Some(enclave_id.to_string()),
+            _ => None,
+        };
+
+        // 1. Risk clears map to `$unscoped` for BOTH local unscoped users and local enclave MSSP tokens,
+        //    while non-enclave tenants stay isolated in their own partition.
+        assert_eq!(
+            risk_clear_tenant_key_with_lookup(Some(enclave_id), env_enclave),
+            UNSCOPED_RISK_CLEAR_TENANT
+        );
+        assert_eq!(
+            risk_clear_tenant_key_with_lookup(Some("other-tenant"), env_enclave),
+            "other-tenant"
+        );
+        assert_eq!(
+            risk_clear_tenant_key_with_lookup(Some(enclave_id), |_| None),
+            enclave_id
+        );
+
+        // 2. MSSP enclave_admin (carrying `tenant:<enclave_id>`) CAN edit/pause/delete ordinary untagged
+        //    local customer rules AND rules explicitly tagged with its own enclave UUID.
+        assert!(
+            check_caller_can_mutate_rule_scope_with_lookup(
+                &tags(&["mitre:T1059"]),
+                Some(enclave_id),
+                false,
+                env_enclave,
+            )
+            .is_ok(),
+            "local enclave MSSP operator must be allowed to mutate untagged customer rules"
+        );
+        let updated_untagged = reconcile_rule_tags_for_update_with_lookup(
+            &tags(&["mitre:T1059"]),
+            Some(tags(&["mitre:T1059", "tuned"])),
+            Some(enclave_id),
+            false,
+            env_enclave,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            rule_tenant_scope_from_tags(&updated_untagged),
+            None,
+            "updating an untagged customer rule from MSSP enclave_admin must keep it untagged for local editors"
+        );
+
+        // 3. Reverse direction: rules created by MSSP enclave_admin remain untagged so local customer
+        //    editors (unscoped, without `settings:system`) can still edit them!
+        let created_by_mssp = reconcile_rule_tags_for_create_with_lookup(
+            Some(tags(&["soc-rule"])),
+            Some(enclave_id),
+            false,
+            env_enclave,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(created_by_mssp, vec!["soc-rule".to_string()]);
+        assert!(
+            check_caller_can_mutate_rule_scope_with_lookup(&created_by_mssp, None, false, env_enclave)
+                .is_ok(),
+            "local customer editor without settings:system must be able to edit MSSP-created enclave rules"
+        );
+
+        // 4. Foreign tenant tags & malformed tags are STILL strictly forbidden!
+        assert_eq!(
+            check_caller_can_mutate_rule_scope_with_lookup(
+                &tags(&["tenant:foreign"]),
+                Some(enclave_id),
+                false,
+                env_enclave,
+            ),
+            Err(RuleTenantTagError::CrossTenantTagForbidden)
+        );
+        assert_eq!(
+            reconcile_rule_tags_for_create_with_lookup(
+                Some(tags(&["tenant:foreign"])),
+                Some(enclave_id),
+                false,
+                env_enclave,
+            ),
+            Err(RuleTenantTagError::CrossTenantTagForbidden)
+        );
+        assert_eq!(
+            check_caller_can_mutate_rule_scope_with_lookup(
+                &tags(&["mitre:T1059"]),
+                Some("foreign-tenant"),
+                false,
+                env_enclave,
+            ),
+            Err(RuleTenantTagError::CrossTenantTagForbidden)
+        );
     }
 
     #[test]

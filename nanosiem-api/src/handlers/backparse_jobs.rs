@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::handlers::parsers_forge::{
-    derive_tenant_id, log_source_allowed_for_scope,
+    log_source_allowed_for_scope, try_derive_tenant_id,
     resolve_internal_control_token, INTERNAL_CONTROL_TOKEN_HEADER,
 };
 use crate::middleware::{ensure_permission, AuthContext};
@@ -1129,7 +1129,7 @@ async fn resolve_scoped_log_source(
             source.name
         )));
     }
-    let tenant_id = derive_tenant_id(auth);
+    let tenant_id = try_derive_tenant_id(auth)?;
     let log_source_key = typeid::encode(typeid::log_source::PREFIX, &source.id);
     let source_type = resolve_canonical_source_type(&source);
     Ok((source, tenant_id, log_source_key, source_type))

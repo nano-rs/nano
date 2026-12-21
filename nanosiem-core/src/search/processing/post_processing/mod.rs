@@ -24,7 +24,7 @@
 
 pub mod condition;
 pub mod eval;
-mod helpers;
+pub(crate) mod helpers;
 mod rex;
 pub mod stats;
 
@@ -163,9 +163,9 @@ pub fn apply_post_prevalence_commands_with_limits(
             Command::Sort { fields, limit } => {
                 results.sort_by(|a, b| {
                     for sf in fields {
-                        let a_val = a.get(&sf.field);
-                        let b_val = b.get(&sf.field);
-                        let cmp = compare_json_values(a_val, b_val);
+                        let a_val = helpers::resolve_nested_value(a, &sf.field);
+                        let b_val = helpers::resolve_nested_value(b, &sf.field);
+                        let cmp = compare_json_values(a_val.as_deref(), b_val.as_deref());
                         let cmp = if sf.descending { cmp.reverse() } else { cmp };
                         if cmp != std::cmp::Ordering::Equal {
                             return cmp;
@@ -204,9 +204,16 @@ pub fn apply_post_prevalence_commands_with_limits(
                                 let output_name =
                                     table_field.alias.as_deref().unwrap_or(field_name);
                                 // Try canonical name first, then raw name as fallback
-                                let val = obj.get(canonical).or_else(|| obj.get(field_name));
+                                let val = helpers::resolve_nested_value_from_map(obj, canonical)
+                                    .or_else(|| {
+                                        (canonical != field_name)
+                                            .then(|| {
+                                                helpers::resolve_nested_value_from_map(obj, field_name)
+                                            })
+                                            .flatten()
+                                    });
                                 if let Some(val) = val {
-                                    new_obj.insert(output_name.to_string(), val.clone());
+                                    new_obj.insert(output_name.to_string(), val.into_owned());
                                 }
                             }
                             serde_json::Value::Object(new_obj)
@@ -251,7 +258,11 @@ pub fn apply_post_prevalence_commands_with_limits(
                 for row in iter {
                     let key = fields
                         .iter()
-                        .map(|f| row.get(f).map(|v| v.to_string()).unwrap_or_default())
+                        .map(|f| {
+                            helpers::resolve_nested_value(&row, f)
+                                .map(|v| v.to_string())
+                                .unwrap_or_default()
+                        })
                         .collect::<Vec<_>>()
                         .join("|");
                     if seen.insert(key) {
@@ -285,8 +296,8 @@ pub fn apply_post_prevalence_commands_with_limits(
                             if *keep {
                                 // Keep only specified fields
                                 for field in fields {
-                                    if let Some(val) = obj.get(field) {
-                                        new_obj.insert(field.clone(), val.clone());
+                                    if let Some(val) = helpers::resolve_nested_value_from_map(obj, field) {
+                                        new_obj.insert(field.clone(), val.into_owned());
                                     }
                                 }
                             } else {
@@ -370,7 +381,11 @@ pub fn apply_post_prevalence_commands_with_limits(
                             .clone()
                             .unwrap_or_else(|| obj.keys().cloned().collect());
                         for field in fields_to_check {
-                            if obj.get(&field).map(|v| v.is_null()).unwrap_or(true) {
+                            let is_null_or_missing =
+                                helpers::resolve_nested_value_from_map(obj, &field)
+                                    .map(|v| v.is_null())
+                                    .unwrap_or(true);
+                            if is_null_or_missing {
                                 obj.insert(field, serde_json::Value::String(value.clone()));
                             }
                         }

@@ -152,7 +152,7 @@ impl RiskQueryConfigProvider {
         let decay = self.fetch_decay_config().await;
         let weights = self.fetch_score_weights(tenant).await;
         let cleared = self
-            .fetch_cleared_boundaries()
+            .fetch_cleared_boundaries(tenant)
             .await
             .zip(weights)
             .map(|(cleared, weights)| cleared.with_score_weights(weights));
@@ -237,23 +237,68 @@ impl RiskQueryConfigProvider {
     }
 
     /// Mirror of the enterprise `RiskRepository::get_cleared_entities`
-    /// (7-day lookback, per-entity max `cleared_at` from the slim
-    /// `risk_clears` table, NAN-1810), tolerant of the open-core schema
-    /// (no `risk_clears` table → nothing cleared).
+    /// (7-day lookback, per-entity max `cleared_at`), scoped strictly to the
+    /// caller's tenant in `risk_tenant_clears`. For unscoped callers
+    /// (`UNSCOPED_RISK_CLEAR_TENANT`), takes the union with legacy `risk_clears`
+    /// for N-1 rolling-upgrade continuity. Tolerant of the open-core schema
+    /// (missing tables → nothing cleared).
     #[cfg(feature = "enterprise")]
-    async fn fetch_cleared_boundaries(&self) -> Option<ClearedBoundaries> {
+    async fn fetch_cleared_boundaries(&self, tenant: Option<&str>) -> Option<ClearedBoundaries> {
+        let clear_tenant = crate::auth::risk_clear_tenant_key(tenant);
+        if clear_tenant == crate::auth::INVALID_TENANT_SENTINEL {
+            return Some(ClearedBoundaries::from_map(&HashMap::new()));
+        }
         let cutoff = Utc::now() - chrono::Duration::days(CLEAR_BOUNDARY_LOOKBACK_DAYS);
-        let result = sqlx::query(
-            r#"
-            SELECT entity, MAX(cleared_at) AS cleared_at
-            FROM risk_clears
-            WHERE cleared_at >= $1
-            GROUP BY entity
-            "#,
-        )
-        .bind(cutoff)
-        .fetch_all(&self.pool)
-        .await;
+        let result = if clear_tenant == crate::auth::UNSCOPED_RISK_CLEAR_TENANT {
+            let union_res = sqlx::query(
+                r#"
+                SELECT entity, MAX(cleared_at) AS cleared_at
+                FROM (
+                    SELECT entity, cleared_at
+                    FROM risk_tenant_clears
+                    WHERE tenant_id = $1 AND cleared_at >= $2
+                    UNION ALL
+                    SELECT entity, cleared_at
+                    FROM risk_clears
+                    WHERE cleared_at >= $2
+                ) combined
+                GROUP BY entity
+                "#,
+            )
+            .bind(&clear_tenant)
+            .bind(cutoff)
+            .fetch_all(&self.pool)
+            .await;
+            match union_res {
+                Err(e) if is_missing_schema(&e) => {
+                    sqlx::query(
+                        r#"
+                        SELECT entity, MAX(cleared_at) AS cleared_at
+                        FROM risk_clears
+                        WHERE cleared_at >= $1
+                        GROUP BY entity
+                        "#,
+                    )
+                    .bind(cutoff)
+                    .fetch_all(&self.pool)
+                    .await
+                }
+                other => other,
+            }
+        } else {
+            sqlx::query(
+                r#"
+                SELECT entity, MAX(cleared_at) AS cleared_at
+                FROM risk_tenant_clears
+                WHERE tenant_id = $1 AND cleared_at >= $2
+                GROUP BY entity
+                "#,
+            )
+            .bind(&clear_tenant)
+            .bind(cutoff)
+            .fetch_all(&self.pool)
+            .await
+        };
 
         match result {
             Ok(rows) => {
@@ -264,7 +309,7 @@ impl RiskQueryConfigProvider {
                 Some(ClearedBoundaries::from_map(&map))
             }
             Err(e) if is_missing_schema(&e) => {
-                debug!("risk_clears absent (open-core schema); no cleared boundaries");
+                debug!("risk clear tables absent (open-core schema); no cleared boundaries");
                 Some(ClearedBoundaries::from_map(&HashMap::new()))
             }
             Err(e) => {
@@ -277,7 +322,7 @@ impl RiskQueryConfigProvider {
     /// Open-core has no `risk_clears` relation, so its cleared-boundary set is
     /// empty without issuing a query that is guaranteed to fail.
     #[cfg(not(feature = "enterprise"))]
-    async fn fetch_cleared_boundaries(&self) -> Option<ClearedBoundaries> {
+    async fn fetch_cleared_boundaries(&self, _tenant: Option<&str>) -> Option<ClearedBoundaries> {
         Some(ClearedBoundaries::from_map(&HashMap::new()))
     }
 }

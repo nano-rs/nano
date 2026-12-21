@@ -19,7 +19,8 @@ use crate::arrow::array::{
 use crate::arrow::datatypes::{DataType, Field, Schema};
 use crate::arrow::record_batch::RecordBatch;
 use crate::query::compat::{
-    extract_json_values, json_get_path, json_value_to_canonical_string, CompatAdapter,
+    extract_array_elems_owned, extract_json_leaf_strings, extract_json_values_owned,
+    find_json_string_parent_col, json_get_path, json_value_to_canonical_string, CompatAdapter,
     ValueTransform,
 };
 use crate::query::filter_eval::{
@@ -28,8 +29,8 @@ use crate::query::filter_eval::{
 use crate::query::gear1::{
     apply_post_duckdb_prevalence_tail_pub, discover_hot_select_all_cols,
     eval_segment_constant_filter, infer_hot_col_specs_for_federated,
-    spawn_hot_arrow_stream_with_cancel, HotColSpec, QueryCancelContext, QueryEngine, ScanStats,
-    DUCKDB_DROP_AFTER_SCAN_ROWS,
+    normalize_select_all_bracket_query_result, spawn_hot_arrow_stream_with_cancel, HotColSpec,
+    QueryCancelContext, QueryEngine, ScanStats, DUCKDB_DROP_AFTER_SCAN_ROWS,
 };
 use crate::query::npl::{
     extract_rex_capture_names, is_ip_field, parse_and_optimize, parse_ip_cidr,
@@ -4127,14 +4128,16 @@ impl DuckDbExecutor {
             }
         }
 
+        let keep_all_text_leaves = plan.required_columns.contains(ALL_TEXT_LEAVES_COL);
         let (sql, _final_cols, _final_array_leaves) =
-            compile_stages_to_duckdb_sql_and_cols_over_relation(
+            compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 base_rel_sql,
                 &input_cols,
                 &input_col_types,
                 array_leaf_cols,
                 &plan.stages,
                 &right_schemas,
+                keep_all_text_leaves,
             )?;
 
         let trimmed = validate_readonly_select_or_with_sql(&sql)?;
@@ -4992,12 +4995,22 @@ fn filter_expr_to_duckdb_sql_inner(expr: &FilterExpr, float_cols: &HashSet<Strin
                 let norm_val = normalize_filter_value_for_field(sub_path, op, value);
                 let col = quote_ident(&array_json_col_name(arr_path));
                 let elem_expr = json_sub_extract_expr("elem", sub_path);
-                let elem_pred = cmp_op_to_duckdb_sql_for_field(sub_path, &elem_expr, op, &norm_val);
                 let empty_pred = cmp_op_to_duckdb_sql_for_field(sub_path, "''", op, &norm_val);
-                format!(
-                    "(CASE WHEN json_array_length({col}) = 0 THEN ({empty_pred}) \
-                     ELSE list_bool_or(list_transform(CAST(from_json({col}, '[\"JSON\"]') AS JSON[]), lambda elem: ({elem_pred}))) END)"
-                )
+                if matches!(op, CmpOp::Neq) {
+                    let pos_pred =
+                        cmp_op_to_duckdb_sql_for_field(sub_path, &elem_expr, &CmpOp::Eq, &norm_val);
+                    format!(
+                        "(CASE WHEN json_array_length({col}) = 0 THEN ({empty_pred}) \
+                         ELSE (NOT COALESCE(list_bool_or(list_transform(CAST(from_json({col}, '[\"JSON\"]') AS JSON[]), lambda elem: ({pos_pred}))), FALSE)) END)"
+                    )
+                } else {
+                    let elem_pred =
+                        cmp_op_to_duckdb_sql_for_field(sub_path, &elem_expr, op, &norm_val);
+                    format!(
+                        "(CASE WHEN json_array_length({col}) = 0 THEN ({empty_pred}) \
+                         ELSE COALESCE(list_bool_or(list_transform(CAST(from_json({col}, '[\"JSON\"]') AS JSON[]), lambda elem: ({elem_pred}))), FALSE) END)"
+                    )
+                }
             } else {
                 let norm_val = normalize_filter_value_for_field(field, op, value);
                 let col_expr = filter_col_text_expr(field, float_cols);
@@ -5092,9 +5105,19 @@ fn filter_expr_to_duckdb_sql_inner(expr: &FilterExpr, float_cols: &HashSet<Strin
             } else {
                 let mut parts = Vec::with_capacity(predicates.len());
                 for (sub, op, val) in predicates {
-                    let norm_val = normalize_filter_value_for_field(sub, op, val);
+                    let eff_field = if sub.is_empty() {
+                        array_path.as_str()
+                    } else {
+                        sub.as_str()
+                    };
+                    let norm_val = normalize_filter_value_for_field(eff_field, op, val);
                     let elem_expr = json_sub_extract_expr("elem", sub);
-                    parts.push(cmp_op_to_duckdb_sql_for_field(sub, &elem_expr, op, &norm_val));
+                    parts.push(cmp_op_to_duckdb_sql_for_field(
+                        eff_field,
+                        &elem_expr,
+                        op,
+                        &norm_val,
+                    ));
                 }
                 let combined = parts.join(" AND ");
                 format!(
@@ -5105,6 +5128,12 @@ fn filter_expr_to_duckdb_sql_inner(expr: &FilterExpr, float_cols: &HashSet<Strin
         FilterExpr::Keyword(kw) => {
             if kw.is_empty() {
                 "TRUE".to_string()
+            } else if kw.contains(['*', '?']) {
+                let pat = crate::query::filter_eval::keyword_glob_regex_pattern(kw);
+                let pat_lit = sql_string_lit(&pat);
+                format!(
+                    "COALESCE(list_bool_or(list_transform(CAST(from_json(\"_all_text_leaves\", '[\"VARCHAR\"]') AS VARCHAR[]), lambda s: nano_regex(s, {pat_lit}, true))), FALSE)"
+                )
             } else {
                 let lit = sql_string_lit(kw);
                 format!(
@@ -5195,33 +5224,132 @@ fn filter_expr_to_duckdb_sql_inner(expr: &FilterExpr, float_cols: &HashSet<Strin
     })
 }
 
+fn escape_json_path_segment(seg: &str) -> String {
+    let is_plain_ident = seg
+        .as_bytes()
+        .first()
+        .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_')
+        && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if is_plain_ident {
+        seg.to_string()
+    } else {
+        format!(
+            "\"{}\"",
+            seg.replace('\\', "\\\\").replace('"', "\\\"")
+        )
+    }
+}
+
+/// Build a DuckDB `JSON` extraction expression that coalesces nested `$.a.b`, flat dotted
+/// `$."a.b"`, and (for `unmapped.*` / `ext.*`) `$.unmapped."k8s.pod.name"`.
+fn build_json_extract_raw_expr(elem_ident: &str, sub_path: &str) -> String {
+    let mut paths: Vec<String> = Vec::with_capacity(3);
+    paths.push(build_json_path(sub_path));
+    if let Some(rest) = sub_path
+        .strip_prefix("unmapped.")
+        .filter(|r| r.contains('.'))
+    {
+        let p = sql_string_lit(&format!(
+            "$.unmapped.\"{}\"",
+            rest.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    } else if let Some(rest) = sub_path.strip_prefix("ext.").filter(|r| r.contains('.')) {
+        let p = sql_string_lit(&format!(
+            "$.ext.\"{}\"",
+            rest.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
+    if sub_path.contains('.') {
+        let flat = sql_string_lit(&format!(
+            "$.\"{}\"",
+            sub_path.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+        if !paths.contains(&flat) {
+            paths.push(flat);
+        }
+    }
+    if paths.len() == 1 {
+        format!("json_extract({elem_ident}, {})", paths[0])
+    } else {
+        let parts: Vec<String> = paths
+            .into_iter()
+            .map(|p| format!("json_extract({elem_ident}, {p})"))
+            .collect();
+        format!("COALESCE({})", parts.join(", "))
+    }
+}
+
 fn json_sub_extract_expr(elem_ident: &str, sub_path: &str) -> String {
     if sub_path.is_empty() {
         // Element itself (scalar inside JSON array)
         format!("COALESCE(CASE WHEN json_type({elem_ident}) = 'VARCHAR' THEN json_extract_string({elem_ident}, '$') WHEN json_type({elem_ident}) = 'NULL' THEN '' ELSE CAST({elem_ident} AS VARCHAR) END, '')")
     } else {
-        let jpath = build_json_path(sub_path);
-        // Handle both nested `$.a.b` and flat dotted key `$."a.b"`
+        let raw = build_json_extract_raw_expr(elem_ident, sub_path);
+        // Handle both nested `$.a.b` and flat dotted keys (`$."a.b"`, `$.unmapped."k8s.pod.name"`).
         format!(
             "COALESCE(CASE \
-             WHEN json_type(json_extract({elem_ident}, {jpath})) = 'NULL' THEN '' \
-             WHEN json_type(json_extract({elem_ident}, {jpath})) = 'VARCHAR' THEN json_extract_string({elem_ident}, {jpath}) \
-             ELSE CAST(json_extract({elem_ident}, {jpath}) AS VARCHAR) END, '')"
+             WHEN json_type({raw}) = 'NULL' THEN '' \
+             WHEN json_type({raw}) = 'VARCHAR' THEN json_extract_string({raw}, '$') \
+             ELSE CAST({raw} AS VARCHAR) END, '')"
         )
     }
+}
+
+/// Cold Parquet JSON extraction that handles nested objects, flat dotted keys, AND unpromoted
+/// 1- or 2-level array-of-objects leaves (e.g. `file.hashes.value` -> `$.file.hashes[*].value`,
+/// `evidences.file.hashes.value` -> `$.evidences[*].file.hashes[*].value`), returning either a
+/// scalar string or a serialized JSON array string for downstream array unwrapping.
+fn cold_json_extract_with_arrays_varchar_expr(elem_ident: &str, sub_path: &str) -> String {
+    let direct = json_sub_extract_expr(elem_ident, sub_path);
+    let segs: Vec<&str> = sub_path.split('.').collect();
+    if segs.len() < 2 || segs.len() > 6 {
+        return direct;
+    }
+    let mut exprs: Vec<String> = Vec::with_capacity(segs.len() + 2);
+    exprs.push(format!("NULLIF({direct}, '')"));
+
+    let escaped: Vec<String> = segs.iter().map(|s| escape_json_path_segment(s)).collect();
+    let push_wildcard = |indices: &[usize], out: &mut Vec<String>| {
+        let mut jp = String::from("$");
+        for (idx, seg) in escaped.iter().enumerate() {
+            jp.push('.');
+            jp.push_str(seg);
+            if indices.contains(&idx) {
+                jp.push_str("[*]");
+            }
+        }
+        let lit = sql_string_lit(&jp);
+        out.push(format!(
+            "NULLIF(NULLIF(CAST(json_extract({elem_ident}, {lit}) AS VARCHAR), '[]'), '')"
+        ));
+    };
+    // 1-level array-of-objects (e.g. `file.hashes[*].value`, `observables[*].value`)
+    for i in 0..(segs.len() - 1) {
+        push_wildcard(&[i], &mut exprs);
+    }
+    // 2-level nested array-of-objects (e.g. `evidences[*].file.hashes[*].value`)
+    if segs.len() >= 3 {
+        for i in 0..(segs.len() - 2) {
+            for j in (i + 1)..(segs.len() - 1) {
+                push_wildcard(&[i, j], &mut exprs);
+            }
+        }
+    }
+    exprs.push("''".to_string());
+    format!("COALESCE({})", exprs.join(", "))
 }
 
 fn build_json_path(sub_path: &str) -> String {
     let mut path = String::from("$");
     for seg in sub_path.split('.') {
         path.push('.');
-        if seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            path.push_str(seg);
-        } else {
-            path.push('"');
-            path.push_str(&seg.replace('"', "\\\""));
-            path.push('"');
-        }
+        path.push_str(&escape_json_path_segment(seg));
     }
     sql_string_lit(&path)
 }
@@ -5303,7 +5431,8 @@ pub fn duckdb_ip_cidr_sql(ip_sql: &str, cidr: ParsedCidr) -> String {
     }
 }
 
-/// Pure DuckDB SQL exact check for RFC 1918 + loopback (`10/8`, `172.16/12`, `192.168/16`, `127/8`).
+/// Pure DuckDB SQL exact check for RFC 1918 + loopback IPv4 (`10/8`, `172.16/12`, `192.168/16`,
+/// `127/8`) AND private/local IPv6 (`::1/128`, `fc00::/7`, `fe80::/10`).
 pub fn duckdb_is_rfc1918_sql(ip_sql: &str) -> String {
     let norm = format!("regexp_replace(trim({ip_sql}), '^::[fF]{{4}}:', '')");
     let pat = sql_string_lit(IPV4_EXACT_REGEX_SQL);
@@ -5313,7 +5442,7 @@ pub fn duckdb_is_rfc1918_sql(ip_sql: &str) -> String {
         | (CAST(split_part({norm}, '.', 3) AS UBIGINT) << 8) \
         |  CAST(split_part({norm}, '.', 4) AS UBIGINT))"
     );
-    format!(
+    let v4_priv = format!(
         "(CASE WHEN regexp_matches({norm}, {pat}) \
           AND TRY_CAST(split_part({norm}, '.', 1) AS UTINYINT) IS NOT NULL \
           AND TRY_CAST(split_part({norm}, '.', 2) AS UTINYINT) IS NOT NULL \
@@ -5323,7 +5452,51 @@ pub fn duckdb_is_rfc1918_sql(ip_sql: &str) -> String {
              OR ({ip_u32} & CAST(4293918720 AS UBIGINT)) = CAST(2886729728 AS UBIGINT) \
              OR ({ip_u32} & CAST(4294901760 AS UBIGINT)) = CAST(3232235520 AS UBIGINT)) \
           ELSE FALSE END)"
+    );
+    let v6_lo = duckdb_ip_cidr_sql(ip_sql, parse_ip_cidr("::1/128").unwrap());
+    let v6_ula = duckdb_ip_cidr_sql(ip_sql, parse_ip_cidr("fc00::/7").unwrap());
+    let v6_ll = duckdb_ip_cidr_sql(ip_sql, parse_ip_cidr("fe80::/10").unwrap());
+    format!("({v4_priv} OR {v6_lo} OR {v6_ula} OR {v6_ll})")
+}
+
+/// Pure DuckDB SQL exact check for public IPv4 or IPv6 addresses (excluding RFC1918, loopback,
+/// link-local, unspecified, ULA `fc00::/7`, multicast `ff00::/8`, RFC 3849 documentation
+/// `2001:db8::/32`, and `0.0.0.0/8`).
+pub fn duckdb_is_public_ip_sql(ip_sql: &str) -> String {
+    let ver = duckdb_ip_version_sql(ip_sql);
+    let priv_sql = duckdb_is_rfc1918_sql(ip_sql);
+    let v6_unspec = duckdb_ip_cidr_sql(ip_sql, parse_ip_cidr("::/128").unwrap());
+    let v6_mcast = duckdb_ip_cidr_sql(ip_sql, parse_ip_cidr("ff00::/8").unwrap());
+    let v6_doc = duckdb_ip_cidr_sql(ip_sql, parse_ip_cidr("2001:db8::/32").unwrap());
+    format!(
+        "((({ver} = 4) AND NOT {priv_sql} AND NOT regexp_matches(regexp_replace(trim({ip_sql}), '^::[fF]{{4}}:', ''), '^(169\\.254\\.|0\\.)')) \
+          OR (({ver} = 6) AND NOT {priv_sql} AND NOT {v6_unspec} AND NOT {v6_mcast} AND NOT {v6_doc}))"
     )
+}
+
+/// Normalize a SQL `LIKE` literal pattern for DuckDB `ILIKE ... ESCAPE '\'`:
+/// keep `\%`, `\_`, `\\` as escape sequences while doubling lone backslashes (e.g. Windows paths
+/// `C:\Windows\%` -> `C:\\Windows\%`) so DuckDB preserves them literally under `ESCAPE '\'`.
+pub fn escape_duckdb_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(&next) = chars.peek() {
+                if matches!(next, '%' | '_' | '\\') {
+                    out.push('\\');
+                    out.push(chars.next().unwrap());
+                } else {
+                    out.push_str(r"\\");
+                }
+            } else {
+                out.push_str(r"\\");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Pure DuckDB SQL expression returning `4` for valid IPv4, `6` for valid IPv6, `0` otherwise.
@@ -5546,6 +5719,8 @@ pub fn register_nano_parity_udfs(conn: &Connection) -> Result<()> {
         .context("register nano_lower")?;
     conn.register_scalar_function::<NanoRegexUdf>("nano_regex")
         .context("register nano_regex")?;
+    conn.register_scalar_function::<NanoLikeUdf>("nano_like")
+        .context("register nano_like")?;
     conn.register_scalar_function::<NanoCidrMatchUdf>("nano_cidr_match")
         .context("register nano_cidr_match")?;
     conn.register_scalar_function::<NanoTruncUtf8Udf>("nano_trunc_utf8")
@@ -5759,6 +5934,98 @@ impl duckdb::vscalar::VScalar for NanoRegexUdf {
                 LogicalTypeHandle::from(LogicalTypeId::Varchar),
                 LogicalTypeHandle::from(LogicalTypeId::Varchar),
                 LogicalTypeHandle::from(LogicalTypeId::Boolean),
+            ],
+            LogicalTypeHandle::from(LogicalTypeId::Boolean),
+        )]
+    }
+}
+
+/// Dynamic SQL `LIKE` parity UDF (`nano_like(text VARCHAR, pattern VARCHAR) -> BOOLEAN`):
+/// compiles runtime/computed LIKE patterns with `sql_like_to_regex` (`(?s)^...$`, case-insensitive,
+/// escaping ONLY `\%`, `\_`, `\\` so lone/trailing Windows backslashes match literally and never
+/// raise DuckDB's `Like pattern must not end with escape character!` error).
+struct NanoLikeUdf;
+
+impl duckdb::vscalar::VScalar for NanoLikeUdf {
+    type State = ();
+
+    fn invoke(
+        _: &(),
+        input: &mut DataChunkHandle,
+        output: &mut dyn WritableVector,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let len = input.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let text_vec = input.flat_vector(0);
+        let pat_vec = input.flat_vector(1);
+        let mut out_vec = output.flat_vector();
+        let out_slice = unsafe { out_vec.as_mut_slice_with_len::<bool>(len) };
+
+        const MAX_UDF_LIKE_CACHE: usize = 256;
+        let mut cache_entries: Vec<(String, crate::query::filter_eval::CompiledRegex)> = Vec::new();
+        let mut cache_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut last_idx: Option<usize> = None;
+
+        for (i, out_slot) in out_slice.iter_mut().enumerate() {
+            if text_vec.try_row_is_null(i as u64)? || pat_vec.try_row_is_null(i as u64)? {
+                *out_slot = false;
+                continue;
+            }
+            let mut raw_text = unsafe {
+                text_vec
+                    .as_mut_ptr::<duckdb::ffi::duckdb_string_t>()
+                    .add(i)
+                    .read()
+            };
+            let mut raw_pat = unsafe {
+                pat_vec
+                    .as_mut_ptr::<duckdb::ffi::duckdb_string_t>()
+                    .add(i)
+                    .read()
+            };
+            let mut ds_text = duckdb::types::DuckString::new(&mut raw_text);
+            let mut ds_pat = duckdb::types::DuckString::new(&mut raw_pat);
+            let text_str = ds_text.as_str();
+            let pat_str = ds_pat.as_str();
+            let idx = if let Some(li) = last_idx.filter(|&li| {
+                cache_entries
+                    .get(li)
+                    .is_some_and(|(p, _)| p.as_str() == pat_str.as_ref())
+            }) {
+                li
+            } else {
+                let key = pat_str.into_owned();
+                if let Some(&existing) = cache_index.get(&key) {
+                    last_idx = Some(existing);
+                    existing
+                } else {
+                    let re_pat = crate::query::npl::sql_like_to_regex(&key);
+                    let re = crate::query::filter_eval::CompiledRegex::compile(&re_pat, true)
+                        .map_err(|e| e.to_string())?;
+                    if cache_entries.len() >= MAX_UDF_LIKE_CACHE {
+                        cache_entries.clear();
+                        cache_index.clear();
+                    }
+                    let new_idx = cache_entries.len();
+                    cache_index.insert(key.clone(), new_idx);
+                    cache_entries.push((key, re));
+                    last_idx = Some(new_idx);
+                    new_idx
+                }
+            };
+            *out_slot = cache_entries[idx].1.is_match(&text_str);
+        }
+        Ok(())
+    }
+
+    fn signatures() -> Vec<duckdb::vscalar::ScalarFunctionSignature> {
+        vec![duckdb::vscalar::ScalarFunctionSignature::exact(
+            vec![
+                LogicalTypeHandle::from(LogicalTypeId::Varchar),
+                LogicalTypeHandle::from(LogicalTypeId::Varchar),
             ],
             LogicalTypeHandle::from(LogicalTypeId::Boolean),
         )]
@@ -6613,11 +6880,33 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation(
     stages: &[PipeStage],
     right_schemas: &BTreeMap<String, Vec<(String, DataType)>>,
 ) -> Result<(String, Vec<String>, HashSet<String>)> {
+    compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
+        base_rel_sql,
+        input_cols,
+        input_col_types,
+        input_array_leaves,
+        stages,
+        right_schemas,
+        false,
+    )
+}
+
+fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
+    base_rel_sql: &str,
+    input_cols: &[String],
+    input_col_types: &HashMap<String, DataType>,
+    input_array_leaves: &HashSet<String>,
+    stages: &[PipeStage],
+    right_schemas: &BTreeMap<String, Vec<(String, DataType)>>,
+    keep_all_text_leaves: bool,
+) -> Result<(String, Vec<String>, HashSet<String>)> {
+    let should_strip_col =
+        |c: &str| is_internal_helper_col(c) && !(keep_all_text_leaves && c == ALL_TEXT_LEAVES_COL);
     let base_is_subquery = base_rel_sql.starts_with('(');
     if stages.is_empty() {
         let visible_names: Vec<String> = input_cols
             .iter()
-            .filter(|c| !is_internal_helper_col(c))
+            .filter(|c| !should_strip_col(c))
             .cloned()
             .collect();
         let visible: Vec<String> = visible_names.iter().map(|c| quote_ident(c)).collect();
@@ -7425,10 +7714,11 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation(
         idx += 1;
     }
 
-    // Strip internal `__arr__*` / `_all_text_leaves` helper columns from the final output!
+    // Strip internal `__arr__*` / `_all_text_leaves` helper columns from the final output
+    // (unless an upstream caller explicitly requested `ALL_TEXT_LEAVES_COL` passthrough).
     let visible_names: Vec<String> = cur_cols
         .iter()
-        .filter(|c| !is_internal_helper_col(c))
+        .filter(|c| !should_strip_col(c))
         .cloned()
         .collect();
     let has_internal = visible_names.len() < cur_cols.len();
@@ -8668,11 +8958,7 @@ fn compile_eval_funccall_string_net_time_sql(
                 .first()
                 .ok_or_else(|| anyhow!("is_public_ip() requires 1 argument"))?;
             let ip = eval_expr_as_varchar_sql(arg, col_types)?;
-            format!(
-                "(({} = 4) AND NOT {} AND NOT regexp_matches(trim({ip}), '^(169\\.254\\.|0\\.)'))",
-                duckdb_ip_version_sql(&ip),
-                duckdb_is_rfc1918_sql(&ip)
-            )
+            duckdb_is_public_ip_sql(&ip)
         }
         "is_loopback" | "isloopback" => {
             let arg = args
@@ -8876,8 +9162,16 @@ fn compile_eval_funccall_string_net_time_sql(
                 bail!("like() requires 2 arguments");
             }
             let hay = eval_expr_as_varchar_sql(&args[0], col_types)?;
-            let pat = eval_expr_as_varchar_sql(&args[1], col_types)?;
-            format!("(({hay}) ILIKE ({pat}))")
+            match &args[1] {
+                EvalExpr::StrLit(s) => {
+                    let pat = sql_string_lit(&escape_duckdb_like_pattern(s));
+                    format!("(({hay}) ILIKE ({pat}) ESCAPE '\\')")
+                }
+                other => {
+                    let pat = eval_expr_as_varchar_sql(other, col_types)?;
+                    format!("nano_like(({hay}), ({pat}))")
+                }
+            }
         }
         "match" | "regex_match" => {
             if args.len() != 2 {
@@ -9035,8 +9329,16 @@ fn compile_eval_binary_sql(
         }
         BinOp::Like => {
             let l = eval_expr_as_varchar_sql(left, col_types)?;
-            let r = eval_expr_as_varchar_sql(right, col_types)?;
-            format!("(({l}) ILIKE ({r}))")
+            match right {
+                EvalExpr::StrLit(s) => {
+                    let r = sql_string_lit(&escape_duckdb_like_pattern(s));
+                    format!("(({l}) ILIKE ({r}) ESCAPE '\\')")
+                }
+                other => {
+                    let r = eval_expr_as_varchar_sql(other, col_types)?;
+                    format!("nano_like(({l}), ({r}))")
+                }
+            }
         }
         BinOp::Eq | BinOp::Neq => {
             let lt = infer_eval_output_type(left, col_types);
@@ -10444,9 +10746,12 @@ pub fn prune_cold_segments<'a>(
     let (min_q, max_q) = time_range_hint;
 
     for cref in cold_segments {
-        // 1. Fail-closed tenant RBAC check.
+        // 1. Fail-closed tenant RBAC check (ASCII case-insensitive, aligned with `allows_tenant`).
         let tenant_ok = match &rbac.tenant_id {
-            Some(req_tid) => cref.tenant_ids.iter().any(|t| t == req_tid),
+            Some(req_tid) => cref
+                .tenant_ids
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(req_tid)),
             None => true,
         };
         if !tenant_ok {
@@ -11340,7 +11645,10 @@ where
 
     let mut preds: Vec<String> = Vec::new();
     if let Some(ref tid) = rbac.tenant_id {
-        preds.push(format!("\"tenant_id\" = {}", sql_string_lit(tid)));
+        preds.push(format!(
+            "lower(\"tenant_id\") = {}",
+            sql_string_lit(&tid.to_ascii_lowercase())
+        ));
     }
     if let Some(ref allowed) = rbac.allowed_source_type_ids {
         let list: Vec<String> = allowed.iter().map(|id| id.to_string()).collect();
@@ -11732,9 +12040,9 @@ fn extract_cold_row_field(
             .filter(|v| !v.is_null() && v.as_str() != Some(""))
             .unwrap_or_else(|| Value::String(row.id.clone())),
         other => {
-            let vals = extract_json_values(doc, other);
+            let vals = extract_json_values_owned(doc, other);
             if vals.len() == 1 {
-                match vals[0] {
+                match &vals[0] {
                     Value::Null => Value::String(String::new()),
                     Value::Array(items) => {
                         if items.len() == 1 {
@@ -11749,7 +12057,6 @@ fn extract_cold_row_field(
                 let non_null: Vec<Value> = vals
                     .into_iter()
                     .filter(|v| !v.is_null())
-                    .cloned()
                     .collect();
                 match non_null.len() {
                     0 => Value::String(String::new()),
@@ -12251,30 +12558,17 @@ fn eval_cold_filter_node_json(
         CiFilterNode::True => true,
         CiFilterNode::Compare { field, op } => {
             if let Some((arr_path, sub_path)) = split_array_bracket_path(field) {
-                let elems = extract_json_values(doc, arr_path);
+                let elems = extract_array_elems_owned(
+                    doc,
+                    arr_path,
+                    Some((version, class_uid, source_type)),
+                );
                 let mut leaf_vals: Vec<String> = Vec::new();
-                for elem in elems {
-                    match elem {
-                        Value::Array(items) => {
-                            for item in items {
-                                if sub_path.is_empty() {
-                                    leaf_vals.push(json_value_to_canonical_string(item));
-                                } else {
-                                    for v in extract_json_values(item, sub_path) {
-                                        leaf_vals.push(json_value_to_canonical_string(v));
-                                    }
-                                }
-                            }
-                        }
-                        other => {
-                            if sub_path.is_empty() {
-                                leaf_vals.push(json_value_to_canonical_string(other));
-                            } else {
-                                for v in extract_json_values(other, sub_path) {
-                                    leaf_vals.push(json_value_to_canonical_string(v));
-                                }
-                            }
-                        }
+                for item in &elems {
+                    if sub_path.is_empty() {
+                        leaf_vals.push(json_value_to_canonical_string(item));
+                    } else {
+                        leaf_vals.extend(extract_json_leaf_strings(item, sub_path, false));
                     }
                 }
                 if leaf_vals.is_empty() {
@@ -12305,58 +12599,69 @@ fn eval_cold_filter_node_json(
             array_path,
             predicates,
         } => {
-            let Some(Value::Array(elems)) = json_get_path(doc, array_path) else {
+            let elems = extract_array_elems_owned(
+                doc,
+                array_path,
+                Some((version, class_uid, source_type)),
+            );
+            if elems.is_empty() {
                 return false;
-            };
+            }
             elems.iter().any(|elem| {
                 predicates.iter().all(|(sub, op)| {
                     if sub.is_empty() {
                         op.eval_str(&json_value_to_canonical_string(elem))
                     } else {
-                        let vals = extract_json_values(elem, sub);
+                        let vals = extract_json_leaf_strings(elem, sub, false);
                         if vals.is_empty() {
                             op.eval_str("")
                         } else if op.is_negated_neq() {
-                            vals.iter()
-                                .all(|v| op.eval_str(&json_value_to_canonical_string(v)))
+                            vals.iter().all(|v| op.eval_str(v))
                         } else {
-                            vals.iter()
-                                .any(|v| op.eval_str(&json_value_to_canonical_string(v)))
+                            vals.iter().any(|v| op.eval_str(v))
                         }
                     }
                 })
             })
         }
-        CiFilterNode::Keyword { needle_lower, ac } => {
+        CiFilterNode::Keyword {
+            needle_lower,
+            ac,
+            glob_re,
+        } => {
             if needle_lower.is_empty() {
                 return true;
             }
-            fn any_leaf(v: &Value, needle_lower: &str, ac: &Option<aho_corasick::AhoCorasick>) -> bool {
+            fn any_leaf(
+                v: &Value,
+                needle_lower: &str,
+                ac: &Option<aho_corasick::AhoCorasick>,
+                glob_re: &Option<Arc<regex::Regex>>,
+            ) -> bool {
+                let check = |s: &str| -> bool {
+                    if let Some(re) = glob_re {
+                        re.is_match(s)
+                    } else {
+                        match ac {
+                            Some(a) if s.is_ascii() => a.is_match(s),
+                            _ => s.to_lowercase().contains(needle_lower),
+                        }
+                    }
+                };
                 match v {
                     Value::Null => false,
-                    Value::String(s) => match ac {
-                        Some(a) if s.is_ascii() => a.is_match(s),
-                        _ => s.to_lowercase().contains(needle_lower),
-                    },
-                    Value::Bool(b) => {
-                        let s = if *b { "true" } else { "false" };
-                        match ac {
-                            Some(a) => a.is_match(s),
-                            None => s.contains(needle_lower),
-                        }
+                    Value::String(s) => check(s),
+                    Value::Bool(b) => check(if *b { "true" } else { "false" }),
+                    Value::Number(n) => check(&n.to_string()),
+                    Value::Array(items) => {
+                        items.iter().any(|e| any_leaf(e, needle_lower, ac, glob_re))
                     }
-                    Value::Number(n) => {
-                        let s = n.to_string();
-                        match ac {
-                            Some(a) => a.is_match(&s),
-                            None => s.contains(needle_lower),
-                        }
+                    Value::Object(map) => {
+                        map.values().any(|e| any_leaf(e, needle_lower, ac, glob_re))
                     }
-                    Value::Array(items) => items.iter().any(|e| any_leaf(e, needle_lower, ac)),
-                    Value::Object(map) => map.values().any(|e| any_leaf(e, needle_lower, ac)),
                 }
             }
-            any_leaf(doc, needle_lower.as_str(), ac)
+            any_leaf(doc, needle_lower.as_str(), ac, glob_re)
         }
         CiFilterNode::And(children) => children
             .iter()
@@ -12370,11 +12675,22 @@ fn eval_cold_filter_node_json(
     }
 }
 
-fn cold_field_requires_json_fallback(field: &str, cref: &ColdSegmentRef) -> bool {
+fn cold_field_requires_json_fallback_with_schema(
+    field: &str,
+    cref: &ColdSegmentRef,
+    pq_cols: Option<&HashMap<String, DataType>>,
+) -> bool {
     if canonical_system_parquet_col(field).is_some() || field == "metadata.uid" {
         return false;
     }
-    if is_cold_nested_array_object_path(field) {
+    if is_cold_nested_array_object_path(field)
+        || field == "unmapped"
+        || field.starts_with("unmapped.")
+        || field == "ext"
+        || field.starts_with("ext.")
+        || field.starts_with("firewall_rule.match_details.")
+        || CompatAdapter::is_bare_unmapped_fallback_eligible(field)
+    {
         return true;
     }
     let resolved = CompatAdapter::resolve_field(
@@ -12383,23 +12699,101 @@ fn cold_field_requires_json_fallback(field: &str, cref: &ColdSegmentRef) -> bool
         cref.class_uid,
         cold_single_source_type(cref),
     );
-    resolved
+    if resolved
         .candidates
         .iter()
         .any(|c| !matches!(c.transform, ValueTransform::Identity))
+    {
+        return true;
+    }
+    if let Some(cols) = pq_cols {
+        // P1-8 & P0-5: Route to JSON reconstruction whenever a Parquet schema has a Utf8 ancestor
+        // column for any candidate (JSON-encoded string container or mixed-shape file), OR when a
+        // dotted path has no direct promoted Parquet column and a JSON container (`_ocsf_json` /
+        // `unmapped_tail` / `unmapped`) is present.
+        if resolved.candidates.iter().any(|c| {
+            find_json_string_parent_col(&c.physical_path, |p| {
+                cols.get(p).is_some_and(|dt| matches!(dt, DataType::Utf8))
+            })
+            .is_some()
+        }) {
+            return true;
+        }
+        let has_json_container = cols.contains_key("_ocsf_json")
+            || cols.contains_key("unmapped_tail")
+            || cols.contains_key("unmapped");
+        if has_json_container
+            && resolve_cold_parquet_column_candidates(field, cref, cols).is_empty()
+            && (field.contains('.')
+                || resolved
+                    .candidates
+                    .iter()
+                    .any(|c| c.physical_path.contains('.')))
+        {
+            return true;
+        }
+    }
+    false
 }
 
-fn cold_filter_requires_json_fallback(expr: &FilterExpr, cold_refs: &[&ColdSegmentRef]) -> bool {
+fn cold_array_path_requires_json_fallback_with_schema(
+    arr_path: &str,
+    cref: &ColdSegmentRef,
+    pq_cols: Option<&HashMap<String, DataType>>,
+) -> bool {
+    let norm = arr_path.trim_end_matches("[]");
+    if norm == "unmapped"
+        || norm.starts_with("unmapped.")
+        || norm == "ext"
+        || norm.starts_with("ext.")
+        || norm.contains("[]")
+        || CompatAdapter::is_bare_unmapped_fallback_eligible(norm)
+        || cold_field_requires_json_fallback_with_schema(norm, cref, pq_cols)
+    {
+        return true;
+    }
+    if let Some(cols) = pq_cols {
+        if cols.get(norm).is_some_and(|dt| matches!(dt, DataType::Utf8))
+            || find_json_string_parent_col(norm, |p| {
+                cols.get(p).is_some_and(|dt| matches!(dt, DataType::Utf8))
+            })
+            .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cold_field_requires_json_fallback(field: &str, cref: &ColdSegmentRef) -> bool {
+    cold_field_requires_json_fallback_with_schema(field, cref, None)
+}
+
+fn cold_filter_requires_json_fallback_with_schemas(
+    expr: &FilterExpr,
+    cold_refs: &[&ColdSegmentRef],
+    pq_schemas: Option<&[HashMap<String, DataType>]>,
+) -> bool {
+    let check_field = |field: &str| {
+        cold_refs.iter().enumerate().any(|(i, c)| {
+            let cols = pq_schemas.and_then(|s| s.get(i));
+            cold_field_requires_json_fallback_with_schema(field, c, cols)
+        })
+    };
+    let check_array = |arr_path: &str| {
+        cold_refs.iter().enumerate().any(|(i, c)| {
+            let cols = pq_schemas.and_then(|s| s.get(i));
+            cold_array_path_requires_json_fallback_with_schema(arr_path, c, cols)
+        })
+    };
     match expr {
         FilterExpr::True => false,
         FilterExpr::Keyword(_) => true,
         FilterExpr::Compare { field, .. } => {
-            if split_array_bracket_path(field).is_some() {
-                false
+            if let Some((arr_path, _)) = split_array_bracket_path(field) {
+                check_array(arr_path)
             } else {
-                cold_refs
-                    .iter()
-                    .any(|c| cold_field_requires_json_fallback(field, c))
+                check_field(field)
             }
         }
         FilterExpr::InSet { field, values } => {
@@ -12413,20 +12807,24 @@ fn cold_filter_requires_json_fallback(expr: &FilterExpr, cold_refs: &[&ColdSegme
                     "Large InSet filter routing cold Parquet segments to Rust O(1) HashSet fallback"
                 );
                 true
-            } else if split_array_bracket_path(field).is_some() {
-                false
+            } else if let Some((arr_path, _)) = split_array_bracket_path(field) {
+                check_array(arr_path)
             } else {
-                cold_refs
-                    .iter()
-                    .any(|c| cold_field_requires_json_fallback(field, c))
+                check_field(field)
             }
         }
-        FilterExpr::ArrayElemMatch { .. } => false,
+        FilterExpr::ArrayElemMatch { array_path, .. } => check_array(array_path),
         FilterExpr::And(cs) | FilterExpr::Or(cs) => cs
             .iter()
-            .any(|c| cold_filter_requires_json_fallback(c, cold_refs)),
-        FilterExpr::Not(inner) => cold_filter_requires_json_fallback(inner, cold_refs),
+            .any(|c| cold_filter_requires_json_fallback_with_schemas(c, cold_refs, pq_schemas)),
+        FilterExpr::Not(inner) => {
+            cold_filter_requires_json_fallback_with_schemas(inner, cold_refs, pq_schemas)
+        }
     }
+}
+
+fn cold_filter_requires_json_fallback(expr: &FilterExpr, cold_refs: &[&ColdSegmentRef]) -> bool {
+    cold_filter_requires_json_fallback_with_schemas(expr, cold_refs, None)
 }
 
 fn resolve_cold_parquet_column_candidates(
@@ -12475,7 +12873,7 @@ fn cold_json_fallback_varchar_sql(
     for cand in &resolved.candidates {
         exprs.push(format!(
             "NULLIF({}, '')",
-            json_sub_extract_expr("\"_ocsf_json\"", &cand.physical_path)
+            cold_json_extract_with_arrays_varchar_expr("\"_ocsf_json\"", &cand.physical_path)
         ));
     }
     if exprs.is_empty() {
@@ -12615,6 +13013,31 @@ fn classify_int64_semantic_eq(norm_val: &str) -> Int64EqMatch {
     }
 }
 
+fn cold_json_array_expr_for_compat(array_path: &str, cref: &ColdSegmentRef) -> String {
+    let resolved = CompatAdapter::resolve_field(
+        array_path,
+        cref.ocsf_version,
+        cref.class_uid,
+        cold_single_source_type(cref),
+    );
+    let mut cand_paths: Vec<&str> = Vec::with_capacity(resolved.candidates.len() + 1);
+    cand_paths.push(array_path);
+    for c in &resolved.candidates {
+        if !cand_paths.contains(&c.physical_path.as_str()) {
+            cand_paths.push(c.physical_path.as_str());
+        }
+    }
+    let mut arms: Vec<String> = Vec::with_capacity(cand_paths.len() + 1);
+    for p in cand_paths {
+        let raw = build_json_extract_raw_expr("\"_ocsf_json\"", p);
+        arms.push(format!(
+            "CASE WHEN json_type({raw}) = 'ARRAY' THEN CAST({raw} AS VARCHAR) END"
+        ));
+    }
+    arms.push("'[]'".to_string());
+    format!("COALESCE({})", arms.join(", "))
+}
+
 fn compile_cold_parquet_compare_sql(
     field: &str,
     op: &CmpOp,
@@ -12624,21 +13047,30 @@ fn compile_cold_parquet_compare_sql(
     negated: bool,
 ) -> String {
     if let Some((arr_path, sub_path)) = split_array_bracket_path(field) {
-        let norm_val = normalize_filter_value_for_field(sub_path, op, value);
+        let eff_field = if sub_path.is_empty() {
+            arr_path
+        } else {
+            sub_path
+        };
+        let norm_val = normalize_filter_value_for_field(eff_field, op, value);
         if !pq_cols.contains_key("_ocsf_json") {
-            return cmp_op_to_duckdb_sql_for_field(sub_path, "''", op, &norm_val);
+            return cmp_op_to_duckdb_sql_for_field(eff_field, "''", op, &norm_val);
         }
-        let jpath = build_json_path(arr_path);
-        let arr_expr = format!(
-            "COALESCE(CASE WHEN json_type(json_extract(\"_ocsf_json\", {jpath})) = 'ARRAY' \
-             THEN CAST(json_extract(\"_ocsf_json\", {jpath}) AS VARCHAR) ELSE '[]' END, '[]')"
-        );
+        let arr_expr = cold_json_array_expr_for_compat(arr_path, cref);
         let elem_expr = json_sub_extract_expr("elem", sub_path);
-        let elem_pred = cmp_op_to_duckdb_sql_for_field(sub_path, &elem_expr, op, &norm_val);
-        let empty_pred = cmp_op_to_duckdb_sql_for_field(sub_path, "''", op, &norm_val);
+        let empty_pred = cmp_op_to_duckdb_sql_for_field(eff_field, "''", op, &norm_val);
+        if matches!(op, CmpOp::Neq) {
+            let pos_pred =
+                cmp_op_to_duckdb_sql_for_field(eff_field, &elem_expr, &CmpOp::Eq, &norm_val);
+            return format!(
+                "(CASE WHEN json_array_length({arr_expr}) = 0 THEN ({empty_pred}) \
+                 ELSE (NOT COALESCE(list_bool_or(list_transform(CAST(from_json({arr_expr}, '[\"JSON\"]') AS JSON[]), lambda elem: ({pos_pred}))), FALSE)) END)"
+            );
+        }
+        let elem_pred = cmp_op_to_duckdb_sql_for_field(eff_field, &elem_expr, op, &norm_val);
         return format!(
             "(CASE WHEN json_array_length({arr_expr}) = 0 THEN ({empty_pred}) \
-             ELSE list_bool_or(list_transform(CAST(from_json({arr_expr}, '[\"JSON\"]') AS JSON[]), lambda elem: ({elem_pred}))) END)"
+             ELSE COALESCE(list_bool_or(list_transform(CAST(from_json({arr_expr}, '[\"JSON\"]') AS JSON[]), lambda elem: ({elem_pred}))), FALSE) END)"
         );
     }
 
@@ -12805,7 +13237,32 @@ fn compile_cold_parquet_compare_sql(
     }
 
     let v_expr = cold_parquet_select_expr(field, &DataType::Utf8, false, cref, pq_cols);
-    cmp_op_to_duckdb_sql_for_field(field, &v_expr, op, &norm_val)
+    let scalar_pred = cmp_op_to_duckdb_sql_for_field(field, &v_expr, op, &norm_val);
+    if !pq_cols.contains_key("_ocsf_json") {
+        return scalar_pred;
+    }
+    // Unwrap JSON arrays returned for unpromoted array leaves (`file.hashes.value`,
+    // `evidences.file.hashes.value`, `unmapped.user_groups`, `device.ips`) so scalar predicates
+    // match any element (or exclude when any element equals for `!=`).
+    let elem_expr = json_sub_extract_expr("elem", "");
+    let empty_pred = cmp_op_to_duckdb_sql_for_field(field, "''", op, &norm_val);
+    let arr_branch = if matches!(op, CmpOp::Neq) {
+        let pos_pred = cmp_op_to_duckdb_sql_for_field(field, &elem_expr, &CmpOp::Eq, &norm_val);
+        format!(
+            "CASE WHEN json_array_length({v_expr}) = 0 THEN ({empty_pred}) \
+             ELSE (NOT COALESCE(list_bool_or(list_transform(COALESCE(TRY(CAST(from_json({v_expr}, '[\"JSON\"]') AS JSON[])), CAST([] AS JSON[])), lambda elem: ({pos_pred}))), FALSE)) END"
+        )
+    } else {
+        let elem_pred = cmp_op_to_duckdb_sql_for_field(field, &elem_expr, op, &norm_val);
+        format!(
+            "CASE WHEN json_array_length({v_expr}) = 0 THEN ({empty_pred}) \
+             ELSE (COALESCE(list_bool_or(list_transform(COALESCE(TRY(CAST(from_json({v_expr}, '[\"JSON\"]') AS JSON[])), CAST([] AS JSON[])), lambda elem: ({elem_pred}))), FALSE) OR ({scalar_pred})) END"
+        )
+    };
+    format!(
+        "(CASE WHEN starts_with(({v_expr}), '[') AND suffix(({v_expr}), ']') AND TRY(json_type({v_expr})) = 'ARRAY' \
+         THEN ({arr_branch}) ELSE ({scalar_pred}) END)"
+    )
 }
 
 fn compile_cold_parquet_filter_sql(
@@ -12855,19 +13312,25 @@ fn compile_cold_parquet_filter_sql(
             if !pq_cols.contains_key("_ocsf_json") {
                 return Ok("FALSE".to_string());
             }
-            let jpath = build_json_path(array_path);
-            let arr_expr = format!(
-                "COALESCE(CASE WHEN json_type(json_extract(\"_ocsf_json\", {jpath})) = 'ARRAY' \
-                 THEN CAST(json_extract(\"_ocsf_json\", {jpath}) AS VARCHAR) ELSE '[]' END, '[]')"
-            );
+            let arr_expr = cold_json_array_expr_for_compat(array_path, cref);
             if predicates.is_empty() {
                 format!("(json_array_length({arr_expr}) > 0)")
             } else {
                 let mut parts = Vec::with_capacity(predicates.len());
                 for (sub, op, val) in predicates {
-                    let norm_val = normalize_filter_value_for_field(sub, op, val);
+                    let eff_field = if sub.is_empty() {
+                        array_path.as_str()
+                    } else {
+                        sub.as_str()
+                    };
+                    let norm_val = normalize_filter_value_for_field(eff_field, op, val);
                     let elem_expr = json_sub_extract_expr("elem", sub);
-                    parts.push(cmp_op_to_duckdb_sql_for_field(sub, &elem_expr, op, &norm_val));
+                    parts.push(cmp_op_to_duckdb_sql_for_field(
+                        eff_field,
+                        &elem_expr,
+                        op,
+                        &norm_val,
+                    ));
                 }
                 let combined = parts.join(" AND ");
                 format!(
@@ -13051,7 +13514,10 @@ fn compile_cold_parquet_filter_sql(
 fn build_cold_rbac_time_preds(time_range_hint: (Option<i64>, Option<i64>), rbac: &RbacScope) -> Vec<String> {
     let mut preds = Vec::new();
     if let Some(ref tid) = rbac.tenant_id {
-        preds.push(format!("\"tenant_id\" = {}", sql_string_lit(tid)));
+        preds.push(format!(
+            "lower(\"tenant_id\") = {}",
+            sql_string_lit(&tid.to_ascii_lowercase())
+        ));
     }
     if let Some(ref allowed) = rbac.allowed_source_type_ids {
         if allowed.is_empty() {
@@ -13466,19 +13932,54 @@ where
 
     let (mut needed_cols, post_where_arrays_set, post_where_all_text) =
         collect_federated_input_requirements(plan);
+    let preserve_all_text_leaves = needed_cols.remove(ALL_TEXT_LEAVES_COL);
+    let include_all_text_leaves = post_where_all_text || preserve_all_text_leaves;
     if !plan.select_all_fields && needed_cols.is_empty() {
         needed_cols.insert("event_time_ms".to_string());
     }
     let post_where_arrays: Vec<String> = post_where_arrays_set.into_iter().collect();
     let compiled = CiCompiledFilter::compile(&plan.scan_filter)?;
 
-    let needs_json_reconstruction = plan.select_all_fields
+    let static_needs_json_reconstruction = plan.select_all_fields
         || plan.scan_all_text
-        || post_where_all_text
+        || include_all_text_leaves
         || cold_filter_requires_json_fallback(&plan.scan_filter, &surviving_cold)
         || needed_cols
             .iter()
-            .any(|c| surviving_cold.iter().any(|cref| cold_field_requires_json_fallback(c, cref)));
+            .any(|c| surviving_cold.iter().any(|cref| cold_field_requires_json_fallback(c, cref)))
+        || post_where_arrays.iter().any(|arr| {
+            surviving_cold
+                .iter()
+                .any(|cref| cold_array_path_requires_json_fallback_with_schema(arr, cref, None))
+        });
+
+    let mut pq_schemas_opt: Option<Vec<HashMap<String, DataType>>> = None;
+    let needs_json_reconstruction = if static_needs_json_reconstruction {
+        true
+    } else {
+        let mut schemas: Vec<HashMap<String, DataType>> = Vec::with_capacity(pinned_cold.len());
+        for (_, pinned) in &pinned_cold {
+            schemas.push(describe_parquet_columns(exec.connection(), pinned.path())?);
+        }
+        let pinned_refs: Vec<&ColdSegmentRef> = pinned_cold.iter().map(|(c, _)| *c).collect();
+        let schema_needs_json = cold_filter_requires_json_fallback_with_schemas(
+            &plan.scan_filter,
+            &pinned_refs,
+            Some(&schemas),
+        ) || needed_cols.iter().any(|c| {
+            pinned_refs.iter().enumerate().any(|(i, cref)| {
+                cold_field_requires_json_fallback_with_schema(c, cref, schemas.get(i))
+            })
+        }) || post_where_arrays.iter().any(|arr| {
+            pinned_refs.iter().enumerate().any(|(i, cref)| {
+                cold_array_path_requires_json_fallback_with_schema(arr, cref, schemas.get(i))
+            })
+        });
+        if !schema_needs_json {
+            pq_schemas_opt = Some(schemas);
+        }
+        schema_needs_json
+    };
 
     let mut scan_stats = ScanStats::default();
     let mut post_plan = plan.clone();
@@ -13486,10 +13987,7 @@ where
 
     let stopped_early = if !needs_json_reconstruction {
         let logical_cols: Vec<String> = needed_cols.into_iter().collect();
-        let mut pq_schemas: Vec<HashMap<String, DataType>> = Vec::with_capacity(pinned_cold.len());
-        for (_, pinned) in &pinned_cold {
-            pq_schemas.push(describe_parquet_columns(exec.connection(), pinned.path())?);
-        }
+        let pq_schemas = pq_schemas_opt.unwrap_or_default();
 
         let mut unified_specs: Vec<HotColSpec> = Vec::with_capacity(logical_cols.len());
         for c in &logical_cols {
@@ -13682,7 +14180,7 @@ where
                         out_row.insert("event_time_ms".to_string(), json!(crow.event_time_ms));
                         out_row.insert("ingest_time_ms".to_string(), json!(crow.ingest_time_ms));
                         out_row.insert("class_uid".to_string(), json!(crow.class_uid));
-                        out_row.insert("source_type".to_string(), Value::String(crow.source_type));
+                        out_row.insert("source_type".to_string(), Value::String(crow.source_type.clone()));
                         out_row.insert("source_type_id".to_string(), json!(crow.source_type_id));
                         out_row.insert(
                             "ocsf_version".to_string(),
@@ -13700,17 +14198,25 @@ where
 
                     for arr in &post_where_arrays {
                         let helper = array_json_col_name(arr);
-                        let encoded = match json_get_path(&payload, arr) {
-                            Some(Value::Array(items)) => {
-                                serde_json::to_string(items).unwrap_or_else(|_| "[]".into())
-                            }
-                            _ => "[]".to_string(),
-                        };
+                        let elems = extract_array_elems_owned(
+                            &eval_doc,
+                            arr,
+                            Some((
+                                crow.ocsf_version,
+                                crow.class_uid,
+                                Some(crow.source_type.as_str()),
+                            )),
+                        );
+                        let encoded =
+                            serde_json::to_string(&elems).unwrap_or_else(|_| "[]".into());
                         out_row.insert(helper, Value::String(encoded));
                     }
-                    if post_where_all_text {
+                    if include_all_text_leaves {
                         let mut leaves = Vec::new();
                         collect_json_leaf_strings(&payload, &mut leaves);
+                        if !crow.source_type.is_empty() {
+                            leaves.push(crow.source_type.clone());
+                        }
                         out_row.insert(
                             ALL_TEXT_LEAVES_COL.to_string(),
                             Value::String(
@@ -13765,7 +14271,7 @@ where
         for arr in &post_where_arrays {
             cold_all_cols.push(array_json_col_name(arr));
         }
-        if post_where_all_text {
+        if include_all_text_leaves {
             cold_all_cols.push(ALL_TEXT_LEAVES_COL.to_string());
         }
         let (cold_schema, cold_types) = match stream_owned_rows_into_duckdb_table(
@@ -14331,13 +14837,46 @@ fn execute_federated_plan_core(
     // Determine whether we can run the True Columnar Cold Parquet Fast Path directly in DuckDB
     // (ZERO `_ocsf_json` decode in Rust, ZERO `serde_json::from_str`, full Parquet column pruning
     // + row-group min-max pushdown!).
-    let needs_json_reconstruction = duck_plan.select_all_fields
+    let static_needs_json_reconstruction = duck_plan.select_all_fields
         || duck_plan.scan_all_text
         || post_where_all_text
         || cold_filter_requires_json_fallback(&duck_plan.scan_filter, &surviving_cold)
         || needed_cols
             .iter()
-            .any(|c| surviving_cold.iter().any(|cref| cold_field_requires_json_fallback(c, cref)));
+            .any(|c| surviving_cold.iter().any(|cref| cold_field_requires_json_fallback(c, cref)))
+        || post_where_arrays.iter().any(|arr| {
+            surviving_cold
+                .iter()
+                .any(|cref| cold_array_path_requires_json_fallback_with_schema(arr, cref, None))
+        });
+
+    let mut pq_schemas_opt: Option<Vec<HashMap<String, DataType>>> = None;
+    let needs_json_reconstruction = if static_needs_json_reconstruction {
+        true
+    } else {
+        let mut schemas: Vec<HashMap<String, DataType>> = Vec::with_capacity(pinned_cold.len());
+        for (_, pinned) in &pinned_cold {
+            schemas.push(describe_parquet_columns(exec.connection(), pinned.path())?);
+        }
+        let pinned_refs: Vec<&ColdSegmentRef> = pinned_cold.iter().map(|(c, _)| *c).collect();
+        let schema_needs_json = cold_filter_requires_json_fallback_with_schemas(
+            &duck_plan.scan_filter,
+            &pinned_refs,
+            Some(&schemas),
+        ) || needed_cols.iter().any(|c| {
+            pinned_refs.iter().enumerate().any(|(i, cref)| {
+                cold_field_requires_json_fallback_with_schema(c, cref, schemas.get(i))
+            })
+        }) || post_where_arrays.iter().any(|arr| {
+            pinned_refs.iter().enumerate().any(|(i, cref)| {
+                cold_array_path_requires_json_fallback_with_schema(arr, cref, schemas.get(i))
+            })
+        });
+        if !schema_needs_json {
+            pq_schemas_opt = Some(schemas);
+        }
+        schema_needs_json
+    };
 
     let mut scan_stats = ScanStats::default();
     let mut post_plan = duck_plan.clone();
@@ -14348,10 +14887,7 @@ fn execute_federated_plan_core(
         // TRUE COLUMNAR COLD PARQUET + STREAMING HOT ARROW FEDERATION FAST PATH
         // =========================================================================
         let logical_cols: Vec<String> = needed_cols.into_iter().collect();
-        let mut pq_schemas: Vec<HashMap<String, DataType>> = Vec::with_capacity(pinned_cold.len());
-        for (_, pinned) in &pinned_cold {
-            pq_schemas.push(describe_parquet_columns(exec.connection(), pinned.path())?);
-        }
+        let pq_schemas = pq_schemas_opt.unwrap_or_default();
 
         // Unify column specs across surviving hot segments AND all pinned cold Parquet files.
         let mut hot_specs = if hot_segments.is_empty() {
@@ -14607,7 +15143,7 @@ fn execute_federated_plan_core(
                         out_row.insert("event_time_ms".to_string(), json!(crow.event_time_ms));
                         out_row.insert("ingest_time_ms".to_string(), json!(crow.ingest_time_ms));
                         out_row.insert("class_uid".to_string(), json!(crow.class_uid));
-                        out_row.insert("source_type".to_string(), Value::String(crow.source_type));
+                        out_row.insert("source_type".to_string(), Value::String(crow.source_type.clone()));
                         out_row.insert("source_type_id".to_string(), json!(crow.source_type_id));
                         out_row.insert(
                             "ocsf_version".to_string(),
@@ -14625,17 +15161,25 @@ fn execute_federated_plan_core(
 
                     for arr in &post_where_arrays {
                         let helper = array_json_col_name(arr);
-                        let encoded = match json_get_path(&payload, arr) {
-                            Some(Value::Array(items)) => {
-                                serde_json::to_string(items).unwrap_or_else(|_| "[]".into())
-                            }
-                            _ => "[]".to_string(),
-                        };
+                        let elems = extract_array_elems_owned(
+                            &eval_doc,
+                            arr,
+                            Some((
+                                crow.ocsf_version,
+                                crow.class_uid,
+                                Some(crow.source_type.as_str()),
+                            )),
+                        );
+                        let encoded =
+                            serde_json::to_string(&elems).unwrap_or_else(|_| "[]".into());
                         out_row.insert(helper, Value::String(encoded));
                     }
                     if post_where_all_text {
                         let mut leaves = Vec::new();
                         collect_json_leaf_strings(&payload, &mut leaves);
+                        if !crow.source_type.is_empty() {
+                            leaves.push(crow.source_type.clone());
+                        }
                         out_row.insert(
                             ALL_TEXT_LEAVES_COL.to_string(),
                             Value::String(
@@ -14837,6 +15381,9 @@ fn execute_federated_plan_core(
             }
         }
     };
+    if duck_plan.select_all_fields {
+        normalize_select_all_bracket_query_result(&mut res);
+    }
 
     if let Some(prev_idx) = split_prev_idx {
         let tenant = rbac.tenant_id.as_deref().unwrap_or("default");
@@ -22695,5 +23242,544 @@ mod tests {
         assert_eq!(s_rows[0][1], json!(expected_spill_sum));
         assert_eq!(s_rows[0][2], json!(0));
         assert_eq!(s_rows[0][3], json!(20));
+    }
+
+    #[test]
+    fn regression_p0_4_p1_8_p1_10_cold_gear2_json_fallback_build_json_path_and_negated_brackets() {
+        use crate::storage::object_store::{ColdTierProvider, InMemoryObjectStore};
+
+        // 1. `build_json_path` escapes `\` before `"` and always quotes digit-prefixed & special segments.
+        assert_eq!(
+            build_json_path(r#"a\b"c.0digit.k-v.plain_1"#),
+            r#"'$."a\\b\"c"."0digit"."k-v".plain_1'"#
+        );
+
+        // 2. End-to-end Gear-2 cold Parquet execution for:
+        //    - P0-4: `elem(authorization_info, granted="true") | stats count by api.operation`
+        //    - P1-8: non-unmapped dotted JSON-string column `resource = "{\"name\":\"prod-db\"}"`
+        //    - P1-10: negated bracket compare `authorization_info[].granted != "false"`
+        //    - Cold `post_where_arrays`: `class_uid=6003 | eval tag="ok" | where elem(unmapped.authorization_info, granted="true")`
+        let tmp = tempdir().unwrap();
+        let scratch = tmp.path().join("scratch");
+        let cache_dir = tmp.path().join("cold_cache");
+        let store = Arc::new(InMemoryObjectStore::new());
+        let store_dyn: Arc<dyn ObjectStore> = store.clone();
+
+        let base_ms = 1_765_100_000_000i64;
+        let mk = |idx: u64, payload: Value| {
+            let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+            OcsfRecord {
+                id: *uuid::Uuid::new_v4().as_bytes(),
+                event_time_ms: base_ms + idx as i64 * 1_000,
+                ingest_time_ms: base_ms + idx as i64 * 1_000 + 5,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 7,
+                source_type: "gcp_audit".to_string(),
+                payload,
+                wire_bytes,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+        let recs = vec![
+            mk(
+                0,
+                json!({
+                    "class_uid": 6003,
+                    "api": { "operation": "DeleteFirewall" },
+                    "resource": "{\"name\":\"prod-db\"}",
+                    "unmapped": {
+                        "authorization_info": "[{\"granted\":true,\"permission\":\"compute.firewalls.delete\"}]"
+                    }
+                }),
+            ),
+            mk(
+                1,
+                json!({
+                    "class_uid": 6003,
+                    "api": { "operation": "MixedAuth" },
+                    "resource": "{\"name\":\"staging-db\"}",
+                    "unmapped": {
+                        "authorization_info": "[{\"granted\":true,\"permission\":\"p1\"},{\"granted\":false,\"permission\":\"p2\"}]"
+                    }
+                }),
+            ),
+            mk(
+                2,
+                json!({
+                    "class_uid": 6003,
+                    "api": { "operation": "DeniedOp" },
+                    "resource": "{\"name\":\"dev-db\"}",
+                    "unmapped": {
+                        "authorization_info": "[{\"granted\":false,\"permission\":\"p3\"}]"
+                    }
+                }),
+            ),
+        ];
+
+        let pq_bytes = export_records_to_parquet_bytes(
+            &recs,
+            "default",
+            &[
+                "api.operation".into(),
+                "resource".into(),
+                "unmapped.authorization_info".into(),
+            ],
+            &scratch,
+        )
+        .unwrap();
+        let sha = hex_encode(&sha256(&pq_bytes));
+        let key = "cold/gear2_json_parity.parquet";
+        store.put(key, &pq_bytes).unwrap();
+        let cref = ColdSegmentRef {
+            segment_id: "cold-gear2-json".to_string(),
+            object_key: key.to_string(),
+            object_uri: format!("s3://test/{key}"),
+            provider: ColdTierProvider::S3,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            min_event_time_ms: base_ms,
+            max_event_time_ms: base_ms + 3_000,
+            row_count: recs.len() as u64,
+            raw_wire_bytes: 1024,
+            bytes: pq_bytes.len() as u64,
+            source_type_ids: vec![7],
+            source_type_names: BTreeMap::from([(7, "gcp_audit".to_string())]),
+            source_type_counts: BTreeMap::from([(7, recs.len() as u64)]),
+            tenant_ids: vec!["default".to_string()],
+            sha256: sha,
+            tiered_at_ms: base_ms + 5_000,
+            trailer_sha256: None,
+        };
+
+        let engine = QueryEngine::default();
+        let rbac = RbacScope::unrestricted();
+
+        // P0-4: `elem(authorization_info, granted="true") | stats count by api.operation`
+        let (res_p04, _, _) = execute_federated_npl(
+            &engine,
+            r#"elem(authorization_info, granted="true") | stats count by api.operation | sort api.operation"#,
+            &[],
+            std::slice::from_ref(&cref),
+            Some(&store_dyn),
+            &cache_dir,
+            &rbac,
+        )
+        .unwrap();
+        assert_eq!(
+            res_p04.rows.len(),
+            2,
+            "P0-4 Gear-2 cold elem() on bare JSON-encoded array must match 2 ops: {:?}",
+            res_p04.rows
+        );
+
+        // P1-8: non-unmapped dotted JSON-string column (`resource = "{\"name\":\"prod-db\"}"`)
+        let (res_p18, _, _) = execute_federated_npl(
+            &engine,
+            r#"resource.name = "prod-db" | stats count by resource.name"#,
+            &[],
+            std::slice::from_ref(&cref),
+            Some(&store_dyn),
+            &cache_dir,
+            &rbac,
+        )
+        .unwrap();
+        assert_eq!(
+            res_p18.rows.len(),
+            1,
+            "P1-8 Gear-2 cold non-unmapped JSON-string traversal must match prod-db: {:?}",
+            res_p18.rows
+        );
+        assert_eq!(res_p18.rows[0]["count"], json!(1));
+
+        // P1-10: negated `arr[].sub != "false"` must exclude MixedAuth (`[true, false]`) and DeniedOp (`[false]`) -> only DeleteFirewall (`[true]`)!
+        let (res_p110, _, _) = execute_federated_npl(
+            &engine,
+            r#"unmapped.authorization_info[].granted != "false" | stats count"#,
+            &[],
+            std::slice::from_ref(&cref),
+            Some(&store_dyn),
+            &cache_dir,
+            &rbac,
+        )
+        .unwrap();
+        assert_eq!(
+            res_p110.rows[0]["count"],
+            json!(1),
+            "P1-10 negated bracket compare on Gear-2 cold must use negated-existential semantics: {:?}",
+            res_p110.rows
+        );
+
+        // Cold `post_where_arrays`: `| eval ... | where elem(unmapped.authorization_info, ...)`
+        let (res_pw, _, _) = execute_federated_npl(
+            &engine,
+            r#"class_uid=6003 | eval tag="ok" | where elem(unmapped.authorization_info, granted="true", permission="compute.firewalls.delete") | stats count"#,
+            &[],
+            std::slice::from_ref(&cref),
+            Some(&store_dyn),
+            &cache_dir,
+            &rbac,
+        )
+        .unwrap();
+        assert_eq!(
+            res_pw.rows[0]["count"],
+            json!(1),
+            "Gear-2 cold post_where_arrays must extract JSON-encoded array strings: {:?}",
+            res_pw.rows
+        );
+    }
+
+    #[test]
+    fn rc3_ws3_cold_parquet_pruning_and_duckdb_predicates_match_tenant_case_insensitively() {
+        use crate::storage::object_store::{ColdTierProvider, InMemoryObjectStore};
+
+        let tmp = tempdir().unwrap();
+        let scratch = tmp.path().join("scratch");
+        let cache_dir = tmp.path().join("cold_cache");
+        let store = Arc::new(InMemoryObjectStore::new());
+        let store_dyn: Arc<dyn ObjectStore> = store.clone();
+
+        let base_ms = 1_765_200_000_000i64;
+        let payload = json!({
+            "class_uid": 6003,
+            "api": { "operation": "CreateAccessKey" },
+        });
+        let wire_bytes = serde_json::to_vec(&payload).unwrap().len();
+        let recs = vec![OcsfRecord {
+            id: *uuid::Uuid::new_v4().as_bytes(),
+            event_time_ms: base_ms,
+            ingest_time_ms: base_ms + 5,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 7,
+            source_type: "gcp_audit".to_string(),
+            payload,
+            wire_bytes,
+            matched_rule_ids: Vec::new(),
+        }];
+
+        // Export cold Parquet stamped with legacy mixed-case tenant "Acme".
+        let pq_bytes = export_records_to_parquet_bytes(
+            &recs,
+            "Acme",
+            &["api.operation".into()],
+            &scratch,
+        )
+        .unwrap();
+        let sha = hex_encode(&sha256(&pq_bytes));
+        let key = "cold/rc3_ws3_mixed_case_tenant.parquet";
+        store.put(key, &pq_bytes).unwrap();
+        let cref = ColdSegmentRef {
+            segment_id: "cold-rc3-ws3-acme".to_string(),
+            object_key: key.to_string(),
+            object_uri: format!("s3://test/{key}"),
+            provider: ColdTierProvider::S3,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            min_event_time_ms: base_ms,
+            max_event_time_ms: base_ms + 1_000,
+            row_count: 1,
+            raw_wire_bytes: 128,
+            bytes: pq_bytes.len() as u64,
+            source_type_ids: vec![7],
+            source_type_names: BTreeMap::from([(7, "gcp_audit".to_string())]),
+            source_type_counts: BTreeMap::from([(7, 1)]),
+            tenant_ids: vec!["Acme".to_string()],
+            sha256: sha,
+            tiered_at_ms: base_ms + 5_000,
+            trailer_sha256: None,
+        };
+
+        // 1. Metadata pruning matches normalized lowercase "acme" and rejects "globex".
+        let rbac_acme = RbacScope {
+            tenant_id: Some("acme".to_string()),
+            ..RbacScope::unrestricted()
+        };
+        let (surv_acme, stats_acme) =
+            prune_cold_segments(std::slice::from_ref(&cref), Some(6003), (None, None), &rbac_acme);
+        assert_eq!(surv_acme.len(), 1, "normalized 'acme' must pass cold pruning");
+        assert_eq!(stats_acme.cold_segments_pruned_rbac, 0);
+
+        let rbac_globex = RbacScope {
+            tenant_id: Some("globex".to_string()),
+            ..RbacScope::unrestricted()
+        };
+        let (surv_globex, stats_globex) =
+            prune_cold_segments(std::slice::from_ref(&cref), Some(6003), (None, None), &rbac_globex);
+        assert!(surv_globex.is_empty(), "foreign tenant 'globex' must be pruned");
+        assert_eq!(stats_globex.cold_segments_pruned_rbac, 1);
+
+        // 2. End-to-end DuckDB cold Parquet query (uses `lower("tenant_id") = 'acme'`) returns the row!
+        let engine = QueryEngine::default();
+        let (res_acme, _, _) = execute_federated_npl(
+            &engine,
+            r#"api.operation = "CreateAccessKey" | stats count"#,
+            &[],
+            std::slice::from_ref(&cref),
+            Some(&store_dyn),
+            &cache_dir,
+            &rbac_acme,
+        )
+        .unwrap();
+        assert_eq!(
+            res_acme.rows[0]["count"],
+            json!(1),
+            "cold DuckDB query for lowercase 'acme' must match mixed-case 'Acme' Parquet row: {:?}",
+            res_acme.rows
+        );
+
+        let (res_globex, _, _) = execute_federated_npl(
+            &engine,
+            r#"api.operation = "CreateAccessKey" | stats count"#,
+            &[],
+            std::slice::from_ref(&cref),
+            Some(&store_dyn),
+            &cache_dir,
+            &rbac_globex,
+        )
+        .unwrap();
+        assert!(
+            res_globex.rows.is_empty() || res_globex.rows[0]["count"] == json!(0),
+            "foreign tenant 'globex' must see 0 rows: {:?}",
+            res_globex.rows
+        );
+    }
+
+    #[test]
+    fn rc3_ws2_cold_parquet_gear2_dotted_keys_nested_arrays_like_escape_and_ipv6() {
+        use crate::storage::object_store::{
+            ColdTierProvider, InMemoryObjectStore, ObjectStore,
+        };
+        use crate::storage::{
+            write_segment_atomic_with_sidecar, ColdSegmentRef, SegmentReader, WriterConfig,
+        };
+        use crate::types::{mint_uuidv8, OcsfRecord, OcsfVersion, RbacScope};
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir.path().join("rc3_ws2_cold.seg");
+        let cache_dir = dir.path().join("cold_cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let base_ts = 1_770_000_000_000i64;
+
+        let recs = vec![
+            OcsfRecord {
+                id: mint_uuidv8(base_ts, 2004, 1, 1),
+                event_time_ms: base_ts,
+                ingest_time_ms: base_ts,
+                class_uid: 2004,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "crowdstrike_fdr".into(),
+                wire_bytes: 1024,
+                payload: json!({
+                    "class_uid": 2004,
+                    "dst_endpoint": { "ip": "2001:4860:4860::8888" },
+                    "file": {
+                        "path": r"C:\Windows\System32\svc_worker.exe",
+                        "hashes": [
+                            { "algorithm_id": 3, "value": "deadbeef01" }
+                        ]
+                    },
+                    "evidences": [
+                        {
+                            "file": {
+                                "hashes": [
+                                    { "algorithm_id": 3, "value": "nested_sha256_hit" }
+                                ]
+                            }
+                        }
+                    ],
+                    "unmapped": {
+                        "k8s.pod.name": "api-gw-01",
+                        "user_groups": ["secops", "admins"]
+                    }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+            OcsfRecord {
+                id: mint_uuidv8(base_ts + 1_000, 2004, 1, 2),
+                event_time_ms: base_ts + 1_000,
+                ingest_time_ms: base_ts + 1_000,
+                class_uid: 2004,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "crowdstrike_fdr".into(),
+                wire_bytes: 1024,
+                payload: json!({
+                    "class_uid": 2004,
+                    "dst_endpoint": { "ip": "fe80::1" },
+                    "file": {
+                        "path": r"C:\Windows\System32\svcxworker.exe"
+                    },
+                    "unmapped": {
+                        "k8s.pod.name": "worker-02",
+                        "user_groups": ["guest"]
+                    }
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+        ];
+
+        let (_meta, _) = write_segment_atomic_with_sidecar(
+            &seg_path,
+            recs,
+            WriterConfig {
+                segment_id: "rc3-ws2-cold".into(),
+                tenant_id: "default".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        let reader = SegmentReader::open_local(&seg_path).unwrap();
+        let pq_bytes = export_segment_to_parquet_bytes(&reader, dir.path()).unwrap();
+        let store = Arc::new(InMemoryObjectStore::new());
+        let obj_key = "cold/rc3_ws2_cold.parquet";
+        store.put(obj_key, &pq_bytes).unwrap();
+        let store_dyn: Arc<dyn ObjectStore> = store.clone();
+
+        let cref = ColdSegmentRef {
+            segment_id: "rc3-ws2-cold".into(),
+            object_key: obj_key.into(),
+            object_uri: format!("s3://bucket/{obj_key}"),
+            provider: ColdTierProvider::S3,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            min_event_time_ms: base_ts,
+            max_event_time_ms: base_ts + 1_000,
+            row_count: 2,
+            raw_wire_bytes: pq_bytes.len() as u64,
+            bytes: pq_bytes.len() as u64,
+            source_type_ids: vec![1],
+            source_type_names: BTreeMap::from([(1, "crowdstrike_fdr".into())]),
+            source_type_counts: BTreeMap::from([(1, 2)]),
+            tenant_ids: vec!["default".into()],
+            sha256: hex_encode(&sha256(&pq_bytes)),
+            tiered_at_ms: base_ts + 10_000,
+            trailer_sha256: None,
+        };
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let rbac = RbacScope::unrestricted();
+
+        // 1. Cold Parquet flat dotted JSON key `unmapped.k8s.pod.name`!
+        let (res_dotted, _, _) = execute_federated_npl(
+            &engine,
+            r#"unmapped.k8s.pod.name = "api-gw-01" | stats count"#,
+            &[],
+            std::slice::from_ref(&cref),
+            Some(&store_dyn),
+            &cache_dir,
+            &rbac,
+        )
+        .unwrap();
+        assert_eq!(res_dotted.rows[0]["count"], json!(1), "flat dotted cold key must match");
+
+        // 2. Cold Parquet unpromoted array leaves (`file.hashes.value`, 2-level
+        //    `evidences.file.hashes.value`, primitive `unmapped.user_groups`)!
+        for npl in [
+            r#"file.hashes.value = "deadbeef01" | stats count"#,
+            r#"evidences.file.hashes.value = "nested_sha256_hit" | stats count"#,
+            r#"unmapped.user_groups = "secops" | stats count"#,
+        ] {
+            let (r, _, _) = execute_federated_npl(
+                &engine,
+                npl,
+                &[],
+                std::slice::from_ref(&cref),
+                Some(&store_dyn),
+                &cache_dir,
+                &rbac,
+            )
+            .unwrap();
+            assert_eq!(
+                r.rows[0]["count"],
+                json!(1),
+                "Cold Parquet array leaf query `{npl}` must match 1 row: {:?}",
+                r.rows
+            );
+        }
+
+        // 3. Cold Parquet DuckDB `ESCAPE '\'` LIKE backslash parity (`svc\_%` and `C:\Windows\%`)
+        //    + `match()` case-insensitivity + IPv6 `is_public_ip` / `is_private_ip`!
+        let (r_like_esc, _, _) = execute_federated_npl(
+            &engine,
+            r#"class_uid=2004 | where like(file.path, "C:\Windows\System32\svc\_%") | stats count"#,
+            &[],
+            std::slice::from_ref(&cref),
+            Some(&store_dyn),
+            &cache_dir,
+            &rbac,
+        )
+        .unwrap();
+        assert_eq!(
+            r_like_esc.rows[0]["count"],
+            json!(1),
+            "DuckDB ILIKE ESCAPE '\\' must treat \\_ as literal underscore and lone \\ as literal backslash"
+        );
+
+        // Dynamic/computed `like()` pattern with Windows backslashes via `nano_like` UDF.
+        let (r_dyn_like, _, _) = execute_federated_npl(
+            &engine,
+            r#"class_uid=2004 | eval p="C:\Windows\System32\svc\_%" | where like(file.path, p) | stats count"#,
+            &[],
+            std::slice::from_ref(&cref),
+            Some(&store_dyn),
+            &cache_dir,
+            &rbac,
+        )
+        .unwrap();
+        assert_eq!(
+            r_dyn_like.rows[0]["count"],
+            json!(1),
+            "Gear-2 DuckDB computed like() pattern must preserve Windows backslashes via nano_like"
+        );
+
+        let (r_match_cs, _, _) = execute_federated_npl(
+            &engine,
+            r#"class_uid=2004 | where match(file.path, "SVC_WORKER\\.EXE") | stats count"#,
+            &[],
+            std::slice::from_ref(&cref),
+            Some(&store_dyn),
+            &cache_dir,
+            &rbac,
+        )
+        .unwrap();
+        assert_eq!(
+            r_match_cs.rows[0]["count"],
+            json!(0),
+            "Gear-2 DuckDB match() must be case-sensitive unless (?i) is specified"
+        );
+
+        let (r_match_ci, _, _) = execute_federated_npl(
+            &engine,
+            r#"class_uid=2004 | where match(file.path, "(?i)SVC_WORKER\\.EXE") | stats count"#,
+            &[],
+            std::slice::from_ref(&cref),
+            Some(&store_dyn),
+            &cache_dir,
+            &rbac,
+        )
+        .unwrap();
+        assert_eq!(
+            r_match_ci.rows[0]["count"],
+            json!(1),
+            "Gear-2 DuckDB match() with (?i) must match case-insensitively"
+        );
+
+        let (r_v6_pub, _, _) = execute_federated_npl(
+            &engine,
+            r#"class_uid=2004 | eval pub=is_public_ip(dst_endpoint.ip), priv=is_private_ip(dst_endpoint.ip) | where pub=true AND priv=false | stats count"#,
+            &[],
+            std::slice::from_ref(&cref),
+            Some(&store_dyn),
+            &cache_dir,
+            &rbac,
+        )
+        .unwrap();
+        assert_eq!(
+            r_v6_pub.rows[0]["count"],
+            json!(1),
+            "Gear-2 DuckDB is_public_ip / is_private_ip must classify 2001:4860:4860::8888 as public and fe80::1 as private"
+        );
     }
 }

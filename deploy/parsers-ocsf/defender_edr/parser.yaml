@@ -291,6 +291,9 @@ parser_vrl: |
               "file": subject_file
           }
           if acct_name != "" { new_process.user = acct_user }
+          if (to_string(p.InitiatingProcessFileName) ?? "") != "" || (to_string(p.InitiatingProcessFolderPath) ?? "") != "" || (to_int(p.InitiatingProcessId) ?? 0) != 0 {
+              new_process.parent_process = init_process
+          }
           ocsf.process = new_process
           ocsf.actor = { "process": init_process, "user": init_user }
           ocsf.device = device

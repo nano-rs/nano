@@ -1,0 +1,543 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/*
+ * Redesigned SIEM left navigation styles.
+ *
+ * Every color resolves from the active app theme tokens (all 11 themes:
+ * light, paper, catppuccin-latte, dark, matte, mono, dark-pink, dark-violet,
+ * dark-emerald, dark-amber, catppuccin-mocha). Zero hardcoded hex values.
+ */
+
+@layer components {
+.nano-left-nav {
+  --nav-bg: var(--panel);
+  --nav-up: var(--card);
+  --nav-on: color-mix(in srgb, var(--foreground) 9%, var(--nav-bg));
+  --nav-hover: color-mix(in srgb, var(--foreground) 5%, transparent);
+  --nav-line: color-mix(in srgb, var(--foreground) 13%, transparent);
+  --nav-tree: color-mix(in srgb, var(--foreground) 26%, transparent);
+  --nav-t1: var(--foreground);
+  --nav-t2: var(--fg-2);
+  --nav-t3: color-mix(in srgb, var(--foreground) 66%, var(--nav-bg));
+  --nav-acc: var(--primary);
+  --nav-warn: color-mix(in srgb, var(--warning) 82%, var(--foreground));
+  --nav-bad: var(--destructive);
+
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 244px;
+  height: 100%;
+  background: var(--nav-bg);
+  border-right: 1px solid var(--nav-line);
+  color: var(--nav-t1);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+:is(.dark, .matte, .mono, .dark-pink, .dark-violet, .dark-emerald, .dark-amber, .catppuccin-mocha) .nano-left-nav {
+  --nav-bg: var(--sidebar);
+  --nav-up: color-mix(in srgb, var(--foreground) 6%, var(--nav-bg));
+  --nav-on: var(--sidebar-accent);
+  --nav-hover: color-mix(in srgb, var(--nav-on) 55%, transparent);
+  --nav-line: color-mix(in srgb, var(--foreground) 11%, transparent);
+  --nav-tree: color-mix(in srgb, var(--foreground) 24%, transparent);
+  --nav-t1: var(--sidebar-foreground);
+  --nav-t2: var(--fg-2);
+  --nav-t3: color-mix(in srgb, var(--foreground) 68%, var(--nav-bg));
+  --nav-acc: var(--primary);
+  --nav-warn: var(--warning);
+  --nav-bad: var(--destructive);
+}
+
+.nano-left-nav.is-collapsed {
+  width: 60px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .nano-left-nav {
+    transition: width 180ms cubic-bezier(0.2, 0, 0, 1);
+  }
+}
+
+.nano-left-nav :focus-visible {
+  outline: 2px solid var(--nav-acc);
+  outline-offset: 1px;
+}
+
+/* Fixed top area (logo + collapse + New search) */
+.nano-nav-top {
+  flex: none;
+  padding: 14px 12px 0;
+}
+
+.nano-left-nav.is-collapsed .nano-nav-top {
+  padding: 14px 10px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.nano-nav-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px 10px 10px;
+  min-height: 32px;
+}
+
+.nano-left-nav.is-collapsed .nano-nav-header {
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 0 10px;
+  justify-content: center;
+  width: 100%;
+}
+
+.nano-nav-logo-link {
+  color: var(--nav-t1);
+}
+
+.nano-nav-sq {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--nav-t2);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  flex: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.nano-nav-sq:hover {
+  background: var(--nav-on);
+  color: var(--nav-t1);
+}
+
+/* Primary New search action — raised fill, hairline border (never solid accent) */
+.nano-nav-go {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  flex: none;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--nav-up);
+  border: 1px solid var(--nav-line);
+  color: var(--nav-t1);
+  margin-bottom: 8px;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.nano-nav-go:hover {
+  background: var(--nav-on);
+}
+
+.nano-nav-go > svg:first-child {
+  color: var(--nav-acc);
+  flex: none;
+}
+
+.nano-left-nav.is-collapsed .nano-nav-go {
+  width: 40px;
+  padding: 0;
+  justify-content: center;
+}
+
+/* Scrollable middle navigation list */
+.nano-nav-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 2px 12px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.nano-left-nav.is-collapsed .nano-nav-scroll {
+  padding: 2px 10px 8px;
+  align-items: center;
+}
+
+/* Top-level nav rows & parent toggles (29px height) */
+.nano-nav-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  flex: none;
+  height: 29px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--nav-t2);
+  background: transparent;
+  border: 0;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  font: inherit;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.nano-nav-row > svg:first-child {
+  color: var(--nav-t3);
+  flex: none;
+}
+
+.nano-nav-row:hover {
+  color: var(--nav-t1);
+  background: var(--nav-hover);
+}
+
+.nano-nav-row.is-active {
+  background: var(--nav-on);
+  color: var(--nav-t1);
+}
+
+.nano-nav-row.is-active > svg:first-child {
+  color: var(--nav-acc);
+}
+
+.nano-left-nav.is-collapsed .nano-nav-row {
+  width: 40px;
+  padding: 0;
+  justify-content: center;
+}
+
+/* Section labels (Respond, Detect, Platform) */
+.nano-nav-section-label {
+  display: block;
+  margin: 7px 0 2px;
+  padding: 0 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 20px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--nav-t3);
+  user-select: none;
+}
+
+.nano-nav-divider {
+  width: 24px;
+  border: 0;
+  border-top: 1px solid var(--nav-line);
+  margin: 8px auto;
+  flex: none;
+}
+
+/* Right-aligned monospace readouts & chevrons */
+.nano-nav-end {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--nav-t3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.nano-nav-end.is-chip {
+  background: var(--nav-on);
+  color: var(--nav-t1);
+  padding: 0 6px;
+  border-radius: 5px;
+  font-weight: 500;
+}
+
+.nano-nav-end.is-warn,
+.nano-nav-warn-count {
+  color: var(--nav-warn);
+  font-weight: 500;
+}
+
+.nano-nav-row.is-active .nano-nav-end:not(.is-chip):not(.is-warn) {
+  color: var(--nav-t2);
+}
+
+/* Collapsed notification dot (chip or yellow action readout) */
+.nano-nav-dot {
+  position: absolute;
+  top: 5px;
+  right: 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--nav-acc);
+  pointer-events: none;
+}
+
+.nano-nav-dot.is-warn {
+  background: var(--nav-warn);
+}
+
+/* Nested group children + trace line */
+.nano-nav-group-items {
+  position: relative;
+  margin: 2px 0 6px;
+  padding-left: 27px;
+  display: flex;
+  flex-direction: column;
+}
+
+.nano-nav-group-items::before {
+  content: "";
+  position: absolute;
+  left: 17.5px;
+  top: 0;
+  bottom: 13px;
+  width: 1px;
+  background: var(--nav-line);
+  pointer-events: none;
+}
+
+.nano-nav-trace {
+  position: absolute;
+  left: 17px;
+  top: 0;
+  width: 2px;
+  height: var(--trace-y, 0px);
+  background: var(--nav-acc);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.nano-nav-trace.is-visible {
+  opacity: 1;
+}
+
+.nano-nav-trace::after {
+  content: "";
+  position: absolute;
+  left: -3px;
+  bottom: -4px;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--nav-acc);
+  box-shadow: 0 0 0 3px var(--nav-bg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .nano-nav-trace {
+    transition: height 200ms cubic-bezier(0.2, 0, 0, 1), opacity 140ms ease;
+  }
+}
+
+.nano-nav-subrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--nav-t2);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.nano-nav-subrow:hover {
+  color: var(--nav-t1);
+  background: var(--nav-hover);
+}
+
+.nano-nav-subrow.is-active {
+  background: var(--nav-on);
+  color: var(--nav-t1);
+  font-weight: 500;
+}
+
+.nano-nav-subrow.is-active .nano-nav-end:not(.is-chip):not(.is-warn) {
+  color: var(--nav-t2);
+}
+
+/* Mini 12-bar sparkline & MITRE tactic coverage ticks */
+.nano-nav-bars {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 1.5px;
+  height: 12px;
+  flex: none;
+}
+
+.nano-nav-bars > b {
+  display: block;
+  width: 2.5px;
+  border-radius: 1px;
+  background: var(--nav-acc);
+  opacity: 0.78;
+}
+
+.nano-nav-bars.is-cov > b {
+  height: 10px;
+  opacity: 1;
+}
+
+.nano-nav-bars.is-cov > b.is-gap {
+  background: var(--nav-tree);
+}
+
+.nano-nav-bars.is-cov > b.is-partial {
+  background: color-mix(in srgb, var(--nav-acc) 55%, var(--nav-bg));
+}
+
+/* Fixed footer: environment card + account pill */
+.nano-nav-footer {
+  flex: none;
+  margin-top: auto;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--nav-line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.nano-left-nav.is-collapsed .nano-nav-footer {
+  padding: 10px 10px 12px;
+  align-items: center;
+}
+
+.nano-nav-env-card {
+  background: var(--nav-up);
+  border: 1px solid var(--nav-line);
+  border-radius: 12px;
+  padding: 3px 0;
+  width: 100%;
+}
+
+.nano-left-nav.is-collapsed .nano-nav-env-card {
+  width: 40px;
+  padding: 1px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.nano-nav-env-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  color: var(--nav-t1);
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.nano-nav-env-row + .nano-nav-env-row {
+  border-top: 1px solid var(--nav-line);
+  border-radius: 0 0 9px 9px;
+}
+
+a.nano-nav-env-row:hover {
+  background: var(--nav-hover);
+}
+
+.nano-left-nav.is-collapsed .nano-nav-env-row {
+  width: 38px;
+  padding: 0;
+  justify-content: center;
+}
+
+/* Account button */
+.nano-nav-user {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: transparent;
+  border: 0;
+  color: var(--nav-t1);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  transition: background-color 120ms ease;
+}
+
+.nano-nav-user:hover {
+  background: var(--nav-on);
+}
+
+.nano-nav-user-avatar {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--nav-acc) 22%, transparent);
+  color: var(--nav-acc);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 30px;
+  text-align: center;
+  font-style: normal;
+}
+
+.nano-nav-user-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.nano-nav-user-name {
+  display: block;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--nav-t1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nano-nav-user-role {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+  color: var(--nav-t3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nano-left-nav.is-collapsed .nano-nav-user {
+  width: 40px;
+  padding: 5px;
+  justify-content: center;
+}
+}

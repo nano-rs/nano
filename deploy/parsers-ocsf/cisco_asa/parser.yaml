@@ -29,27 +29,43 @@ parser_vrl: |
   pri_match, pri_err = parse_regex(working, r'^<(?P<pri>\d+)>(?P<body>.*)$')
   if pri_err == null && pri_match != null { working = string!(pri_match.body) }
 
-  # ---- syslog timestamp + optional hostname before %ASA ----
-  sm, se = parse_regex(working, r'^(?P<ts>(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+(?:\d{4}\s+)?\d{2}:\d{2}:\d{2})\s*:?\s*(?P<host>[^\s:]+)?\s*:?\s*(?P<rest>%ASA-.*)$')
+  # ---- syslog timestamp + optional hostname before %ASA / %FTD / %PIX ----
+  sm, se = parse_regex(working, r'^(?P<ts>(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+(?:\d{4}\s+)?\d{2}:\d{2}:\d{2})\s*:?\s*(?P<host>[^\s:]+)?\s*:?\s*(?P<rest>%(?:ASA|FTD|PIX)-.*)$')
   if se == null && sm != null {
       ts_str = string!(sm.ts)
       ts, ts_err = parse_timestamp(ts_str, "%b %d %Y %H:%M:%S")
       if ts_err == null {
           time_ms = to_int(to_unix_timestamp(ts, unit: "milliseconds"))
       } else {
-          ts2, ts_err2 = parse_timestamp(ts_str + " " + format_timestamp!(now(), "%Y"), "%b %d %H:%M:%S %Y")
-          if ts_err2 == null { time_ms = to_int(to_unix_timestamp(ts2, unit: "milliseconds")) }
+          now_ts = now()
+          now_ms = to_int(to_unix_timestamp(now_ts, unit: "milliseconds"))
+          cur_y = to_int(format_timestamp!(now_ts, "%Y")) ?? 2026
+          ts2, ts_err2 = parse_timestamp(ts_str + " " + to_string(cur_y), "%b %d %H:%M:%S %Y")
+          if ts_err2 != null {
+              ts2, ts_err2 = parse_timestamp(ts_str + " " + to_string(cur_y - 1), "%b %d %H:%M:%S %Y")
+          }
+          if ts_err2 == null {
+              cand_ms = to_int(to_unix_timestamp(ts2, unit: "milliseconds"))
+              if cand_ms > now_ms + 2592000000 {
+                  tp, tperr = parse_timestamp(ts_str + " " + to_string(cur_y - 1), "%b %d %H:%M:%S %Y")
+                  if tperr == null { cand_ms = to_int(to_unix_timestamp(tp, unit: "milliseconds")) }
+              } else if cand_ms < now_ms - 31104000000 {
+                  tn, tnerr = parse_timestamp(ts_str + " " + to_string(cur_y + 1), "%b %d %H:%M:%S %Y")
+                  if tnerr == null { cand_ms = to_int(to_unix_timestamp(tn, unit: "milliseconds")) }
+              }
+              time_ms = cand_ms
+          }
       }
       hv = to_string(sm.host)
       if hv != "" && hv != ":" { dvc_host = hv }
       working = string!(sm.rest)
   }
 
-  # ---- %ASA-<sev>-<msgid>: <body> ----
+  # ---- %(?:ASA|FTD|PIX)-<sev>-<msgid>: <body> ----
   msg_id = ""
   msg_body = working
   sev_num = 6
-  am, ae = parse_regex(working, r'%ASA-(?P<sev>\d)-(?P<msgid>\d+):\s*(?P<body>.*)$')
+  am, ae = parse_regex(working, r'%(?:ASA|FTD|PIX)-(?P<sev>\d)-(?P<msgid>\d+):\s*(?P<body>.*)$')
   if ae == null && am != null {
       msg_id = string!(am.msgid)
       msg_body = string!(am.body)
@@ -114,7 +130,7 @@ parser_vrl: |
       action = "Allowed"
       disposition_id = 1
       disposition = "Allowed"
-      cm, ce = parse_regex(msg_body, r'Built\s+(?P<direction>inbound|outbound)\s+(?P<protocol>\w+)\s+connection\s+(?P<conn_id>\d+)\s+for\s+(?P<src_iface>\w+):(?P<src_ip>[^/]+)/(?P<src_port>\d+)\s*(?:\x28(?P<src_nat_ip>[^/]+)/(?P<src_nat_port>\d+)\x29)?\s+to\s+(?P<dst_iface>\w+):(?P<dst_ip>[^/]+)/(?P<dst_port>\d+)\s*(?:\x28(?P<dst_nat_ip>[^/]+)/(?P<dst_nat_port>\d+)\x29)?')
+      cm, ce = parse_regex(msg_body, r'Built\s+(?P<direction>inbound|outbound)\s+(?P<protocol>\w+)\s+connection\s+(?P<conn_id>\d+)\s+for\s+(?P<src_iface>[\w.-]+):(?P<src_ip>[^/]+)/(?P<src_port>\d+)\s*(?:\x28(?P<src_nat_ip>[^/]+)/(?P<src_nat_port>\d+)\x29)?\s+to\s+(?P<dst_iface>[\w.-]+):(?P<dst_ip>[^/]+)/(?P<dst_port>\d+)\s*(?:\x28(?P<dst_nat_ip>[^/]+)/(?P<dst_nat_port>\d+)\x29)?')
       if ce == null && cm != null {
           d = downcase(string!(cm.direction))
           if d == "inbound" { direction_id = 1 }
@@ -144,7 +160,7 @@ parser_vrl: |
       action = "Allowed"
       disposition_id = 1
       disposition = "Allowed"
-      tm, te = parse_regex(msg_body, r'Teardown\s+(?P<protocol>\w+)\s+connection\s+(?P<conn_id>\d+)\s+for\s+(?P<src_iface>\w+):(?P<src_ip>[^/]+)/(?P<src_port>\d+)\s+to\s+(?P<dst_iface>\w+):(?P<dst_ip>[^/]+)/(?P<dst_port>\d+)\s+duration\s+(?P<h>\d+):(?P<m>\d{2}):(?P<s>\d{2})\s+bytes\s+(?P<bytes>\d+)(?:\s+reason\s+(?P<reason>.+))?')
+      tm, te = parse_regex(msg_body, r'Teardown\s+(?P<protocol>\w+)\s+connection\s+(?P<conn_id>\d+)\s+for\s+(?P<src_iface>[\w.-]+):(?P<src_ip>[^/]+)/(?P<src_port>\d+)\s+to\s+(?P<dst_iface>[\w.-]+):(?P<dst_ip>[^/]+)/(?P<dst_port>\d+)\s+duration\s+(?P<h>\d+):(?P<m>\d{2}):(?P<s>\d{2})\s+bytes\s+(?P<bytes>\d+)(?:\s+reason\s+(?P<reason>.+))?')
       if te == null && tm != null {
           proto = downcase(string!(tm.protocol))
           conn_id = string!(tm.conn_id)
@@ -176,7 +192,7 @@ parser_vrl: |
       disposition = "Blocked"
       status_id = 2
       status_str = "Failure"
-      dm, de = parse_regex(msg_body, r'Deny\s+(?P<protocol>\w+)\s+src\s+(?P<src_iface>\w+):(?P<src_ip>[^/]+)/(?P<src_port>\d+)\s+dst\s+(?P<dst_iface>\w+):(?P<dst_ip>[^/]+)/(?P<dst_port>\d+)\s+by\s+access-group\s+"(?P<acl>[^"]+)"')
+      dm, de = parse_regex(msg_body, r'Deny\s+(?P<protocol>\w+)\s+src\s+(?P<src_iface>[\w.-]+):(?P<src_ip>[^/]+)/(?P<src_port>\d+)\s+dst\s+(?P<dst_iface>[\w.-]+):(?P<dst_ip>[^/]+)/(?P<dst_port>\d+)\s+by\s+access-group\s+"(?P<acl>[^"]+)"')
       if de == null && dm != null {
           proto = downcase(string!(dm.protocol))
           src_iface = string!(dm.src_iface)
@@ -193,7 +209,7 @@ parser_vrl: |
   # ============================================================
   } else if msg_id == "106100" {
       desc = "ACL hit"
-      am2, ae2 = parse_regex(msg_body, r'access-list\s+(?P<acl>\S+)\s+(?P<action>\w+)\s+(?P<protocol>\w+)\s+(?P<src_iface>\w+)/(?P<src_ip>[^\x28]+?)\x28(?P<src_port>\d+)\x29\s*->\s*(?P<dst_iface>\w+)/(?P<dst_ip>[^\x28]+?)\x28(?P<dst_port>\d+)\x29\s+hit-cnt\s+(?P<hits>\d+)')
+      am2, ae2 = parse_regex(msg_body, r'access-list\s+(?P<acl>\S+)\s+(?P<action>\w+)\s+(?P<protocol>\w+)\s+(?P<src_iface>[\w.-]+)/(?P<src_ip>[^\x28]+?)\x28(?P<src_port>\d+)\x29\s*->\s*(?P<dst_iface>[\w.-]+)/(?P<dst_ip>[^\x28]+?)\x28(?P<dst_port>\d+)\x29\s+hit-cnt\s+(?P<hits>\d+)')
       if ae2 == null && am2 != null {
           act = downcase(string!(am2.action))
           if act == "permitted" || act == "permit" {
@@ -242,7 +258,7 @@ parser_vrl: |
       pm, pe = parse_regex(msg_body, r'(?P<protocol>TCP|UDP|ICMP|tcp|udp|icmp)')
       if pe == null && pm != null { proto = downcase(string!(pm.protocol)) }
       # "from <ip>/<port> to <ip>/<port>" or "src <if>:<ip>/<port> dst <if>:<ip>/<port>"
-      fm, fe = parse_regex(msg_body, r'(?:from|src)\s+(?:(?P<src_iface>\w+):)?(?P<src_ip>\d+\.\d+\.\d+\.\d+)/(?P<src_port>\d+)\s+(?:to|dst)\s+(?:(?P<dst_iface>\w+):)?(?P<dst_ip>\d+\.\d+\.\d+\.\d+)/(?P<dst_port>\d+)')
+      fm, fe = parse_regex(msg_body, r'(?:from|src)\s+(?:(?P<src_iface>[\w.-]+):)?(?P<src_ip>\d+\.\d+\.\d+\.\d+)/(?P<src_port>\d+)\s+(?:to|dst)\s+(?:(?P<dst_iface>[\w.-]+):)?(?P<dst_ip>\d+\.\d+\.\d+\.\d+)/(?P<dst_port>\d+)')
       if fe == null && fm != null {
           src_iface = to_string(fm.src_iface)
           src_ip = string!(fm.src_ip)
@@ -268,7 +284,7 @@ parser_vrl: |
       action = "Modified"
       disposition_id = 1
       disposition = "Allowed"
-      nm, ne = parse_regex(msg_body, r'(?:Built|Teardown)\s+(?:dynamic|static)\s+(?P<protocol>\w+)?\s*translation\s+from\s+(?P<src_iface>\w+):(?P<src_ip>[^\s/]+)(?:/(?P<src_port>\d+))?\s+to\s+(?P<dst_iface>\w+):(?P<dst_ip>[^\s/]+)(?:/(?P<dst_port>\d+))?(?:\s+duration\s+(?P<h>\d+):(?P<m>\d{2}):(?P<s>\d{2}))?')
+      nm, ne = parse_regex(msg_body, r'(?:Built|Teardown)\s+(?:dynamic|static)\s+(?P<protocol>\w+)?\s*translation\s+from\s+(?P<src_iface>[\w.-]+):(?P<src_ip>[^\s/]+)(?:/(?P<src_port>\d+))?\s+to\s+(?P<dst_iface>[\w.-]+):(?P<dst_ip>[^\s/]+)(?:/(?P<dst_port>\d+))?(?:\s+duration\s+(?P<h>\d+):(?P<m>\d{2}):(?P<s>\d{2}))?')
       if ne == null && nm != null {
           proto = downcase(to_string(nm.protocol))
           src_iface = string!(nm.src_iface)
@@ -299,7 +315,7 @@ parser_vrl: |
       status_id = 2
       status_str = "Failure"
       proto = "icmp"
-      cm2, ce2 = parse_regex(msg_body, r'Denied\s+ICMP\s+type=(?P<t>\d+),?\s*code=(?P<c>\d+)\s+from\s+(?P<src_ip>\S+)\s+on\s+interface\s+(?P<iface>\w+)')
+      cm2, ce2 = parse_regex(msg_body, r'Denied\s+ICMP\s+type=(?P<t>\d+),?\s*code=(?P<c>\d+)\s+from\s+(?P<src_ip>\S+)\s+on\s+interface\s+(?P<iface>[\w.-]+)')
       if ce2 == null && cm2 != null {
           icmp_type = string!(cm2.t)
           icmp_code = string!(cm2.c)
@@ -313,7 +329,7 @@ parser_vrl: |
   } else if msg_id == "710003" {
       desc = "TCP access by ACL"
       proto = "tcp"
-      tm2, te2 = parse_regex(msg_body, r'TCP\s+access\s+(?P<action>permitted|denied)\s+by\s+ACL\s+from\s+(?P<src_ip>[^/]+)/(?P<src_port>\d+)\s+to\s+(?P<dst_iface>\w+):(?P<dst_ip>[^/]+)/(?P<dst_port>\d+)')
+      tm2, te2 = parse_regex(msg_body, r'TCP\s+access\s+(?P<action>permitted|denied)\s+by\s+ACL\s+from\s+(?P<src_ip>[^/]+)/(?P<src_port>\d+)\s+to\s+(?P<dst_iface>[\w.-]+):(?P<dst_ip>[^/]+)/(?P<dst_port>\d+)')
       if te2 == null && tm2 != null {
           if string!(tm2.action) == "permitted" {
               activity_id = 6
@@ -390,7 +406,7 @@ parser_vrl: |
           disposition_id = 1
           disposition = "Allowed"
       }
-      lm, le = parse_regex(msg_body, r'Login\s+(?P<verdict>permitted|denied)\s+from\s+(?P<src_ip>[^/\s]+)/(?P<src_port>\d+)\s+to\s+(?P<dst_iface>\w+):(?P<dst_ip>[^/\s]+)(?:/(?P<dst_port>\S+))?(?:\s+for\s+user\s+"(?P<user>[^"]*)")?')
+      lm, le = parse_regex(msg_body, r'Login\s+(?P<verdict>permitted|denied)\s+from\s+(?P<src_ip>[^/\s]+)/(?P<src_port>\d+)\s+to\s+(?P<dst_iface>[\w.-]+):(?P<dst_ip>[^/\s]+)(?:/(?P<dst_port>\S+))?(?:\s+for\s+user\s+"(?P<user>[^"]*)")?')
       if le == null && lm != null {
           src_ip = string!(lm.src_ip)
           src_port = to_int(lm.src_port) ?? 0
@@ -490,7 +506,7 @@ parser_vrl: |
       disposition_id = 2
       disposition = "Blocked"
       if severity_id < 3 { severity_id = 3; severity = "Medium" }
-      im2, ie2 = parse_regex(msg_body, r'IDS:(?P<sig>\d+)\s+(?P<name>.*?)\s+from\s+(?P<src_ip>\S+)\s+to\s+(?P<dst_ip>\S+)(?:\s+on\s+interface\s+(?P<iface>\w+))?')
+      im2, ie2 = parse_regex(msg_body, r'IDS:(?P<sig>\d+)\s+(?P<name>.*?)\s+from\s+(?P<src_ip>\S+)\s+to\s+(?P<dst_ip>\S+)(?:\s+on\s+interface\s+(?P<iface>[\w.-]+))?')
       if ie2 == null && im2 != null {
           sig_id = string!(im2.sig)
           sig_name = strip_whitespace(string!(im2.name))
@@ -514,14 +530,14 @@ parser_vrl: |
       desc = "Unclassified ASA message"
       activity_id = 99
       activity_name = "Other"
-      gm, ge = parse_regex(msg_body, r'(?:src|from)\s+(?:(?P<src_iface>\w+):)?(?P<src_ip>\d+\.\d+\.\d+\.\d+)(?:/(?P<src_port>\d+))?')
+      gm, ge = parse_regex(msg_body, r'(?:src|from)\s+(?:(?P<src_iface>[\w.-]+):)?(?P<src_ip>\d+\.\d+\.\d+\.\d+)(?:/(?P<src_port>\d+))?')
       if ge == null && gm != null {
           src_iface = to_string(gm.src_iface)
           src_ip = string!(gm.src_ip)
           sp2 = to_string(gm.src_port)
           if sp2 != "" { src_port = to_int(sp2) ?? 0 }
       }
-      gd, gde = parse_regex(msg_body, r'(?:dst|to)\s+(?:(?P<dst_iface>\w+):)?(?P<dst_ip>\d+\.\d+\.\d+\.\d+)(?:/(?P<dst_port>\d+))?')
+      gd, gde = parse_regex(msg_body, r'(?:dst|to)\s+(?:(?P<dst_iface>[\w.-]+):)?(?P<dst_ip>\d+\.\d+\.\d+\.\d+)(?:/(?P<dst_port>\d+))?')
       if gde == null && gd != null {
           dst_iface = to_string(gd.dst_iface)
           dst_ip = string!(gd.dst_ip)

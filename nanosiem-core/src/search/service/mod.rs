@@ -744,10 +744,132 @@ pub(crate) fn extract_time_bounds_at(
         }
     }
     Ok((
-        cleaned.split_whitespace().collect::<Vec<_>>().join(" "),
+        normalize_whitespace_outside_literals(&cleaned),
         earliest,
         latest,
     ))
+}
+
+/// True when `out` ends with a dot attached to an `unmapped` field path
+/// (e.g. `unmapped.` or `unmapped.labels.`), where `values.rs` parses a glued
+/// `."..."` segment with backslash escapes.
+fn is_glued_unmapped_dot(out: &str) -> bool {
+    let Some(before_dot) = out.strip_suffix('.') else {
+        return false;
+    };
+    let token_start = before_dot
+        .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | ',' | '|'))
+        .map_or(0, |idx| idx + 1);
+    let token = &before_dot[token_start..];
+    token == "unmapped" || token.starts_with("unmapped.")
+}
+
+/// Peek ahead from just after an opening `/` (after `=` / `!=`) to confirm it
+/// closes as a `/regex/` literal rather than a bare Unix path like `/var/log`.
+fn has_closing_regex_slash(rest: &str) -> bool {
+    let mut chars = rest.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        match c {
+            '\n' | '\r' => return false,
+            '\\' => {
+                // Skip escaped character inside regex (`\/`, `\\`, etc.).
+                let _ = chars.next();
+            }
+            '/' => {
+                let after_slash = &rest[idx + c.len_utf8()..];
+                let after_flags = after_slash.trim_start_matches(['i', 'g', 'm', 's', 'u', 'y']);
+                return after_flags.is_empty()
+                    || after_flags.starts_with(|ch: char| {
+                        ch.is_whitespace() || matches!(ch, '|' | ')' | ']')
+                    });
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Collapse runs of whitespace outside quoted strings (`"..."`, `'...'`) and
+/// `/regex/` literals while preserving every character verbatim inside them.
+///
+/// Mirrors NAN-1157 (`strip_comments` / `values.rs`): inside ordinary string
+/// literals a backslash is literal and never escapes the closing quote so
+/// Windows paths like `"C:\Windows\System32\"` stay intact. Glued
+/// `unmapped."..."` key segments retain backslash escapes.
+pub(crate) fn normalize_whitespace_outside_literals(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.char_indices().peekable();
+    let mut quote: Option<char> = None;
+    let mut in_glued_unmapped_quote = false;
+    let mut in_regex = false;
+    let mut pending_space = false;
+
+    while let Some((idx, c)) = chars.next() {
+        if let Some(q) = quote {
+            out.push(c);
+            if in_glued_unmapped_quote && c == '\\' {
+                if let Some((_, esc)) = chars.next() {
+                    out.push(esc);
+                }
+            } else if c == q {
+                quote = None;
+                in_glued_unmapped_quote = false;
+            }
+            continue;
+        }
+
+        if in_regex {
+            out.push(c);
+            if c == '\\' {
+                if let Some((_, esc)) = chars.next() {
+                    out.push(esc);
+                }
+            } else if c == '/' {
+                in_regex = false;
+            }
+            continue;
+        }
+
+        if c.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+
+        if c == '"' || c == '\'' {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            in_glued_unmapped_quote = c == '"' && is_glued_unmapped_dot(&out);
+            quote = Some(c);
+            out.push(c);
+            continue;
+        }
+
+        if c == '/' {
+            let after_eq = out.trim_end().ends_with('=');
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            let next_pos = idx + c.len_utf8();
+            if after_eq && has_closing_regex_slash(&input[next_pos..]) {
+                in_regex = true;
+            }
+            out.push(c);
+            continue;
+        }
+
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(c);
+    }
+
+    out
 }
 
 /// Apply in-query `earliest=` / `latest=` to the requested window (NAN-4288).
@@ -2036,5 +2158,75 @@ mod tests {
         assert!(!grouped("error"));
         assert!(!grouped("error | head 10"));
         assert!(!grouped("* | table src_ip, user"));
+    }
+
+    #[test]
+    fn extract_time_bounds_preserves_whitespace_inside_quoted_and_regex_literals() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 10, 17, 12, 0, 0).unwrap();
+
+        // RFC 3164 syslog single-digit day double-space (`Jan  5`) inside double quotes.
+        let (cleaned, earliest, latest) = extract_time_bounds_at(
+            r#"message="Jan  5 10:00:00  sshd[123]: Failed"   earliest=-1h  |  head 10"#,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            cleaned,
+            r#"message="Jan  5 10:00:00  sshd[123]: Failed" | head 10"#
+        );
+        assert!(earliest.is_some());
+        assert!(latest.is_none());
+
+        // Tabs and newlines inside quoted string literals (`raw_data`).
+        let (cleaned, _, _) = extract_time_bounds_at(
+            "raw_data=\"col1\tcol2\nline2  indented\"   latest=now",
+            now,
+        )
+        .unwrap();
+        assert_eq!(cleaned, "raw_data=\"col1\tcol2\nline2  indented\"");
+
+        // Single-quoted Windows command line with embedded double quotes and multiple spaces.
+        let (cleaned, _, _) = extract_time_bounds_at(
+            r#"process.cmd_line='cmd.exe  /c  "echo   hello"'   |   stats   count"#,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            cleaned,
+            r#"process.cmd_line='cmd.exe  /c  "echo   hello"' | stats count"#
+        );
+
+        // NAN-1157 trailing backslash in Windows path does not swallow the closing quote.
+        let (cleaned, _, _) = extract_time_bounds_at(
+            r#"file.path="C:\Windows\System32\"   |   head   5"#,
+            now,
+        )
+        .unwrap();
+        assert_eq!(cleaned, r#"file.path="C:\Windows\System32\" | head 5"#);
+
+        // Multiple spaces inside `/regex/` literals are preserved verbatim.
+        let (cleaned, _, _) = extract_time_bounds_at(
+            r#"message=/Jan  5  \d+:\d+/i   earliest=-24h   |   head 5"#,
+            now,
+        )
+        .unwrap();
+        assert_eq!(cleaned, r#"message=/Jan  5  \d+:\d+/i | head 5"#);
+
+        // Glued `unmapped."..."` key segment with escaped quote and double spaces.
+        let (cleaned, _, _) = extract_time_bounds_at(
+            r#"unmapped."foo\"  bar"="a   b"   |   head 5"#,
+            now,
+        )
+        .unwrap();
+        assert_eq!(cleaned, r#"unmapped."foo\"  bar"="a   b" | head 5"#);
+
+        // Unquoted Unix path after `=` does not enter regex mode and swallow trailing whitespace normalization.
+        let (cleaned, _, _) = extract_time_bounds_at(
+            "uri_path=/var/log/auth.log    |    head 5",
+            now,
+        )
+        .unwrap();
+        assert_eq!(cleaned, "uri_path=/var/log/auth.log | head 5");
     }
 }

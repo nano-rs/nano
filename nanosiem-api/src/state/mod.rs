@@ -16,6 +16,8 @@ mod lifecycle;
 mod license_workers;
 #[cfg(feature = "enterprise")]
 pub(crate) mod melod;
+#[cfg(feature = "enterprise")]
+pub(crate) mod mssp_projection_pusher;
 pub(crate) mod nano_search_executor;
 pub(crate) mod schedulers;
 mod vector_config;
@@ -396,13 +398,26 @@ pub struct AppState {
     /// Shared tuning cache cleaned by both ClickHouse and `nano/spool` tuning schedulers.
     #[cfg(feature = "enterprise")]
     pub tuning_cache: nanosiem_core::tuning::TuningCache,
+    /// Opt-in MSSP Enclave Adapter runtime (`None` / 100% dormant unless both
+    /// `NANO_MSSP_BROKER_JWKS_URL` and `NANO_ENCLAVE_ID` are explicitly set).
+    #[cfg(feature = "enterprise")]
+    pub mssp_enclave: Option<Arc<nanosiem_enterprise::mssp_enclave::MsspEnclaveRuntime>>,
+    /// Embedded interactive `/api/search*` state mounted directly on `nanosiem-api` when
+    /// running as an MSSP customer enclave (`mssp_enclave.is_some()` AND `nano_ocsf.is_some()`),
+    /// sharing the EXACT same `Arc<NanoOcsfBackend>`, `DualPool`, `TokenService`, and
+    /// `AgentLaneExecutor` (zero duplicate DuckDB pools or segment caches).
+    #[cfg(feature = "enterprise")]
+    pub embedded_search_state: Option<nanosiem_search::SearchState>,
 }
 
 impl AppState {
-    /// Initialize authentication services
-    fn init_auth_services(
+    /// Initialize authentication services (optionally overriding env-based auth/JWT
+    /// settings for deterministic unit tests without mutating process env vars).
+    fn init_auth_services_with_override(
         pool: PgPool,
         _config: &ApiConfig,
+        explicit_auth: Option<(bool, String, Option<String>)>,
+        skip_pg_boot_queries: bool,
     ) -> (
         Arc<AuthService>,
         Arc<TokenService>,
@@ -414,32 +429,39 @@ impl AppState {
         RoleRepository,
         bool,
     ) {
-        // Check if auth is enabled (default: true in production, can be disabled for dev)
-        let auth_enabled = std::env::var("AUTH_ENABLED")
-            .map(|v| v.to_lowercase() != "false" && v != "0")
-            .unwrap_or(true);
-
-        // Get JWT secret from environment - REQUIRED for security
-        let jwt_secret = if !auth_enabled {
-            // If auth is disabled, use a placeholder (dev/testing only)
-            tracing::warn!("Authentication is DISABLED - this should only be used in development");
-            "dev-placeholder-secret".to_string()
+        let (auth_enabled, jwt_secret, explicit_audience) = if let Some((enabled, secret, aud)) =
+            explicit_auth
+        {
+            (enabled, secret, aud)
         } else {
-            // In production with auth enabled, JWT_SECRET MUST be set
-            let secret = std::env::var("JWT_SECRET")
-                .expect("CRITICAL SECURITY ERROR: JWT_SECRET environment variable must be set when authentication is enabled");
+            // Check if auth is enabled (default: true in production, can be disabled for dev)
+            let auth_enabled = std::env::var("AUTH_ENABLED")
+                .map(|v| v.to_lowercase() != "false" && v != "0")
+                .unwrap_or(true);
 
-            // Refuse short secrets and every publicly known default/example
-            // value (shared rule with search and jobs).
-            if let Err(message) = nanosiem_core::auth::token::validate_jwt_secret(&secret) {
-                panic!("{message}");
-            }
+            // Get JWT secret from environment - REQUIRED for security
+            let jwt_secret = if !auth_enabled {
+                // If auth is disabled, use a placeholder (dev/testing only)
+                tracing::warn!("Authentication is DISABLED - this should only be used in development");
+                "dev-placeholder-secret".to_string()
+            } else {
+                // In production with auth enabled, JWT_SECRET MUST be set
+                let secret = std::env::var("JWT_SECRET")
+                    .expect("CRITICAL SECURITY ERROR: JWT_SECRET environment variable must be set when authentication is enabled");
 
-            tracing::info!(
-                "JWT secret loaded successfully (length: {} characters)",
-                secret.len()
-            );
-            secret
+                // Refuse short secrets and every publicly known default/example
+                // value (shared rule with search and jobs).
+                if let Err(message) = nanosiem_core::auth::token::validate_jwt_secret(&secret) {
+                    panic!("{message}");
+                }
+
+                tracing::info!(
+                    "JWT secret loaded successfully (length: {} characters)",
+                    secret.len()
+                );
+                secret
+            };
+            (auth_enabled, jwt_secret, None)
         };
 
         // Create repositories
@@ -449,15 +471,26 @@ impl AppState {
         let session_repo = SessionRepository::new(pool.clone());
         let api_key_repo = ApiKeyRepository::new(pool.clone());
 
-        // Create token service with a shared JTI denylist across both instances
-        let token_config = TokenConfig::new(jwt_secret.clone());
+        // Create token service with a shared JTI denylist across both instances.
+        // Honor optional per-enclave `JWT_AUDIENCE` / `JWT_ISSUER` overrides so local HS256
+        // tokens minted for one customer enclave cannot be replayed on another.
+        let jwt_issuer = std::env::var("JWT_ISSUER").ok().filter(|v| !v.trim().is_empty());
+        let jwt_audience = explicit_audience
+            .or_else(|| std::env::var("JWT_AUDIENCE").ok().filter(|v| !v.trim().is_empty()));
+        let mut token_config = TokenConfig::new(jwt_secret.clone());
+        if let Some(ref iss) = jwt_issuer {
+            token_config = token_config.with_issuer(iss.clone());
+        }
+        if let Some(ref aud) = jwt_audience {
+            token_config = token_config.with_audience(aud.clone());
+        }
         let token_service = Arc::new(TokenService::new(token_config));
         let shared_denylist = token_service.revoked_jtis_handle();
 
-        // H8: Load persisted revoked JTIs from PostgreSQL on startup.
+        // H8: Load persisted revoked JTIs from PostgreSQL on startup (skipped in zero-PG unit tests).
         // Spawn a dedicated thread with its own runtime since we're in a sync
         // constructor that may be called from within the main tokio runtime.
-        {
+        if !skip_pg_boot_queries {
             let pool_clone = pool.clone();
             let denylist_clone = shared_denylist.clone();
             let _ = std::thread::spawn(move || {
@@ -476,7 +509,13 @@ impl AppState {
         }
 
         // Second token service for AuthService shares the same denylist
-        let token_config_for_auth = TokenConfig::new(jwt_secret);
+        let mut token_config_for_auth = TokenConfig::new(jwt_secret);
+        if let Some(iss) = jwt_issuer {
+            token_config_for_auth = token_config_for_auth.with_issuer(iss);
+        }
+        if let Some(aud) = jwt_audience {
+            token_config_for_auth = token_config_for_auth.with_audience(aud);
+        }
         let token_service_for_auth =
             TokenService::new_with_shared_denylist(token_config_for_auth, shared_denylist);
 
@@ -1278,8 +1317,9 @@ impl nanosiem_enterprise::handlers::risk::NanoRiskProvider for NanoRiskBridge {
             return Ok(Vec::new());
         };
         let cleared = nanosiem_core::risk::clickhouse_sql::normalize_cleared_map(
-            &nanosiem_enterprise::handlers::risk::load_pg_risk_clears_for_days(
+            &nanosiem_enterprise::handlers::risk::load_pg_risk_clears_for_tenant_days(
                 &self.1,
+                tenant_id,
                 lookback_days.max(1),
             )
             .await
@@ -1548,7 +1588,10 @@ impl NanoCloudRiskProvider {
     > {
         let (decay_res, cleared_res, weights_res) = tokio::join!(
             nanosiem_enterprise::handlers::risk::load_pg_decay_config(&self.risk_service),
-            nanosiem_enterprise::handlers::risk::load_pg_risk_clears(&self.pool),
+            nanosiem_enterprise::handlers::risk::load_pg_risk_clears_for_tenant(
+                &self.pool,
+                scope.watch_tenant(),
+            ),
             nanosiem_enterprise::handlers::risk::load_pg_watch_weights_for_tenant(
                 &self.pool,
                 nanosiem_enterprise::handlers::risk::watchlist_tenant_for_scope(scope),

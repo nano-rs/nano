@@ -1863,11 +1863,27 @@ mod tenant_isolation_tests {
         let a = auth_with_roles(&["analyst", "tenant:acme-corp"]);
         let b = auth_with_roles(&["TENANT:beta_1"]);
         let invalid = auth_with_roles(&["tenant:../escape"]);
+        let conflict = auth_with_roles(&["tenant:acme-corp", "tenant:beta_1"]);
         assert_eq!(a.explicit_tenant_id().as_deref(), Some("acme-corp"));
         assert_eq!(a.tenant_id(), "acme-corp");
         assert_eq!(b.explicit_tenant_id().as_deref(), Some("beta_1"));
         assert_eq!(b.tenant_id(), "beta_1");
-        assert_eq!(invalid.explicit_tenant_id(), None);
+        assert_eq!(
+            invalid.explicit_tenant_id().as_deref(),
+            Some(nanosiem_core::auth::INVALID_TENANT_SENTINEL)
+        );
+        assert_eq!(
+            invalid.tenant_id(),
+            nanosiem_core::auth::INVALID_TENANT_SENTINEL
+        );
+        assert_eq!(
+            conflict.explicit_tenant_id().as_deref(),
+            Some(nanosiem_core::auth::INVALID_TENANT_SENTINEL)
+        );
+        assert_eq!(
+            conflict.tenant_id(),
+            nanosiem_core::auth::INVALID_TENANT_SENTINEL
+        );
     }
 
     #[test]

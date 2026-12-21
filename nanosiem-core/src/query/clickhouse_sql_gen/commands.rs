@@ -133,7 +133,7 @@ impl ClickHouseSqlGenerator {
                             // except an upstream value-computed field, which keeps
                             // its raw (shadowing) column name (NAN-1341).
                             let normalized_field = by_field_output_name(&sf.field, self);
-                            escape_identifier(normalized_field)
+                            escape_identifier(&normalized_field)
                         };
                         format!("{} {}", field_expr, order)
                     })
@@ -666,6 +666,14 @@ impl ClickHouseSqlGenerator {
                 mode,
             } => {
                 let source_field = field.as_deref().unwrap_or("message");
+                let source_expr = if self.is_upstream_computed_field(source_field)
+                    || self.is_upstream_json_text(source_field)
+                    || self.is_upstream_projected()
+                {
+                    escape_identifier(source_field)
+                } else {
+                    field_to_sql_expr(source_field, self).0
+                };
 
                 match mode {
                     RexMode::Extract => {
@@ -676,7 +684,7 @@ impl ClickHouseSqlGenerator {
                             // No named groups, just return the matches array
                             Ok(format!(
                                 "  SELECT *, extractAll({}::String, '{}') AS rex_matches FROM {}",
-                                escape_identifier(source_field), escape_string(pattern), source
+                                source_expr, escape_string(pattern), source
                             ))
                         } else {
                             // Convert named groups to numbered groups for ClickHouse
@@ -690,7 +698,7 @@ impl ClickHouseSqlGenerator {
                                 .map(|(name, index)| {
                                     format!(
                                         "extractGroups({}::String, '{}')[{}] AS {}",
-                                        escape_identifier(source_field),
+                                        source_expr,
                                         escape_string(&ch_pattern),
                                         index,
                                         escape_identifier(name)
@@ -711,7 +719,7 @@ impl ClickHouseSqlGenerator {
                         // `rex_result` column no later stage could name.
                         let replaced = format!(
                             "replaceRegexpAll({}::String, '{}', '{}') AS {}",
-                            escape_identifier(source_field),
+                            source_expr,
                             escape_string(sed_pattern),
                             escape_string(replacement),
                             escape_identifier(source_field)
@@ -724,7 +732,8 @@ impl ClickHouseSqlGenerator {
                             || self.is_upstream_json_text(source_field)
                             || matches!(
                                 self.profile.resolve(source_field),
-                                crate::schema::FieldResolution::ExplicitColumn(_)
+                                crate::schema::FieldResolution::ExplicitColumn(ref col)
+                                    if col == source_field
                             )
                         {
                             Ok(format!("  SELECT * REPLACE({replaced}) FROM {source}"))
@@ -809,10 +818,10 @@ impl ClickHouseSqlGenerator {
                     format!(
                         "toString({}) AS {}",
                         field_expr,
-                        escape_identifier(normalized_field)
+                        escape_identifier(&normalized_field)
                     )
                 } else {
-                    format!("{} AS {}", field_expr, escape_identifier(normalized_field))
+                    format!("{} AS {}", field_expr, escape_identifier(&normalized_field))
                 };
                 let field_group_by = if needs_alias {
                     format!("toString({})", field_expr)
@@ -852,10 +861,10 @@ impl ClickHouseSqlGenerator {
                         format!(
                             "toString({}) AS {}",
                             by_expr,
-                            escape_identifier(normalized_by)
+                            escape_identifier(&normalized_by)
                         )
                     } else {
-                        format!("{} AS {}", by_expr, escape_identifier(normalized_by))
+                        format!("{} AS {}", by_expr, escape_identifier(&normalized_by))
                     };
                     let by_group_by = if by_needs_alias {
                         format!("toString({})", by_expr)
@@ -895,10 +904,10 @@ impl ClickHouseSqlGenerator {
                     format!(
                         "toString({}) AS {}",
                         field_expr,
-                        escape_identifier(normalized_field)
+                        escape_identifier(&normalized_field)
                     )
                 } else {
-                    format!("{} AS {}", field_expr, escape_identifier(normalized_field))
+                    format!("{} AS {}", field_expr, escape_identifier(&normalized_field))
                 };
                 let field_group_by = if needs_alias {
                     format!("toString({})", field_expr)
@@ -935,10 +944,10 @@ impl ClickHouseSqlGenerator {
                         format!(
                             "toString({}) AS {}",
                             by_expr,
-                            escape_identifier(normalized_by)
+                            escape_identifier(&normalized_by)
                         )
                     } else {
-                        format!("{} AS {}", by_expr, escape_identifier(normalized_by))
+                        format!("{} AS {}", by_expr, escape_identifier(&normalized_by))
                     };
                     let by_group_by = if by_needs_alias {
                         format!("toString({})", by_expr)
@@ -974,7 +983,7 @@ impl ClickHouseSqlGenerator {
                         let normalized = by_field_output_name(f, self);
                         let (expr, needs_cast) = field_to_sql_expr(f, self);
                         if needs_cast {
-                            format!("toString({}) AS {}", expr, escape_identifier(normalized))
+                            format!("toString({}) AS {}", expr, escape_identifier(&normalized))
                         } else {
                             expr
                         }
@@ -1176,42 +1185,59 @@ impl ClickHouseSqlGenerator {
                 output,
                 path,
             } => {
-                // Resolve the source column through the active profile (NAN-1343):
-                // a tail name like `ext`/`event` (or no input) targets the profile's
-                // JSON tail — `ext` for UDM, `event` for OCSF — so `input=ext` does not
-                // 500 with "Unknown identifier `ext`" under OCSF. A name that resolves
-                // to a promoted/explicit column extracts from that column directly.
-                let input_field = match input {
+                // Resolve the source expression through the active profile (NAN-1343 + 3.3):
+                // - Computed / upstream-computed columns stay bare escaped identifiers.
+                // - Explicit columns and JsonPath fields (e.g. `input=unmapped.payload`,
+                //   `input=raw_data`, `input=message`) resolve via `field_access_expr` so
+                //   JSON-encoded subcolumns and promoted columns extract accurately.
+                // - Unknown / tail names (`ext`, `event`, or omitted `input`) target the
+                //   profile's JSON tail column (`ext` for UDM, `unmapped` for OCSF).
+                let input_expr = match input {
+                    Some(f)
+                        if self.is_computed_field(f) || self.is_upstream_computed_field(f) =>
+                    {
+                        escape_identifier(f)
+                    }
+                    Some(f) if matches!(f.as_str(), "ext" | "event" | "unmapped") => {
+                        match self.profile.resolve(f) {
+                            crate::schema::FieldResolution::ExplicitColumn(c) => {
+                                escape_identifier(&c)
+                            }
+                            _ => escape_identifier(self.profile.json_tail_column()),
+                        }
+                    }
                     Some(f) => match self.profile.resolve(f) {
-                        crate::schema::FieldResolution::ExplicitColumn(c) => c,
-                        _ => self.profile.json_tail_column().to_string(),
+                        crate::schema::FieldResolution::ExplicitColumn(c) => {
+                            escape_identifier(&c)
+                        }
+                        crate::schema::FieldResolution::JsonPath { .. } => {
+                            self.field_access_expr(f, "String")
+                        }
+                        _ => escape_identifier(self.profile.json_tail_column()),
                     },
-                    None => self.profile.json_tail_column().to_string(),
+                    None => escape_identifier(self.profile.json_tail_column()),
                 };
                 let output_field = output.as_deref().unwrap_or("spath_result");
 
                 match path {
-                    // NAN-3327: `input=raw_data` / `input=message` names a
-                    // scalar column holding JSON TEXT; a dotted path walks into
-                    // it key by key (one quoted 'a.b' key matched nothing).
-                    Some(json_path)
-                        if spath_reads_column_text(self.profile.as_ref(), input.as_deref(), json_path) =>
-                    {
+                    // 3.3: split dotted paths (`a.b.c` -> `'a', 'b', 'c'`) and use JSONType-aware
+                    // scalar extraction so booleans and numbers are preserved rather than returning
+                    // `''` from raw `JSONExtractString`.
+                    Some(json_path) => {
+                        let input_str = format!("toString({input_expr})");
+                        let path_args = spath_path_args(json_path);
+                        let extract_expr = if path_args.is_empty() {
+                            format!("toString({input_expr})")
+                        } else {
+                            json_extract_scalar_string_sql(&input_str, &path_args)
+                        };
                         Ok(format!(
-                            "  SELECT *, JSONExtractString(toString({}), {}) AS {} FROM {}",
-                            escape_identifier(&input_field),
-                            spath_path_args(json_path),
+                            "  SELECT *, {} AS {} FROM {}",
+                            extract_expr,
                             escape_identifier(output_field),
                             source
                         ))
                     }
-                    Some(json_path) => Ok(format!(
-                        "  SELECT *, JSONExtractString({}, '{}') AS {} FROM {}",
-                        escape_identifier(&input_field),
-                        escape_string(json_path),
-                        escape_identifier(output_field),
-                        source
-                    )),
                     None => Ok(format!("  SELECT * FROM {}", source)),
                 }
             }
@@ -1564,10 +1590,10 @@ fn top_rare_bounds_alias_collision(
     generator: &ClickHouseSqlGenerator,
 ) -> bool {
     const CANONICAL: [&str; 2] = ["_first_seen", "_last_seen"];
-    CANONICAL.contains(&by_field_output_name(field, generator))
+    CANONICAL.contains(&by_field_output_name(field, generator).as_ref())
         || by_fields
             .iter()
-            .any(|b| CANONICAL.contains(&by_field_output_name(b, generator)))
+            .any(|b| CANONICAL.contains(&by_field_output_name(b, generator).as_ref()))
 }
 
 /// NAN-5427: the clamped 0-100 score of a dynamic `| risk score=<expr>`.

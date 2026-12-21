@@ -1501,7 +1501,8 @@ fn ip_field_cidr_validation_is_strict_and_non_ip_slashes_are_unchanged() {
         assert!(
             sql.contains(
                 "lower(toString(multiIf(isNotNull(unmapped.\"custom_tail_key\"), \
-                 toString(unmapped.\"custom_tail_key\"), \
+                 if(startsWith(dynamicType(unmapped.\"custom_tail_key\"), 'Array('), \
+                 toJSONString(unmapped.\"custom_tail_key\"), toString(unmapped.\"custom_tail_key\")), \
                  toJSONString(unmapped.^\"custom_tail_key\") != '{}', \
                  toJSONString(unmapped.^\"custom_tail_key\"), ''))) LIKE '%x%'"
             ),
@@ -1532,7 +1533,8 @@ fn ip_field_cidr_validation_is_strict_and_non_ip_slashes_are_unchanged() {
         assert!(
             sql.contains(
                 "lower(toString(multiIf(isNotNull(unmapped.\"signature_status\"), \
-                 toString(unmapped.\"signature_status\"), \
+                 if(startsWith(dynamicType(unmapped.\"signature_status\"), 'Array('), \
+                 toJSONString(unmapped.\"signature_status\"), toString(unmapped.\"signature_status\")), \
                  toJSONString(unmapped.^\"signature_status\") != '{}', \
                  toJSONString(unmapped.^\"signature_status\"), ''))) != 'valid'"
             ) && !sql.contains("JSONExtractString(unmapped"),
@@ -1557,8 +1559,9 @@ fn ip_field_cidr_validation_is_strict_and_non_ip_slashes_are_unchanged() {
             "OCSF numeric tail compare must use the nullable subcolumn cast, got:\n{sql}"
         );
 
-        // Bool tail compare deliberately keeps JSONExtractBool (cast form is
-        // not parity-safe for string-typed "true" values).
+        // P1-12: Bool tail compare now uses case-insensitive string equality
+        // over the subcolumn multiIf so both JSON booleans (`true`) and JSON
+        // strings (`"true"`) match symmetrically across ClickHouse & spool.
         let sql = gen
             .generate(
                 &parse_query("unmapped.signed=true").unwrap(),
@@ -1566,8 +1569,10 @@ fn ip_field_cidr_validation_is_strict_and_non_ip_slashes_are_unchanged() {
             )
             .unwrap();
         assert!(
-            sql.contains("JSONExtractBool(unmapped, 'signed')"),
-            "OCSF bool tail compare must keep JSONExtractBool, got:\n{sql}"
+            sql.contains("lower(toString(multiIf(isNotNull(unmapped.\"signed\")")
+                && sql.contains("= 'true'")
+                && !sql.contains("JSONExtractBool(unmapped, 'signed')"),
+            "OCSF bool tail compare must match both bool and string via lower(toString(multiIf(...))) = 'true', got:\n{sql}"
         );
     }
 
@@ -1660,7 +1665,7 @@ fn ip_field_cidr_validation_is_strict_and_non_ip_slashes_are_unchanged() {
         assert_eq!(udm.field_access_expr("custom_key", "Float"), "ext.custom_key");
         assert_eq!(
             udm.generate_json_extract("metadata_endpoint", "String"),
-            "JSONExtractString(metadata, 'endpoint')"
+            "if(JSONType(metadata, 'endpoint') = 'String', JSONExtractString(metadata, 'endpoint'), if(JSONType(metadata, 'endpoint') IN ('Null', ''), '', JSONExtractRaw(metadata, 'endpoint')))"
         );
     }
 
@@ -3080,8 +3085,8 @@ fn ip_field_cidr_validation_is_strict_and_non_ip_slashes_are_unchanged() {
         let query = parse_query("* | stats count by metadata_channel").unwrap();
         let sql = gen.generate(&query, &time_range()).unwrap();
         assert!(
-            sql.contains("GROUP BY toString(JSONExtractString(metadata, 'channel'))"),
-            "metadata_ prefix must keep metadata JSON extraction, got:\n{sql}"
+            sql.contains("GROUP BY toString(if(JSONType(metadata, 'channel') = 'String', JSONExtractString(metadata, 'channel'), if(JSONType(metadata, 'channel') IN ('Null', ''), '', JSONExtractRaw(metadata, 'channel'))))"),
+            "metadata_ prefix must keep JSONType-aware metadata JSON extraction, got:\n{sql}"
         );
         let stage_0 = sql.split("stage_1").next().expect("stage_0 present");
         assert!(
@@ -4713,4 +4718,339 @@ fn sequence_without_maxspan_allows_events_between_steps_nan3338() {
         )
         .unwrap();
     assert!(sql.contains("sequenceMatch('(?1).*(?2).*(?3)')"), "{sql}");
+}
+
+#[test]
+fn regression_p0_1_p1_12_3_3_3_4_3_5_clickhouse_json_traversal_bool_spath_and_metadata() {
+    use crate::schema::OcsfProfile;
+    let ocsf = ClickHouseSqlGenerator::new().with_profile(Arc::new(OcsfProfile::new()));
+    let udm = ClickHouseSqlGenerator::new();
+
+    // 1. P0-1: `unmapped.authorization_info.permission = "compute.firewalls.delete"` emits
+    //    proper-prefix JSON-encoded object & array-of-objects fallback AND primitive-array check!
+    let sql_auth = ocsf
+        .generate(
+            &parse_query(r#"unmapped.authorization_info.permission="compute.firewalls.delete""#)
+                .unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_auth.contains("unmapped.\"authorization_info\"")
+            && sql_auth.contains("JSONExtractArrayRaw(")
+            && sql_auth.contains("JSONExtractString(el, 'permission')")
+            && sql_auth.contains("arrayExists("),
+        "P0-1 must emit JSON-encoded parent & arrayExists extraction, got:\n{sql_auth}"
+    );
+
+    // P0-1 negated: `!=` uses `AND NOT (... arrayExists(...))`!
+    let sql_auth_ne = ocsf
+        .generate(
+            &parse_query(r#"unmapped.authorization_info.permission!="compute.firewalls.delete""#)
+                .unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_auth_ne.contains("AND NOT (startsWith(") && sql_auth_ne.contains("arrayExists("),
+        "P0-1 negated != must use NOT arrayExists, got:\n{sql_auth_ne}"
+    );
+
+    // P0-1 primitive JSON array: `unmapped.user_groups = "system:masters"` and `IN (...)`
+    let sql_groups = ocsf
+        .generate(
+            &parse_query(r#"unmapped.user_groups="system:masters""#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_groups.contains("startsWith(")
+            && sql_groups.contains("JSONType(")
+            && sql_groups.contains("= 'Array'")
+            && sql_groups.contains("JSONExtractArrayRaw(")
+            && sql_groups.contains("'system:masters'"),
+        "P0-1 primitive JSON array equality must check arrayExists over JSONExtractArrayRaw, got:\n{sql_groups}"
+    );
+    let sql_groups_in = ocsf
+        .generate(
+            &parse_query(r#"unmapped.user_groups IN ("system:masters", "ops")"#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_groups_in.contains("JSONExtractArrayRaw(")
+            && sql_groups_in.contains("IN ('system:masters', 'ops')"),
+        "P0-1 IN-list on unmapped.* must check primitive JSON arrays, got:\n{sql_groups_in}"
+    );
+
+    // P0-1 explicit `[]` on `unmapped.*`: `unmapped.authorization_info[].permission`
+    let sql_bracket_access = ocsf.field_access_expr("unmapped.authorization_info[].permission", "String");
+    assert!(
+        sql_bracket_access.contains("unmapped.\"authorization_info\"[].\"permission\"")
+            && sql_bracket_access.contains("dynamicType(unmapped.\"authorization_info\") = 'String'")
+            && sql_bracket_access.contains("JSONExtractArrayRaw(toString(unmapped.\"authorization_info\"))"),
+        "explicit unmapped[] path must emit native array access with dynamicType='String' JSON array fallback, got:\n{sql_bracket_access}"
+    );
+    let sql_leaf_bracket = ocsf.field_access_expr("unmapped.user_groups[]", "String");
+    assert!(
+        sql_leaf_bracket.contains("dynamicType(unmapped.\"user_groups\") = 'String'")
+            && sql_leaf_bracket.contains("JSONExtractArrayRaw(toString(unmapped.\"user_groups\"))"),
+        "leaf unmapped.user_groups[] must check dynamicType='String' before native single-element wrapping, got:\n{sql_leaf_bracket}"
+    );
+    let sql_num_ne = ocsf
+        .generate(&parse_query(r#"unmapped.ports != 443"#).unwrap(), &time_range())
+        .unwrap();
+    assert!(
+        sql_num_ne.contains("NOT arrayExists(") && sql_num_ne.contains("JSONExtractArrayRaw("),
+        "negated numeric unmapped.* must handle JSON-array strings without NULL!=443 false negative, got:\n{sql_num_ne}"
+    );
+    let sql_where_in_bool = ocsf
+        .generate(
+            &parse_query(r#"* | where unmapped.granted IN (true)"#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_where_in_bool.contains("'true'") && !sql_where_in_bool.contains("IN (1)"),
+        "| where unmapped.* IN (true) must compare stringified 'true' without NO_COMMON_TYPE, got:\n{sql_where_in_bool}"
+    );
+    let sql_bracket_in = ocsf
+        .generate_in_list_filter(
+            "unmapped.authorization_info[].permission",
+            &[Value::String("compute.firewalls.delete".to_string())],
+            false,
+        )
+        .unwrap();
+    assert!(
+        sql_bracket_in.contains("arrayExists(") && sql_bracket_in.contains("JSONExtractArrayRaw("),
+        "explicit unmapped[] IN-list must route to array membership with JSON string fallback, got:\n{sql_bracket_in}"
+    );
+
+    // 2. P1-12 & 3.7: Promoted `FieldType::Boolean` column (`is_mfa`) must NEVER be wrapped in
+    //    `lower(is_mfa)` (CH Code 43) and must match `true`/`"true"`/`false`/`"false"` cleanly
+    //    in search filters, IN-lists, `| where`, and `| eval`!
+    for q in [
+        r#"is_mfa = true"#,
+        r#"is_mfa = "true""#,
+        r#"is_mfa != "false""#,
+        r#"is_mfa IN ("true", "false")"#,
+        r#"* | where is_mfa = "true""#,
+        r#"* | eval flag = if(is_mfa = "true", 1, 0)"#,
+        r#"* | eval flag = if(unmapped.granted = true, 1, 0)"#,
+    ] {
+        let sql = ocsf
+            .generate(&parse_query(q).unwrap(), &time_range())
+            .unwrap_or_else(|e| panic!("failed to generate SQL for `{q}`: {e}"));
+        assert!(
+            !sql.contains("lower(is_mfa)") && !sql.contains("lower(\"is_mfa\")"),
+            "promoted Bool column `is_mfa` must NEVER be wrapped in lower(): `{q}` ->\n{sql}"
+        );
+    }
+    let sql_eval_unmapped_bool = ocsf
+        .generate(
+            &parse_query(r#"* | eval flag = if(unmapped.granted = true, 1, 0)"#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_eval_unmapped_bool.contains("lower(toString(")
+            && sql_eval_unmapped_bool.contains("= 'true'"),
+        "eval comparing unmapped.* to Bool literal must compare as lower(toString(...)) = 'true' (no NO_COMMON_TYPE), got:\n{sql_eval_unmapped_bool}"
+    );
+
+    // 3. 3.3: `| spath` resolves `input=` via `field_access_expr`, splits dotted `path`, and uses
+    //    JSONType-aware scalar extraction (preserving bools/numbers instead of raw JSONExtractString)!
+    let sql_spath = ocsf
+        .generate(
+            &parse_query(r#"* | spath input=unmapped.payload path=auth.granted output=g"#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_spath.contains("unmapped.\"payload\"")
+            && sql_spath.contains("JSONType(")
+            && sql_spath.contains("'auth', 'granted'")
+            && sql_spath.contains("JSONExtractRaw("),
+        "3.3 spath must resolve JsonPath input, split dotted path, and use JSONType-aware extraction, got:\n{sql_spath}"
+    );
+
+    // 4. 3.4: UDM `metadata.*` uses JSONType-aware extraction (preserving bools & numbers)!
+    let sql_udm_meta = udm
+        .generate(
+            &parse_query(r#"metadata.granted = "true""#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_udm_meta.contains("JSONType(metadata, 'granted') = 'String'")
+            && sql_udm_meta.contains("JSONExtractRaw(metadata, 'granted')"),
+        "3.4 UDM metadata.* must use JSONType-aware scalar extraction, got:\n{sql_udm_meta}"
+    );
+
+    // 5. 3.5: Under OCSF, `metadata.*` must NOT strip the `"metadata."` prefix before calling
+    //    `profile.resolve`! (`metadata.custom_tag` goes through `generate_json_field_filter` and
+    //    must keep `"metadata"."custom_tag"`, NOT strip `"metadata."` to `unmapped."custom_tag"`).
+    let sql_ocsf_meta = ocsf
+        .generate(
+            &parse_query(r#"metadata.custom_tag="aws""#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_ocsf_meta.contains("unmapped.\"metadata\".\"custom_tag\"")
+            && !sql_ocsf_meta.contains("unmapped.\"custom_tag\""),
+        "3.5 OCSF must NOT strip `metadata.` prefix before profile.resolve, got:\n{sql_ocsf_meta}"
+    );
+}
+
+#[test]
+fn rc3_ws2_clickhouse_sql_gen_parity_fixes() {
+    use crate::schema::OcsfProfile;
+    let ocsf = ClickHouseSqlGenerator::new().with_profile(Arc::new(OcsfProfile::new()));
+
+    // 1. Unpromoted OCSF `boolean_t` JsonPath fields compare via `lower(toString(...)) = 'true'`
+    //    (NEVER `= 1`, which throws ClickHouse Code 386 NO_COMMON_TYPE).
+    for q in [
+        "device.is_managed=true",
+        "file.is_encrypted=false",
+        "device.is_managed IN (true, false)",
+        "* | where device.is_managed=true",
+        "* | where device.is_managed IN (true, false)",
+    ] {
+        let sql = ocsf.generate(&parse_query(q).unwrap(), &time_range()).unwrap();
+        assert!(
+            sql.contains("lower(toString(")
+                && (sql.contains("'true'") || sql.contains("'false'"))
+                && !sql.contains("= 1)")
+                && !sql.contains("= 0)")
+                && !sql.contains("IN (1, 0)"),
+            "unpromoted OCSF boolean `{q}` must compare as string, got:\n{sql}"
+        );
+    }
+
+    // 2. Native ClickHouse `Array(...)` in `unmapped` normalizes via `dynamicType(...)` + `toJSONString`,
+    //    and ALL string ops + numeric IN in `| where` wrap with `arrayExists(...)`.
+    for q in [
+        r#"unmapped.tags="prod""#,
+        r#"* | where unmapped.tags CONTAINS "prod""#,
+        r#"* | where unmapped.tags LIKE "prod%""#,
+        r#"* | where unmapped.tags=/^prod/"#,
+        r#"* | where unmapped.tags STARTSWITH "pr""#,
+        r#"* | where unmapped.tags ENDSWITH "od""#,
+        r#"* | where unmapped.codes IN (200, 404)"#,
+    ] {
+        let sql = ocsf.generate(&parse_query(q).unwrap(), &time_range()).unwrap();
+        assert!(
+            sql.contains("startsWith(dynamicType(unmapped.")
+                && sql.contains("toJSONString(unmapped.")
+                && sql.contains("arrayExists("),
+            "`{q}` must normalize ClickHouse native Array via dynamicType+toJSONString and wrap with arrayExists, got:\n{sql}"
+        );
+    }
+
+    // 3. `| where` FieldFunctionFilter resolves stage field access (`user_unified` / `unmapped.*`).
+    let sql_fff = ocsf
+        .generate(
+            &parse_query(r#"* | where user = lower("ALICE")"#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_fff.contains("user_unified") && sql_fff.contains("lower('ALICE')"),
+        "piped where FieldFunctionFilter must resolve OCSF field, got:\n{sql_fff}"
+    );
+
+    // 4. `| where` short-hostname equality expands to FQDN prefix, while `!= ""` does NOT.
+    let sql_host = ocsf
+        .generate(
+            &parse_query(r#"* | where device.hostname="ws-fin-011""#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_host.contains("startsWith(") && sql_host.contains("'ws-fin-011.'"),
+        "piped where short-hostname equality must expand to FQDN prefix, got:\n{sql_host}"
+    );
+    let sql_host_empty = ocsf
+        .generate(
+            &parse_query(r#"* | where device.hostname != """#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        !sql_host_empty.contains("startsWith("),
+        "empty hostname filter must NOT expand to startsWith(..., '.'), got:\n{sql_host_empty}"
+    );
+
+    // 5. `| rex` resolves OCSF aliased/JSON source fields via `field_to_sql_expr`.
+    let sql_rex = ocsf
+        .generate(
+            &parse_query(r#"* | rex field=url "(?<host>[^/]+)""#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_rex.contains("url_unified"),
+        "OCSF rex field=url must resolve to url_unified, got:\n{sql_rex}"
+    );
+
+    // 6. `canonicalize_field` / `canon_collect` preserve native OCSF dotted paths (`cloud.provider`).
+    let sql_cloud = ocsf
+        .generate(
+            &parse_query(r#"cloud.provider="aws" | stats count by cloud.provider"#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_cloud.contains("\"cloud.provider\"") && !sql_cloud.contains("cloud_provider"),
+        "OCSF cloud.provider must not be rewritten backwards to UDM cloud_provider, got:\n{sql_cloud}"
+    );
+
+    // 7. `isnull(array_field)` / `isnotnull(array_field)` emit `empty(...)` / `notEmpty(...)`.
+    let sql_isnull_arr = ocsf
+        .generate(
+            &parse_query(r#"* | where isnull(observables) OR isnotnull(observables)"#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_isnull_arr.contains("empty(arrayMap(")
+            && sql_isnull_arr.contains("notEmpty(arrayMap("),
+        "isnull/isnotnull on OCSF JSON array column must emit empty()/notEmpty(), got:\n{sql_isnull_arr}"
+    );
+    let sql_isnull_upstream_arr = ocsf
+        .generate(
+            &parse_query(
+                r#"* | table observables | where isnull(observables) OR isnotnull(observables)"#,
+            )
+            .unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_isnull_upstream_arr.contains("empty(observables)")
+            && sql_isnull_upstream_arr.contains("notEmpty(observables)"),
+        "isnull/isnotnull on upstream projected array column must emit empty()/notEmpty(), got:\n{sql_isnull_upstream_arr}"
+    );
+
+    // 8. Absent numeric `!=` on JSON path wraps with `coalesce(..., 1)`.
+    for q in ["unmapped.score != 5", "* | where unmapped.score != 5"] {
+        let sql = ocsf.generate(&parse_query(q).unwrap(), &time_range()).unwrap();
+        assert!(
+            sql.contains("coalesce((accurateCastOrNull(unmapped.\"score\", 'Float64') != 5), 1)"),
+            "absent numeric != `{q}` must coalesce NULL to 1, got:\n{sql}"
+        );
+    }
+
+    // 9. ASCII `ch_lower` on `lowered_at_ingest` columns (`file_hash="ÄB12"` keeps `'Äb12'`).
+    let sql_ascii = ocsf
+        .generate(
+            &parse_query(r#"file_hash="ÄB12""#).unwrap(),
+            &time_range(),
+        )
+        .unwrap();
+    assert!(
+        sql_ascii.contains("'Äb12'"),
+        "eq_literal must use ASCII ch_lower matching ClickHouse lower(), got:\n{sql_ascii}"
+    );
 }

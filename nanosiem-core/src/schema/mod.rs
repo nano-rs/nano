@@ -38,7 +38,6 @@ pub use profile::SchemaProfile;
 pub use risk::RiskProfile;
 pub use signals::SignalsProfile;
 pub use spans::SpansProfile;
-pub(crate) use spans::canonicalize_span_field;
 pub use types::{
     EnrichmentKind, EnrichmentMode, EntityRole, EntityType, EnumIntMapping, FieldCategory,
     FieldDef, FieldResolution, FieldType, SchemaId,

@@ -80,9 +80,10 @@ pub async fn create_retro_hunt(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Extension(client): Extension<ClientContext>,
-    Json(request): Json<CreateRetroHuntRequest>,
+    Json(mut request): Json<CreateRetroHuntRequest>,
 ) -> Result<Json<DetectionResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_CREATE)?;
+    request.tags = super::crud::reconcile_rule_tags_for_create_caller(&auth, request.tags)?;
 
     // A retro-hunt rule is an active scheduled rule (default Live, or Alerting),
     // so creating it crosses the promotion boundary — gate on detections:promote
@@ -197,6 +198,8 @@ pub async fn update_retro_hunt(
     Json(request): Json<UpdateRetroHuntConfigRequest>,
 ) -> Result<Json<RetroHuntConfig>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_EDIT)?;
+    let existing_rule = state.detection_service.get_rule(*id).await?;
+    super::crud::ensure_caller_can_mutate_rule_scope(&auth, &existing_rule.tags)?;
     let config = if state.nano_ocsf.is_some() {
         update_nano_retro_hunt_config(
             &state,
@@ -261,6 +264,7 @@ async fn list_nano_retro_hunt_feeds(
 ) -> Result<Vec<String>, ApiError> {
     let mut feeds: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
+    #[cfg(feature = "enterprise")]
     match sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT name FROM custom_enrichments \
          WHERE enrichment_type = 'data' AND enabled = true ORDER BY name ASC",
@@ -773,7 +777,7 @@ where
         let tenant_ok = rbac
             .tenant_id
             .as_deref()
-            .is_none_or(|t| !m.tenant_id.is_empty() && m.tenant_id == t);
+            .is_none_or(|t| !m.tenant_id.is_empty() && m.tenant_id.eq_ignore_ascii_case(t));
         tenant_ok
             && m.class_uid != 2004
             && m.max_event_time_ms >= cutoff_ms
@@ -2314,11 +2318,11 @@ mod nano_retro_hunt_tests {
         );
         assert!(!resolved_untagged.is_empty());
 
-        // 2. Tagged scheduled rule honors both `tenant:<id>` and `tenant=<id>`.
+        // 2. Tagged scheduled rule honors both `tenant:<id>` and `tenant=<id>` (normalized lowercase).
         let tagged_colon = make_rule(vec!["tenant:acme".to_string()]);
         assert_eq!(resolve_nano_retro_hunt_tenant(None, &tagged_colon), "acme");
         let tagged_eq = make_rule(vec!["TENANT=Beta-Corp".to_string()]);
-        assert_eq!(resolve_nano_retro_hunt_tenant(None, &tagged_eq), "Beta-Corp");
+        assert_eq!(resolve_nano_retro_hunt_tenant(None, &tagged_eq), "beta-corp");
 
         // 3. Manual caller-pinned tenant CANNOT be escaped by editable `rule.tags`.
         let forged_tag = make_rule(vec!["tenant:victim-tenant".to_string()]);

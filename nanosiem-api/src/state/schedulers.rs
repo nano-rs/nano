@@ -2288,8 +2288,23 @@ impl AppState {
                         tracing::info!(count = repos.len(), "Auto-syncing parser repos");
                         for r in &repos {
                             let result = service.sync_repository(r.id).await;
-                            if let Err(e) = &result {
-                                tracing::warn!(repo = %r.name, error = %e, "Failed to auto-sync parser repo");
+                            match &result {
+                                Ok(s) if s.parsers_added > 0 || s.parsers_updated > 0 || s.parsers_removed > 0 => {
+                                    crate::handlers::content_channels::notify_repo_auto_updated(
+                                        &state.pool,
+                                        "parsers",
+                                        &r.name,
+                                        s.parsers_added,
+                                        s.parsers_updated,
+                                        s.parsers_removed,
+                                        "/ingestion/log-sources/repositories",
+                                    )
+                                    .await;
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    tracing::warn!(repo = %r.name, error = %e, "Failed to auto-sync parser repo");
+                                }
                             }
                             state.emit_audit(scheduled_sync_audit(
                                 AuditSource::ParserRepo,
@@ -2359,6 +2374,16 @@ impl AppState {
                             match &result {
                                 Ok(s) if s.rules_added > 0 || s.rules_updated > 0 || s.rules_removed > 0 => {
                                     changed = true;
+                                    crate::handlers::content_channels::notify_repo_auto_updated(
+                                        &state.pool,
+                                        "rules",
+                                        &r.name,
+                                        s.rules_added,
+                                        s.rules_updated,
+                                        s.rules_removed,
+                                        "/rules/repositories",
+                                    )
+                                    .await;
                                 }
                                 Ok(_) => {}
                                 Err(e) => {
@@ -3243,7 +3268,7 @@ impl AppState {
                 retention_days = cfg.retention_days,
                 batch_limit = cfg.batch_limit,
                 max_batches_per_table = cfg.max_batches_per_table,
-                tables = PG_HYGIENE_RULES.len(),
+                tables = active_pg_hygiene_rules().count(),
                 "PostgreSQL operational hygiene scheduler started (leader-only)"
             );
 
@@ -6605,8 +6630,45 @@ fn billable_segment_volume(
     Some((row_count, wire_bytes))
 }
 
-/// Collect deduplicated billable `(min_event_time_ms, max_event_time_ms, row_count, raw_wire_bytes)`
-/// tuples across hot and cold segments for `daily_usage` metering using metadata-only catalog
+/// Tenant-scoped billable segment volume entry collected from [`NanoMetadataSnapshot`]
+/// without dropping `tenant_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UsageSegmentEntry {
+    pub tenant_id: String,
+    pub min_event_time_ms: i64,
+    pub max_event_time_ms: i64,
+    pub row_count: u64,
+    pub raw_wire_bytes: u64,
+}
+
+impl From<(i64, i64, u64, u64)> for UsageSegmentEntry {
+    fn from((min_event_time_ms, max_event_time_ms, row_count, raw_wire_bytes): (i64, i64, u64, u64)) -> Self {
+        Self {
+            tenant_id: "default".to_string(),
+            min_event_time_ms,
+            max_event_time_ms,
+            row_count,
+            raw_wire_bytes,
+        }
+    }
+}
+
+fn resolve_segment_tenant_id(primary: Option<&str>, tenant_ids: &[String]) -> String {
+    if let Some(t) = primary.map(str::trim).filter(|s| !s.is_empty()) {
+        if t != "default" || tenant_ids.is_empty() {
+            return t.to_string();
+        }
+    }
+    tenant_ids
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string()
+}
+
+/// Collect deduplicated billable [`UsageSegmentEntry`] records (preserving `tenant_id`)
+/// across hot and cold segments for `daily_usage` metering using metadata-only catalog
 /// projections (`W10-P1-7`: ZERO `.seg` footer HTTP `Range` reads).
 ///
 /// Deduplicates hot + cold segments by `segment_id` so overlapping tiered segments before hot
@@ -6615,14 +6677,14 @@ fn billable_segment_volume(
 /// errors instead of silently swallowing them.
 fn collect_usage_segment_entries(
     nano: &nanosiem_search::NanoOcsfBackend,
-) -> anyhow::Result<Vec<(i64, i64, u64, u64)>> {
+) -> anyhow::Result<Vec<UsageSegmentEntry>> {
     let meta_snap = nano.metadata_snapshot()?;
     Ok(collect_usage_segment_entries_from_snapshot(&meta_snap))
 }
 
 fn collect_usage_segment_entries_from_snapshot(
     meta_snap: &nanosiem_search::nano_ocsf::backend::NanoMetadataSnapshot,
-) -> Vec<(i64, i64, u64, u64)> {
+) -> Vec<UsageSegmentEntry> {
     let mut seen_segment_ids: std::collections::HashSet<&str> =
         std::collections::HashSet::with_capacity(meta_snap.hot_segments.len());
     let mut out =
@@ -6641,7 +6703,14 @@ fn collect_usage_segment_entries_from_snapshot(
             &seg.source_type_names,
             &seg.source_type_counts,
         ) {
-            out.push((seg.min_event_time_ms, seg.max_event_time_ms, rows, bytes));
+            let tenant_id = resolve_segment_tenant_id(Some(&seg.tenant_id), &seg.tenant_ids);
+            out.push(UsageSegmentEntry {
+                tenant_id,
+                min_event_time_ms: seg.min_event_time_ms,
+                max_event_time_ms: seg.max_event_time_ms,
+                row_count: rows,
+                raw_wire_bytes: bytes,
+            });
         }
     }
 
@@ -6659,7 +6728,14 @@ fn collect_usage_segment_entries_from_snapshot(
             &cold.source_type_names,
             &cold.source_type_counts,
         ) {
-            out.push((cold.min_event_time_ms, cold.max_event_time_ms, rows, bytes));
+            let tenant_id = resolve_segment_tenant_id(None, &cold.tenant_ids);
+            out.push(UsageSegmentEntry {
+                tenant_id,
+                min_event_time_ms: cold.min_event_time_ms,
+                max_event_time_ms: cold.max_event_time_ms,
+                row_count: rows,
+                raw_wire_bytes: bytes,
+            });
         }
     }
 
@@ -6699,77 +6775,88 @@ pub(crate) fn aggregate_nano_daily_usage(
     }
 }
 
+fn accumulate_usage_entry_into_days(
+    entry: &UsageSegmentEntry,
+    from: chrono::NaiveDate,
+    to: chrono::NaiveDate,
+    per_day: &mut std::collections::BTreeMap<chrono::NaiveDate, (u64, u64)>,
+) {
+    const MS_PER_DAY: i64 = 86_400_000;
+
+    if entry.row_count == 0 && entry.raw_wire_bytes == 0 {
+        return;
+    }
+    let eff_min = entry.min_event_time_ms.min(entry.max_event_time_ms);
+    let eff_max = entry.min_event_time_ms.max(entry.max_event_time_ms);
+    let (Some(min_dt), Some(max_dt)) = (
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(eff_min),
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(eff_max),
+    ) else {
+        return;
+    };
+    let min_day = min_dt.date_naive();
+    let max_day = max_dt.date_naive();
+    if max_day < from || min_day > to {
+        return;
+    }
+
+    if min_day == max_day {
+        let bucket = per_day.entry(min_day).or_insert((0, 0));
+        bucket.0 = bucket.0.saturating_add(entry.row_count);
+        bucket.1 = bucket.1.saturating_add(entry.raw_wire_bytes);
+        return;
+    }
+
+    // Telescoping cumulative-floor difference across the exact inclusive millisecond span
+    // `[eff_min, eff_max]`: guarantees exact total row/byte conservation across all covered
+    // UTC days in O(|window_days|) without ever iterating outside `[from, to]`.
+    let total_span_ms = (i128::from(eff_max) - i128::from(eff_min) + 1).max(1) as u128;
+    let iter_start = min_day.max(from);
+    let iter_end = max_day.min(to);
+    for day in iter_start.iter_days().take_while(|d| *d <= iter_end) {
+        let Some(day_start_naive) = day.and_hms_opt(0, 0, 0) else {
+            continue;
+        };
+        let day_start_ms = day_start_naive.and_utc().timestamp_millis();
+        let day_end_ms = day_start_ms.saturating_add(MS_PER_DAY - 1);
+        let ov_start = eff_min.max(day_start_ms);
+        let ov_end = eff_max.min(day_end_ms);
+        if ov_start > ov_end {
+            continue;
+        }
+        let cum_prev_ms = (i128::from(ov_start) - i128::from(eff_min)).max(0) as u128;
+        let cum_end_ms = (i128::from(ov_end) - i128::from(eff_min) + 1).max(0) as u128;
+        let day_rows = (((entry.row_count as u128).saturating_mul(cum_end_ms) / total_span_ms)
+            .saturating_sub(
+                (entry.row_count as u128).saturating_mul(cum_prev_ms) / total_span_ms,
+            )) as u64;
+        let day_bytes = (((entry.raw_wire_bytes as u128).saturating_mul(cum_end_ms) / total_span_ms)
+            .saturating_sub(
+                (entry.raw_wire_bytes as u128).saturating_mul(cum_prev_ms) / total_span_ms,
+            )) as u64;
+        if day_rows > 0 || day_bytes > 0 {
+            let bucket = per_day.entry(day).or_insert((0, 0));
+            bucket.0 = bucket.0.saturating_add(day_rows);
+            bucket.1 = bucket.1.saturating_add(day_bytes);
+        }
+    }
+}
+
 fn aggregate_nano_daily_usage_entries(
-    entries: impl IntoIterator<Item = (i64, i64, u64, u64)>,
+    entries: impl IntoIterator<Item = impl Into<UsageSegmentEntry>>,
     from: chrono::NaiveDate,
     to: chrono::NaiveDate,
 ) -> Vec<nanosiem_core::log_telemetry::DailyIngestTotal> {
     use std::collections::BTreeMap;
-
-    const MS_PER_DAY: i64 = 86_400_000;
 
     if from > to {
         return Vec::new();
     }
 
     let mut per_day: BTreeMap<chrono::NaiveDate, (u64, u64)> = BTreeMap::new();
-    for (min_event_time_ms, max_event_time_ms, row_count, raw_wire_bytes) in entries {
-        if row_count == 0 && raw_wire_bytes == 0 {
-            continue;
-        }
-        let eff_min = min_event_time_ms.min(max_event_time_ms);
-        let eff_max = min_event_time_ms.max(max_event_time_ms);
-        let (Some(min_dt), Some(max_dt)) = (
-            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(eff_min),
-            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(eff_max),
-        ) else {
-            continue;
-        };
-        let min_day = min_dt.date_naive();
-        let max_day = max_dt.date_naive();
-        if max_day < from || min_day > to {
-            continue;
-        }
-
-        if min_day == max_day {
-            let entry = per_day.entry(min_day).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(row_count);
-            entry.1 = entry.1.saturating_add(raw_wire_bytes);
-            continue;
-        }
-
-        // Telescoping cumulative-floor difference across the exact inclusive millisecond span
-        // `[eff_min, eff_max]`: guarantees exact total row/byte conservation across all covered
-        // UTC days in O(|window_days|) without ever iterating outside `[from, to]`.
-        let total_span_ms = (i128::from(eff_max) - i128::from(eff_min) + 1).max(1) as u128;
-        let iter_start = min_day.max(from);
-        let iter_end = max_day.min(to);
-        for day in iter_start.iter_days().take_while(|d| *d <= iter_end) {
-            let Some(day_start_naive) = day.and_hms_opt(0, 0, 0) else {
-                continue;
-            };
-            let day_start_ms = day_start_naive.and_utc().timestamp_millis();
-            let day_end_ms = day_start_ms.saturating_add(MS_PER_DAY - 1);
-            let ov_start = eff_min.max(day_start_ms);
-            let ov_end = eff_max.min(day_end_ms);
-            if ov_start > ov_end {
-                continue;
-            }
-            let cum_prev_ms = (i128::from(ov_start) - i128::from(eff_min)).max(0) as u128;
-            let cum_end_ms = (i128::from(ov_end) - i128::from(eff_min) + 1).max(0) as u128;
-            let day_rows = (((row_count as u128).saturating_mul(cum_end_ms) / total_span_ms)
-                .saturating_sub((row_count as u128).saturating_mul(cum_prev_ms) / total_span_ms))
-                as u64;
-            let day_bytes = (((raw_wire_bytes as u128).saturating_mul(cum_end_ms) / total_span_ms)
-                .saturating_sub(
-                    (raw_wire_bytes as u128).saturating_mul(cum_prev_ms) / total_span_ms,
-                )) as u64;
-            if day_rows > 0 || day_bytes > 0 {
-                let entry = per_day.entry(day).or_insert((0, 0));
-                entry.0 = entry.0.saturating_add(day_rows);
-                entry.1 = entry.1.saturating_add(day_bytes);
-            }
-        }
+    for raw in entries {
+        let entry: UsageSegmentEntry = raw.into();
+        accumulate_usage_entry_into_days(&entry, from, to, &mut per_day);
     }
 
     from.iter_days()
@@ -6778,6 +6865,43 @@ fn aggregate_nano_daily_usage_entries(
             per_day.get(&day).map(|&(events, bytes)| {
                 nanosiem_core::log_telemetry::DailyIngestTotal { day, events, bytes }
             })
+        })
+        .collect()
+}
+
+/// Aggregates billable daily usage preserving per-tenant isolation (`tenant_id -> daily totals`).
+#[allow(dead_code)]
+pub(crate) fn aggregate_nano_daily_usage_entries_by_tenant(
+    entries: impl IntoIterator<Item = impl Into<UsageSegmentEntry>>,
+    from: chrono::NaiveDate,
+    to: chrono::NaiveDate,
+) -> std::collections::BTreeMap<String, Vec<nanosiem_core::log_telemetry::DailyIngestTotal>> {
+    use std::collections::BTreeMap;
+
+    if from > to {
+        return BTreeMap::new();
+    }
+
+    let mut per_tenant: BTreeMap<String, BTreeMap<chrono::NaiveDate, (u64, u64)>> = BTreeMap::new();
+    for raw in entries {
+        let entry: UsageSegmentEntry = raw.into();
+        let tenant_days = per_tenant.entry(entry.tenant_id.clone()).or_default();
+        accumulate_usage_entry_into_days(&entry, from, to, tenant_days);
+    }
+
+    per_tenant
+        .into_iter()
+        .map(|(tenant_id, per_day)| {
+            let totals = from
+                .iter_days()
+                .take_while(|day| *day <= to)
+                .filter_map(|day| {
+                    per_day.get(&day).map(|&(events, bytes)| {
+                        nanosiem_core::log_telemetry::DailyIngestTotal { day, events, bytes }
+                    })
+                })
+                .collect();
+            (tenant_id, totals)
         })
         .collect()
 }
@@ -8646,7 +8770,8 @@ impl PgHygieneRule {
     }
 }
 
-/// Ordered list of bounded (`LIMIT $1`) PostgreSQL operational hygiene rules (`D30-16`).
+/// Ordered list of bounded (`LIMIT $1`) PostgreSQL operational hygiene rules (`D30-16`)
+/// for tables present in open-core migrations (`migrations/postgres-open/` + `migrations/postgres/`).
 /// Every table/column name AND foreign-key relationship is verified against `migrations/postgres/`:
 /// - `audit_logs.api_key_id REFERENCES api_keys(id) ON DELETE SET NULL` (safe),
 /// - `match_reviews.match_id REFERENCES detection_matches(id) ON DELETE CASCADE` (safe),
@@ -8671,11 +8796,6 @@ pub(crate) const PG_HYGIENE_RULES: &[PgHygieneRule] = &[
     PgHygieneRule {
         table_name: "shared_searches",
         delete_sql: "DELETE FROM public.shared_searches WHERE ctid IN (SELECT ctid FROM public.shared_searches WHERE COALESCE(last_accessed_at, created_at) < NOW() - make_interval(days => $2) LIMIT $1)",
-        retention_kind: PgHygieneRetentionKind::OperationalRetention,
-    },
-    PgHygieneRule {
-        table_name: "ai_failures",
-        delete_sql: "DELETE FROM public.ai_failures WHERE ctid IN (SELECT ctid FROM public.ai_failures WHERE created_at < NOW() - make_interval(days => $2) LIMIT $1)",
         retention_kind: PgHygieneRetentionKind::OperationalRetention,
     },
     PgHygieneRule {
@@ -8716,16 +8836,6 @@ pub(crate) const PG_HYGIENE_RULES: &[PgHygieneRule] = &[
     PgHygieneRule {
         table_name: "detection_skipped_events",
         delete_sql: "DELETE FROM public.detection_skipped_events WHERE ctid IN (SELECT ctid FROM public.detection_skipped_events WHERE recorded_at < NOW() - make_interval(days => $2) LIMIT $1)",
-        retention_kind: PgHygieneRetentionKind::OperationalRetention,
-    },
-    PgHygieneRule {
-        table_name: "custom_enrichment_runs",
-        delete_sql: "DELETE FROM public.custom_enrichment_runs WHERE ctid IN (SELECT ctid FROM public.custom_enrichment_runs WHERE status <> 'running' AND COALESCE(completed_at, started_at) < NOW() - make_interval(days => $2) LIMIT $1)",
-        retention_kind: PgHygieneRetentionKind::OperationalRetention,
-    },
-    PgHygieneRule {
-        table_name: "playbook_runs",
-        delete_sql: "DELETE FROM public.playbook_runs WHERE ctid IN (SELECT ctid FROM public.playbook_runs WHERE status <> 'active' AND COALESCE(finished_at, created_at) < NOW() - make_interval(days => $2) LIMIT $1)",
         retention_kind: PgHygieneRetentionKind::OperationalRetention,
     },
     PgHygieneRule {
@@ -8770,6 +8880,35 @@ pub(crate) const PG_HYGIENE_RULES: &[PgHygieneRule] = &[
     },
 ];
 
+/// Enterprise-only PostgreSQL operational hygiene rules (`migrations/postgres-enterprise/`).
+#[cfg(feature = "enterprise")]
+pub(crate) const PG_HYGIENE_ENTERPRISE_RULES: &[PgHygieneRule] = &[
+    PgHygieneRule {
+        table_name: "ai_failures",
+        delete_sql: "DELETE FROM public.ai_failures WHERE ctid IN (SELECT ctid FROM public.ai_failures WHERE created_at < NOW() - make_interval(days => $2) LIMIT $1)",
+        retention_kind: PgHygieneRetentionKind::OperationalRetention,
+    },
+    PgHygieneRule {
+        table_name: "custom_enrichment_runs",
+        delete_sql: "DELETE FROM public.custom_enrichment_runs WHERE ctid IN (SELECT ctid FROM public.custom_enrichment_runs WHERE status <> 'running' AND COALESCE(completed_at, started_at) < NOW() - make_interval(days => $2) LIMIT $1)",
+        retention_kind: PgHygieneRetentionKind::OperationalRetention,
+    },
+    PgHygieneRule {
+        table_name: "playbook_runs",
+        delete_sql: "DELETE FROM public.playbook_runs WHERE ctid IN (SELECT ctid FROM public.playbook_runs WHERE status <> 'active' AND COALESCE(finished_at, created_at) < NOW() - make_interval(days => $2) LIMIT $1)",
+        retention_kind: PgHygieneRetentionKind::OperationalRetention,
+    },
+];
+
+/// Iterate all PostgreSQL hygiene rules enabled for the compiled edition.
+pub(crate) fn active_pg_hygiene_rules() -> impl Iterator<Item = &'static PgHygieneRule> {
+    #[cfg(feature = "enterprise")]
+    let enterprise: &[PgHygieneRule] = PG_HYGIENE_ENTERPRISE_RULES;
+    #[cfg(not(feature = "enterprise"))]
+    let enterprise: &[PgHygieneRule] = &[];
+    PG_HYGIENE_RULES.iter().chain(enterprise.iter())
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct PgHygienePassReport {
     pub total_deleted: u64,
@@ -8789,7 +8928,7 @@ pub(crate) async fn run_pg_hygiene_pass(
 ) -> PgHygienePassReport {
     let mut report = PgHygienePassReport::default();
 
-    for rule in PG_HYGIENE_RULES {
+    for rule in active_pg_hygiene_rules() {
         if shutdown.is_cancelled() || !fence.still_leader(pool).await {
             break;
         }
@@ -14043,12 +14182,18 @@ mod r3_13_source_timezone_tests {
 
     #[test]
     fn d30_16_pg_hygiene_rules_are_bounded_and_config_clamps_safely() {
-        use super::{PgHygieneConfig, PG_HYGIENE_RULES};
+        use super::{active_pg_hygiene_rules, PgHygieneConfig, PG_HYGIENE_RULES};
         use std::collections::HashSet;
 
-        assert_eq!(PG_HYGIENE_RULES.len(), 21);
+        assert_eq!(PG_HYGIENE_RULES.len(), 18);
+        let rules: Vec<_> = active_pg_hygiene_rules().collect();
+        #[cfg(feature = "enterprise")]
+        assert_eq!(rules.len(), 21);
+        #[cfg(not(feature = "enterprise"))]
+        assert_eq!(rules.len(), 18);
+
         let mut tables = HashSet::new();
-        for rule in PG_HYGIENE_RULES {
+        for rule in rules {
             assert!(
                 tables.insert(rule.table_name),
                 "duplicate PG hygiene rule for {}",
@@ -14072,7 +14217,6 @@ mod r3_13_source_timezone_tests {
             "api_keys",
             "user_recent_activity",
             "shared_searches",
-            "ai_failures",
             "detection_matched_events",
             "detection_matches",
             "detection_finding_emissions",
@@ -14081,11 +14225,21 @@ mod r3_13_source_timezone_tests {
             "system_health_outbox",
             "detection_coverage_gaps",
             "detection_skipped_events",
-            "custom_enrichment_runs",
-            "playbook_runs",
             "leader_lease_history",
         ] {
             assert!(tables.contains(required), "missing hygiene rule for {required}");
+        }
+        for enterprise_table in ["ai_failures", "custom_enrichment_runs", "playbook_runs"] {
+            #[cfg(feature = "enterprise")]
+            assert!(
+                tables.contains(enterprise_table),
+                "missing enterprise hygiene rule for {enterprise_table}"
+            );
+            #[cfg(not(feature = "enterprise"))]
+            assert!(
+                !tables.contains(enterprise_table),
+                "open-core hygiene rules must not reference enterprise table {enterprise_table}"
+            );
         }
 
         let defaults = PgHygieneConfig::from_env_lookup(|_| None);
@@ -14599,6 +14753,107 @@ mod r3_13_source_timezone_tests {
             totals[0].bytes, 23_000,
             "expected 10_000 + 8_000 + 5_000 = 23_000 bytes"
         );
+    }
+
+    #[test]
+    fn collect_usage_segment_entries_preserves_distinct_tenant_ids_across_hot_and_cold() {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::live_store::{
+            ColdSegmentRef, ColdTierManifestState, LiveStoreSnapshot, LiveStoreStats,
+        };
+        use nano_spool::storage::object_store::ColdTierProvider;
+        use nano_spool::types::OcsfVersion;
+        use nanosiem_search::nano_ocsf::backend::{NanoMetadataSnapshot, NanoSegmentMetaSummary};
+        use std::collections::BTreeMap;
+
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let ts = day
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let st_win = deterministic_source_type_id("windows_security");
+
+        let mk_hot = |id: &str, tenant: &str, rows: u64, wire: u64| NanoSegmentMetaSummary {
+            segment_id: id.to_string(),
+            tenant_id: tenant.to_string(),
+            tenant_ids: vec![tenant.to_string()],
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_10,
+            min_event_time_ms: ts,
+            max_event_time_ms: ts + 5_000,
+            row_count: rows,
+            bytes: wire / 2,
+            raw_wire_bytes: wire,
+            source_type_ids: vec![st_win],
+            source_type_names: BTreeMap::from([(st_win, "windows_security".to_string())]),
+            source_type_counts: BTreeMap::from([(st_win, rows)]),
+            is_cold: false,
+            compaction_level: 1,
+        };
+        let mk_cold = |id: &str, tenant: &str, rows: u64, wire: u64| ColdSegmentRef {
+            segment_id: id.to_string(),
+            object_key: format!("cold/{id}.parquet"),
+            object_uri: format!("file:///cold/{id}.parquet"),
+            provider: ColdTierProvider::Local,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            min_event_time_ms: ts,
+            max_event_time_ms: ts + 5_000,
+            row_count: rows,
+            raw_wire_bytes: wire,
+            bytes: wire / 2,
+            source_type_ids: vec![st_win],
+            source_type_names: BTreeMap::from([(st_win, "windows_security".to_string())]),
+            source_type_counts: BTreeMap::from([(st_win, rows)]),
+            tenant_ids: vec![tenant.to_string()],
+            sha256: "1".repeat(64),
+            tiered_at_ms: ts + 10_000,
+            trailer_sha256: None,
+        };
+
+        let snap = NanoMetadataSnapshot {
+            generation: 2,
+            hot_segments: vec![
+                mk_hot("seg-acme-hot", "tenant-acme", 120, 12_000),
+                mk_hot("seg-globex-hot", "tenant-globex", 45, 4_500),
+            ],
+            cold_segments: vec![
+                mk_cold("seg-acme-cold", "tenant-acme", 80, 8_000),
+                mk_cold("seg-globex-cold", "tenant-globex", 55, 5_500),
+            ],
+            stats: LiveStoreStats::default(),
+            total_rows: 300,
+            live_metadata_snapshot: std::sync::Arc::new(LiveStoreSnapshot {
+                generation: 2,
+                segments: Vec::new(),
+                cold_segments: Vec::new(),
+                cold_tier: ColdTierManifestState::default(),
+                stats: LiveStoreStats::default(),
+                prevalence: None,
+                prevalence_index: None,
+                entity_directory: None,
+                total_rows: 300,
+            }),
+        };
+
+        let entries = super::collect_usage_segment_entries_from_snapshot(&snap);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries.iter().filter(|e| e.tenant_id == "tenant-acme").count(),
+            2
+        );
+        assert_eq!(
+            entries.iter().filter(|e| e.tenant_id == "tenant-globex").count(),
+            2
+        );
+
+        let by_tenant = super::aggregate_nano_daily_usage_entries_by_tenant(entries, day, day);
+        assert_eq!(by_tenant.len(), 2);
+        assert_eq!(by_tenant["tenant-acme"][0].events, 200);
+        assert_eq!(by_tenant["tenant-acme"][0].bytes, 20_000);
+        assert_eq!(by_tenant["tenant-globex"][0].events, 100);
+        assert_eq!(by_tenant["tenant-globex"][0].bytes, 10_000);
     }
 
     #[cfg(feature = "enterprise")]

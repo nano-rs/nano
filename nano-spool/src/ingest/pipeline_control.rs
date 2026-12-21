@@ -782,7 +782,7 @@ impl PipelineControlStore {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let mut pipelines: Vec<PipelineStatusItem> = entries
             .values()
-            .filter(|m| filter.is_none_or(|f| f == m.tenant_id))
+            .filter(|m| filter.is_none_or(|f| f.eq_ignore_ascii_case(&m.tenant_id)))
             .map(|m| PipelineStatusItem {
                 tenant_id: m.tenant_id.clone(),
                 name: m.name.clone(),
@@ -1235,14 +1235,15 @@ pub(crate) async fn handle_pipeline_status(
     // will not match non-"default" pipelines unless tenant-bound ingest tokens or
     // `allow_static_key_tenant_header` are used).
     if state.static_key_ignores_tenant_header() {
+        let effective_static_tenant = super::server::resolve_default_http_tenant_id();
         let mut non_default_tenants: Vec<String> = resp
             .pipelines
             .iter()
-            .filter(|p| p.tenant_id != crate::ingest::fingerprint::DEFAULT_TENANT_ID)
+            .filter(|p| !p.tenant_id.eq_ignore_ascii_case(&effective_static_tenant))
             .map(|p| p.tenant_id.clone())
             .collect();
         if let Some(ref tf) = tenant_filter {
-            if tf != crate::ingest::fingerprint::DEFAULT_TENANT_ID {
+            if !tf.eq_ignore_ascii_case(&effective_static_tenant) {
                 non_default_tenants.push(tf.clone());
             }
         }
@@ -1251,7 +1252,7 @@ pub(crate) async fn handle_pipeline_status(
         if !non_default_tenants.is_empty() {
             resp.warnings.push(format!(
                 "Static ingest keys are active with allow_static_key_tenant_header=false: static-key traffic routes to tenant '{}' and will NOT execute pipelines scoped to {:?} (use tenant-bound ingest tokens or align NANO_TENANT_ID)",
-                crate::ingest::fingerprint::DEFAULT_TENANT_ID,
+                effective_static_tenant,
                 non_default_tenants
             ));
         }

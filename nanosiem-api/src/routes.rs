@@ -104,6 +104,8 @@ pub fn create_router(state: AppState) -> Router {
     .with_owner_tenant_claims(Arc::new(
         crate::middleware::auth::PgApiOwnerTenantClaims::new(state.pool.clone()),
     ));
+    #[cfg(feature = "enterprise")]
+    let auth_state = auth_state.with_mssp_enclave(state.mssp_enclave.clone());
 
     // Rate-limited login route
     let login_route = Router::new()
@@ -2705,6 +2707,14 @@ pub fn create_router(state: AppState) -> Router {
             post(handlers::parsers_forge::forge_profile),
         )
         .route(
+            "/api/parsers/forge/compile-ir",
+            post(handlers::parsers_forge::forge_compile_ir),
+        )
+        .route(
+            "/api/parsers/forge/schema",
+            get(handlers::parsers_forge::forge_schema),
+        )
+        .route(
             "/api/parsers/forge/synth",
             post(handlers::parsers_forge::forge_synth),
         )
@@ -3884,6 +3894,12 @@ pub fn create_router(state: AppState) -> Router {
     // permissions. Merged here so it shares AppState and sits inside the
     // authenticated router group (behind the auth middleware layer below).
     app = app.merge(handlers::source_scopes::source_scopes_routes());
+    // Opt-in MSSP Enclave Adapter customer-admin session management routes:
+    // mounted behind local session auth ONLY when the adapter is explicitly enabled.
+    #[cfg(feature = "enterprise")]
+    if state.mssp_enclave.is_some() {
+        app = app.merge(handlers::mssp_enclave::mssp_enclave_admin_routes::<AppState>());
+    }
     #[cfg_attr(not(feature = "enterprise"), allow(unused_mut))]
     let mut app = app
         // Add state
@@ -3903,7 +3919,29 @@ pub fn create_router(state: AppState) -> Router {
         .layer(axum_middleware::from_fn_with_state(
             state.pool.clone(),
             crate::middleware::api_write_guard,
-        ))
+        ));
+
+    // Embedded interactive `/api/search*` endpoints for MSSP customer enclaves
+    // (when BOTH `mssp_enclave` and `nano_ocsf` are enabled). Mounted INSIDE
+    // `auth_middleware`, `query_class_middleware`, `denied_source_audit_middleware`,
+    // and `audit_authz_failures` (enforcing exact JWT/API-key/MSSP-session auth,
+    // cookie CSRF, RBAC, and audit) and OUTSIDE `api_write_guard`/`backup_mutation_fence`
+    // because `POST /api/search*` queries are read-only (matching standalone `nanosiem-search`).
+    #[cfg(feature = "enterprise")]
+    if let (Some(ref rt), Some(ref search_state)) =
+        (&state.mssp_enclave, &state.embedded_search_state)
+    {
+        app = app.merge(
+            handlers::mssp_enclave_search::build_enclave_embedded_search_router(
+                search_state.clone(),
+                rt.config.enclave_id,
+                state.auth_enabled,
+            ),
+        );
+    }
+
+    #[cfg_attr(not(feature = "enterprise"), allow(unused_mut))]
+    let mut app = app
         // Audit middleware: capture 403s from handlers + downstream guards and
         // emit auth_denied events. Sits between auth (which sets AuthContext)
         // and the per-handler guards so it observes their 403s as well.
@@ -3945,6 +3983,9 @@ pub fn create_router(state: AppState) -> Router {
     {
         let self_authenticated =
             nanosiem_enterprise::handlers::extension_public_routes::<AppState>()
+                .merge(handlers::mssp_enclave::mssp_enclave_self_auth_routes::<
+                    AppState,
+                >(state.mssp_enclave.is_some()))
                 .route_layer(axum_middleware::from_fn_with_state(
                     state.license_status.clone(),
                     crate::middleware::license_state_extension,
@@ -3967,7 +4008,8 @@ pub fn create_router(state: AppState) -> Router {
         ));
     }
 
-    let app = app
+    #[cfg_attr(not(feature = "enterprise"), allow(unused_mut))]
+    let mut app = app
         // NAN-4930: explicit fallback so unmatched paths pass through the
         // layers below (Router::layer skips the implicit 404); an unknown
         // /api path then also gets the no-store default.
@@ -3976,7 +4018,21 @@ pub fn create_router(state: AppState) -> Router {
         .layer(axum_middleware::from_fn_with_state(
             ip_allowlist_state,
             ip_allowlist_middleware,
-        ))
+        ));
+
+    // Defense-in-depth cross-enclave Referer / X-Forwarded-Prefix / X-Nano-Enclave-Slug
+    // boundary enforcement (active ONLY when `mssp_enclave` is enabled). Layered outside
+    // fallback + IP allowlist + auth so cross-enclave probes are blocked immediately with
+    // zero DB/auth work while still receiving CORS, security headers, and request IDs.
+    #[cfg(feature = "enterprise")]
+    if let Some(ref rt) = state.mssp_enclave {
+        app = app.layer(axum_middleware::from_fn_with_state(
+            Arc::<str>::from(rt.config.enclave_slug.as_str()),
+            crate::middleware::mssp_enclave_isolation_middleware,
+        ));
+    }
+
+    let app = app
         // Sanitize framework-generated error responses (e.g. Json extractor rejections)
         .layer(axum_middleware::from_fn(
             crate::middleware::sanitize_error_responses,
@@ -4051,6 +4107,13 @@ fn build_cors_layer(config: &ApiConfig) -> CorsLayer {
             axum::http::header::HeaderName::from_static("x-request-id"),
             // NAN-5571: marks requests a pivt action made, for the audit log.
             axum::http::header::HeaderName::from_static("x-nano-origin"),
+            // MSSP enclave session hydration / embedded search headers.
+            axum::http::header::HeaderName::from_static("x-nano-enclave-slug"),
+            axum::http::header::HeaderName::from_static("x-nano-progressive-views"),
+            axum::http::header::HeaderName::from_static("x-nano-accept-async"),
+            axum::http::header::HeaderName::from_static("x-nano-cache-bypass"),
+            axum::http::header::HeaderName::from_static("x-nano-query-class"),
+            axum::http::header::HeaderName::from_static("x-nano-admission-wait"),
         ])
         .expose_headers([
             // Fable P2-11: expose byte-budget pagination truncation hint to cross-origin UIs.

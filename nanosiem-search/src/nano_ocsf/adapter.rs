@@ -473,23 +473,11 @@ pub fn query_uses_native_spool_syntax(query: &str) -> bool {
     let bytes = query.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut quote: Option<u8> = None;
     while i < len {
         let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < len {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
         if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            i += 1;
+            let close = nanosiem_core::query::scan_npl_quoted_end(bytes, i);
+            i = if close < len { close + 1 } else { len };
             continue;
         }
         let word_start = i == 0
@@ -882,7 +870,7 @@ pub fn compile_parsed_query_for_scope(
     let mut has_explicit_sort = false;
     let mut has_explicit_limit = false;
 
-    let deferred_base_where_saved = deferred_base_where.clone();
+    let mut deferred_base_where_saved = deferred_base_where.clone();
     if let Some(deferred_expr) = deferred_base_where {
         let where_cmd = Command::Where {
             condition: deferred_expr.clone(),
@@ -1113,6 +1101,11 @@ pub fn compile_parsed_query_for_scope(
         }
         post_stages.push(post_stage);
         i += 1;
+    }
+
+    rewrite_exact_ints_in_commands(&mut duckdb_stages);
+    if let Some(ref mut w) = deferred_base_where_saved {
+        rewrite_exact_ints_in_search_expr(w);
     }
 
     let mut plan = optimize_plan(NplPlan { search, stages });
@@ -1524,7 +1517,7 @@ pub(crate) fn scope_set_to_rbac_with_extra_non_2004_ids<S: SegmentMetaRef>(
     if signals_denied {
         for seg in segments {
             let meta = seg.segment_meta();
-            if tenant_filter.is_some_and(|t| meta.tenant_id != t) {
+            if tenant_filter.is_some_and(|t| !meta.tenant_id.eq_ignore_ascii_case(t)) {
                 continue;
             }
             if meta.class_uid != 2004 {
@@ -1536,11 +1529,21 @@ pub(crate) fn scope_set_to_rbac_with_extra_non_2004_ids<S: SegmentMetaRef>(
 
     // 2. Scan every loaded segment's `source_type_names` for exact/normalized matches and
     //    fail-closed unresolved/unknown source attribution.
-    let mut zero_explicitly_allowed_by_segment = false;
-    let source_restricted = !denied_names.is_empty();
+    //
+    // RC3 WS3 P0: Gate fail-closed denial of `source_type_id == 0`, `"unknown"`, empty, and
+    // unattributed legacy `source_type_id`s strictly on REAL per-source RBAC restrictions
+    // (`scope.is_artifact_restricted()` / `!scope.artifact_deny_set().is_empty()`), NOT the
+    // admin-only `audit:view` row-filter gate or `detections:view` (`signals_denied`)!
+    // - Internal `"audit"` always has a deterministic non-zero `source_type_id` and explicit
+    //   `"audit"`/`"audit_ocsf"` source attribution, so `has_row_denies` still blocks 100% of
+    //   `"audit"` rows without hiding unparsed (`0`) / `"unknown"` customer telemetry.
+    // - `signals_denied` only gates unambiguous internal signal sources and `class_uid == 2004`
+    //   detection findings, so unattributed non-2004 customer segments remain visible.
+    let has_row_denies = !denied_names.is_empty();
+    let per_source_restricted = scope.is_artifact_restricted();
     for seg in segments {
         let meta = seg.segment_meta();
-        if tenant_filter.is_some_and(|t| meta.tenant_id != t) {
+        if tenant_filter.is_some_and(|t| !meta.tenant_id.eq_ignore_ascii_case(t)) {
             continue;
         }
         for (&st_id, seg_name) in &meta.source_type_names {
@@ -1549,37 +1552,46 @@ pub(crate) fn scope_set_to_rbac_with_extra_non_2004_ids<S: SegmentMetaRef>(
             let denied_by_signals = signals_denied
                 && (is_unambiguous_detection_finding_source_name(&seg_lc)
                     || (meta.class_uid == 2004
-                        && is_detection_finding_source_name(&seg_lc)
+                        && (seg_lc.is_empty() || is_detection_finding_source_name(&seg_lc))
                         && !non_2004_source_type_ids.contains(&st_id)));
             let is_denied_name = denied_by_signals
-                || (source_restricted
+                || (has_row_denies
                     && (denied_names.contains(&seg_lc)
                         || denied_bases.contains(seg_base)
-                        || seg_lc.is_empty()
-                        || seg_lc == "unknown"
-                        || is_reserved_source_type(&seg_lc)));
+                        || is_reserved_source_type(&seg_lc)))
+                || (per_source_restricted && (seg_lc.is_empty() || seg_lc == "unknown"));
 
             if is_denied_name {
                 denied_ids.insert(st_id);
-            } else if st_id == 0 {
-                zero_explicitly_allowed_by_segment = true;
             }
         }
         // Fail-closed (Carbon-15 P1-4): if a segment contains ANY source_type_id without a
-        // valid attribution in `source_type_names`, deny that ID for source- or signals-restricted
-        // callers so unattributed non-zero IDs can never bypass RBAC.
-        if source_restricted || signals_denied {
+        // valid attribution in `source_type_names`, deny that ID when genuine per-source RBAC
+        // restrictions are active (or on `class_uid == 2004` segments under `signals_denied`,
+        // unless that ID is also used by a non-2004 segment in this tenant).
+        if per_source_restricted {
             for &st_id in &meta.source_type_ids {
                 if !meta.source_type_names.contains_key(&st_id) {
+                    denied_ids.insert(st_id);
+                }
+            }
+        } else if signals_denied && meta.class_uid == 2004 {
+            for &st_id in &meta.source_type_ids {
+                if !meta.source_type_names.contains_key(&st_id)
+                    && !non_2004_source_type_ids.contains(&st_id)
+                {
                     denied_ids.insert(st_id);
                 }
             }
         }
     }
 
-    // Default fail-closed for unattributed unknown events (`source_type_id == 0`, mirror of
-    // `UNRESOLVED_SOURCE_SENTINEL`) unless a segment explicitly mapped 0 to an allowed source.
-    if source_restricted && !zero_explicitly_allowed_by_segment {
+    // Default fail-closed for unattributed/unparsed events (`source_type_id == 0`, mirror of
+    // `UNRESOLVED_SOURCE_SENTINEL`) whenever genuine per-source RBAC restrictions are active.
+    // Fable P1 #4: NEVER exempt `0` based on a segment's `source_type_names[0]` entry because
+    // `SegmentWriter` keeps only the first source name for shared ID `0` (a segment with
+    // `vendor_x` rows followed by `hr_audit` rows all under ID `0` would otherwise leak!).
+    if per_source_restricted {
         denied_ids.insert(0);
     }
 
@@ -1594,10 +1606,11 @@ pub(crate) fn scope_set_to_rbac_with_extra_non_2004_ids<S: SegmentMetaRef>(
 /// Canonical fail-closed source-type deny predicate shared across all `nano_ocsf` modules
 /// (Carbon-15 P1-7) when `class_uid` is unknown/non-2004: enforces case-insensitive matching,
 /// `_ocsf` base-name equivalence, `signals_denied` for unambiguous internal detection findings,
-/// and fail-closed denial of empty / `"unknown"` / reserved source names for source-restricted
-/// callers. Call [`scope_denies_source_name_for_class`] whenever `class_uid` is available so
-/// `class_uid == 2004` `"findings"`/`"signal"`/`"nanosiem_detection"` are also denied under
-/// `signals_denied` without hiding non-2004 customer sources.
+/// and fail-closed denial of empty / `"unknown"` source names strictly for per-source-restricted
+/// callers (`scope.is_artifact_restricted()`), while always blocking reserved sentinels and
+/// explicit row denies (including `"audit"`). Call [`scope_denies_source_name_for_class`] whenever
+/// `class_uid` is available so `class_uid == 2004` `"findings"`/`"signal"`/`"nanosiem_detection"`
+/// are also denied under `signals_denied` without hiding non-2004 customer sources.
 pub(crate) fn scope_denies_source_name(scope: &ScopeSet, source_type: &str) -> bool {
     scope_denies_source_name_for_class(scope, source_type, 0)
 }
@@ -1612,16 +1625,18 @@ pub(crate) fn scope_denies_source_name_for_class(
     let lc = source_type.trim().to_ascii_lowercase();
     let signals_denied = scope.signals_denied();
     if signals_denied
-        && (lc.is_empty()
-            || is_unambiguous_detection_finding_source_name(&lc)
-            || (class_uid == 2004 && is_detection_finding_source_name(&lc)))
+        && (is_unambiguous_detection_finding_source_name(&lc)
+            || (class_uid == 2004 && (lc.is_empty() || is_detection_finding_source_name(&lc)))
+            || (class_uid == 0 && lc.is_empty()))
     {
         return true;
     }
     if !scope.is_restricted() {
         return false;
     }
-    if lc.is_empty() || lc == "unknown" || is_reserved_source_type(&lc) {
+    if is_reserved_source_type(&lc)
+        || (scope.is_artifact_restricted() && (lc.is_empty() || lc == "unknown"))
+    {
         return true;
     }
     let base = lc.strip_suffix("_ocsf").unwrap_or(lc.as_str());
@@ -5218,29 +5233,18 @@ fn rewrite_stddev_calls(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
-    let mut quote: Option<char> = None;
 
     while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let close = nanosiem_core::query::scan_npl_quoted_end(bytes, i);
+            let end = if close < bytes.len() { close + 1 } else { bytes.len() };
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
         let ch = input[i..].chars().next().unwrap();
         let ch_len = ch.len_utf8();
-        if let Some(q) = quote {
-            out.push(ch);
-            i += ch_len;
-            if ch == '\\' && i < bytes.len() {
-                let next_ch = input[i..].chars().next().unwrap();
-                out.push(next_ch);
-                i += next_ch.len_utf8();
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            out.push(ch);
-            i += ch_len;
-            continue;
-        }
         let prev_ok = i == 0
             || !(bytes[i - 1].is_ascii_alphanumeric()
                 || bytes[i - 1] == b'_'
@@ -5268,34 +5272,28 @@ fn rewrite_stddev_calls(input: &str) -> String {
 /// Extract and strip optional `max_match=N` from ANY position in a `rex` stage outside quotes
 /// so both `rex field=x max_match=0 "pat"` and `rex field=x "pat" max_match=0` parse cleanly.
 fn extract_rex_max_match(stage: &str) -> (String, Option<usize>) {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
+    let bytes = stage.as_bytes();
     let mut tokens = Vec::new();
     let mut cur = String::new();
-    for ch in stage.chars() {
-        if let Some(q) = quote {
-            cur.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let close = nanosiem_core::query::scan_npl_quoted_end(bytes, i);
+            let end = if close < bytes.len() { close + 1 } else { bytes.len() };
+            cur.push_str(&stage[i..end]);
+            i = end;
             continue;
         }
-        match ch {
-            '"' | '\'' => {
-                quote = Some(ch);
-                cur.push(ch);
+        let ch = stage[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
             }
-            c if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    tokens.push(std::mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(ch),
+        } else {
+            cur.push(ch);
         }
+        i += ch.len_utf8();
     }
     if !cur.is_empty() {
         tokens.push(cur);
@@ -5472,49 +5470,177 @@ fn extract_transaction_maxpause(stage: &str) -> Result<(String, Option<StdDurati
     Ok((kept.join(" "), maxpause))
 }
 
+fn is_pipe_stage_command_after_bytes(input: &str, pipe_idx: usize) -> bool {
+    let bytes = input.as_bytes();
+    let mut k = pipe_idx + 1;
+    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    let start = k;
+    while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+        k += 1;
+    }
+    if start == k {
+        return false;
+    }
+    // Must be followed by whitespace or end-of-input (NOT `/` like `/foo | stats/`).
+    if k < bytes.len() && !bytes[k].is_ascii_whitespace() {
+        return false;
+    }
+    matches!(
+        input[start..k].to_ascii_lowercase().as_str(),
+        "stats"
+            | "where"
+            | "eval"
+            | "table"
+            | "fields"
+            | "sort"
+            | "head"
+            | "tail"
+            | "dedup"
+            | "top"
+            | "rare"
+            | "rename"
+            | "rex"
+            | "regex"
+            | "timechart"
+            | "bin"
+            | "bucket"
+            | "eventstats"
+            | "streamstats"
+            | "prevalence"
+            | "fillnull"
+            | "join"
+            | "append"
+            | "spath"
+            | "mvexpand"
+            | "transaction"
+            | "reverse"
+            | "lookup"
+            | "risk"
+            | "search"
+            | "chart"
+            | "tree"
+            | "limit"
+            | "extract"
+            | "anomaly"
+            | "asof_join"
+    )
+}
+
+/// True iff `bytes[open_slash]` (`b'/'`) opens a complete `/pattern/flags` regex literal
+/// rather than an unquoted Unix/URL path such as `/admin | prevalence` or `/api/v1/users | stats`.
+fn looks_like_regex_literal_at_bytes(input: &str, open_slash: usize) -> bool {
+    let bytes = input.as_bytes();
+    if bytes.get(open_slash) != Some(&b'/') {
+        return false;
+    }
+    let mut i = open_slash + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if escaped {
+            escaped = false;
+            i += ch_len;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            i += ch_len;
+            continue;
+        }
+        // Only treat `|` as a pipeline stage boundary when preceded by whitespace AND followed by
+        // a known nPL pipe command + whitespace/EOF (so regexes like `/error | warning/` stay intact).
+        if ch == '|'
+            && i > open_slash + 1
+            && bytes[i - 1].is_ascii_whitespace()
+            && is_pipe_stage_command_after_bytes(input, i)
+        {
+            return false;
+        }
+        if ch == '/' {
+            // A URL scheme `http://` / `https://` (`://`) is never a closing regex delimiter,
+            // while `/error:/` and `/user:|pass:/` (single `/` after `:`) remain valid regexes.
+            if i > open_slash + 1 && bytes[i - 1] == b':' && bytes.get(i + 1) == Some(&b'/') {
+                return false;
+            }
+            let content = &input[open_slash + 1..i];
+            if content.is_empty() {
+                return false;
+            }
+            const UNIX_PREFIXES: &[&str] = &[
+                "var/", "etc/", "usr/", "home/", "tmp/", "opt/", "bin/", "sbin/", "lib/",
+                "proc/", "sys/", "dev/",
+            ];
+            if UNIX_PREFIXES.iter().any(|p| content.starts_with(p)) {
+                return false;
+            }
+            let mut j = i + ch_len;
+            let mut flag_count = 0usize;
+            while j < bytes.len()
+                && matches!(bytes[j], b'i' | b'g' | b'm' | b's' | b'u' | b'y')
+            {
+                flag_count += 1;
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return true;
+            }
+            let next = input[j..].chars().next().unwrap();
+            if next.is_whitespace() || matches!(next, '|' | ')' | ']' | ',' | ';') {
+                return true;
+            }
+            if flag_count == 0
+                && (next.is_alphanumeric() || matches!(next, '_' | '-' | '.' | '*'))
+            {
+                return false;
+            }
+            return true;
+        }
+        i += ch_len;
+    }
+    false
+}
+
 /// Split a query string on top-level `|` characters, ignoring quotes, `/regex/`, `(...)`, and `[...]`.
 fn split_top_level_pipes(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let chars: Vec<char> = input.chars().collect();
+    let bytes = input.as_bytes();
     let mut i = 0usize;
-    let mut quote: Option<char> = None;
     let mut in_regex = false;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
 
-    while i < chars.len() {
-        let ch = chars[i];
-        if let Some(q) = quote {
-            cur.push(ch);
-            if ch == '\\' && i + 1 < chars.len() {
-                i += 1;
-                cur.push(chars[i]);
-            } else if ch == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
         if in_regex {
             cur.push(ch);
-            if ch == '\\' && i + 1 < chars.len() {
-                i += 1;
-                cur.push(chars[i]);
+            i += ch_len;
+            if ch == '\\' && i < bytes.len() {
+                let next_ch = input[i..].chars().next().unwrap();
+                cur.push(next_ch);
+                i += next_ch.len_utf8();
             } else if ch == '/' {
                 in_regex = false;
             }
-            i += 1;
             continue;
         }
         match ch {
             '"' | '\'' => {
-                quote = Some(ch);
-                cur.push(ch);
+                let close = nanosiem_core::query::scan_npl_quoted_end(bytes, i);
+                let end = if close < bytes.len() { close + 1 } else { bytes.len() };
+                cur.push_str(&input[i..end]);
+                i = end;
+                continue;
             }
             '/' => {
                 let prev = cur.trim_end().chars().last();
-                if matches!(prev, Some('=' | '~')) {
+                if matches!(prev, Some('=' | '~'))
+                    && looks_like_regex_literal_at_bytes(input, i)
+                {
                     in_regex = true;
                 }
                 cur.push(ch);
@@ -5536,7 +5662,7 @@ fn split_top_level_pipes(input: &str) -> Vec<String> {
                 cur.push(ch);
             }
             '|' if paren_depth == 0 && bracket_depth == 0 => {
-                if chars.get(i + 1) == Some(&'|') {
+                if bytes.get(i + 1) == Some(&b'|') {
                     // Logical OR (`||`) inside eval expressions — NOT a pipe separator!
                     cur.push('|');
                     cur.push('|');
@@ -5547,7 +5673,7 @@ fn split_top_level_pipes(input: &str) -> Vec<String> {
             }
             _ => cur.push(ch),
         }
-        i += 1;
+        i += ch_len;
     }
     out.push(cur);
     out
@@ -5559,29 +5685,18 @@ fn rewrite_exists_calls(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len() + 8);
     let mut i = 0usize;
-    let mut quote: Option<char> = None;
 
     while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let close = nanosiem_core::query::scan_npl_quoted_end(bytes, i);
+            let end = if close < bytes.len() { close + 1 } else { bytes.len() };
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
         let ch = input[i..].chars().next().unwrap();
         let ch_len = ch.len_utf8();
-        if let Some(q) = quote {
-            out.push(ch);
-            i += ch_len;
-            if ch == '\\' && i < bytes.len() {
-                let next_ch = input[i..].chars().next().unwrap();
-                out.push(next_ch);
-                i += next_ch.len_utf8();
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-            out.push(ch);
-            i += ch_len;
-            continue;
-        }
         // Check for word boundary + `exists(` (case-insensitive).
         let prev_ok = i == 0
             || !(bytes[i - 1].is_ascii_alphanumeric()
@@ -5616,29 +5731,23 @@ fn extract_outer_time_modifiers(
     let mut latest_ms = None;
     let mut kept_parts = Vec::new();
 
-    // Tokenize on whitespace outside quotes/brackets while preserving escaped quotes cleanly.
+    // Tokenize on whitespace outside quotes/brackets honoring NAN-1157 trailing backslashes.
+    let bytes = search_head.as_bytes();
     let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
     let mut bracket_depth = 0usize;
     let mut tokens = Vec::new();
-    for ch in search_head.chars() {
-        if let Some(q) = quote {
-            cur.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let close = nanosiem_core::query::scan_npl_quoted_end(bytes, i);
+            let end = if close < bytes.len() { close + 1 } else { bytes.len() };
+            cur.push_str(&search_head[i..end]);
+            i = end;
             continue;
         }
+        let ch = search_head[i..].chars().next().unwrap();
         match ch {
-            '"' | '\'' => {
-                quote = Some(ch);
-                cur.push(ch);
-            }
             '[' => {
                 bracket_depth += 1;
                 cur.push(ch);
@@ -5654,6 +5763,7 @@ fn extract_outer_time_modifiers(
             }
             _ => cur.push(ch),
         }
+        i += ch.len_utf8();
     }
     if !cur.is_empty() {
         tokens.push(cur);
@@ -5882,40 +5992,109 @@ fn concept_to_filter_expr(
             value: String::new(),
         },
     ]);
+    let unset_action_id = FilterExpr::Or(vec![
+        FilterExpr::Compare {
+            field: "action_id".to_string(),
+            op: CmpOp::Eq,
+            value: "0".to_string(),
+        },
+        FilterExpr::Compare {
+            field: "action_id".to_string(),
+            op: CmpOp::Eq,
+            value: String::new(),
+        },
+    ]);
     match concept {
-        Concept::Blocked => Some(FilterExpr::Or(vec![
-            FilterExpr::InSet {
-                field: "disposition_id".to_string(),
-                values: Arc::new(
-                    ["2", "3", "4", "6", "25", "26"]
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect(),
-                ),
-            },
-            FilterExpr::And(vec![
-                unset_disposition,
-                FilterExpr::Compare {
-                    field: "action_id".to_string(),
-                    op: CmpOp::Eq,
-                    value: "2".to_string(),
+        Concept::Blocked => {
+            let blocked_labels: Arc<Vec<String>> = Arc::new(
+                [
+                    "deny",
+                    "denied",
+                    "block",
+                    "blocked",
+                    "drop",
+                    "dropped",
+                    "reject",
+                    "rejected",
+                    "prevented",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            );
+            Some(FilterExpr::Or(vec![
+                FilterExpr::InSet {
+                    field: "disposition_id".to_string(),
+                    values: Arc::new(
+                        ["2", "3", "4", "6", "25", "26"]
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect(),
+                    ),
                 },
-            ]),
-        ])),
-        Concept::Allowed => Some(FilterExpr::Or(vec![
-            FilterExpr::InSet {
-                field: "disposition_id".to_string(),
-                values: Arc::new(["1", "8"].into_iter().map(str::to_string).collect()),
-            },
-            FilterExpr::And(vec![
-                unset_disposition,
-                FilterExpr::Compare {
-                    field: "action_id".to_string(),
-                    op: CmpOp::Eq,
-                    value: "1".to_string(),
+                FilterExpr::And(vec![
+                    unset_disposition.clone(),
+                    FilterExpr::Compare {
+                        field: "action_id".to_string(),
+                        op: CmpOp::Eq,
+                        value: "2".to_string(),
+                    },
+                ]),
+                // Empirical RC-4: when neither `disposition_id` nor `action_id` is set,
+                // match native OCSF `action` or legacy `activity_name` text labels so
+                // events with `action="Denied"` (without numeric IDs) are not dropped.
+                FilterExpr::And(vec![
+                    unset_disposition,
+                    unset_action_id,
+                    FilterExpr::Or(vec![
+                        FilterExpr::InSet {
+                            field: "action".to_string(),
+                            values: Arc::clone(&blocked_labels),
+                        },
+                        FilterExpr::InSet {
+                            field: "activity_name".to_string(),
+                            values: blocked_labels,
+                        },
+                    ]),
+                ]),
+            ]))
+        }
+        Concept::Allowed => {
+            let allowed_labels: Arc<Vec<String>> = Arc::new(
+                ["allow", "allowed", "permit", "permitted", "accept", "accepted"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            );
+            Some(FilterExpr::Or(vec![
+                FilterExpr::InSet {
+                    field: "disposition_id".to_string(),
+                    values: Arc::new(["1", "8"].into_iter().map(str::to_string).collect()),
                 },
-            ]),
-        ])),
+                FilterExpr::And(vec![
+                    unset_disposition.clone(),
+                    FilterExpr::Compare {
+                        field: "action_id".to_string(),
+                        op: CmpOp::Eq,
+                        value: "1".to_string(),
+                    },
+                ]),
+                FilterExpr::And(vec![
+                    unset_disposition,
+                    unset_action_id,
+                    FilterExpr::Or(vec![
+                        FilterExpr::InSet {
+                            field: "action".to_string(),
+                            values: Arc::clone(&allowed_labels),
+                        },
+                        FilterExpr::InSet {
+                            field: "activity_name".to_string(),
+                            values: allowed_labels,
+                        },
+                    ]),
+                ]),
+            ]))
+        }
         _ => None,
     }
 }
@@ -6124,23 +6303,39 @@ impl CompileCtx {
         if !self.post_aggregation
             && !self.derived_fields.contains(trimmed)
             && !self.derived_fields.contains(resolved.as_str())
-            && matches!(
+        {
+            if matches!(
                 trimmed,
                 "prevalence_dest_ip" | "prevalence_dest_domain" | "prevalence_process_hash"
-            )
-            && resolved != trimmed
-        {
-            stages.push(PipeStage::Eval {
-                target: resolved.clone(),
-                expr: EvalExpr::FuncCall {
-                    name: "coalesce".to_string(),
-                    args: vec![
-                        EvalExpr::Field(resolved.clone()),
-                        EvalExpr::Field(trimmed.to_string()),
-                    ],
-                },
-            });
-            self.derived_fields.insert(resolved.clone());
+            ) && resolved != trimmed
+            {
+                stages.push(PipeStage::Eval {
+                    target: resolved.clone(),
+                    expr: EvalExpr::FuncCall {
+                        name: "coalesce".to_string(),
+                        args: vec![
+                            EvalExpr::Field(resolved.clone()),
+                            EvalExpr::Field(trimmed.to_string()),
+                        ],
+                    },
+                });
+                self.derived_fields.insert(resolved.clone());
+            } else if trimmed.eq_ignore_ascii_case("action") && resolved == "action" {
+                // Empirical RC-4: native OCSF `action` takes priority over legacy UDM
+                // `activity_name`, while still coalescing `activity_name` for sources that
+                // only populate `activity_name` (e.g. `conduit_proxy`, `windows_sysmon`).
+                stages.push(PipeStage::Eval {
+                    target: resolved.clone(),
+                    expr: EvalExpr::FuncCall {
+                        name: "coalesce".to_string(),
+                        args: vec![
+                            EvalExpr::Field("action".to_string()),
+                            EvalExpr::Field("activity_name".to_string()),
+                        ],
+                    },
+                });
+                self.derived_fields.insert(resolved.clone());
+            }
         }
         resolved
     }
@@ -6224,6 +6419,20 @@ impl CompileCtx {
                     let stripped = t.trim_matches('*');
                     if stripped.is_empty() {
                         Ok(FilterExpr::True)
+                    } else if !stripped.contains(['*', '?'])
+                        && uuid::Uuid::parse_str(stripped).is_ok()
+                    {
+                        // Empirical RC-1: match UI-displayed `_id` (UUIDv8) directly alongside
+                        // full-text keyword scan so segments whose `metadata.uid` holds a vendor
+                        // ID are never pruned when searching a copied event ID.
+                        Ok(FilterExpr::Or(vec![
+                            FilterExpr::Compare {
+                                field: "_id".to_string(),
+                                op: CmpOp::Eq,
+                                value: stripped.to_string(),
+                            },
+                            FilterExpr::Keyword(stripped.to_string()),
+                        ]))
                     } else {
                         Ok(FilterExpr::Keyword(stripped.to_string()))
                     }
@@ -6272,9 +6481,8 @@ impl CompileCtx {
                             let candidates = self.resolve_filter_fields(field, in_where);
                             for val in rest {
                                 for cand in &candidates {
-                                    branches.push(compile_single_field_cmp(
+                                    branches.push(compile_single_field_exact_eq(
                                         cand.as_ref(),
-                                        Comparator::Eq,
                                         val,
                                     )?);
                                 }
@@ -6292,11 +6500,7 @@ impl CompileCtx {
                 let mut branches = Vec::with_capacity(values.len() * candidates.len());
                 for val in values {
                     for cand in &candidates {
-                        branches.push(compile_single_field_cmp(
-                            cand.as_ref(),
-                            Comparator::Eq,
-                            val,
-                        )?);
+                        branches.push(compile_single_field_exact_eq(cand.as_ref(), val)?);
                     }
                 }
                 let positive = combine_or(branches);
@@ -6483,12 +6687,23 @@ impl CompileCtx {
             "match" | "regex_match" => {
                 let field = extract_field_arg(args.first())?;
                 let pat = extract_string_arg(args.get(1))?;
-                self.compile_field_filter(
-                    field,
-                    Comparator::Regex,
-                    &CoreValue::Regex(pat),
-                    in_where,
-                )
+                // Match ClickHouse `match()`, `docs/user-guide/search.md:449`, Gear-1 eval,
+                // and Gear-2 DuckDB: `match(field, "re")` is case-sensitive unless the
+                // pattern explicitly opts in with `(?i)`.
+                let candidates = self.resolve_filter_fields(field, in_where);
+                let mut branches = Vec::with_capacity(candidates.len());
+                for c in candidates {
+                    branches.push(FilterExpr::Compare {
+                        field: c.into_owned(),
+                        op: CmpOp::Regex,
+                        value: pat.clone(),
+                    });
+                }
+                Ok(if branches.len() == 1 {
+                    branches.pop().unwrap()
+                } else {
+                    FilterExpr::Or(branches)
+                })
             }
             "in" => {
                 let field = extract_field_arg(args.first())?;
@@ -6543,22 +6758,33 @@ impl CompileCtx {
             }
             "is_private_ip" | "isprivateip" | "is_rfc1918" => {
                 let field = self.resolve_field(extract_field_arg(args.first())?);
-                Ok(combine_or(vec![
+                let mut branches = vec![
                     ip_cidr_to_filter(&field, "10.0.0.0/8")?,
                     ip_cidr_to_filter(&field, "172.16.0.0/12")?,
                     ip_cidr_to_filter(&field, "192.168.0.0/16")?,
                     ip_cidr_to_filter(&field, "127.0.0.0/8")?,
-                ]))
+                ];
+                if is_ip_field(&field) {
+                    branches.push(ip_cidr_to_filter(&field, "::1/128")?);
+                    branches.push(ip_cidr_to_filter(&field, "fc00::/7")?);
+                    branches.push(ip_cidr_to_filter(&field, "fe80::/10")?);
+                } else {
+                    branches.push(FilterExpr::Compare {
+                        field,
+                        op: CmpOp::RegexIgnoreCase,
+                        value: PRIVATE_IPV6_REGEX.to_string(),
+                    });
+                }
+                Ok(combine_or(branches))
             }
             "is_public_ip" | "ispublicip" => {
                 let field = self.resolve_field(extract_field_arg(args.first())?);
                 if is_ip_field(&field) {
                     Ok(FilterExpr::And(vec![
-                        FilterExpr::Compare {
-                            field: field.clone(),
-                            op: CmpOp::Neq,
-                            value: String::new(),
-                        },
+                        combine_or(vec![
+                            ip_cidr_to_filter(&field, "0.0.0.0/0")?,
+                            ip_cidr_to_filter(&field, "::/0")?,
+                        ]),
                         FilterExpr::Not(Box::new(combine_or(vec![
                             ip_cidr_to_filter(&field, "10.0.0.0/8")?,
                             ip_cidr_to_filter(&field, "172.16.0.0/12")?,
@@ -6566,6 +6792,12 @@ impl CompileCtx {
                             ip_cidr_to_filter(&field, "127.0.0.0/8")?,
                             ip_cidr_to_filter(&field, "169.254.0.0/16")?,
                             ip_cidr_to_filter(&field, "0.0.0.0/8")?,
+                            ip_cidr_to_filter(&field, "::1/128")?,
+                            ip_cidr_to_filter(&field, "::/128")?,
+                            ip_cidr_to_filter(&field, "fc00::/7")?,
+                            ip_cidr_to_filter(&field, "fe80::/10")?,
+                            ip_cidr_to_filter(&field, "ff00::/8")?,
+                            ip_cidr_to_filter(&field, "2001:db8::/32")?,
                         ]))),
                     ]))
                 } else {
@@ -6575,11 +6807,18 @@ impl CompileCtx {
                             op: CmpOp::Neq,
                             value: String::new(),
                         },
-                        FilterExpr::Not(Box::new(FilterExpr::Compare {
-                            field,
-                            op: CmpOp::Regex,
-                            value: PRIVATE_IPV4_REGEX.to_string(),
-                        })),
+                        FilterExpr::Not(Box::new(combine_or(vec![
+                            FilterExpr::Compare {
+                                field: field.clone(),
+                                op: CmpOp::Regex,
+                                value: PRIVATE_IPV4_REGEX.to_string(),
+                            },
+                            FilterExpr::Compare {
+                                field,
+                                op: CmpOp::RegexIgnoreCase,
+                                value: NON_PUBLIC_IPV6_REGEX.to_string(),
+                            },
+                        ]))),
                     ]))
                 }
             }
@@ -7057,13 +7296,15 @@ impl CompileCtx {
                     return Ok(false);
                 }
                 self.materialize_legacy_prevalence_aliases_for_aggs(aggregations, stages);
-                let aggs = self.compile_aggregations(aggregations)?;
                 let by: Vec<String> = group_by
                     .as_ref()
                     .into_iter()
                     .flatten()
                     .map(|g| self.materialize_legacy_prevalence_alias_if_needed(g, stages))
                     .collect();
+                let mut disambig = aggregations.clone();
+                Aggregation::disambiguate_default_aliases_against(&mut disambig, &by);
+                let aggs = self.compile_aggregations(&disambig)?;
                 self.register_stats_outputs(&aggs, &by);
                 self.post_aggregation = true;
                 stages.push(PipeStage::Stats { aggs, by });
@@ -7417,14 +7658,24 @@ impl CompileCtx {
                     return Ok(false);
                 }
                 let mut compiled_evals = Vec::with_capacity(assignments.len());
+                let mut newly_derived: Vec<String> = Vec::new();
                 for a in assignments {
                     match self.compile_eval_expr(&a.expression) {
-                        Ok(expr) => compiled_evals.push((a.field.clone(), expr)),
-                        Err(_) => return Ok(false),
+                        Ok(expr) => {
+                            if self.derived_fields.insert(a.field.clone()) {
+                                newly_derived.push(a.field.clone());
+                            }
+                            compiled_evals.push((a.field.clone(), expr));
+                        }
+                        Err(_) => {
+                            for name in newly_derived {
+                                self.derived_fields.remove(&name);
+                            }
+                            return Ok(false);
+                        }
                     }
                 }
                 for (target, expr) in compiled_evals {
-                    self.derived_fields.insert(target.clone());
                     stages.push(PipeStage::Eval { target, expr });
                 }
             }
@@ -7872,6 +8123,54 @@ impl CompileCtx {
 
 const PRIVATE_IPV4_REGEX: &str =
     r"^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|0\.)";
+const PRIVATE_IPV6_REGEX: &str = r"^(::1$|(0{1,4}:){7}0{0,3}1$|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:|::ffff:(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|0\.))";
+const NON_PUBLIC_IPV6_REGEX: &str = r"^(::1?$|(0{1,4}:){7}0{0,3}[01]$|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:|ff[0-9a-f]{2}:|2001:0?db8:|::ffff:(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|0\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|192\.0\.0\.|192\.0\.2\.|198\.1[89]\.|198\.51\.100\.|203\.0\.113\.|22[4-9]\.|2[3-5][0-9]\.))";
+
+/// Hostname fields that support short-hostname equality matching against FQDNs
+/// (`device.hostname="ws-fin-011"` matches both `"ws-fin-011"` and `"ws-fin-011.corp.local"`),
+/// mirroring ClickHouse `hostname_equality_expands` (NAN-2361).
+pub(super) fn is_hostname_equality_field(field: &str) -> bool {
+    matches!(
+        field,
+        "device.hostname"
+            | "src_endpoint.hostname"
+            | "dst_endpoint.hostname"
+            | "observer.hostname"
+            | "actor.device.hostname"
+            | "endpoint.hostname"
+            | "hostname"
+            | "host"
+            | "src_host"
+            | "dest_host"
+            | "dvc"
+            | "dvc_host"
+    )
+}
+
+pub(super) fn short_hostname_equality_expands(field: &str, literal: &str) -> bool {
+    !literal.is_empty()
+        && !literal.contains(['.', '*', '?', ' ', '\t', '\n', '\r'])
+        && literal.parse::<std::net::IpAddr>().is_err()
+        && is_hostname_equality_field(field)
+}
+
+fn expand_short_hostname_positive(field: &str, raw_val: &str) -> Option<FilterExpr> {
+    if !short_hostname_equality_expands(field, raw_val) {
+        return None;
+    }
+    Some(combine_or(vec![
+        FilterExpr::Compare {
+            field: field.to_string(),
+            op: CmpOp::Eq,
+            value: raw_val.to_string(),
+        },
+        FilterExpr::Compare {
+            field: field.to_string(),
+            op: CmpOp::RegexIgnoreCase,
+            value: format!("^{}\\.", escape_regex_literal(raw_val)),
+        },
+    ]))
+}
 
 /// Expand parser `match_values` aliases (`okta_system_log` -> `okta`, `zeek_dns` -> `zeek` +
 /// `class_uid=4003`, `slack_access` -> `slack_access_log`, `*_ocsf` -> base slug) when filtering
@@ -7974,6 +8273,28 @@ pub fn expand_source_type_alias_positive(field: &str, raw_val: &str) -> Option<F
     }
 }
 
+/// Exact literal equality for `SearchExpr::InList` (P0-4): NEVER expands `"*"` to field
+/// existence or `*`/`?` to wildcards so `nplExactEquals` / `field IN ("*")` matches literal `"*"`.
+fn compile_single_field_exact_eq(field: &str, value: &CoreValue) -> Result<FilterExpr, String> {
+    let raw_val = canonical_value_for_field(field, value);
+    match value {
+        CoreValue::Regex(pat) => Ok(regex_to_compare(field, pat)),
+        _ => {
+            if let Some(expanded) = expand_source_type_alias_positive(field, &raw_val) {
+                return Ok(expanded);
+            }
+            if let Some(expanded) = expand_short_hostname_positive(field, &raw_val) {
+                return Ok(expanded);
+            }
+            Ok(FilterExpr::Compare {
+                field: field.to_string(),
+                op: CmpOp::Eq,
+                value: raw_val,
+            })
+        }
+    }
+}
+
 fn compile_single_field_cmp(
     field: &str,
     op: Comparator,
@@ -8017,6 +8338,9 @@ fn compile_single_field_cmp(
                 if let Some(expanded) = expand_source_type_alias_positive(field, &raw_val) {
                     return Ok(expanded);
                 }
+                if let Some(expanded) = expand_short_hostname_positive(field, &raw_val) {
+                    return Ok(expanded);
+                }
                 Ok(FilterExpr::Compare {
                     field: field.to_string(),
                     op: CmpOp::Eq,
@@ -8028,6 +8352,9 @@ fn compile_single_field_cmp(
             CoreValue::Regex(pat) => Ok(FilterExpr::Not(Box::new(regex_to_compare(field, pat)))),
             _ => {
                 if let Some(expanded) = expand_source_type_alias_positive(field, &raw_val) {
+                    return Ok(FilterExpr::Not(Box::new(expanded)));
+                }
+                if let Some(expanded) = expand_short_hostname_positive(field, &raw_val) {
                     return Ok(FilterExpr::Not(Box::new(expanded)));
                 }
                 Ok(FilterExpr::Compare {
@@ -8127,8 +8454,8 @@ fn glob_to_filter(field: &str, glob: &str) -> FilterExpr {
         }
     }
 
-    let mut re = String::with_capacity(glob.len() + 8);
-    re.push('^');
+    let mut re = String::with_capacity(glob.len() + 12);
+    re.push_str("(?s)^");
     for ch in glob.chars() {
         match ch {
             '*' => re.push_str(".*"),
@@ -8144,8 +8471,8 @@ fn glob_to_filter(field: &str, glob: &str) -> FilterExpr {
     }
 }
 
-/// Convert a SQL `LIKE` pattern (`%` / `_`, with `\` escape) into `ContainsIgnoreCase` or
-/// anchored `RegexIgnoreCase`.
+/// Convert a SQL `LIKE` pattern (`%` / `_`, with `\%`, `\_`, `\\` escapes) into `ContainsIgnoreCase`
+/// or anchored dotall `RegexIgnoreCase`, preserving lone Windows backslashes literally.
 fn like_to_filter(field: &str, pattern: &str) -> FilterExpr {
     if pattern.len() >= 2 && pattern.starts_with('%') && pattern.ends_with('%') {
         let inner = &pattern[1..pattern.len() - 1];
@@ -8165,14 +8492,19 @@ fn like_to_filter(field: &str, pattern: &str) -> FilterExpr {
         }
     }
 
-    let mut re = String::with_capacity(pattern.len() + 8);
-    re.push('^');
+    let mut re = String::with_capacity(pattern.len() + 12);
+    re.push_str("(?s)^");
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => {
-                if let Some(next) = chars.next() {
-                    push_escaped_regex_char(&mut re, next);
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '%' | '_' | '\\') {
+                        chars.next();
+                        push_escaped_regex_char(&mut re, next);
+                    } else {
+                        re.push_str(r"\\");
+                    }
                 } else {
                     re.push_str(r"\\");
                 }
@@ -8236,20 +8568,12 @@ fn lossy_int_literals(text: &str) -> Result<HashMap<u64, String>, String> {
     let b = text.as_bytes();
     let mut out: HashMap<u64, String> = HashMap::new();
     let mut exact_bits: HashSet<u64> = HashSet::new();
-    let mut quote: Option<u8> = None;
     let mut i = 0usize;
     while i < b.len() {
         let c = b[i];
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
         if c == b'"' || c == b'\'' {
-            quote = Some(c);
-            i += 1;
+            let close = nanosiem_core::query::scan_npl_quoted_end(b, i);
+            i = if close < b.len() { close + 1 } else { b.len() };
             continue;
         }
         let prev_ident = i > 0 && (b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'.'));
@@ -8309,11 +8633,106 @@ impl Drop for ExactIntLiteralsGuard {
     }
 }
 
-fn exact_int_literal(n: f64) -> Option<String> {
+pub(super) fn exact_int_literal(n: f64) -> Option<String> {
     if n.fract() != 0.0 || n.abs() < 9_007_199_254_740_992.0 {
         return None;
     }
     EXACT_INT_LITERALS.with(|t| t.borrow().get(&n.to_bits()).cloned())
+}
+
+/// Preserve exact >2^53 integer literals (e.g. `9007199254740993`) in `duckdb_stages` and
+/// `deferred_base_where` before `ExactIntLiteralsGuard` drops at the end of query compilation
+/// (Empirical RC-5a). Comparison operands in `Where`/`Search` are converted to their exact digit
+/// strings so DuckDB compiles exact `HUGEINT` comparisons instead of lossy `DOUBLE` casts.
+fn rewrite_exact_ints_in_value(val: &mut CoreValue) {
+    if let CoreValue::Number(n) = val {
+        if let Some(exact) = exact_int_literal(*n) {
+            *val = CoreValue::String(exact);
+        }
+    }
+}
+
+fn rewrite_exact_ints_in_eval_expr(expr: &mut EvalExpression) {
+    match expr {
+        EvalExpression::Field(_) | EvalExpression::Literal(_) => {}
+        EvalExpression::BinaryOp { left, op, right } => {
+            if matches!(
+                op,
+                BinaryOperator::Eq
+                    | BinaryOperator::Ne
+                    | BinaryOperator::Lt
+                    | BinaryOperator::Lte
+                    | BinaryOperator::Gt
+                    | BinaryOperator::Gte
+            ) {
+                if let EvalExpression::Literal(v) = left.as_mut() {
+                    rewrite_exact_ints_in_value(v);
+                }
+                if let EvalExpression::Literal(v) = right.as_mut() {
+                    rewrite_exact_ints_in_value(v);
+                }
+            }
+            rewrite_exact_ints_in_eval_expr(left);
+            rewrite_exact_ints_in_eval_expr(right);
+        }
+        EvalExpression::FunctionCall { name, args } => {
+            if name.eq_ignore_ascii_case("in") {
+                for a in args.iter_mut().skip(1) {
+                    if let EvalExpression::Literal(v) = a {
+                        rewrite_exact_ints_in_value(v);
+                    }
+                }
+            }
+            for a in args {
+                rewrite_exact_ints_in_eval_expr(a);
+            }
+        }
+    }
+}
+
+fn rewrite_exact_ints_in_search_expr(expr: &mut SearchExpr) {
+    match expr {
+        SearchExpr::FieldFilter { value, .. } | SearchExpr::FunctionFilter { value, .. } => {
+            rewrite_exact_ints_in_value(value);
+        }
+        SearchExpr::InList { values, .. } | SearchExpr::IocMatch { values, .. } => {
+            for v in values {
+                rewrite_exact_ints_in_value(v);
+            }
+        }
+        SearchExpr::FieldFunctionFilter { function, .. }
+        | SearchExpr::BooleanFunction(function)
+        | SearchExpr::EvalPredicate(function) => {
+            rewrite_exact_ints_in_eval_expr(function);
+        }
+        SearchExpr::LiteralComparison { right, .. } => rewrite_exact_ints_in_value(right),
+        SearchExpr::And(l, r) | SearchExpr::Or(l, r) => {
+            rewrite_exact_ints_in_search_expr(l);
+            rewrite_exact_ints_in_search_expr(r);
+        }
+        SearchExpr::Not(inner) | SearchExpr::Group(inner) => {
+            rewrite_exact_ints_in_search_expr(inner);
+        }
+        SearchExpr::Keyword(_) | SearchExpr::InSubsearch { .. } => {}
+    }
+}
+
+fn rewrite_exact_ints_in_commands(cmds: &mut [Command]) {
+    let has_any = EXACT_INT_LITERALS.with(|t| !t.borrow().is_empty());
+    if !has_any {
+        return;
+    }
+    for cmd in cmds {
+        match cmd {
+            Command::Where { condition } => rewrite_exact_ints_in_search_expr(condition),
+            Command::Eval { assignments } => {
+                for a in assignments {
+                    rewrite_exact_ints_in_eval_expr(&mut a.expression);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn value_to_canonical_string(value: &CoreValue) -> String {
@@ -10172,7 +10591,7 @@ mod tests {
         let secret_id = 4242u16; // Custom segment-assigned ID that differs from hash!
         let seg_sysmon = build_test_segment("windows_sysmon_ocsf", sysmon_id, 1007);
         let seg_secret = build_test_segment("hr_audit_ocsf", secret_id, 3002);
-        let segs = vec![seg_sysmon, seg_secret];
+        let segs = vec![Arc::clone(&seg_sysmon), Arc::clone(&seg_secret)];
 
         // Unrestricted scope allows everything.
         let open = scope_set_to_rbac(&ScopeSet::unrestricted(), &segs);
@@ -10195,6 +10614,70 @@ mod tests {
         assert!(!rbac.allows(deterministic_source_type_id("hr_audit_ocsf")));
         assert!(!rbac.allows(0));
         assert!(rbac.allows(sysmon_id));
+
+        // RC3 WS3 P0: Non-admin analyst WITHOUT `audit:view` (and even WITHOUT `detections:view`)
+        // who has ZERO per-source RBAC restrictions (`compose_viewer_scope(&unrestricted, false)`)
+        // MUST STILL see `source_type_id == 0` ("unknown"/unparsed) and unattributed non-2004
+        // segments, while NEVER seeing `"audit"` logs or internal detection findings!
+        let audit_id = deterministic_source_type_id("audit");
+        let seg_audit = build_test_segment("audit", audit_id, 6003);
+        let seg_unknown = build_test_segment("unknown", 0, 0);
+        let segs_with_audit = vec![seg_sysmon, seg_secret, seg_audit, seg_unknown];
+
+        let non_admin_no_per_source =
+            nanosiem_core::auth::compose_viewer_scope(&ScopeSet::unrestricted(), false)
+                .with_signals_denied(true);
+        assert!(non_admin_no_per_source.is_restricted());
+        assert!(!non_admin_no_per_source.is_artifact_restricted());
+
+        let non_admin_rbac = scope_set_to_rbac(&non_admin_no_per_source, &segs_with_audit);
+        assert!(
+            non_admin_rbac.allows(0),
+            "non-admin without per-source restrictions must see source_type_id == 0 ('unknown')"
+        );
+        assert!(
+            !scope_denies_source_name_for_class(&non_admin_no_per_source, "unknown", 0),
+            "non-admin without per-source restrictions must see 'unknown' source name"
+        );
+        assert!(
+            !non_admin_rbac.allows(audit_id),
+            "non-admin without audit:view MUST NEVER see 'audit' logs"
+        );
+        assert!(
+            !non_admin_rbac.allows(deterministic_source_type_id("audit_ocsf")),
+            "non-admin without audit:view MUST NEVER see 'audit_ocsf' logs"
+        );
+        assert!(
+            scope_denies_source_name_for_class(&non_admin_no_per_source, "audit", 6003),
+            "non-admin without audit:view MUST deny 'audit' source name"
+        );
+        assert!(
+            !non_admin_rbac.allows(deterministic_source_type_id("detection_finding")),
+            "caller without detections:view MUST NEVER see internal detection findings"
+        );
+
+        // Non-admin WITH genuine per-source restriction (`hr_audit`) MUST STILL fail closed on 0 & unknown!
+        let non_admin_with_per_source = nanosiem_core::auth::compose_viewer_scope(
+            &ScopeSet::from_denied(BTreeSet::from(["hr_audit".to_string()])),
+            false,
+        );
+        assert!(non_admin_with_per_source.is_artifact_restricted());
+        let restricted_rbac = scope_set_to_rbac(&non_admin_with_per_source, &segs_with_audit);
+        assert!(!restricted_rbac.allows(0), "genuine per-source deny MUST fail closed on 0");
+        assert!(!restricted_rbac.allows(secret_id));
+        assert!(!restricted_rbac.allows(audit_id));
+        assert!(restricted_rbac.allows(sysmon_id));
+
+        // Fable P1 #4: even when a segment maps `source_type_id == 0` to an allowed hint
+        // (`"vendor_x"`), genuine per-source RBAC MUST STILL deny `0` fail-closed because
+        // `SegmentWriter` stores only the first source name for shared unparsed ID `0`.
+        let seg_zero_vendor = build_test_segment("vendor_x", 0, 1007);
+        let restricted_zero_rbac =
+            scope_set_to_rbac(&non_admin_with_per_source, &[seg_zero_vendor]);
+        assert!(
+            !restricted_zero_rbac.allows(0),
+            "per-source restricted caller MUST fail closed on st_id=0 even when segment names 0 as an allowed hint"
+        );
     }
 
     #[test]
@@ -13277,5 +13760,120 @@ mod tests {
             .filter(|s| matches!(s, PipeStage::Head(_)))
             .count();
         assert_eq!(post_stats_heads, 1);
+    }
+
+    #[test]
+    fn rc3_ws2_adapter_scanners_in_list_dotall_like_hostname_and_aliases() {
+        let now_ms = 1_770_000_000_000i64;
+
+        // 1. Pre-parse scanners handle trailing-backslash Windows paths and `/admin | prevalence`.
+        let (cleaned_q, earliest, _) = extract_outer_time_modifiers(
+            r#"file.path="C:\Windows\System32\" earliest=-7d"#,
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(cleaned_q.trim(), r#"file.path="C:\Windows\System32\""#);
+        assert!(earliest.is_some(), "earliest=-7d must be extracted after trailing backslash");
+
+        let pipes_win = split_top_level_pipes(r#"file.path="C:\Windows\System32\" | stats count"#);
+        assert_eq!(pipes_win.len(), 2, "trailing backslash must not swallow pipe: {pipes_win:?}");
+
+        let pipes_path = split_top_level_pipes("http_request.url.path=/admin | prevalence enrich=true");
+        assert_eq!(pipes_path.len(), 2, "unquoted /admin must not swallow pipe: {pipes_path:?}");
+        let pipes_path_url =
+            split_top_level_pipes(r#"http_request.url.path=/admin | where url="https://example.com""#);
+        assert_eq!(
+            pipes_path_url.len(),
+            2,
+            "unquoted /admin followed by https:// must not swallow pipe: {pipes_path_url:?}"
+        );
+        // Valid regexes containing ` | ` or trailing `:` must NOT be split!
+        assert_eq!(
+            split_top_level_pipes("message=/error | warning/"),
+            vec!["message=/error | warning/"]
+        );
+        assert_eq!(
+            split_top_level_pipes("message=/user:|pass:/"),
+            vec!["message=/user:|pass:/"]
+        );
+        assert_eq!(
+            split_top_level_pipes("message=/error:/ | stats count"),
+            vec!["message=/error:/ ", " stats count"]
+        );
+
+        // 1b. Public/private IPv4-mapped IPv6 (`::ffff:8.8.8.8` vs `::ffff:10.0.0.1`) & anchored `::1`.
+        let compiled_pub = compile_core_query("* | where is_public_ip(unmapped.ip)", None, now_ms).unwrap();
+        let cf_pub = nano_spool::query::npl::CiCompiledFilter::compile(&compiled_pub.plan.scan_filter).unwrap();
+        assert!(cf_pub.eval_json(&serde_json::json!({"unmapped.ip": "::ffff:8.8.8.8"})));
+        assert!(!cf_pub.eval_json(&serde_json::json!({"unmapped.ip": "::ffff:10.0.0.1"})));
+        assert!(!cf_pub.eval_json(&serde_json::json!({"unmapped.ip": "::1"})));
+        assert!(!cf_pub.eval_json(&serde_json::json!({"unmapped.ip": "::"})));
+        assert!(!cf_pub.eval_json(&serde_json::json!({"unmapped.ip": "2001:db8::1"})));
+
+        let compiled_priv = compile_core_query("* | where is_private_ip(unmapped.ip)", None, now_ms).unwrap();
+        let cf_priv = nano_spool::query::npl::CiCompiledFilter::compile(&compiled_priv.plan.scan_filter).unwrap();
+        assert!(cf_priv.eval_json(&serde_json::json!({"unmapped.ip": "::ffff:10.0.0.1"})));
+        assert!(!cf_priv.eval_json(&serde_json::json!({"unmapped.ip": "::ffff:8.8.8.8"})));
+        assert!(cf_priv.eval_json(&serde_json::json!({"unmapped.ip": "::1"})));
+
+        // 1c. `match()` is case-sensitive by default (honoring `(?i)` opt-in), matching ClickHouse & docs.
+        let compiled_match_cs =
+            compile_core_query(r#"* | where match(process.name, "WINWORD\\.EXE")"#, None, now_ms).unwrap();
+        let cf_match_cs =
+            nano_spool::query::npl::CiCompiledFilter::compile(&compiled_match_cs.plan.scan_filter).unwrap();
+        assert!(!cf_match_cs.eval_json(&serde_json::json!({"process.name": "winword.exe"})));
+        assert!(cf_match_cs.eval_json(&serde_json::json!({"process.name": "WINWORD.EXE"})));
+        let compiled_match_ci =
+            compile_core_query(r#"* | where match(process.name, "(?i)WINWORD\\.EXE")"#, None, now_ms).unwrap();
+        let cf_match_ci =
+            nano_spool::query::npl::CiCompiledFilter::compile(&compiled_match_ci.plan.scan_filter).unwrap();
+        assert!(cf_match_ci.eval_json(&serde_json::json!({"process.name": "winword.exe"})));
+
+        // 2. P0-4: `SearchExpr::InList` never expands `"*"` or `*`/`?` wildcards.
+        let compiled_in = compile_core_query(r#"process.cmd_line IN ("*", "a*b")"#, None, now_ms).unwrap();
+        let cf_in = nano_spool::query::npl::CiCompiledFilter::compile(&compiled_in.plan.scan_filter).unwrap();
+        assert!(cf_in.eval_json(&serde_json::json!({"process.cmd_line": "*"})));
+        assert!(cf_in.eval_json(&serde_json::json!({"process.cmd_line": "a*b"})));
+        assert!(!cf_in.eval_json(&serde_json::json!({"process.cmd_line": "powershell.exe"})));
+        assert!(!cf_in.eval_json(&serde_json::json!({"process.cmd_line": "axxb"})));
+
+        // 3. P0-3 & P0-6: Multiline `(?s)` dotall globs & LIKE backslash parity.
+        let compiled_glob = compile_core_query(r#"message="foo*bar""#, None, now_ms).unwrap();
+        let cf_glob = nano_spool::query::npl::CiCompiledFilter::compile(&compiled_glob.plan.scan_filter).unwrap();
+        assert!(cf_glob.eval_json(&serde_json::json!({"message": "foo\nline2\nbar"})));
+
+        let compiled_like = compile_core_query(r#"file.path LIKE "C:\Windows\svc\_%""#, None, now_ms).unwrap();
+        let cf_like = nano_spool::query::npl::CiCompiledFilter::compile(&compiled_like.plan.scan_filter).unwrap();
+        assert!(cf_like.eval_json(&serde_json::json!({"file.path": r"C:\Windows\svc_prod"})));
+        assert!(!cf_like.eval_json(&serde_json::json!({"file.path": r"C:\Windows\svcxprod"})));
+
+        // 4. Short-hostname equality expansion in `adapter.rs`.
+        let compiled_host = compile_core_query(r#"device.hostname="ws-fin-011""#, None, now_ms).unwrap();
+        let cf_host = nano_spool::query::npl::CiCompiledFilter::compile(&compiled_host.plan.scan_filter).unwrap();
+        assert!(cf_host.eval_json(&serde_json::json!({"device.hostname": "ws-fin-011"})));
+        assert!(cf_host.eval_json(&serde_json::json!({"device.hostname": "ws-fin-011.corp.local"})));
+        assert!(!cf_host.eval_json(&serde_json::json!({"device.hostname": "ws-fin-0112.corp.local"})));
+
+        // 5. Class-split `parent_process_name`, `process_name`, `src_host`, `url`, `id`, `action` aliases.
+        let compiled_pp = compile_core_query(r#"parent_process_name="winword.exe""#, None, now_ms).unwrap();
+        let cf_pp = nano_spool::query::npl::CiCompiledFilter::compile(&compiled_pp.plan.scan_filter).unwrap();
+        assert!(cf_pp.eval_json(&serde_json::json!({"process.parent_process.name": "WINWORD.EXE"})));
+        assert!(cf_pp.eval_json(&serde_json::json!({"actor.process.name": "winword.exe"})));
+        assert!(cf_pp.eval_json(&serde_json::json!({"actor.process.parent_process.name": "winword.exe"})));
+
+        let compiled_act = compile_core_query(r#"action="Denied""#, None, now_ms).unwrap();
+        let cf_act = nano_spool::query::npl::CiCompiledFilter::compile(&compiled_act.plan.scan_filter).unwrap();
+        assert!(cf_act.eval_json(&serde_json::json!({"action": "Denied", "activity_name": "Traffic"})));
+        assert!(cf_act.eval_json(&serde_json::json!({"activity_name": "Denied"})));
+
+        // 6. Empirical RC-10: `stats count by count` disambiguates agg to `count()`.
+        let compiled_cnt = compile_core_query("* | stats count by count", None, now_ms).unwrap();
+        match &compiled_cnt.plan.stages[0] {
+            PipeStage::Stats { aggs, by } => {
+                assert_eq!(by, &vec!["count".to_string()]);
+                assert_eq!(aggs[0].alias, "count()");
+            }
+            other => panic!("expected Stats, got {other:?}"),
+        }
     }
 }

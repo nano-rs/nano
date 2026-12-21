@@ -652,6 +652,27 @@ fn report_owner_tenant_resolution_fails_closed_on_conflicts_and_malformed_claims
         Some(INVALID_TENANT_SENTINEL)
     );
 
+    // RC3 WS3: legacy saved reports carrying mixed-case captured_tenant ("Acme") must continue
+    // matching normalized lowercase owner roles ("Tenant: Acme" -> "acme"), while foreign tenants
+    // still fail closed with AuthorizationDenied.
+    assert_eq!(
+        crate::reports::service::resolve_authorized_report_tenant(
+            Some("Acme"),
+            &["Tenant: Acme".into()],
+            "default",
+        )
+        .unwrap(),
+        "acme"
+    );
+    assert!(matches!(
+        crate::reports::service::resolve_authorized_report_tenant(
+            Some("Acme"),
+            &["tenant:globex".into()],
+            "default",
+        ),
+        Err(crate::reports::ReportError::AuthorizationDenied(_))
+    ));
+
     // Source invariant: `run_and_record` must resolve owner tenant and bind `with_gdpr_tenant`.
     let source = include_str!("service.rs");
     let start = source

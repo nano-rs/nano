@@ -2,6 +2,7 @@
 
 import { authenticatedFetch } from '@/lib/authenticated-fetch';
 import { copyText } from '@/lib/clipboard';
+import { enclaveStorageKey, resolveEnclaveUrl } from '@/lib/enclave-isolation';
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useUserPreferences } from '@/contexts/UserPreferencesContext';
@@ -189,11 +190,12 @@ function VisibilityIcon({ visibility }: { visibility?: 'private' | 'public' | 'g
   }
 }
 
-// Hook for localStorage-based preferences
+// Hook for localStorage-based preferences (scoped per enclave under `/t/<slug>`).
 function useLocalPreference<T>(key: string, defaultValue: T): [T, (value: T) => void] {
+  const scopedKey = enclaveStorageKey(key);
   const [value, setValue] = useState<T>(() => {
     try {
-      const stored = localStorage.getItem(key);
+      const stored = localStorage.getItem(scopedKey);
       return stored ? JSON.parse(stored) : defaultValue;
     } catch {
       return defaultValue;
@@ -202,8 +204,8 @@ function useLocalPreference<T>(key: string, defaultValue: T): [T, (value: T) => 
 
   const setStoredValue = useCallback((newValue: T) => {
     setValue(newValue);
-    localStorage.setItem(key, JSON.stringify(newValue));
-  }, [key]);
+    localStorage.setItem(scopedKey, JSON.stringify(newValue));
+  }, [scopedKey]);
 
   return [value, setStoredValue];
 }
@@ -351,7 +353,10 @@ export function SearchHub({
       const params = new URLSearchParams();
       if (searchTerm) params.set('search', searchTerm);
       if (selectedCategory) params.set('category', selectedCategory);
-      const response = await authenticatedFetch('/api/query-library', `${API_BASE}/api/query-library?${params}`);
+      const libraryBase = API_BASE
+        ? `${API_BASE}/api/query-library`
+        : resolveEnclaveUrl('/api/query-library');
+      const response = await authenticatedFetch('/api/query-library', `${libraryBase}?${params}`);
       if (response.ok) {
         const data = await response.json();
         setQueries(data.queries || []);
@@ -366,7 +371,10 @@ export function SearchHub({
   // Fetch categories
   const fetchCategories = useCallback(async () => {
     try {
-      const response = await authenticatedFetch('/api/query-library/categories', `${API_BASE}/api/query-library/categories`);
+      const categoriesUrl = API_BASE
+        ? `${API_BASE}/api/query-library/categories`
+        : resolveEnclaveUrl('/api/query-library/categories');
+      const response = await authenticatedFetch('/api/query-library/categories', categoriesUrl);
       if (response.ok) {
         const data = await response.json();
         setCategories(data.categories || []);

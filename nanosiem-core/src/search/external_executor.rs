@@ -155,30 +155,35 @@ tokio::task_local! {
     static GDPR_REQUEST_TENANT: String;
 }
 
-/// Normalize a tenant identifier consistently across GDPR tombstones and read paths.
+/// Normalize a tenant identifier consistently (trimmed + ASCII-lowercased) across GDPR
+/// tombstones and read paths so legacy mixed-case `"Acme"` rows and `"acme"` tombstones
+/// always match deterministically.
 pub fn normalize_gdpr_tenant_id(tenant_id: &str) -> String {
     let trimmed = tenant_id.trim();
     if trimmed.is_empty() {
         "default".to_string()
     } else {
-        trimmed.to_string()
+        trimmed.to_ascii_lowercase()
     }
 }
 
 /// Environment variable precedence for resolving the deployment default tenant identifier,
 /// aligned with `nano-spool` Vector v2 & Syslog ingest (`NANO_VECTOR_NATIVE_TENANT_ID` ->
-/// `NANO_OCSF_SYSLOG_TENANT_ID` -> `NANO_TENANT_ID`) plus deployment/org fallbacks
-/// (`NANO_DEFAULT_TENANT_ID` -> `NANO_ORG_ID` -> `"default"`).
-pub const DEFAULT_TENANT_ENV_KEYS: [&str; 5] = [
+/// `NANO_OCSF_SYSLOG_TENANT_ID`), MSSP customer enclave identity (`NANO_ENCLAVE_ID`, which
+/// takes precedence over generic `NANO_TENANT_ID` so enclave search/API/dashboards agree with
+/// enclave edge ingest even when compose sets a generic `NANO_TENANT_ID=default`), followed by
+/// `NANO_TENANT_ID` -> `NANO_DEFAULT_TENANT_ID` -> `NANO_ORG_ID` -> `"default"`.
+pub const DEFAULT_TENANT_ENV_KEYS: [&str; 6] = [
     "NANO_VECTOR_NATIVE_TENANT_ID",
     "NANO_OCSF_SYSLOG_TENANT_ID",
+    "NANO_ENCLAVE_ID",
     "NANO_TENANT_ID",
     "NANO_DEFAULT_TENANT_ID",
     "NANO_ORG_ID",
 ];
 
 /// Resolve the process default tenant identifier
-/// (`NANO_VECTOR_NATIVE_TENANT_ID` -> `NANO_OCSF_SYSLOG_TENANT_ID` -> `NANO_TENANT_ID` -> `NANO_DEFAULT_TENANT_ID` -> `NANO_ORG_ID` -> `"default"`).
+/// (`NANO_VECTOR_NATIVE_TENANT_ID` -> `NANO_OCSF_SYSLOG_TENANT_ID` -> `NANO_ENCLAVE_ID` -> `NANO_TENANT_ID` -> `NANO_DEFAULT_TENANT_ID` -> `NANO_ORG_ID` -> `"default"`).
 pub fn resolve_default_gdpr_tenant_id() -> String {
     resolve_default_gdpr_tenant_id_from_lookup(|key| std::env::var(key).ok())
 }
@@ -192,7 +197,7 @@ where
         if let Some(val) = lookup(key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_string();
+                return trimmed.to_ascii_lowercase();
             }
         }
     }
@@ -440,7 +445,7 @@ impl GdprRedactionCache {
             r#"
             SELECT tenant_id, subject_identifier, NULLIF(subject_hash, ''), subject_type, request_id
             FROM gdpr_erasure_tombstones
-            WHERE tenant_id = $1 AND active = TRUE
+            WHERE lower(tenant_id) = $1 AND active = TRUE
             ORDER BY created_at ASC
             "#,
         )
@@ -535,10 +540,12 @@ pub async fn redact_search_response_for_tenant(
     resp: &mut SearchResponse,
     tenant_id: Option<&str>,
 ) {
-    let caller_tenant = tenant_id
-        .map(normalize_gdpr_tenant_id)
-        .or_else(current_gdpr_tenant)
-        .unwrap_or_else(resolve_default_gdpr_tenant_id);
+    let caller_tenant = normalize_gdpr_tenant_id(
+        &tenant_id
+            .map(str::to_string)
+            .or_else(current_gdpr_tenant)
+            .unwrap_or_else(resolve_default_gdpr_tenant_id),
+    );
     let cache = global_gdpr_redaction_cache();
     let tombstones = cache.tombstones_for_tenant(&caller_tenant).await;
     if tombstones.is_empty() {
@@ -559,10 +566,12 @@ pub async fn redact_search_response_for_tenant(
 /// Apply tenant-scoped GDPR Art. 17 read-time PII redaction directly to a single
 /// log JSON object.
 pub async fn redact_log_row_for_tenant(row: &mut serde_json::Value, tenant_id: Option<&str>) {
-    let caller_tenant = tenant_id
-        .map(normalize_gdpr_tenant_id)
-        .or_else(current_gdpr_tenant)
-        .unwrap_or_else(resolve_default_gdpr_tenant_id);
+    let caller_tenant = normalize_gdpr_tenant_id(
+        &tenant_id
+            .map(str::to_string)
+            .or_else(current_gdpr_tenant)
+            .unwrap_or_else(resolve_default_gdpr_tenant_id),
+    );
     if let Some(row_tenant) = extract_row_tenant_id(row) {
         if normalize_gdpr_tenant_id(&row_tenant) != caller_tenant {
             return;
@@ -602,9 +611,11 @@ impl GdprRedactingExternalExecutor {
     }
 
     fn effective_tenant_id(&self) -> String {
-        current_gdpr_tenant()
-            .or_else(|| self.explicit_tenant_id.clone())
-            .unwrap_or_else(resolve_default_gdpr_tenant_id)
+        normalize_gdpr_tenant_id(
+            &current_gdpr_tenant()
+                .or_else(|| self.explicit_tenant_id.clone())
+                .unwrap_or_else(resolve_default_gdpr_tenant_id),
+        )
     }
 
     async fn redact_response(&self, resp: &mut SearchResponse) {
@@ -1662,5 +1673,94 @@ mod tests {
             "org"
         );
         assert_eq!(resolve_default_gdpr_tenant_id_from_lookup(|_| None), "default");
+    }
+
+    #[test]
+    fn nano_enclave_id_resolves_default_tenant_with_expected_precedence() {
+        let enclave_uuid = "0195a1b2-c3d4-7e5f-8901-23456789abcd";
+
+        // 1. Customer enclave setting ONLY `NANO_ENCLAVE_ID` resolves to `<uuid>` instead of `"default"`.
+        assert_eq!(
+            resolve_default_gdpr_tenant_id_from_lookup(|k| match k {
+                "NANO_ENCLAVE_ID" => Some(format!("  {enclave_uuid}  ")),
+                _ => None,
+            }),
+            enclave_uuid
+        );
+
+        // 2. `NANO_ENCLAVE_ID` takes precedence over `NANO_DEFAULT_TENANT_ID` and `NANO_ORG_ID`.
+        assert_eq!(
+            resolve_default_gdpr_tenant_id_from_lookup(|k| match k {
+                "NANO_ENCLAVE_ID" => Some(enclave_uuid.to_string()),
+                "NANO_DEFAULT_TENANT_ID" => Some("default".to_string()),
+                "NANO_ORG_ID" => Some("org-fallback".to_string()),
+                _ => None,
+            }),
+            enclave_uuid
+        );
+
+        // 3. `NANO_ENCLAVE_ID` takes precedence over generic `NANO_TENANT_ID` so MSSP enclave
+        //    search, dashboards, and detection testing agree with enclave edge ingest even when
+        //    generic compose templates set `NANO_TENANT_ID=default`.
+        assert_eq!(
+            resolve_default_gdpr_tenant_id_from_lookup(|k| match k {
+                "NANO_TENANT_ID" => Some("default".to_string()),
+                "NANO_ENCLAVE_ID" => Some(enclave_uuid.to_string()),
+                _ => None,
+            }),
+            enclave_uuid
+        );
+
+        // 4. Explicit protocol-specific `NANO_VECTOR_NATIVE_TENANT_ID` still overrides `NANO_ENCLAVE_ID`.
+        assert_eq!(
+            resolve_default_gdpr_tenant_id_from_lookup(|k| match k {
+                "NANO_VECTOR_NATIVE_TENANT_ID" => Some("vector-override".to_string()),
+                "NANO_ENCLAVE_ID" => Some(enclave_uuid.to_string()),
+                "NANO_TENANT_ID" => Some("default".to_string()),
+                _ => None,
+            }),
+            "vector-override"
+        );
+
+        // 5. Blank `NANO_ENCLAVE_ID` falls through cleanly to `NANO_TENANT_ID` / `NANO_DEFAULT_TENANT_ID`.
+        assert_eq!(
+            resolve_default_gdpr_tenant_id_from_lookup(|k| match k {
+                "NANO_ENCLAVE_ID" => Some("   ".to_string()),
+                "NANO_TENANT_ID" => Some("corp".to_string()),
+                "NANO_DEFAULT_TENANT_ID" => Some("staging".to_string()),
+                _ => None,
+            }),
+            "corp"
+        );
+        assert_eq!(
+            resolve_default_gdpr_tenant_id_from_lookup(|k| match k {
+                "NANO_ENCLAVE_ID" => Some("   ".to_string()),
+                "NANO_DEFAULT_TENANT_ID" => Some("staging".to_string()),
+                _ => None,
+            }),
+            "staging"
+        );
+    }
+
+    #[tokio::test]
+    async fn rc3_ws3_gdpr_redaction_normalizes_mixed_case_tenant_ids() {
+        assert_eq!(normalize_gdpr_tenant_id("  Acme-Prod  "), "acme-prod");
+        assert_eq!(normalize_gdpr_tenant_id("   "), "default");
+
+        let cache = Arc::new(GdprRedactionCache::default());
+        cache.record_active_tombstone(GdprTombstone {
+            tenant_id: "Acme".to_string(),
+            subject_identifier: "victim@acme.test".to_string(),
+            subject_hash: None,
+            subject_type: "email".to_string(),
+            request_id: Uuid::now_v7(),
+        });
+        let loaded = cache.tombstones_for_tenant("acme").await;
+        assert_eq!(
+            loaded.len(),
+            1,
+            "tombstone stored under 'Acme' must be returned when queried as 'acme'"
+        );
+        assert_eq!(loaded[0].tenant_id, "acme");
     }
 }

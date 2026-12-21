@@ -11,6 +11,7 @@
  */
 
 import type { SavedSearchTimeRange, TimeRange } from '@/lib/api/types';
+import { parseTimestampAsUTC } from '@/lib/parse-timestamp-utc';
 
 /**
  * Preset labels are load-bearing: saved searches persist them as strings, and
@@ -301,4 +302,153 @@ export function savedSearchTimeRangeValue(
   const end = new Date(range.end);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start >= end) return null;
   return { type: 'custom', start, end };
+}
+
+const ISO_OR_SQL_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/;
+// 2001-09-09T01:46:40Z in seconds vs milliseconds — distinguishes Unix epoch
+// seconds (10 digits) from epoch milliseconds (13 digits) and rejects small
+// numeric counters/durations in computed `time` fields (e.g. `time: 5`).
+const MIN_PLAUSIBLE_EPOCH_SECS = 1_000_000_000;
+const MIN_PLAUSIBLE_EPOCH_MS = 1_000_000_000_000;
+
+function parseRowTimestampCandidate(raw: unknown): Date | undefined {
+  if (raw === null || raw === undefined || raw === '') return undefined;
+  let parsed: Date;
+  if (raw instanceof Date) {
+    parsed = raw;
+  } else if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < MIN_PLAUSIBLE_EPOCH_SECS) return undefined;
+    parsed = new Date(raw < MIN_PLAUSIBLE_EPOCH_MS ? raw * 1000 : raw);
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!ISO_OR_SQL_DATETIME_RE.test(trimmed)) return undefined;
+    parsed = parseTimestampAsUTC(trimmed);
+  } else {
+    return undefined;
+  }
+  const ms = parsed.getTime();
+  // Reject unparseable values and Unix epoch 0 (ClickHouse default sentinel),
+  // never fabricating "now" for timeless projection rows like `| fields user.name`.
+  return Number.isFinite(ms) && ms > 0 ? parsed : undefined;
+}
+
+/**
+ * Extract an explicit, parseable event timestamp from a raw search result row
+ * (`timestamp` or OCSF `time`). Returns `undefined` when the row carries no
+ * timestamp (e.g. `| fields user.name`) so click-to-filter never widens a
+ * historical custom window to wall-clock "now".
+ */
+export function extractRowEventTimestamp(
+  fields: Record<string, unknown> | null | undefined,
+): Date | undefined {
+  if (!fields) return undefined;
+  return parseRowTimestampCandidate(fields.timestamp) ?? parseRowTimestampCandidate(fields.time);
+}
+
+/**
+ * Resolve the time range to use when an analyst clicks a field value on a
+ * search result to filter/exclude (RC3 P1-4).
+ *
+ * Relative presets ("Last 15 minutes") drift forward with wall-clock time; if
+ * an analyst inspects an older event and clicks "Add to filter", re-resolving
+ * the preset can slide the inspected event out of the window (0 results).
+ *
+ * - Pins relative presets to `activeRunRange` (the exact window the inspected
+ *   rows came from) when available.
+ * - If `eventTimestamp` is supplied and falls outside `[start, end]`, expands
+ *   `start` (or `end` + 1s) so the clicked event is guaranteed to stay inside
+ *   the filtered window.
+ */
+export function resolveClickToFilterTimeRange(
+  currentRange: TimeRangeValue,
+  activeRunRange: TimeRange | null | undefined,
+  eventTimestamp?: Date | null,
+  nowMs: number = Date.now(),
+): TimeRangeValue {
+  const validEventMs =
+    eventTimestamp && !Number.isNaN(eventTimestamp.getTime())
+      ? eventTimestamp.getTime()
+      : null;
+
+  let startMs: number;
+  let endMs: number;
+  let shouldPin = false;
+
+  if (currentRange.type === 'custom' && currentRange.start && currentRange.end) {
+    startMs = currentRange.start.getTime();
+    endMs = currentRange.end.getTime();
+  } else if (activeRunRange) {
+    startMs = new Date(activeRunRange.start).getTime();
+    endMs = new Date(activeRunRange.end).getTime();
+    shouldPin = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs;
+  } else {
+    const resolved = toApiTimeRange(currentRange);
+    startMs = new Date(resolved.start).getTime();
+    endMs = new Date(resolved.end).getTime();
+  }
+
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    return currentRange;
+  }
+
+  let expanded = false;
+  if (validEventMs !== null) {
+    if (validEventMs < startMs) {
+      startMs = validEventMs;
+      expanded = true;
+    }
+    if (validEventMs >= endMs) {
+      endMs = validEventMs + 1000;
+      expanded = true;
+    }
+  }
+
+  if (!shouldPin && !expanded) {
+    return currentRange;
+  }
+
+  return {
+    type: 'custom',
+    start: new Date(startMs),
+    end: new Date(endMs),
+    refreshedAt: nowMs,
+  };
+}
+
+const MIN_ZOOM_DURATION_MS = 1000;
+const MAX_ZOOM_LOOKBACK_MS = 365 * 24 * 60 * 60 * 1000;
+
+/**
+ * Compute the zoomed-in (0.5x) or zoomed-out (2x) custom range from the active
+ * resolved bounds instead of falling back to a hardcoded 24h window (RC3 P1-4).
+ */
+export function computeZoomedTimeRange(
+  direction: 'in' | 'out',
+  activeRange: TimeRange,
+  nowMs: number = Date.now(),
+): TimeRangeValue | null {
+  const currentStart = new Date(activeRange.start).getTime();
+  const currentEnd = new Date(activeRange.end).getTime();
+  if (!Number.isFinite(currentStart) || !Number.isFinite(currentEnd) || currentEnd <= currentStart) {
+    return null;
+  }
+  const duration = currentEnd - currentStart;
+  const center = currentStart + duration / 2;
+
+  if (direction === 'in') {
+    const newDuration = Math.max(duration / 2, MIN_ZOOM_DURATION_MS);
+    return {
+      type: 'custom',
+      start: new Date(center - newDuration / 2),
+      end: new Date(center + newDuration / 2),
+    };
+  }
+
+  const newDuration = duration * 2;
+  const minStart = nowMs - MAX_ZOOM_LOOKBACK_MS;
+  return {
+    type: 'custom',
+    start: new Date(Math.max(center - newDuration / 2, minStart)),
+    end: new Date(Math.min(center + newDuration / 2, nowMs)),
+  };
 }

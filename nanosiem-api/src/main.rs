@@ -580,6 +580,13 @@ async fn async_main() -> Result<()> {
         state.add_task_handle(supervisor).await;
     }
 
+    // Opt-in MSSP Enclave -> Control Plane allowlist-only projection pusher
+    // (100% dormant unless both `mssp_enclave` and `NANO_MSSP_CONTROL_PLANE_URL` are set).
+    #[cfg(feature = "enterprise")]
+    if let Some(pusher_handle) = state.start_mssp_projection_pusher() {
+        state.add_task_handle(pusher_handle).await;
+    }
+
     // Initialize metrics
     tracing::info!("Initializing Prometheus metrics...");
     let (app_metrics, prometheus_layer) = AppMetrics::new();

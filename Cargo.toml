@@ -22,10 +22,11 @@ members = [
     "ocsf-forge",
     # Pillar 4: standalone sandboxed CLI-harness AI bridge + autonomous hunt worker
     "nano-agent-worker",
+    # Standalone MSSP Command Plane crate (never linked into Open or standard Enterprise binaries)
 ]
 
 [workspace.package]
-version = "2.6.8"
+version = "2.7.0"
 edition = "2021"
 authors = ["NanoSIEM Team"]
 license = "AGPL-3.0-or-later"

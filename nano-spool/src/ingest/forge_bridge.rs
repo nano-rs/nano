@@ -907,6 +907,7 @@ impl ForgeAutoSynthesizer {
                 baseline_unmapped_keys: Some(baseline_keys),
                 baseline_warmup_events: None,
                 allow_tenant_builtin_override: false,
+                ocsf_auto_normalize: false,
             },
         ) {
             Ok(g) => g,
@@ -1528,6 +1529,7 @@ impl ForgeAutoSynthesizer {
                 baseline_unmapped_keys: Some(baseline_keys),
                 baseline_warmup_events: None,
                 allow_tenant_builtin_override: do_tenant_builtin_override,
+                ocsf_auto_normalize: parsed_yaml_meta.ocsf_auto_normalize,
             },
         ) {
             Ok(g) => g,
@@ -1711,15 +1713,49 @@ impl ForgeAutoSynthesizer {
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        let total_found = entries.len();
-        let mut loaded_parsers = Vec::new();
+        struct ParsedPersistedCandidate {
+            is_canonical: bool,
+            yaml_text: String,
+            parsed_yaml: ParserYaml,
+            meta: Option<ForgePersistedMeta>,
+            yaml_path: PathBuf,
+            is_disabled: bool,
+            canonical_name: String,
+            source_type: String,
+            tenant_id: String,
+            revision: u64,
+            updated_at_ms: i64,
+        }
+
         let mut failures = Vec::new();
-        let mut disabled_skipped = 0usize;
+        let mut failed_canonical_keys: HashSet<(String, String)> = HashSet::new();
+        let mut deduped: std::collections::BTreeMap<(String, String), ParsedPersistedCandidate> =
+            std::collections::BTreeMap::new();
 
         for (dir_tenant_hint, dir_stem, yaml_path, meta_path) in entries {
+            let meta: Option<ForgePersistedMeta> = if meta_path.is_file() {
+                fs::read_to_string(&meta_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+            } else {
+                None
+            };
+            let hinted_tenant = meta
+                .as_ref()
+                .map(|m| normalize_tenant_id(&m.tenant_id))
+                .or_else(|| dir_tenant_hint.as_deref().map(normalize_tenant_id))
+                .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string());
+            let is_canonical_dir = dir_tenant_hint.as_deref().is_some_and(|hint| {
+                sanitize_tenant_dir(&hinted_tenant).ok().as_deref() == Some(hint)
+            });
+
             let yaml_text = match fs::read_to_string(&yaml_path) {
                 Ok(s) => s,
                 Err(e) => {
+                    if is_canonical_dir {
+                        failed_canonical_keys
+                            .insert((hinted_tenant, dir_stem.to_ascii_lowercase()));
+                    }
                     failures.push(CompileFailure {
                         path: yaml_path.display().to_string(),
                         name: dir_stem,
@@ -1732,6 +1768,10 @@ impl ForgeAutoSynthesizer {
             let parsed_yaml: ParserYaml = match serde_yaml::from_str(&yaml_text) {
                 Ok(y) => y,
                 Err(e) => {
+                    if is_canonical_dir {
+                        failed_canonical_keys
+                            .insert((hinted_tenant, dir_stem.to_ascii_lowercase()));
+                    }
                     failures.push(CompileFailure {
                         path: yaml_path.display().to_string(),
                         name: dir_stem,
@@ -1739,14 +1779,6 @@ impl ForgeAutoSynthesizer {
                     });
                     continue;
                 }
-            };
-
-            let meta: Option<ForgePersistedMeta> = if meta_path.is_file() {
-                fs::read_to_string(&meta_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-            } else {
-                None
             };
 
             let has_disabled_marker = yaml_path
@@ -1768,11 +1800,62 @@ impl ForgeAutoSynthesizer {
                         .unwrap_or(&canonical_name)
                         .to_string()
                 });
-            let tenant_id = meta
-                .as_ref()
-                .map(|m| normalize_tenant_id(&m.tenant_id))
-                .or_else(|| dir_tenant_hint.as_deref().map(normalize_tenant_id))
-                .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string());
+            let tenant_id = hinted_tenant;
+            let revision = meta.as_ref().map(|m| m.revision).unwrap_or(1);
+            let updated_at_ms = meta.as_ref().map(|m| m.updated_at_ms).unwrap_or(0);
+            let dedup_key = (tenant_id.clone(), canonical_name.to_ascii_lowercase());
+            let candidate = ParsedPersistedCandidate {
+                is_canonical: is_canonical_dir,
+                yaml_text,
+                parsed_yaml,
+                meta,
+                yaml_path,
+                is_disabled,
+                canonical_name,
+                source_type,
+                tenant_id,
+                revision,
+                updated_at_ms,
+            };
+
+            // Canonical `<dir>/<safe_tenant>/<parser>` writes ALWAYS override pre-upgrade legacy
+            // flat or mixed-case hashed (`acme_<8hex>`) copies on restart so stale legacy YAML
+            // never shadows a newer canonical promotion, rollback, or `.disabled` marker.
+            match deduped.get(&dedup_key) {
+                Some(existing) => {
+                    let should_replace = (candidate.is_canonical && !existing.is_canonical)
+                        || (candidate.is_canonical == existing.is_canonical
+                            && (candidate.revision, candidate.updated_at_ms)
+                                > (existing.revision, existing.updated_at_ms));
+                    if should_replace {
+                        deduped.insert(dedup_key, candidate);
+                    }
+                }
+                None => {
+                    deduped.insert(dedup_key, candidate);
+                }
+            }
+        }
+
+        // Never let a legacy copy resurrect a parser whose canonical copy failed to read/parse.
+        deduped.retain(|key, cand| cand.is_canonical || !failed_canonical_keys.contains(key));
+
+        let total_found = deduped.len() + failures.len();
+        let mut loaded_parsers = Vec::new();
+        let mut disabled_skipped = 0usize;
+
+        for ParsedPersistedCandidate {
+            yaml_text,
+            parsed_yaml,
+            meta,
+            yaml_path,
+            is_disabled,
+            canonical_name,
+            source_type,
+            tenant_id,
+            ..
+        } in deduped.into_values()
+        {
 
             let parsed_forged = parse_parser_yaml(&yaml_text).ok();
             let embedded_raws: Vec<String> = parsed_forged
@@ -1927,6 +2010,7 @@ impl ForgeAutoSynthesizer {
                     baseline_unmapped_keys: baseline_opt,
                     baseline_warmup_events: None,
                     allow_tenant_builtin_override: is_builtin_override,
+                    ocsf_auto_normalize: parsed_yaml.ocsf_auto_normalize,
                 },
             ) {
                 failures.push(CompileFailure {
@@ -2657,6 +2741,7 @@ impl ForgeAutoSynthesizer {
                 baseline_unmapped_keys: Some(baseline_keys),
                 baseline_warmup_events: None,
                 allow_tenant_builtin_override: do_tenant_builtin_override,
+                ocsf_auto_normalize: false,
             },
         ) {
             Ok(g) => g,
@@ -3143,7 +3228,11 @@ impl ForgeAutoSynthesizer {
             if let Some(tid) = tenant_id_hint.map(str::trim).filter(|s| !s.is_empty()) {
                 let norm = normalize_tenant_id(tid);
                 if let Ok(st) = sanitize_tenant_dir(&norm) {
-                    candidate_dirs.push(dir.join(st).join(&safe));
+                    for (_, tdir) in
+                        collect_matching_tenant_subdirs_best_effort(dir, &norm, &st, Some(tid))
+                    {
+                        candidate_dirs.push(tdir.join(&safe));
+                    }
                 }
                 if norm == DEFAULT_TENANT_ID {
                     candidate_dirs.push(dir.join(&safe));
@@ -3428,11 +3517,20 @@ impl ForgeAutoSynthesizer {
         let safe_tenant = sanitize_tenant_dir(&effective_tenant)?;
         let safe_name = sanitize_parser_name(parser_name)?;
 
-        let rev_dir = auto_parsers_dir
-            .join(REVISIONS_SUBDIR)
-            .join(&safe_tenant)
-            .join(&safe_name);
-        let rev_yaml_path = rev_dir.join(format!("v{target_version}.yaml"));
+        let rev_root = auto_parsers_dir.join(REVISIONS_SUBDIR);
+        let canonical_rev_dir = rev_root.join(&safe_tenant).join(&safe_name);
+        let rev_filename = format!("v{target_version}.yaml");
+        let rev_dir = collect_matching_tenant_subdirs_best_effort(
+            &rev_root,
+            &effective_tenant,
+            &safe_tenant,
+            Some(tenant_id),
+        )
+        .into_iter()
+        .map(|(_, tdir)| tdir.join(&safe_name))
+        .find(|cand| cand.join(&rev_filename).is_file())
+        .unwrap_or(canonical_rev_dir);
+        let rev_yaml_path = rev_dir.join(&rev_filename);
         if !rev_yaml_path.is_file() {
             bail!(
                 "revision v{target_version} not found for tenant `{effective_tenant}` parser `{safe_name}` at {}",
@@ -3457,17 +3555,19 @@ impl ForgeAutoSynthesizer {
             .map_err(|e| anyhow!("safe VRL 0.38 compile failed during rollback: {e}"))?;
 
         let existing_tracked = self.get_tracked_record_for_tenant(&effective_tenant, &safe_name);
-        let active_meta_path = auto_parsers_dir
-            .join(&safe_tenant)
-            .join(&safe_name)
-            .join(FORGE_META_FILENAME);
-        let active_meta: Option<ForgePersistedMeta> = if active_meta_path.is_file() {
-            fs::read_to_string(&active_meta_path)
+        let active_meta: Option<ForgePersistedMeta> = collect_matching_tenant_subdirs_best_effort(
+            auto_parsers_dir,
+            &effective_tenant,
+            &safe_tenant,
+            Some(tenant_id),
+        )
+        .into_iter()
+        .find_map(|(_, tdir)| {
+            let p = tdir.join(&safe_name).join(FORGE_META_FILENAME);
+            fs::read_to_string(&p)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
-        } else {
-            None
-        };
+        });
 
         let source_type = rev_meta
             .as_ref()
@@ -3594,6 +3694,7 @@ impl ForgeAutoSynthesizer {
                     baseline_unmapped_keys: Some(baseline_keys),
                     baseline_warmup_events: None,
                     allow_tenant_builtin_override: is_builtin_override,
+                    ocsf_auto_normalize: parsed_yaml_meta.ocsf_auto_normalize,
                 },
             )
             .map_err(|e| anyhow!("rollback hot-swap refused: {e}"))?;
@@ -3682,10 +3783,16 @@ impl ForgeAutoSynthesizer {
                         .expect("forge tracked lock poisoned")
                         .contains_key(&tracked_key);
                     let exists_disk = auto_parsers_dir.is_some_and(|dir| {
-                        dir.join(&safe_tenant)
-                            .join(&safe_name)
-                            .join(PARSER_YAML_FILENAME)
-                            .is_file()
+                        collect_matching_tenant_subdirs_best_effort(
+                            dir,
+                            &effective_tenant,
+                            &safe_tenant,
+                            Some(tenant_id),
+                        )
+                        .into_iter()
+                        .any(|(_, tdir)| {
+                            tdir.join(&safe_name).join(PARSER_YAML_FILENAME).is_file()
+                        })
                     });
                     if !exists_tracked && !exists_disk {
                         bail!(
@@ -3713,31 +3820,39 @@ impl ForgeAutoSynthesizer {
         };
         let hotswap_us = t_swap.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
-        // Persist disabled state atomically on disk (both `forge_meta.json` and `.disabled` marker).
+        // Persist disabled state atomically on disk across both canonical and any pre-upgrade
+        // legacy mixed-case hashed directories (both `forge_meta.json` and `.disabled` marker).
         if let Some(dir) = auto_parsers_dir {
-            let parser_dir = dir.join(&safe_tenant).join(&safe_name);
-            if parser_dir.is_dir() {
-                let marker_path = parser_dir.join(DISABLED_MARKER_FILENAME);
-                if disabled {
-                    let marker_body = format!(
-                        "disabled_at_ms={}\ntenant_id={}\nparser_name={}\n",
-                        chrono::Utc::now().timestamp_millis(),
-                        effective_tenant,
-                        safe_name
-                    );
-                    atomic_write_bytes(&marker_path, marker_body.as_bytes())?;
-                } else if marker_path.exists() {
-                    let _ = fs::remove_file(&marker_path);
-                }
+            for (_, tdir) in collect_matching_tenant_subdirs_best_effort(
+                dir,
+                &effective_tenant,
+                &safe_tenant,
+                Some(tenant_id),
+            ) {
+                let parser_dir = tdir.join(&safe_name);
+                if parser_dir.is_dir() {
+                    let marker_path = parser_dir.join(DISABLED_MARKER_FILENAME);
+                    if disabled {
+                        let marker_body = format!(
+                            "disabled_at_ms={}\ntenant_id={}\nparser_name={}\n",
+                            chrono::Utc::now().timestamp_millis(),
+                            effective_tenant,
+                            safe_name
+                        );
+                        atomic_write_bytes(&marker_path, marker_body.as_bytes())?;
+                    } else if marker_path.exists() {
+                        let _ = fs::remove_file(&marker_path);
+                    }
 
-                let meta_path = parser_dir.join(FORGE_META_FILENAME);
-                if meta_path.is_file() {
-                    if let Ok(raw) = fs::read_to_string(&meta_path) {
-                        if let Ok(mut meta) = serde_json::from_str::<ForgePersistedMeta>(&raw) {
-                            meta.disabled = disabled;
-                            let bytes = serde_json::to_vec_pretty(&meta)
-                                .context("failed to serialize forge_meta.json")?;
-                            atomic_write_bytes(&meta_path, &bytes)?;
+                    let meta_path = parser_dir.join(FORGE_META_FILENAME);
+                    if meta_path.is_file() {
+                        if let Ok(raw) = fs::read_to_string(&meta_path) {
+                            if let Ok(mut meta) = serde_json::from_str::<ForgePersistedMeta>(&raw) {
+                                meta.disabled = disabled;
+                                let bytes = serde_json::to_vec_pretty(&meta)
+                                    .context("failed to serialize forge_meta.json")?;
+                                atomic_write_bytes(&meta_path, &bytes)?;
+                            }
                         }
                     }
                 }
@@ -3772,9 +3887,19 @@ impl ForgeAutoSynthesizer {
     ) -> Result<u64> {
         let tracked = self.get_tracked_record_for_tenant(effective_tenant, safe_name);
         let (yaml_text, meta) = if let Some(dir) = auto_parsers_dir {
-            let parser_dir = dir.join(safe_tenant).join(safe_name);
-            let yaml_path = parser_dir.join(PARSER_YAML_FILENAME);
-            if yaml_path.is_file() {
+            let found_disk = collect_matching_tenant_subdirs_best_effort(
+                dir,
+                effective_tenant,
+                safe_tenant,
+                None,
+            )
+            .into_iter()
+            .find_map(|(_, tdir)| {
+                let parser_dir = tdir.join(safe_name);
+                let yaml_path = parser_dir.join(PARSER_YAML_FILENAME);
+                yaml_path.is_file().then_some((parser_dir, yaml_path))
+            });
+            if let Some((parser_dir, yaml_path)) = found_disk {
                 let text = fs::read_to_string(&yaml_path)
                     .with_context(|| format!("failed to read {}", yaml_path.display()))?;
                 let meta: Option<ForgePersistedMeta> =
@@ -3859,6 +3984,7 @@ impl ForgeAutoSynthesizer {
                     baseline_unmapped_keys: baseline_opt,
                     baseline_warmup_events: None,
                     allow_tenant_builtin_override: is_builtin_override,
+                    ocsf_auto_normalize: parsed_yaml.ocsf_auto_normalize,
                 },
             )
             .map_err(|e| anyhow!("re-enable hot-swap refused: {e}"))?;
@@ -3902,19 +4028,26 @@ impl ForgeAutoSynthesizer {
                 .revision_lock
                 .lock()
                 .expect("forge revision lock poisoned");
-            let parser_dir = dir.join(&safe_tenant).join(&safe_name);
-            if parser_dir.exists() {
-                fs::remove_dir_all(&parser_dir).with_context(|| {
-                    format!(
-                        "failed to remove auto parser directory {}",
-                        parser_dir.display()
-                    )
-                })?;
-                removed_from_disk = true;
-                // Best-effort prune empty tenant directory (ignored if other parsers remain).
-                let tenant_dir = dir.join(&safe_tenant);
-                let _ = fs::remove_dir(&tenant_dir);
-            } else if effective_tenant == DEFAULT_TENANT_ID {
+            for (_, tenant_dir) in collect_matching_tenant_subdirs_best_effort(
+                dir,
+                &effective_tenant,
+                &safe_tenant,
+                Some(tenant_id),
+            ) {
+                let parser_dir = tenant_dir.join(&safe_name);
+                if parser_dir.exists() {
+                    fs::remove_dir_all(&parser_dir).with_context(|| {
+                        format!(
+                            "failed to remove auto parser directory {}",
+                            parser_dir.display()
+                        )
+                    })?;
+                    removed_from_disk = true;
+                    // Best-effort prune empty tenant directory (ignored if other parsers remain).
+                    let _ = fs::remove_dir(&tenant_dir);
+                }
+            }
+            if effective_tenant == DEFAULT_TENANT_ID {
                 let legacy_dir = dir.join(&safe_name);
                 if legacy_dir.join(PARSER_YAML_FILENAME).is_file() {
                     fs::remove_dir_all(&legacy_dir).with_context(|| {
@@ -3966,7 +4099,7 @@ impl ForgeAutoSynthesizer {
                 .write()
                 .expect("forge tracked lock poisoned");
             for ((tid, _), rec) in tracked.iter_mut() {
-                if tid != &effective_tenant {
+                if !tid.eq_ignore_ascii_case(&effective_tenant) {
                     continue;
                 }
                 if !rec.parser_yaml.is_empty() {
@@ -4317,10 +4450,132 @@ pub fn scrub_auto_parsers_dir_for_gdpr(
         Ok(())
     };
 
-    // 1. Canonical active tenant parser directories: `<dir>/<safe_tenant>/<parser>/`
-    let active_tenant_dir = auto_parsers_dir.join(&safe_tenant);
-    if active_tenant_dir.is_dir() {
-        for ent in fs::read_dir(&active_tenant_dir).with_context(|| {
+    // Helper: collect BOTH the canonical `<root>/<safe_tenant>` directory AND any pre-upgrade
+    // legacy mixed-case hashed directory (`<root>/<safe_prefix>_<8hex>`, e.g. `acme_<hash>` for
+    // `"Acme"`) whose persisted metadata matches `effective_tenant` (or lacks conflicting
+    // `tenant_id` metadata), so GDPR erasure never leaves PII in legacy mixed-case directories.
+    let safe_prefix: String = {
+        let clean: String = effective_tenant
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let trimmed_clean = clean.trim_matches(|c| c == '_' || c == '-');
+        if trimmed_clean.len() > 80 {
+            trimmed_clean[..80].to_string()
+        } else {
+            trimmed_clean.to_string()
+        }
+    };
+    let collect_matching_tenant_subdirs = |root: &Path| -> Result<Vec<(String, PathBuf)>> {
+        let mut matched: Vec<(String, PathBuf)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let canonical_dir = root.join(&safe_tenant);
+        if canonical_dir.is_dir() {
+            seen.insert(safe_tenant.clone());
+            matched.push((safe_tenant.clone(), canonical_dir));
+        }
+        let legacy_prefix = format!("{safe_prefix}_");
+        for ent in fs::read_dir(root)
+            .with_context(|| format!("GDPR scrub failed reading root dir {}", root.display()))?
+        {
+            let path = ent?.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let top_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if seen.contains(top_name)
+                || top_name.starts_with('.')
+                || top_name == crate::ingest::pipeline_control::PIPELINES_SUBDIR
+            {
+                continue;
+            }
+            let Some(hex_suffix) = top_name.strip_prefix(&legacy_prefix) else {
+                continue;
+            };
+            if hex_suffix.len() != 8 || !hex_suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            // Inspect immediate and nested `.json` metadata files to confirm tenant ownership.
+            let mut saw_any_tenant_meta = false;
+            let mut saw_matching_tenant = false;
+            let mut inspect_json_tenant = |jpath: &Path| -> Result<()> {
+                let raw = fs::read_to_string(jpath).with_context(|| {
+                    format!(
+                        "GDPR scrub failed reading legacy tenant metadata {}",
+                        jpath.display()
+                    )
+                })?;
+                let val = serde_json::from_str::<serde_json::Value>(&raw).with_context(|| {
+                    format!(
+                        "GDPR scrub failed parsing legacy tenant metadata {}",
+                        jpath.display()
+                    )
+                })?;
+                if let Some(tid) = val.get("tenant_id").and_then(|v| v.as_str()) {
+                    saw_any_tenant_meta = true;
+                    if normalize_tenant_id(tid) == effective_tenant {
+                        saw_matching_tenant = true;
+                    }
+                }
+                Ok(())
+            };
+            for sub in fs::read_dir(&path)
+                .with_context(|| format!("GDPR scrub failed reading candidate dir {}", path.display()))?
+            {
+                let spath = sub?.path();
+                if spath.is_file()
+                    && spath
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                {
+                    inspect_json_tenant(&spath)?;
+                } else if spath.is_dir() {
+                    for leaf in fs::read_dir(&spath).with_context(|| {
+                        format!(
+                            "GDPR scrub failed reading candidate parser dir {}",
+                            spath.display()
+                        )
+                    })? {
+                        let lpath = leaf?.path();
+                        if lpath.is_file()
+                            && lpath
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                        {
+                            inspect_json_tenant(&lpath)?;
+                        }
+                    }
+                }
+            }
+            if saw_matching_tenant || !saw_any_tenant_meta {
+                seen.insert(top_name.to_string());
+                matched.push((top_name.to_string(), path));
+            }
+        }
+        matched.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(matched)
+    };
+
+    // 1. Canonical (and any legacy mixed-case hashed) active tenant parser directories:
+    //    `<dir>/<safe_tenant>/<parser>/`
+    let matched_active_dirs = collect_matching_tenant_subdirs(auto_parsers_dir)?;
+    let matched_active_names: HashSet<String> = matched_active_dirs
+        .iter()
+        .map(|(n, _)| n.clone())
+        .collect();
+    for (_, active_tenant_dir) in &matched_active_dirs {
+        for ent in fs::read_dir(active_tenant_dir).with_context(|| {
             format!(
                 "GDPR scrub failed reading active tenant dir {}",
                 active_tenant_dir.display()
@@ -4364,7 +4619,7 @@ pub fn scrub_auto_parsers_dir_for_gdpr(
             .unwrap_or_default();
         if top_name.starts_with('.')
             || top_name == crate::ingest::pipeline_control::PIPELINES_SUBDIR
-            || top_name == safe_tenant
+            || matched_active_names.contains(top_name)
         {
             continue;
         }
@@ -4400,13 +4655,17 @@ pub fn scrub_auto_parsers_dir_for_gdpr(
         }
     }
 
-    // 3. Staged drafts: `<dir>/.staged/<safe_tenant>/<parser>/...` (and legacy flat `.staged/<parser>/`
-    // for the default tenant, `P0-09`).
+    // 3. Staged drafts: `<dir>/.staged/<safe_tenant>/<parser>/...` (plus any legacy mixed-case
+    //    hashed tenant dir and legacy flat `.staged/<parser>/` for the default tenant, `P0-09`).
     let staged_root = auto_parsers_dir.join(STAGED_SUBDIR);
     if staged_root.is_dir() {
-        let staged_tenant_dir = staged_root.join(&safe_tenant);
-        if staged_tenant_dir.is_dir() {
-            for ent in fs::read_dir(&staged_tenant_dir).with_context(|| {
+        let matched_staged_dirs = collect_matching_tenant_subdirs(&staged_root)?;
+        let matched_staged_names: HashSet<String> = matched_staged_dirs
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        for (_, staged_tenant_dir) in &matched_staged_dirs {
+            for ent in fs::read_dir(staged_tenant_dir).with_context(|| {
                 format!(
                     "GDPR scrub failed reading staged tenant dir {}",
                     staged_tenant_dir.display()
@@ -4447,7 +4706,7 @@ pub fn scrub_auto_parsers_dir_for_gdpr(
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or_default();
-                if top_name == safe_tenant {
+                if matched_staged_names.contains(top_name) {
                     continue;
                 }
                 if path.join(PARSER_YAML_FILENAME).exists() {
@@ -4458,12 +4717,17 @@ pub fn scrub_auto_parsers_dir_for_gdpr(
     }
 
     // 4. Archived revisions: `<dir>/.revisions/<safe_tenant>/<parser>/v*.yaml` & `v*.meta.json`
-    // (plus any legacy flat `<dir>/.revisions/<parser>/` for the default tenant).
+    //    (plus any legacy mixed-case hashed tenant dir and legacy flat `<dir>/.revisions/<parser>/`
+    //    for the default tenant).
     let rev_root = auto_parsers_dir.join(REVISIONS_SUBDIR);
     if rev_root.is_dir() {
-        let rev_tenant_dir = rev_root.join(&safe_tenant);
-        if rev_tenant_dir.is_dir() {
-            for ent in fs::read_dir(&rev_tenant_dir).with_context(|| {
+        let matched_rev_dirs = collect_matching_tenant_subdirs(&rev_root)?;
+        let matched_rev_names: HashSet<String> = matched_rev_dirs
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        for (_, rev_tenant_dir) in &matched_rev_dirs {
+            for ent in fs::read_dir(rev_tenant_dir).with_context(|| {
                 format!(
                     "GDPR scrub failed reading revisions tenant dir {}",
                     rev_tenant_dir.display()
@@ -4490,7 +4754,7 @@ pub fn scrub_auto_parsers_dir_for_gdpr(
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or_default();
-                if top_name == safe_tenant {
+                if matched_rev_names.contains(top_name) {
                     continue;
                 }
                 // Detect legacy flat revision directory containing `v*.yaml` / `*.meta.json` directly.
@@ -4559,7 +4823,8 @@ pub fn scrub_auto_parsers_dir_for_gdpr(
                     .map(normalize_tenant_id)
                     .map_or_else(
                         || {
-                            k.starts_with(&format!("{effective_tenant}:"))
+                            k.split_once(':')
+                                .is_some_and(|(kt, _)| normalize_tenant_id(kt) == effective_tenant)
                                 || effective_tenant == DEFAULT_TENANT_ID
                         },
                         |t| t == effective_tenant,
@@ -4589,15 +4854,31 @@ pub fn list_parser_revisions(
     let safe_tenant = sanitize_tenant_dir(&effective_tenant)?;
     let safe_name = sanitize_parser_name(parser_name)?;
 
-    let rev_dir = auto_parsers_dir
-        .join(REVISIONS_SUBDIR)
-        .join(&safe_tenant)
-        .join(&safe_name);
-    if !rev_dir.is_dir() {
+    let rev_root = auto_parsers_dir.join(REVISIONS_SUBDIR);
+    let rev_dirs: Vec<PathBuf> = collect_matching_tenant_subdirs_best_effort(
+        &rev_root,
+        &effective_tenant,
+        &safe_tenant,
+        Some(tenant_id),
+    )
+    .into_iter()
+    .map(|(_, tdir)| tdir.join(&safe_name))
+    .filter(|d| d.is_dir())
+    .collect();
+    if rev_dirs.is_empty() {
         return Ok(Vec::new());
     }
 
-    let active_dir = auto_parsers_dir.join(&safe_tenant).join(&safe_name);
+    let active_dir = collect_matching_tenant_subdirs_best_effort(
+        auto_parsers_dir,
+        &effective_tenant,
+        &safe_tenant,
+        Some(tenant_id),
+    )
+    .into_iter()
+    .map(|(_, tdir)| tdir.join(&safe_name))
+    .find(|d| d.is_dir())
+    .unwrap_or_else(|| auto_parsers_dir.join(&safe_tenant).join(&safe_name));
     let active_disabled = active_dir.join(DISABLED_MARKER_FILENAME).is_file();
     let active_meta: Option<ForgePersistedMeta> =
         fs::read_to_string(active_dir.join(FORGE_META_FILENAME))
@@ -4610,91 +4891,99 @@ pub fn list_parser_revisions(
     };
 
     let mut entries = Vec::new();
-    for ent in fs::read_dir(&rev_dir)
-        .with_context(|| format!("failed to read revisions dir {}", rev_dir.display()))?
-    {
-        let ent = ent?;
-        let path = ent.path();
-        if !path.is_file() {
-            continue;
-        }
-        let fname = ent.file_name().to_string_lossy().into_owned();
-        let Some(version) = parse_revision_yaml_filename(&fname) else {
-            continue;
-        };
-        let yaml_text = match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let meta_path = rev_dir.join(format!("v{version}.meta.json"));
-        let meta: Option<ParserRevisionMeta> = if meta_path.is_file() {
-            fs::read_to_string(&meta_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-        } else {
-            None
-        };
-        let actual_hash = yaml_content_hash(&yaml_text);
-        let actual_bytes = yaml_text.len();
-        let (source_type, ocsf_version, backend_used, created_at_ms, yaml_hash, rollback_from_version) =
-            match meta {
-                Some(m) => {
-                    // NEW-P3-01: Never combine on-disk `actual_bytes` with a stale pre-scrub
-                    // `m.yaml_hash` (e.g., after an interrupted scrub before metadata rewrite).
-                    let consistent_hash = if m.yaml_bytes == actual_bytes
-                        && m.yaml_hash == actual_hash
-                    {
-                        m.yaml_hash
-                    } else {
-                        actual_hash.clone()
-                    };
-                    (
-                        m.source_type,
-                        m.ocsf_version,
-                        m.backend_used,
-                        m.created_at_ms,
-                        consistent_hash,
-                        m.rollback_from_version,
-                    )
-                }
-                None => {
-                    let parsed_yaml = serde_yaml::from_str::<ParserYaml>(&yaml_text).ok();
-                    let st = parsed_yaml
-                        .as_ref()
-                        .and_then(|p| p.match_values.first().cloned())
-                        .unwrap_or_else(|| {
-                            safe_name
-                                .strip_suffix("_ocsf")
-                                .unwrap_or(&safe_name)
-                                .to_string()
-                        });
-                    let ver = parsed_yaml
-                        .map(|p| p.ocsf_version)
-                        .unwrap_or_else(|| "1.10.0".to_string());
-                    (
-                        st,
-                        ver,
-                        "archived".to_string(),
-                        0,
-                        actual_hash,
-                        None,
-                    )
-                }
+    let mut seen_versions: HashSet<u64> = HashSet::new();
+    for rev_dir in rev_dirs {
+        for ent in fs::read_dir(&rev_dir)
+            .with_context(|| format!("failed to read revisions dir {}", rev_dir.display()))?
+        {
+            let ent = ent?;
+            let path = ent.path();
+            if !path.is_file() {
+                continue;
+            }
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            let Some(version) = parse_revision_yaml_filename(&fname) else {
+                continue;
             };
-        entries.push(ParserRevisionEntry {
-            version,
-            parser_name: safe_name.clone(),
-            tenant_id: effective_tenant.clone(),
-            source_type,
-            ocsf_version,
-            backend_used,
-            created_at_ms,
-            yaml_bytes: actual_bytes,
-            yaml_hash,
-            active: active_revision == Some(version),
-            file_path: path.display().to_string(),
-            rollback_from_version,
-        });
+            // Canonical directory is scanned before legacy mixed-case directories, so canonical
+            // wins if the same revision number exists in both.
+            if !seen_versions.insert(version) {
+                continue;
+            }
+            let yaml_text = match fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let meta_path = rev_dir.join(format!("v{version}.meta.json"));
+            let meta: Option<ParserRevisionMeta> = if meta_path.is_file() {
+                fs::read_to_string(&meta_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+            } else {
+                None
+            };
+            let actual_hash = yaml_content_hash(&yaml_text);
+            let actual_bytes = yaml_text.len();
+            let (source_type, ocsf_version, backend_used, created_at_ms, yaml_hash, rollback_from_version) =
+                match meta {
+                    Some(m) => {
+                        // NEW-P3-01: Never combine on-disk `actual_bytes` with a stale pre-scrub
+                        // `m.yaml_hash` (e.g., after an interrupted scrub before metadata rewrite).
+                        let consistent_hash = if m.yaml_bytes == actual_bytes
+                            && m.yaml_hash == actual_hash
+                        {
+                            m.yaml_hash
+                        } else {
+                            actual_hash.clone()
+                        };
+                        (
+                            m.source_type,
+                            m.ocsf_version,
+                            m.backend_used,
+                            m.created_at_ms,
+                            consistent_hash,
+                            m.rollback_from_version,
+                        )
+                    }
+                    None => {
+                        let parsed_yaml = serde_yaml::from_str::<ParserYaml>(&yaml_text).ok();
+                        let st = parsed_yaml
+                            .as_ref()
+                            .and_then(|p| p.match_values.first().cloned())
+                            .unwrap_or_else(|| {
+                                safe_name
+                                    .strip_suffix("_ocsf")
+                                    .unwrap_or(&safe_name)
+                                    .to_string()
+                            });
+                        let ver = parsed_yaml
+                            .map(|p| p.ocsf_version)
+                            .unwrap_or_else(|| "1.10.0".to_string());
+                        (
+                            st,
+                            ver,
+                            "archived".to_string(),
+                            0,
+                            actual_hash,
+                            None,
+                        )
+                    }
+                };
+            entries.push(ParserRevisionEntry {
+                version,
+                parser_name: safe_name.clone(),
+                tenant_id: effective_tenant.clone(),
+                source_type,
+                ocsf_version,
+                backend_used,
+                created_at_ms,
+                yaml_bytes: actual_bytes,
+                yaml_hash,
+                active: active_revision == Some(version),
+                file_path: path.display().to_string(),
+                rollback_from_version,
+            });
+        }
     }
     entries.sort_by_key(|e| e.version);
     Ok(entries)
@@ -4858,20 +5147,31 @@ pub fn validate_parser_yaml_with_options(
     }
 
     let profile = profile_samples(&sample_lines);
-    let validation_ir = parsed
+    let mut validation_ir = parsed
         .ir
         .clone()
         .unwrap_or_else(|| placeholder_ir_for_validation(&parsed.name, &profile, contract));
+    if validation_ir.vendor_name.trim().is_empty() {
+        if let Some(v) = parsed.vendor.as_deref() {
+            validation_ir.vendor_name = v.to_string();
+        }
+    }
+    if validation_ir.product_name.trim().is_empty() {
+        if let Some(p) = parsed.product.as_deref() {
+            validation_ir.product_name = p.to_string();
+        }
+    }
     let min_cov = clamp_min_entity_coverage(
         min_entity_coverage.unwrap_or(DEFAULT_MIN_ENTITY_COVERAGE),
     );
-    let mut report = verify_parser_with_contract(
+    let mut report = ocsf_forge::verifier::verify_parser_with_contract_and_auto_normalize(
         &profile,
         &validation_ir,
         &parsed.parser_vrl,
         &sample_lines,
         min_cov,
         contract,
+        parsed.ocsf_auto_normalize,
     );
 
     // B2: Enforce deterministic IR->VRL equivalence whenever `ir:` is present, and reject
@@ -4950,8 +5250,20 @@ pub fn validate_parser_yaml_with_options(
     if !parsed.golden_samples.is_empty() {
         match compile_vrl_safe(&parsed.parser_vrl) {
             Ok(compiled) => {
+                let golden_hints = ocsf_forge::OcsfNormalizeHints {
+                    vendor_name: (!validation_ir.vendor_name.trim().is_empty())
+                        .then_some(validation_ir.vendor_name.as_str()),
+                    product_name: (!validation_ir.product_name.trim().is_empty())
+                        .then_some(validation_ir.product_name.as_str()),
+                };
                 for (idx, g) in parsed.golden_samples.iter().enumerate() {
-                    match execute_vrl_on_sample(&compiled.program, &g.raw) {
+                    match ocsf_forge::verifier::execute_vrl_on_sample_normalized_with_hints(
+                        &compiled.program,
+                        &g.raw,
+                        contract,
+                        parsed.ocsf_auto_normalize,
+                        golden_hints,
+                    ) {
                         Ok(out) => {
                             let actual = out.get("class_uid").and_then(JsonValue::as_u64);
                             let actual_activity = out.get("activity_id").and_then(JsonValue::as_u64);
@@ -5042,7 +5354,19 @@ fn persist_parser_atomic_with_archive(
         )
     })?;
 
+    let rev_root = auto_parsers_dir.join(REVISIONS_SUBDIR);
     let mut max_ver = highest_archived_version(&rev_dir)?;
+    for (_, legacy_tdir) in collect_matching_tenant_subdirs_best_effort(
+        &rev_root,
+        &normalize_tenant_id(&meta.tenant_id),
+        safe_tenant,
+        Some(&meta.tenant_id),
+    ) {
+        let legacy_rev_dir = legacy_tdir.join(safe_name);
+        if legacy_rev_dir != rev_dir && legacy_rev_dir.is_dir() {
+            max_ver = max_ver.max(highest_archived_version(&legacy_rev_dir)?);
+        }
+    }
 
     // Archive any existing active `parser.yaml` on disk if it is not already captured in `.revisions/`
     // so nothing is ever blindly overwritten!
@@ -5907,7 +6231,7 @@ impl ForgeDaemon {
         let st = self.state.lock().expect("forge daemon state lock poisoned");
         st.staged_drafts
             .values()
-            .filter(|d| filter.is_none_or(|t| d.tenant_id == t))
+            .filter(|d| filter.is_none_or(|t| d.tenant_id.eq_ignore_ascii_case(t)))
             .cloned()
             .collect()
     }
@@ -6725,13 +7049,136 @@ pub fn sanitize_tenant_dir(raw: &str) -> Result<String> {
     }
 }
 
-fn normalize_tenant_id(tenant_id: &str) -> String {
+pub(crate) fn normalize_tenant_id(tenant_id: &str) -> String {
     let trimmed = tenant_id.trim();
     if trimmed.is_empty() {
         DEFAULT_TENANT_ID.to_string()
     } else {
-        trimmed.to_string()
+        trimmed.to_ascii_lowercase()
     }
+}
+
+/// Collect the canonical `<root>/<safe_tenant>` directory (first, if present) followed by any
+/// pre-upgrade legacy mixed-case hashed directories (`<root>/<safe_prefix>_<8hex>`, e.g.
+/// `acme_<hash>` for pre-upgrade `"Acme"`) whose JSON metadata confirms ownership by
+/// `effective_tenant` (or, when no metadata is present and `raw_tenant_id` was supplied with
+/// mixed casing, matches `sanitize_tenant_dir(raw_tenant_id)`).
+fn collect_matching_tenant_subdirs_best_effort(
+    root: &Path,
+    effective_tenant: &str,
+    safe_tenant: &str,
+    raw_tenant_id: Option<&str>,
+) -> Vec<(String, PathBuf)> {
+    let mut matched: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let canonical_dir = root.join(safe_tenant);
+    if canonical_dir.is_dir() {
+        seen.insert(safe_tenant.to_string());
+        matched.push((safe_tenant.to_string(), canonical_dir));
+    }
+    if !root.is_dir() {
+        return matched;
+    }
+    let safe_prefix: String = {
+        let clean: String = effective_tenant
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let trimmed_clean = clean.trim_matches(|c| c == '_' || c == '-');
+        if trimmed_clean.len() > 80 {
+            trimmed_clean[..80].to_string()
+        } else {
+            trimmed_clean.to_string()
+        }
+    };
+    if safe_prefix.is_empty() {
+        return matched;
+    }
+    let raw_safe = raw_tenant_id.and_then(|raw| sanitize_tenant_dir(raw).ok());
+    let legacy_prefix = format!("{safe_prefix}_");
+    let mut legacy_dirs: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(read_dir) = fs::read_dir(root) {
+        for ent in read_dir.flatten() {
+            let path = ent.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let top_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if seen.contains(top_name)
+                || top_name.starts_with('.')
+                || top_name == crate::ingest::pipeline_control::PIPELINES_SUBDIR
+            {
+                continue;
+            }
+            let Some(hex_suffix) = top_name.strip_prefix(&legacy_prefix) else {
+                continue;
+            };
+            if hex_suffix.len() != 8 || !hex_suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let mut saw_any_tenant_meta = false;
+            let mut saw_matching_tenant = false;
+            let mut inspect_json_tenant = |jpath: &Path| {
+                let Ok(raw) = fs::read_to_string(jpath) else {
+                    return;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    return;
+                };
+                if let Some(tid) = val.get("tenant_id").and_then(|v| v.as_str()) {
+                    saw_any_tenant_meta = true;
+                    if normalize_tenant_id(tid) == effective_tenant {
+                        saw_matching_tenant = true;
+                    }
+                }
+            };
+            if let Ok(sub_rd) = fs::read_dir(&path) {
+                for sub in sub_rd.flatten() {
+                    let spath = sub.path();
+                    if spath.is_file()
+                        && spath
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                    {
+                        inspect_json_tenant(&spath);
+                    } else if spath.is_dir() {
+                        if let Ok(leaf_rd) = fs::read_dir(&spath) {
+                            for leaf in leaf_rd.flatten() {
+                                let lpath = leaf.path();
+                                if lpath.is_file()
+                                    && lpath
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                                {
+                                    inspect_json_tenant(&lpath);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if saw_matching_tenant
+                || (!saw_any_tenant_meta && raw_safe.as_deref() == Some(top_name))
+            {
+                seen.insert(top_name.to_string());
+                legacy_dirs.push((top_name.to_string(), path));
+            }
+        }
+    }
+    legacy_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    matched.extend(legacy_dirs);
+    matched
 }
 
 fn collect_baseline_unmapped_keys(program: &Program, samples: &[String]) -> HashSet<String> {
@@ -6842,7 +7289,7 @@ fn placeholder_ir_for_validation(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ingest::server::{serve_with_config, IngestServerConfig};
     use crate::types::OcsfVersion;
@@ -6852,7 +7299,7 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
 
-    fn unknown_http_samples() -> Vec<String> {
+    pub(crate) fn unknown_http_samples() -> Vec<String> {
         vec![
             r#"{"acme_edge_ver":"9.2","timestamp":"2026-11-20T14:00:01Z","client_ip":"10.44.1.10","method":"GET","host":"api.acme-corp.example","path":"/v1/orders","full_url":"https://api.acme-corp.example/v1/orders","status_code":200,"user_agent":"AcmeSDK/2.1","bytes_out":1024}"#.to_string(),
             r#"{"acme_edge_ver":"9.2","timestamp":"2026-11-20T14:00:02Z","client_ip":"10.44.1.11","method":"POST","host":"auth.acme-corp.example","path":"/v1/token","full_url":"https://auth.acme-corp.example/v1/token","status_code":403,"user_agent":"curl/8.6.0","bytes_out":256}"#.to_string(),
@@ -8687,7 +9134,7 @@ samples:
 
     /// Build a valid 5-Gate-passing IR-backed HTTP parser YAML carrying a distinct
     /// `metadata.product.version` tag (`ver_tag`) so tests can prove atomic live rollback between v1 and v2!
-    fn versioned_http_parser_yaml(parser_name: &str, ver_tag: &str, samples: &[String]) -> String {
+    pub(crate) fn versioned_http_parser_yaml(parser_name: &str, ver_tag: &str, samples: &[String]) -> String {
         use ocsf_forge::ir::{FieldBinding, GoldenSample, StatusRule, TransformOp};
         use ocsf_forge::types::{DetectedFormat, EnvelopeKind};
 
@@ -10613,5 +11060,249 @@ parser_vrl: |
         assert_eq!(rep2.buckets_skipped_backoff, 2, "only previously staged feeds skipped: {rep2:?}");
         assert_eq!(rep2.staged_count, 1, "feed_gamma must NOT be suppressed by staged feed_alpha/feed_beta: {rep2:?}");
         assert_eq!(daemon.list_staged_drafts(Some(tenant)).len(), 3);
+    }
+
+    #[test]
+    fn rc3_ws3_gdpr_scrub_covers_legacy_mixed_case_acme_hashed_dir_and_memory_scrubber() {
+        use crate::storage::live_store::{GdprErasureMode, GdprErasureRule, GdprMemoryScrubber};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Pre-upgrade legacy directory name produced by `sanitize_tenant_dir("Acme")` -> `acme_<8hex>`.
+        let legacy_acme_dir = sanitize_tenant_dir("Acme").unwrap();
+        assert_ne!(legacy_acme_dir, "acme", "legacy mixed-case Acme hashed dir must differ from canonical 'acme'");
+        let globex_dir = sanitize_tenant_dir("globex").unwrap();
+
+        let pii = "victim@acme.test";
+        let yaml_with_pii = format!(
+            "name: acme_vpn_ocsf\nmatch_values:\n  - acme_vpn\nsamples:\n  - 'user={pii} action=login'\nvrl: |\n  .class_uid = 3002\n"
+        );
+        let meta_acme = serde_json::json!({
+            "tenant_id": "Acme",
+            "parser_name": "acme_vpn_ocsf",
+            "last_drift_blocked_reason": format!("drift sample {pii}")
+        });
+        let meta_globex = serde_json::json!({
+            "tenant_id": "globex",
+            "parser_name": "globex_vpn_ocsf",
+            "last_drift_blocked_reason": format!("other tenant {pii}")
+        });
+
+        // Write active, staged, revision, and .drift_blocked.json artifacts under legacy `acme_<8hex>` + `"Acme"`.
+        let active_acme = root.join(&legacy_acme_dir).join("acme_vpn_ocsf");
+        let staged_acme = root.join(STAGED_SUBDIR).join(&legacy_acme_dir).join("acme_vpn_ocsf");
+        let rev_acme = root.join(REVISIONS_SUBDIR).join(&legacy_acme_dir).join("acme_vpn_ocsf");
+        let active_globex = root.join(&globex_dir).join("globex_vpn_ocsf");
+        for d in [&active_acme, &staged_acme, &rev_acme, &active_globex] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(active_acme.join(PARSER_YAML_FILENAME), &yaml_with_pii).unwrap();
+        std::fs::write(active_acme.join(FORGE_META_FILENAME), serde_json::to_vec(&meta_acme).unwrap()).unwrap();
+        std::fs::write(staged_acme.join(PARSER_YAML_FILENAME), &yaml_with_pii).unwrap();
+        std::fs::write(staged_acme.join(FORGE_META_FILENAME), serde_json::to_vec(&meta_acme).unwrap()).unwrap();
+        std::fs::write(rev_acme.join("v1.yaml"), &yaml_with_pii).unwrap();
+        std::fs::write(rev_acme.join("v1.meta.json"), serde_json::to_vec(&meta_acme).unwrap()).unwrap();
+        std::fs::write(active_globex.join(PARSER_YAML_FILENAME), &yaml_with_pii).unwrap();
+        std::fs::write(active_globex.join(FORGE_META_FILENAME), serde_json::to_vec(&meta_globex).unwrap()).unwrap();
+        let drift_blocked = serde_json::json!([
+            [["Acme", "acme_vpn_ocsf"], { "reason": format!("blocked on {pii}"), "regression_errors": [format!("err {pii}")] }],
+            [["globex", "globex_vpn_ocsf"], { "reason": format!("globex {pii}"), "regression_errors": [] }]
+        ]);
+        std::fs::write(root.join(DRIFT_BLOCKED_FILENAME), serde_json::to_vec(&drift_blocked).unwrap()).unwrap();
+
+        // 1. `GdprMemoryScrubber` built from normalized lowercase rule `"acme"` MUST scrub mixed-case `"Acme"`!
+        let scrubber = GdprMemoryScrubber::new(&[GdprErasureRule {
+            rule_id: "r1".into(),
+            tenant_id: "acme".into(),
+            subject_values: vec![pii.into()],
+            subject_hashes: vec![],
+            subject_lengths: vec![],
+            created_at_ms: 0,
+            mode: GdprErasureMode::DropMatchingRows,
+            subject_hash_alg: None,
+        }]);
+        let mut sample = format!("raw sample for {pii}");
+        assert!(scrubber.scrub_text("Acme", &mut sample), "GdprMemoryScrubber must match mixed-case 'Acme'");
+        assert!(!sample.contains(pii));
+        let mut other_sample = format!("raw sample for {pii}");
+        assert!(!scrubber.scrub_text("globex", &mut other_sample), "GdprMemoryScrubber must isolate 'globex'");
+
+        // 2. `scrub_auto_parsers_dir_for_gdpr` for normalized `"acme"` MUST scrub ALL legacy `acme_<8hex>` artifacts
+        //    and `"Acme"` `.drift_blocked.json` entries without touching `"globex"`.
+        let scrub_fn = |s: &mut String| scrubber.scrub_text("Acme", s);
+        let scrubbed = scrub_auto_parsers_dir_for_gdpr(root, "acme", &scrub_fn).unwrap();
+        assert!(scrubbed >= 4, "expected active+staged+rev+drift_blocked scrubbed, got {scrubbed}");
+
+        for p in [
+            active_acme.join(PARSER_YAML_FILENAME),
+            active_acme.join(FORGE_META_FILENAME),
+            staged_acme.join(PARSER_YAML_FILENAME),
+            staged_acme.join(FORGE_META_FILENAME),
+            rev_acme.join("v1.yaml"),
+            rev_acme.join("v1.meta.json"),
+        ] {
+            let content = std::fs::read_to_string(&p).unwrap();
+            assert!(!content.contains(pii), "residual PII left in {}", p.display());
+        }
+        let db_text = std::fs::read_to_string(root.join(DRIFT_BLOCKED_FILENAME)).unwrap();
+        assert!(!db_text.contains("blocked on victim@acme.test"), "Acme .drift_blocked.json entry must be scrubbed");
+        assert!(db_text.contains("globex victim@acme.test"), "globex .drift_blocked.json entry must remain untouched");
+        assert!(
+            std::fs::read_to_string(active_globex.join(FORGE_META_FILENAME))
+                .unwrap()
+                .contains(pii),
+            "globex parser directory must remain untouched"
+        );
+    }
+
+    #[test]
+    fn rc3_ws3_legacy_mixed_case_parser_dirs_canonical_wins_revisions_visible_and_delete_prevents_resurrection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auto_dir = auto_parsers_dir_for_data_dir(tmp.path());
+        let samples = unknown_http_samples();
+        let fp = structural_fingerprint(&samples[0]);
+        let ingest_ms = chrono::Utc::now().timestamp_millis();
+
+        let parser_name = "acme_edge_ocsf";
+        let yaml_v1 = versioned_http_parser_yaml(parser_name, "legacy-v1", &samples);
+        let yaml_v2 = versioned_http_parser_yaml(parser_name, "canonical-v2", &samples);
+
+        // Pre-upgrade legacy directory produced by `sanitize_tenant_dir("Acme")` -> `acme_<8hex>`.
+        let legacy_acme_dir = sanitize_tenant_dir("Acme").unwrap();
+        let canonical_acme_dir = sanitize_tenant_dir("acme").unwrap();
+        assert_ne!(legacy_acme_dir, canonical_acme_dir);
+        assert_eq!(canonical_acme_dir, "acme");
+
+        let legacy_active = auto_dir.join(&legacy_acme_dir).join(parser_name);
+        let legacy_rev = auto_dir
+            .join(REVISIONS_SUBDIR)
+            .join(&legacy_acme_dir)
+            .join(parser_name);
+        let canonical_active = auto_dir.join(&canonical_acme_dir).join(parser_name);
+        for d in [&legacy_active, &legacy_rev, &canonical_active] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let legacy_meta = ForgePersistedMeta {
+            parser_name: parser_name.to_string(),
+            source_type: parser_name.to_string(),
+            ocsf_version: "1.10.0".to_string(),
+            tenant_id: "Acme".to_string(),
+            fingerprints: vec![fp.clone()],
+            backend_used: "legacy".to_string(),
+            revision: 1,
+            updated_at_ms: 1_700_000_000_000,
+            baseline_unmapped_keys: Vec::new(),
+            ir: None,
+            is_builtin_override: false,
+            disabled: false,
+        };
+        let legacy_rev_meta = ParserRevisionMeta {
+            version: 1,
+            parser_name: parser_name.to_string(),
+            source_type: parser_name.to_string(),
+            ocsf_version: "1.10.0".to_string(),
+            tenant_id: "Acme".to_string(),
+            fingerprints: vec![fp.clone()],
+            backend_used: "legacy".to_string(),
+            created_at_ms: 1_700_000_000_000,
+            yaml_bytes: yaml_v1.len(),
+            yaml_hash: yaml_content_hash(&yaml_v1),
+            baseline_unmapped_keys: Vec::new(),
+            ir: None,
+            is_builtin_override: false,
+            rollback_from_version: None,
+        };
+        let canonical_meta = ForgePersistedMeta {
+            tenant_id: "acme".to_string(),
+            backend_used: "canonical".to_string(),
+            revision: 2,
+            updated_at_ms: 1_700_000_100_000,
+            ..legacy_meta.clone()
+        };
+
+        fs::write(legacy_active.join(PARSER_YAML_FILENAME), &yaml_v1).unwrap();
+        fs::write(
+            legacy_active.join(FORGE_META_FILENAME),
+            serde_json::to_vec_pretty(&legacy_meta).unwrap(),
+        )
+        .unwrap();
+        fs::write(legacy_rev.join("v1.yaml"), &yaml_v1).unwrap();
+        fs::write(
+            legacy_rev.join("v1.meta.json"),
+            serde_json::to_vec_pretty(&legacy_rev_meta).unwrap(),
+        )
+        .unwrap();
+        fs::write(canonical_active.join(PARSER_YAML_FILENAME), &yaml_v2).unwrap();
+        fs::write(
+            canonical_active.join(FORGE_META_FILENAME),
+            serde_json::to_vec_pretty(&canonical_meta).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Restart reload MUST prefer canonical `acme/` (v2) over legacy `acme_<8hex>/` (v1),
+        //    even though `acme` sorts lexicographically BEFORE `acme_<8hex>`.
+        let reg = ParserRegistry::new();
+        let bridge = ForgeAutoSynthesizer::offline();
+        let load_rep = bridge
+            .load_persisted_auto_parsers(&reg, &auto_dir)
+            .expect("load persisted parsers");
+        assert_eq!(load_rep.loaded_ok, 1, "{load_rep:?}");
+        let parsed = reg.parse_raw_for_tenant("acme", None, &samples[0], ingest_ms, 0);
+        assert_eq!(parsed.class_uid, 4002);
+        assert_eq!(
+            parsed.payload["metadata"]["product"]["version"],
+            "canonical-v2",
+            "canonical acme/ copy must win over stale legacy acme_<hash>/ copy"
+        );
+
+        // 2. `list_parser_revisions` for normalized `"acme"` MUST still surface legacy `v1` in
+        //    `.revisions/acme_<8hex>/`.
+        let revs = list_parser_revisions(&auto_dir, "acme", parser_name).unwrap();
+        assert_eq!(revs.len(), 1, "expected legacy v1 revision to be visible: {revs:?}");
+        assert_eq!(revs[0].version, 1);
+        assert_eq!(revs[0].tenant_id, "acme");
+
+        // 3. `rollback_parser` to legacy `v1` MUST succeed and archive the new rollback revision
+        //    without colliding with legacy `v1` (new version >= 2).
+        let rb = bridge
+            .rollback_parser(&reg, &auto_dir, "acme", parser_name, 1)
+            .expect("rollback to legacy v1 succeeds");
+        assert!(
+            rb.new_revision >= 2,
+            "new archived revision must advance past legacy v1, got {}",
+            rb.new_revision
+        );
+        let after_rb = reg.parse_raw_for_tenant("acme", None, &samples[0], ingest_ms, 0);
+        assert_eq!(after_rb.payload["metadata"]["product"]["version"], "legacy-v1");
+
+        // 4. `set_parser_disabled(..., true)` followed by restart MUST NOT resurrect the parser
+        //    from the legacy active directory.
+        bridge
+            .set_parser_disabled(&reg, Some(&auto_dir), "acme", parser_name, true)
+            .expect("disable parser");
+        let reg_disabled = ParserRegistry::new();
+        let bridge_disabled = ForgeAutoSynthesizer::offline();
+        let disabled_rep = bridge_disabled
+            .load_persisted_auto_parsers(&reg_disabled, &auto_dir)
+            .unwrap();
+        assert_eq!(disabled_rep.loaded_ok, 0, "disabled parser must not load: {disabled_rep:?}");
+        assert_eq!(disabled_rep.disabled_skipped, 1);
+
+        // 5. `delete_parser` MUST delete BOTH canonical `acme/` and legacy `acme_<8hex>/` so
+        //    a subsequent restart finds 0 parsers (no resurrection).
+        bridge_disabled
+            .delete_parser(&reg_disabled, Some(&auto_dir), "acme", parser_name)
+            .expect("delete parser");
+        assert!(!canonical_active.exists(), "canonical active dir must be deleted");
+        assert!(!legacy_active.exists(), "legacy active dir must be deleted");
+        let reg_after_del = ParserRegistry::new();
+        let bridge_after_del = ForgeAutoSynthesizer::offline();
+        let del_rep = bridge_after_del
+            .load_persisted_auto_parsers(&reg_after_del, &auto_dir)
+            .unwrap();
+        assert_eq!(del_rep.total_found, 0, "deleted parser must not resurrect: {del_rep:?}");
+        assert_eq!(del_rep.loaded_ok, 0);
     }
 }

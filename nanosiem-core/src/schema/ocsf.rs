@@ -929,12 +929,49 @@ impl OcsfProfile {
         false
     }
 
+    /// Resolve a potentially mixed-case OCSF/UDM field name to its canonical lowercase
+    /// OCSF path when it matches a known promoted column, UDM alias, operational column,
+    /// or OCSF dictionary attribute — returning `None` for unknown/unmapped keys so callers
+    /// preserve the original casing for `unmapped.*`.
+    pub fn canonical_known_ocsf_field(field: &str) -> Option<String> {
+        let trimmed = field.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("unmapped.")
+            || trimmed.starts_with("ext.")
+            || trimmed.starts_with("event.")
+        {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == trimmed {
+            return None;
+        }
+        if matches!(
+            lower.as_str(),
+            "timestamp" | "_inserted_at" | "time_dt" | "time" | "id" | "source_type" | "metadata.log_source"
+        ) {
+            return Some(lower);
+        }
+        if vendor_risk_attribute(&lower).is_some()
+            || registry().promoted.contains(lower.as_str())
+            || ocsf_registry::is_known(&lower)
+            || RBA_SPILL_FIELDS.contains(&lower.as_str())
+            || class_split_column(&lower).is_some()
+        {
+            return Some(lower);
+        }
+        if let Some(col) = registry().udm_to_column.get(lower.as_str()) {
+            return Some(col.clone());
+        }
+        None
+    }
+
     /// Zero-allocation equivalent of
     /// `profile.resolve(candidate) != FieldResolution::JsonPath { col: "unmapped", path: candidate.split('.') }`
     /// (`Fable R2 P2-2`). Avoids allocating `FieldResolution` / `Vec<String>` and avoids
     /// computing OCSF did-you-mean suggestions on misses.
     #[inline]
-    fn resolves_outside_unmapped_tail(candidate: &str) -> bool {
+    pub fn resolves_outside_unmapped_tail(candidate: &str) -> bool {
         // Mirror `OcsfProfile::canonicalize`: flat operational aliases (`sourcetype` -> `source_type`).
         if !candidate.contains('.') {
             let normalized = normalize_field_name(candidate);
@@ -1293,7 +1330,7 @@ impl OcsfProfile {
         {
             return FieldResolution::JsonPath {
                 col: OCSF_TAIL_COLUMN.to_string(),
-                path: rest.split('.').map(String::from).collect(),
+                path: split_tail_json_path(rest),
             };
         }
         if npl_field.starts_with("event.") {
@@ -1351,6 +1388,59 @@ impl OcsfProfile {
                 path: event_json_path(&info),
             };
         }
+        // Case-insensitive fallback for known OCSF paths and UDM aliases (`Process.Name`,
+        // `SRC_IP`, `Device.Hostname`) BEFORE falling through to `unmapped.*`. Unknown/vendor
+        // keys fall through with their exact original casing preserved (`unmapped.CustomKey`).
+        if npl_field.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = npl_field.to_ascii_lowercase();
+            if matches!(lower.as_str(), "timestamp" | "_inserted_at") {
+                return FieldResolution::ExplicitColumn(lower);
+            }
+            if lower == "time_dt" || lower == "time" {
+                return FieldResolution::ExplicitColumn("timestamp".to_string());
+            }
+            if lower == "id" {
+                return FieldResolution::ExplicitColumn("id".to_string());
+            }
+            if lower == OCSF_SOURCE_TYPE_COLUMN || lower == "metadata.log_source" {
+                return FieldResolution::ExplicitColumn(OCSF_SOURCE_TYPE_COLUMN.to_string());
+            }
+            if let Some(attr) = vendor_risk_attribute(&lower) {
+                return self.resolve_canonical(&format!("event.{attr}"));
+            }
+            if registry().promoted.contains(lower.as_str()) {
+                return FieldResolution::ExplicitColumn(lower);
+            }
+            if let Some(col) = class_split_column(&lower) {
+                return FieldResolution::ExplicitColumn(col.to_string());
+            }
+            if let Some(col) = registry().udm_to_column.get(lower.as_str()) {
+                return FieldResolution::ExplicitColumn(col.clone());
+            }
+            if RBA_SPILL_FIELDS.contains(&lower.as_str()) {
+                return FieldResolution::JsonPath {
+                    col: OCSF_TAIL_COLUMN.to_string(),
+                    path: vec![lower],
+                };
+            }
+            if let Some(info) = ocsf_registry::known(&lower) {
+                let canonical = info.segments.join(".");
+                if canonical != lower && registry().promoted.contains(&canonical) {
+                    return FieldResolution::ExplicitColumn(canonical);
+                }
+                return FieldResolution::JsonPath {
+                    col: OCSF_EVENT_COLUMN.to_string(),
+                    path: event_json_path(&info),
+                };
+            }
+            // Flat operational aliases written in mixed case (`SOURCETYPE`, `_TIME`).
+            if !lower.contains('.') {
+                let normalized = normalize_field_name(&lower);
+                if normalized != lower.as_str() && self.resolves_to_physical_column(normalized) {
+                    return self.resolve_canonical(normalized);
+                }
+            }
+        }
         // Everything else is the unpromoted tail → the `unmapped` spill column.
         // A bare non-promoted token that was a top-level `event.<x>` field
         // pre-chop now resolves into `unmapped` and returns NULL if absent — the
@@ -1359,9 +1449,27 @@ impl OcsfProfile {
         // no longer stored (NAN-1443).
         FieldResolution::JsonPath {
             col: OCSF_TAIL_COLUMN.to_string(),
-            path: npl_field.split('.').map(String::from).collect(),
+            path: split_tail_json_path(npl_field),
         }
     }
+}
+
+/// Split an `unmapped.*` / `ext.*` / bare-spill JSON path into segments, recognizing
+/// `seg[]` suffixes as `[seg, "[]"]` so `unmapped.foo[].bar` participates in ClickHouse's
+/// `JSON_ARRAY_SEGMENT` array membership path alongside `event.*` arrays.
+fn split_tail_json_path(raw: &str) -> Vec<String> {
+    let mut path = Vec::new();
+    for seg in raw.split('.') {
+        if let Some(base) = seg.strip_suffix(crate::query::JSON_ARRAY_SEGMENT) {
+            if !base.is_empty() {
+                path.push(base.to_string());
+            }
+            path.push(crate::query::JSON_ARRAY_SEGMENT.to_string());
+        } else {
+            path.push(seg.to_string());
+        }
+    }
+    path
 }
 
 impl SchemaProfile for OcsfProfile {
@@ -1434,16 +1542,22 @@ impl SchemaProfile for OcsfProfile {
         // manifest correspondence (NAN-1248), and the class-aware `user`
         // COALESCE surface remains deferred until designed.
         let normalized = normalize_field_name(npl_field);
-        if std::ptr::eq(normalized, npl_field) {
+        if !std::ptr::eq(normalized, npl_field) {
+            if !self.resolves_to_physical_column(npl_field)
+                && self.resolves_to_physical_column(normalized)
+            {
+                return Cow::Owned(normalized.to_string());
+            }
             return Cow::Borrowed(npl_field);
         }
-        if !self.resolves_to_physical_column(npl_field)
-            && self.resolves_to_physical_column(normalized)
-        {
-            Cow::Owned(normalized.to_string())
-        } else {
-            Cow::Borrowed(npl_field)
+        if npl_field.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = npl_field.to_ascii_lowercase();
+            let norm_lower = normalize_field_name(&lower);
+            if norm_lower != lower.as_str() && self.resolves_to_physical_column(norm_lower) {
+                return Cow::Owned(norm_lower.to_string());
+            }
         }
+        Cow::Borrowed(npl_field)
     }
 
     fn is_known_field(&self, name: &str) -> bool {
@@ -1453,10 +1567,22 @@ impl SchemaProfile for OcsfProfile {
         // (NAN-1380 G5) — `sourcetype` sits one edit from `source_type`, so
         // without this it was 400-rejected as a typo while codegen handled it.
         let canonical = self.canonicalize(name);
-        canonical.as_ref() == OCSF_SOURCE_TYPE_COLUMN
-            || vendor_risk_attribute(canonical.as_ref()).is_some()
-            || registry().promoted.contains(canonical.as_ref())
-            || ocsf_registry::known(canonical.as_ref()).is_some()
+        let c = canonical.as_ref();
+        if c == OCSF_SOURCE_TYPE_COLUMN
+            || vendor_risk_attribute(c).is_some()
+            || registry().promoted.contains(c)
+            || ocsf_registry::known(c).is_some()
+        {
+            return true;
+        }
+        if c.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = c.to_ascii_lowercase();
+            return lower == OCSF_SOURCE_TYPE_COLUMN
+                || vendor_risk_attribute(&lower).is_some()
+                || registry().promoted.contains(lower.as_str())
+                || ocsf_registry::known(&lower).is_some();
+        }
+        false
     }
 
     fn is_queryable_field(&self, name: &str) -> bool {
@@ -1562,7 +1688,20 @@ impl SchemaProfile for OcsfProfile {
                         return self.field_type(&col);
                     }
                 }
-                ocsf_registry::known(field).map(|info| ocsf_leaf_field_type(&info))
+                ocsf_registry::known(field)
+                    .or_else(|| {
+                        if field.starts_with("unmapped.") || field.starts_with("ext.") {
+                            None
+                        } else {
+                            let lower = field.to_ascii_lowercase();
+                            if lower != field {
+                                ocsf_registry::known(&lower)
+                            } else {
+                                None
+                            }
+                        }
+                    })
+                    .map(|info| ocsf_leaf_field_type(&info))
             })
     }
 
@@ -1583,7 +1722,7 @@ impl SchemaProfile for OcsfProfile {
             // compile to `lower(<Array(String)>) = 'x'` — a CH Code 43 error.
             FieldResolution::ExplicitColumn(ref c) => registry().array_columns.contains(c),
             FieldResolution::JsonPath { ref col, ref path } => {
-                col == OCSF_EVENT_COLUMN
+                (col == OCSF_EVENT_COLUMN || col == OCSF_TAIL_COLUMN)
                     && path.iter().any(|p| p == crate::query::JSON_ARRAY_SEGMENT)
             }
             _ => false,
@@ -1696,10 +1835,22 @@ impl SchemaProfile for OcsfProfile {
         // manifest's `udm_field` correspondence, then escape it (dotted columns
         // need quoting). Returns None when OCSF has no column for that UDM concept
         // (e.g. `prevalence_*`), so raw-SQL builders skip it (NAN-1241).
-        registry()
-            .udm_to_column
-            .get(udm_field)
-            .map(|col| crate::query::escape_identifier(col))
+        if let Some(col) = registry().udm_to_column.get(udm_field) {
+            return Some(crate::query::escape_identifier(col));
+        }
+        if udm_field.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = udm_field.to_ascii_lowercase();
+            if let Some(col) = class_split_column(&lower) {
+                return Some(crate::query::escape_identifier(col));
+            }
+            if let Some(expr) = self.class_split_value_sql(&lower) {
+                return Some(expr);
+            }
+            if let Some(col) = registry().udm_to_column.get(lower.as_str()) {
+                return Some(crate::query::escape_identifier(col));
+            }
+        }
+        None
     }
 
     fn class_split_value_sql(&self, udm_field: &str) -> Option<String> {
@@ -1725,7 +1876,15 @@ impl SchemaProfile for OcsfProfile {
         // split concept reference a plain indexed column (words-index prunable)
         // rather than the skip-index-opaque inline `if(...)`. `None` for non-split
         // concepts (caller keeps single-column / value-pick resolution).
-        class_split_column(udm_field).map(|c| c.to_string())
+        class_split_column(udm_field)
+            .or_else(|| {
+                udm_field
+                    .bytes()
+                    .any(|b| b.is_ascii_uppercase())
+                    .then(|| class_split_column(&udm_field.to_ascii_lowercase()))
+                    .flatten()
+            })
+            .map(|c| c.to_string())
     }
 
     fn display_field_name(&self, udm_field: &str) -> Option<String> {
@@ -3188,5 +3347,98 @@ mod tests {
                 "ocsf_registry::is_known parity mismatch for `{trimmed}`"
             );
         }
+    }
+
+    #[test]
+    fn regression_unmapped_array_bracket_split_and_is_array_field() {
+        let profile = OcsfProfile::new();
+        assert_eq!(
+            profile.resolve("unmapped.authorization_info[].permission"),
+            FieldResolution::JsonPath {
+                col: OCSF_TAIL_COLUMN.to_string(),
+                path: vec![
+                    "authorization_info".to_string(),
+                    crate::query::JSON_ARRAY_SEGMENT.to_string(),
+                    "permission".to_string(),
+                ],
+            }
+        );
+        assert_eq!(
+            profile.resolve("ext.user_groups[]"),
+            FieldResolution::JsonPath {
+                col: OCSF_TAIL_COLUMN.to_string(),
+                path: vec![
+                    "user_groups".to_string(),
+                    crate::query::JSON_ARRAY_SEGMENT.to_string(),
+                ],
+            }
+        );
+        assert!(
+            profile.is_array_field("unmapped.authorization_info[].permission"),
+            "is_array_field must return true for unmapped.* paths containing []"
+        );
+        assert!(
+            profile.is_array_field("ext.user_groups[]"),
+            "is_array_field must return true for ext.* paths containing []"
+        );
+        assert!(
+            !profile.is_array_field("unmapped.authorization_info.permission"),
+            "plain dotted unmapped path without [] stays scalar-resolved"
+        );
+    }
+
+    #[test]
+    fn rc3_ws2_case_insensitive_ocsf_and_udm_lookup_preserves_unmapped_casing() {
+        let profile = OcsfProfile::new();
+
+        assert_eq!(
+            profile.resolve("Process.Name"),
+            FieldResolution::ExplicitColumn("process.name".to_string())
+        );
+        assert_eq!(
+            profile.resolve("SRC_IP"),
+            FieldResolution::ExplicitColumn("src_endpoint.ip".to_string())
+        );
+        assert!(profile.is_known_field("Process.Name"));
+        assert!(profile.is_known_field("Device.Is_Managed"));
+        assert_eq!(profile.field_type("Device.Is_Managed"), Some(FieldType::Boolean));
+        assert_eq!(
+            profile.udm_column_sql("SRC_IP").as_deref(),
+            Some("\"src_endpoint.ip\"")
+        );
+        // Mixed-case class-split UDM aliases (`User`, `PROCESS_NAME`) resolve to unified columns,
+        // matching lowercase `user` -> `user_unified` rather than only `user.name`!
+        assert_eq!(
+            profile.class_split_column("User").as_deref(),
+            Some("user_unified")
+        );
+        assert_eq!(
+            profile.resolve("User"),
+            FieldResolution::ExplicitColumn("user_unified".to_string())
+        );
+        assert_eq!(
+            profile.udm_column_sql("User").as_deref(),
+            Some("user_unified")
+        );
+        assert_eq!(
+            OcsfProfile::canonical_known_ocsf_field("User").as_deref(),
+            Some("user")
+        );
+
+        // `unmapped.*` and unknown vendor fields MUST preserve exact original casing.
+        assert_eq!(
+            profile.resolve("unmapped.MixedCaseKey"),
+            FieldResolution::JsonPath {
+                col: OCSF_TAIL_COLUMN.to_string(),
+                path: vec!["MixedCaseKey".to_string()],
+            }
+        );
+        assert_eq!(
+            profile.resolve("CustomVendorKey"),
+            FieldResolution::JsonPath {
+                col: OCSF_TAIL_COLUMN.to_string(),
+                path: vec!["CustomVendorKey".to_string()],
+            }
+        );
     }
 }

@@ -3603,8 +3603,9 @@ impl ColdTierConfig {
         let mut prefix = get("NANO_COLD_TIER_PREFIX")
             .map(|p| p.trim_matches('/').to_string())
             .unwrap_or_default();
-        let mut account_name =
-            get("NANO_COLD_TIER_ACCOUNT").or_else(|| get("AZURE_STORAGE_ACCOUNT"));
+        let mut account_name = get("NANO_COLD_TIER_ACCOUNT")
+            .or_else(|| get("NANO_COLD_TIER_ACCOUNT_NAME"))
+            .or_else(|| get("AZURE_STORAGE_ACCOUNT"));
         let mut sas_from_uri: Option<String> = None;
 
         // Parse URI shorthands (`file:///path`, `s3://bucket/prefix`, `gs://bucket/prefix`,

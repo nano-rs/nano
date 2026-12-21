@@ -4,17 +4,14 @@
 # same Docker Compose network, exposing `CLICKHOUSE_URL`, `NANO_OCSF_INGEST_URL`, and
 # `NANO_OCSF_DATA_DIR` to `nanosiem-api`, `nanosiem-search`, and `nanosiem-jobs`.
 #
-# Recommended usage (layered over the single-VM nanostore stack):
+# Recommended usage (layered over the single-VM nanostore stack from the install/repo root;
+# assemble the fail-closed ClickHouse config directories first and pass their absolute paths
+# because Compose resolves relative paths in this overlay against `deploy/compose/`):
+#   python3 -I scripts/lib/clickhouse_config_dirs.py --root "$PWD"
+#   NANO_CLICKHOUSE_CONFIG_DIR="$PWD/.nano-generated/clickhouse/config.d" \
+#   NANO_CLICKHOUSE_USERS_DIR="$PWD/.nano-generated/clickhouse/users.d" \
 #   docker compose \
 #     -f deploy/compose/docker-compose.nanostore.yml \
-#     -f deploy/compose/docker-compose.migration-dual-engine.yml \
-#     up -d
-#
-# Or layered over the local dev stack (`docker-compose.yml` — set CH config bind paths to root):
-#   NANO_CLICKHOUSE_CONFIG_DIR=./clickhouse/config.d \
-#   NANO_CLICKHOUSE_USERS_DIR=./clickhouse/users.d \
-#   docker compose \
-#     -f docker-compose.yml \
 #     -f deploy/compose/docker-compose.migration-dual-engine.yml \
 #     up -d
 #
@@ -81,8 +78,20 @@ services:
     volumes:
       - clickhouse-data:/var/lib/clickhouse
       - clickhouse-logs:/var/log/clickhouse-server
-      - ${NANO_CLICKHOUSE_CONFIG_DIR:-../../clickhouse/config.d}:/etc/clickhouse-server/config.d:ro
-      - ${NANO_CLICKHOUSE_USERS_DIR:-../../clickhouse/users.d}:/etc/clickhouse-server/users.d:ro
+      # NAN-5494: fail-closed bind mounts to the assembled directories (never
+      # auto-create an empty host directory or mount raw shipped placeholders).
+      - type: bind
+        source: ${NANO_CLICKHOUSE_CONFIG_DIR:-./.nano-generated/clickhouse/config.d}
+        target: /etc/clickhouse-server/config.d
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${NANO_CLICKHOUSE_USERS_DIR:-./.nano-generated/clickhouse/users.d}
+        target: /etc/clickhouse-server/users.d
+        read_only: true
+        bind:
+          create_host_path: false
     ulimits:
       nofile:
         soft: 262144

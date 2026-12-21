@@ -17,6 +17,7 @@
 //!      in `NanoOcsfBackend`, and tags alerts with `is_late_arrival_backcheck = true`.
 //!   5. Deduplicates deterministically so normal ticks and overlapping 72h back-checks never double-fire.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,7 +27,11 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use nano_spool::detection::extract_class_uid_hint;
 use nano_spool::ingest::deterministic_source_type_id;
-use nano_spool::query::compat::CompatAdapter;
+use nano_spool::query::compat::{
+    extract_json_leaf_strings, find_json_string_parent_col, try_parse_json_container_str,
+    try_parse_json_primitive_array_str, CompatAdapter,
+};
+use nano_spool::storage::dremel::UNMAPPED_TAIL_COLUMN;
 use nano_spool::query::filter_eval::StripeColumnView;
 use nano_spool::query::npl::{CiCompiledFilter, CiStripeColumnView};
 use nano_spool::query::{
@@ -2496,10 +2501,11 @@ impl NanoOcsfDetectionRunner {
         let effective_class_uid = rule
             .class_uid_hint
             .or_else(|| infer_class_uid_hint_from_npl(&rule.npl_query));
-        let mut rbac = self.backend.scope_set_to_rbac_for_snapshot(scope, &meta_snap);
-        if let Some(ref tid) = rule.tenant_id {
-            rbac.tenant_id = Some(tid.clone());
-        }
+        let mut rbac = self.backend.scope_set_to_rbac_for_snapshot_and_tenant(
+            scope,
+            &meta_snap,
+            rule.tenant_id.as_deref(),
+        );
 
         let rule_filter =
             try_compile_rule_pre_open_filter(&rule.npl_query, window_end_ms);
@@ -2552,8 +2558,8 @@ impl NanoOcsfDetectionRunner {
                 // Carbon-40 P1-4: legacy empty `tenant_ids` matches only `"default"`, and
                 // source-restricted callers fail closed when `source_type_ids` is empty.
                 let tenant_ok = rbac.tenant_id.as_deref().is_none_or(|t| {
-                    (cref.tenant_ids.is_empty() && t == "default")
-                        || cref.tenant_ids.iter().any(|ct| ct == t)
+                    (cref.tenant_ids.is_empty() && t.eq_ignore_ascii_case("default"))
+                        || cref.tenant_ids.iter().any(|ct| ct.eq_ignore_ascii_case(t))
                 });
                 let source_ok = if !rbac.denied_source_type_ids.is_empty() || rbac.allowed_source_type_ids.is_some() {
                     !cref.source_type_ids.is_empty()
@@ -2968,8 +2974,11 @@ impl NanoOcsfDetectionRunner {
                     .map(std::slice::from_ref)
                     .unwrap_or(&[]);
 
-                let mut b_rbac = self.backend.scope_set_to_rbac_for_snapshot(scope, snap_ref);
-                b_rbac.tenant_id = rbac.tenant_id.clone();
+                let mut b_rbac = self.backend.scope_set_to_rbac_for_snapshot_and_tenant(
+                    scope,
+                    snap_ref,
+                    rbac.tenant_id.as_deref(),
+                );
                 if b_rbac.allowed_source_type_ids.is_none() {
                     b_rbac.allowed_source_type_ids = rbac.allowed_source_type_ids.clone();
                 }
@@ -3053,8 +3062,8 @@ impl NanoOcsfDetectionRunner {
                             }
                         }
                         let tenant_ok = b_rbac.tenant_id.as_deref().is_none_or(|t| {
-                            (cref.tenant_ids.is_empty() && t == "default")
-                                || cref.tenant_ids.iter().any(|ct| ct == t)
+                            (cref.tenant_ids.is_empty() && t.eq_ignore_ascii_case("default"))
+                                || cref.tenant_ids.iter().any(|ct| ct.eq_ignore_ascii_case(t))
                         });
                         let source_ok = if !b_rbac.denied_source_type_ids.is_empty()
                             || b_rbac.allowed_source_type_ids.is_some()
@@ -3605,7 +3614,11 @@ struct TrackedSegmentMeta {
 impl TrackedSegmentMeta {
     fn matches_tenant(&self, expected: &str) -> bool {
         // Carbon-15 P1-4: fail closed when `tenant_ids` is empty instead of leaking across tenants.
-        !self.tenant_ids.is_empty() && self.tenant_ids.iter().any(|t| t == expected)
+        !self.tenant_ids.is_empty()
+            && self
+                .tenant_ids
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(expected))
     }
 }
 
@@ -4278,10 +4291,12 @@ fn collect_window_source_types(
 
 fn row_concrete_source_type(row: &BTreeMap<String, Value>) -> Option<String> {
     for key in ["source_type", "metadata.log_source"] {
-        if let Some(st) = lookup_row_field(row, key).and_then(Value::as_str) {
-            let norm = st.trim().to_ascii_lowercase();
-            if !norm.is_empty() && !nanosiem_core::auth::is_reserved_source_type(&norm) {
-                return Some(norm);
+        if let Some(val) = lookup_row_field(row, key) {
+            if let Some(st) = val.as_str() {
+                let norm = st.trim().to_ascii_lowercase();
+                if !norm.is_empty() && !nanosiem_core::auth::is_reserved_source_type(&norm) {
+                    return Some(norm);
+                }
             }
         }
     }
@@ -4415,7 +4430,65 @@ impl StripeColumnView for SharedStripeView<'_> {
         if !direct.is_empty() {
             return direct;
         }
-        self.batch.get_value_as_string(field, row_idx)
+        let raw_direct = self.batch.get_value_as_string(field, row_idx);
+        if !raw_direct.is_empty() {
+            return raw_direct;
+        }
+        for cand in &resolved.candidates {
+            if let Some((parent, sub)) =
+                find_json_string_parent_col(&cand.physical_path, |p| self.batch.column(p).is_some())
+            {
+                if let Some(raw_parent) = self.batch.column(&parent).and_then(|c| c.as_str(row_idx))
+                {
+                    if let Some(parsed) = try_parse_json_container_str(raw_parent) {
+                        let expand = parent == "unmapped"
+                            || parent.starts_with("unmapped.")
+                            || parent == "ext"
+                            || parent.starts_with("ext.");
+                        let vals = extract_json_leaf_strings(&parsed, &sub, expand);
+                        if !vals.is_empty() {
+                            return match vals.len() {
+                                1 => vals.into_iter().next().unwrap(),
+                                _ => serde_json::to_string(&vals).unwrap_or_default(),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(tail_str) = self
+            .batch
+            .column(UNMAPPED_TAIL_COLUMN)
+            .and_then(|c| c.as_str(row_idx))
+        {
+            if let Some(tail_json) = try_parse_json_container_str(tail_str) {
+                for cand in &resolved.candidates {
+                    let expand = cand.may_be_in_unmapped_tail
+                        || cand.physical_path == "unmapped"
+                        || cand.physical_path.starts_with("unmapped.")
+                        || cand.physical_path == "ext"
+                        || cand.physical_path.starts_with("ext.");
+                    let vals = if let Some(bare) = cand.physical_path.strip_prefix("unmapped.") {
+                        let mut v = extract_json_leaf_strings(&tail_json, bare, expand);
+                        if v.is_empty() {
+                            v = extract_json_leaf_strings(&tail_json, &cand.physical_path, expand);
+                        }
+                        v
+                    } else if let Some(sr) = tail_json.get("__spilled_root__") {
+                        extract_json_leaf_strings(sr, &cand.physical_path, expand)
+                    } else {
+                        Vec::new()
+                    };
+                    if !vals.is_empty() {
+                        return match vals.len() {
+                            1 => vals.into_iter().next().unwrap(),
+                            _ => serde_json::to_string(&vals).unwrap_or_default(),
+                        };
+                    }
+                }
+            }
+        }
+        String::new()
     }
 
     fn array_len(&self, _array_path: &str, _row_idx: usize) -> usize {
@@ -4437,7 +4510,46 @@ impl StripeColumnView for SharedStripeView<'_> {
     }
 }
 
-impl CiStripeColumnView for SharedStripeView<'_> {}
+impl CiStripeColumnView for SharedStripeView<'_> {
+    fn eval_array_leaf_ci_op(
+        &self,
+        field: &str,
+        row_idx: usize,
+        op: &nano_spool::query::npl::CiOp,
+    ) -> Option<bool> {
+        let src = self.row_source_type(row_idx);
+        let resolved = CompatAdapter::resolve_field(field, self.ocsf_version, self.class_uid, src);
+        for cand in &resolved.candidates {
+            let is_unmapped = cand.may_be_in_unmapped_tail
+                || cand.physical_path == "unmapped"
+                || cand.physical_path.starts_with("ext.");
+            if !is_unmapped {
+                continue;
+            }
+            if let Some(col) = self.batch.column(&cand.physical_path) {
+                if let Some(s) = col.as_str(row_idx) {
+                    if s.starts_with('[') && s.ends_with(']') {
+                        if let Some(elems) = try_parse_json_primitive_array_str(s) {
+                            let transformed: Vec<String> = elems
+                                .into_iter()
+                                .map(|e| cand.transform.apply(&e))
+                                .filter(|e| !e.is_empty())
+                                .collect();
+                            if !transformed.is_empty() {
+                                return Some(if op.is_negated_neq() {
+                                    transformed.iter().all(|v| op.eval_str(v)) && op.eval_str(s)
+                                } else {
+                                    transformed.iter().any(|v| op.eval_str(v)) || op.eval_str(s)
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+}
 
 fn push_shared_physical_cols(
     logical: &str,
@@ -4470,8 +4582,21 @@ fn push_shared_physical_cols(
     let res = CompatAdapter::resolve_field(logical, seg.ocsf_version(), seg.class_uid(), None);
     for p in res.physical_paths() {
         maybe_add(p);
+        if let Some((parent, _)) =
+            find_json_string_parent_col(p, |prefix| s_dir.columns.contains_key(prefix))
+        {
+            maybe_add(&parent);
+        }
     }
     maybe_add(logical);
+    if let Some((parent, _)) =
+        find_json_string_parent_col(logical, |prefix| s_dir.columns.contains_key(prefix))
+    {
+        maybe_add(&parent);
+    }
+    if res.needs_unmapped_tail || res.candidates.iter().any(|c| c.may_be_in_unmapped_tail) {
+        maybe_add(UNMAPPED_TAIL_COLUMN);
+    }
 }
 
 fn execute_shared_stripe_scan(
@@ -4971,8 +5096,37 @@ fn execute_shared_stripe_scan(
                                 < MAX_SHARED_RULE_GROUPED_SAMPLE_BYTES;
                             let first_sample_ceiling_open = rule.grouped_sample_bytes_total
                                 < MAX_SHARED_RULE_GROUPED_FIRST_SAMPLE_BYTES;
-                            let needs_full_group_keys = !rule.compiled.group_keys.is_empty()
-                                && rule.compiled.group_keys.iter().any(|g| {
+                            let risk_entity_fields: Vec<String> = if rule.compiled.group_keys.is_empty() {
+                                if let Some(rf) = rule
+                                    .prepared
+                                    .spec
+                                    .risk_entity_field
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let mut fs = vec![rf.to_string()];
+                                    let mapped = map_udm_to_ocsf_field_for_class(
+                                        rf,
+                                        rule.prepared.effective_class_uid,
+                                    );
+                                    if mapped.as_ref() != rf {
+                                        fs.push(mapped.into_owned());
+                                    }
+                                    fs
+                                } else {
+                                    Vec::new()
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            let full_eval_fields: Vec<String> = if !rule.compiled.group_keys.is_empty() {
+                                rule.compiled.group_keys.clone()
+                            } else {
+                                risk_entity_fields
+                            };
+                            let needs_full_group_keys = !full_eval_fields.is_empty()
+                                && full_eval_fields.iter().any(|g| {
                                     nano_spool::query::gear1::stripe_field_needs_full_row_eval(
                                         g, seg, s_dir,
                                     )
@@ -4982,7 +5136,7 @@ fn execute_shared_stripe_scan(
                                     seg,
                                     s_dir,
                                     &hits,
-                                    &rule.compiled.group_keys,
+                                    &full_eval_fields,
                                 ) {
                                     Ok(m) => Some(m),
                                     Err(e) => {
@@ -5019,12 +5173,14 @@ fn execute_shared_stripe_scan(
                                     }
                                     build_entity_key(&key_row, &rule.compiled.group_keys)
                                 } else {
+                                    let pre_extracted = full_group_vals.as_ref().and_then(|fm| fm.get(&r));
                                     infer_stripe_row_entity_key(
                                         &entity_view,
                                         r as usize,
                                         rule.prepared.spec.risk_entity_field.as_deref(),
                                         rule.prepared.effective_class_uid,
                                         &profile,
+                                        pre_extracted,
                                     )
                                 };
                                 let bkt = bucket_ms
@@ -5287,17 +5443,34 @@ fn infer_stripe_row_entity_key(
     risk_entity_field: Option<&str>,
     class_uid_hint: Option<u32>,
     profile: &OcsfProfile,
+    pre_extracted: Option<&BTreeMap<String, String>>,
 ) -> String {
     if let Some(raw_field) = risk_entity_field
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if let Some(val) = pre_extracted
+            .and_then(|m| m.get(raw_field))
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+        {
+            return format!("{raw_field}={val}");
+        }
         let direct = view.scalar_value(raw_field, row_idx);
         if !direct.is_empty() && !direct.eq_ignore_ascii_case("unknown") {
             return format!("{raw_field}={direct}");
         }
         let mapped = map_udm_to_ocsf_field_for_class(raw_field, class_uid_hint);
         if mapped.as_ref() != raw_field {
+            if let Some(val) = pre_extracted
+                .and_then(|m| m.get(mapped.as_ref()))
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+            {
+                return format!("{raw_field}={val}");
+            }
             let val = view.scalar_value(mapped.as_ref(), row_idx);
             if !val.is_empty() && !val.eq_ignore_ascii_case("unknown") {
                 return format!("{raw_field}={val}");
@@ -5785,7 +5958,12 @@ fn filter_cold_segments(
         .iter()
         .filter(|cref| {
             if let Some(expected) = tenant_id {
-                if !cref.tenant_ids.is_empty() && !cref.tenant_ids.iter().any(|t| t == expected) {
+                if !cref.tenant_ids.is_empty()
+                    && !cref
+                        .tenant_ids
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(expected))
+                {
                     return false;
                 }
             }
@@ -5814,7 +5992,7 @@ fn filter_segments(
         .filter(|seg| {
             let meta = seg.meta();
             if let Some(expected) = tenant_id {
-                if meta.tenant_id != expected {
+                if !meta.tenant_id.eq_ignore_ascii_case(expected) {
                     return false;
                 }
             }
@@ -6790,7 +6968,7 @@ pub fn infer_row_entity_key(
 ) -> String {
     let lookup_non_empty = |field: &str| -> Option<String> {
         let val = lookup_row_field(row, field)?;
-        let s = json_value_to_key_str(val);
+        let s = json_value_to_key_str(val.as_ref());
         let trimmed = s.trim();
         (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown"))
             .then(|| trimmed.to_string())
@@ -6818,21 +6996,76 @@ pub fn infer_row_entity_key(
     "__global__".to_string()
 }
 
-fn lookup_nested_row_field<'a>(row: &'a BTreeMap<String, Value>, field: &str) -> Option<&'a Value> {
-    let mut parts = field.split('.');
-    let first = parts.next()?;
-    let mut cur = row.get(first)?;
-    for seg in parts {
-        cur = cur.as_object()?.get(seg)?;
+fn resolve_btree_field_exact<'a>(
+    row: &'a BTreeMap<String, Value>,
+    field: &str,
+) -> Option<Cow<'a, Value>> {
+    let direct = row.get(field);
+    if let Some(v) = direct {
+        if !v.is_null() && v.as_str() != Some("") {
+            return Some(Cow::Borrowed(v));
+        }
     }
-    Some(cur)
+    let expand = field == "unmapped"
+        || field.starts_with("unmapped.")
+        || field == "ext"
+        || field.starts_with("ext.");
+    // Check flat JSON-encoded string parent columns (e.g. `unmapped.authorization_info = "[{...}]"`).
+    if let Some((parent, sub)) = find_json_string_parent_col(field, |p| row.contains_key(p)) {
+        if let Some(pv) = row.get(&parent) {
+            let vals = extract_json_leaf_strings(pv, &sub, expand);
+            if !vals.is_empty() {
+                return Some(match vals.len() {
+                    1 => Cow::Owned(Value::String(vals.into_iter().next().unwrap())),
+                    _ => Cow::Owned(Value::Array(vals.into_iter().map(Value::String).collect())),
+                });
+            }
+        }
+    }
+    // Check nested object / array / JSON-encoded string rooted at first segment (e.g. `row["unmapped"]`).
+    if let Some(dot) = field.find('.') {
+        let root = &field[..dot];
+        let rest = &field[dot + 1..];
+        if let Some(rv) = row.get(root) {
+            let vals = extract_json_leaf_strings(rv, rest, expand);
+            if !vals.is_empty() {
+                return Some(match vals.len() {
+                    1 => Cow::Owned(Value::String(vals.into_iter().next().unwrap())),
+                    _ => Cow::Owned(Value::Array(vals.into_iter().map(Value::String).collect())),
+                });
+            }
+        }
+    }
+    // Check `unmapped_tail` JSON string column when present in materialized rows.
+    if let Some(tail_str) = row.get(UNMAPPED_TAIL_COLUMN).and_then(Value::as_str) {
+        if let Some(tail_doc) = try_parse_json_container_str(tail_str) {
+            let vals = if let Some(bare) = field.strip_prefix("unmapped.") {
+                let mut v = extract_json_leaf_strings(&tail_doc, bare, true);
+                if v.is_empty() {
+                    v = extract_json_leaf_strings(&tail_doc, field, true);
+                }
+                v
+            } else if let Some(sr) = tail_doc.get("__spilled_root__") {
+                extract_json_leaf_strings(sr, field, expand)
+            } else {
+                Vec::new()
+            };
+            if !vals.is_empty() {
+                return Some(match vals.len() {
+                    1 => Cow::Owned(Value::String(vals.into_iter().next().unwrap())),
+                    _ => Cow::Owned(Value::Array(vals.into_iter().map(Value::String).collect())),
+                });
+            }
+        }
+    }
+    direct.map(Cow::Borrowed)
 }
 
 fn lookup_row_field_with_label<'r, 'f>(
     row: &'r BTreeMap<String, Value>,
     field: &'f str,
-) -> Option<(&'f str, &'r Value)> {
-    if let Some(v) = row.get(field).or_else(|| lookup_nested_row_field(row, field)) {
+) -> Option<(&'f str, Cow<'r, Value>)> {
+    if let Some(v) = resolve_btree_field_exact(row, field) {
         return Some((field, v));
     }
     // Fable R2 P0-1: Resolve cleanly across both `unmapped.<name>` and bare `<name>`
@@ -6844,22 +7077,19 @@ fn lookup_row_field_with_label<'r, 'f>(
         .strip_prefix("unmapped.")
         .filter(|b| !b.is_empty() && !OcsfProfile::bare_unmapped_collides(b))
     {
-        if let Some(v) = row.get(bare).or_else(|| lookup_nested_row_field(row, bare)) {
+        if let Some(v) = resolve_btree_field_exact(row, bare) {
             return Some((bare, v));
         }
     } else if !field.is_empty() && !OcsfProfile::bare_unmapped_collides(field) {
         let prefixed = format!("unmapped.{field}");
-        if let Some(v) = row
-            .get(&prefixed)
-            .or_else(|| lookup_nested_row_field(row, &prefixed))
-        {
+        if let Some(v) = resolve_btree_field_exact(row, &prefixed) {
             return Some((field, v));
         }
     }
     None
 }
 
-fn lookup_row_field<'a>(row: &'a BTreeMap<String, Value>, field: &str) -> Option<&'a Value> {
+fn lookup_row_field<'a>(row: &'a BTreeMap<String, Value>, field: &str) -> Option<Cow<'a, Value>> {
     lookup_row_field_with_label(row, field).map(|(_, v)| v)
 }
 
@@ -7004,7 +7234,7 @@ fn build_entity_key(row: &BTreeMap<String, Value>, group_keys: &[String]) -> Str
     let mut parts = Vec::with_capacity(group_keys.len());
     for field in group_keys {
         let (key_label, val) = match lookup_row_field_with_label(row, field) {
-            Some((label, v)) => (label, json_value_to_key_str(v)),
+            Some((label, v)) => (label, json_value_to_key_str(v.as_ref())),
             None => (field.as_str(), String::new()),
         };
         parts.push(format!("{key_label}={val}"));
@@ -11095,15 +11325,15 @@ mod tests {
             ("unmapped".to_string(), json!({ "source_type": "spoofed", "nested_tag": "ok" })),
         ]);
         assert_eq!(
-            lookup_row_field(&bare_row, "unmapped.pair"),
+            lookup_row_field(&bare_row, "unmapped.pair").as_deref(),
             Some(&json!("alice|1.1.1.1"))
         );
         assert_eq!(
-            lookup_row_field(&bare_row, "vendor_tag"),
+            lookup_row_field(&bare_row, "vendor_tag").as_deref(),
             Some(&json!("prod"))
         );
         assert_eq!(
-            lookup_row_field(&bare_row, "nested_tag"),
+            lookup_row_field(&bare_row, "nested_tag").as_deref(),
             Some(&json!("ok"))
         );
         assert_eq!(
@@ -11143,6 +11373,119 @@ mod tests {
         assert_eq!(
             build_entity_key(&row_with_ocsf_cols, &["unmapped.status".to_string()]),
             "unmapped.status="
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn regression_p1_7_risk_entity_field_json_string_and_unmapped_tail_resolution() {
+        // 1. Direct row-level `lookup_row_field` and `infer_row_entity_key` on JSON-encoded
+        //    string containers, bare vendor paths, and `unmapped_tail` JSON!
+        let json_row: BTreeMap<String, Value> = BTreeMap::from([
+            (
+                "unmapped.req".to_string(),
+                json!(r#"{"principal_subject":"svc-deploy@proj.iam.gserviceaccount.com"}"#),
+            ),
+            (
+                "unmapped_tail".to_string(),
+                json!(r#"{"tail_actor":"tail-user-42"}"#),
+            ),
+            ("unmapped.req.principal_subject".to_string(), json!("")),
+        ]);
+        assert_eq!(
+            lookup_row_field(&json_row, "unmapped.req.principal_subject").as_deref(),
+            Some(&json!("svc-deploy@proj.iam.gserviceaccount.com")),
+            "empty direct cell must fall back to JSON-encoded parent `unmapped.req`"
+        );
+        assert_eq!(
+            infer_row_entity_key(&json_row, Some("req.principal_subject"), Some(6003)),
+            "req.principal_subject=svc-deploy@proj.iam.gserviceaccount.com"
+        );
+        assert_eq!(
+            infer_row_entity_key(&json_row, Some("unmapped.tail_actor"), Some(6003)),
+            "unmapped.tail_actor=tail-user-42"
+        );
+        assert_eq!(
+            infer_row_entity_key(&json_row, Some("tail_actor"), Some(6003)),
+            "tail_actor=tail-user-42"
+        );
+
+        // 2. Shared stripe scan with `risk_entity_field` pointing into a JSON-encoded parent column!
+        use nano_spool::storage::SegmentWriter;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nano_det_p1_7_risk_entity_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let coord = ManifestCoordinator::open(&tmp_dir).unwrap();
+        let now_ms = 1_767_500_000_000i64;
+        let mk_rec = |rand: u64, principal: &str| OcsfRecord {
+            id: mint_uuidv8(now_ms - 5_000 + rand as i64 * 100, 6003, 1, rand),
+            event_time_ms: now_ms - 5_000 + rand as i64 * 100,
+            ingest_time_ms: now_ms - 4_995 + rand as i64 * 100,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "gcp_audit".to_string(),
+            wire_bytes: 256,
+            payload: json!({
+                "class_uid": 6003,
+                "api": { "operation": "SetIamPolicy" },
+                "unmapped": {
+                    "_nano_replay": false,
+                    "req": format!(r#"{{"principal_subject":"{principal}"}}"#)
+                }
+            }),
+            matched_rule_ids: Vec::new(),
+        };
+        let seg_path = tmp_dir.join("seg_p1_7.seg");
+        let meta = SegmentWriter::write_to_file(
+            &seg_path,
+            vec![mk_rec(1, "alice@corp.io"), mk_rec(2, "bob@corp.io")],
+            WriterConfig {
+                segment_id: "seg_p1_7".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_p1_7.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&tmp_dir).unwrap());
+        let runner = NanoOcsfDetectionRunner::new(Arc::clone(&backend));
+        runner.seed_seen_segments().unwrap();
+
+        let rules = vec![NanoOcsfRuleSpec {
+            id: "r-p1-7-risk-entity".to_string(),
+            name: "IAM Policy Change By JSON Principal".to_string(),
+            tenant_id: None,
+            npl_query: r#"class_uid=6003 api.operation="SetIamPolicy""#.to_string(),
+            class_uid_hint: Some(6003),
+            lookback_secs: 300,
+            threshold: 1,
+            severity: "high".to_string(),
+            risk_entity_field: Some("req.principal_subject".to_string()),
+            enabled: true,
+            ..Default::default()
+        }];
+
+        let rep = runner.tick(&rules, now_ms).unwrap();
+        assert!(rep.errors.is_empty(), "errors: {:?}", rep.errors);
+        let keys: BTreeSet<String> = rep.alerts.iter().map(|a| a.entity_key.clone()).collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from([
+                "req.principal_subject=alice@corp.io".to_string(),
+                "req.principal_subject=bob@corp.io".to_string(),
+            ]),
+            "P1-7 shared stripe scan must separate distinct JSON-string risk_entity_field principals instead of collapsing: {:?}",
+            rep.alerts
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

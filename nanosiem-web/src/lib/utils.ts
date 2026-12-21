@@ -3,6 +3,7 @@
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { isPrevalenceSentinelField } from './prevalence-sentinels';
+import { findFirstPipePosition } from './npl-pipeline';
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -185,22 +186,5 @@ export function injectBeforeFirstPipe(query: string, command: string): string {
 }
 
 export function findFirstUnquotedPipe(query: string): number {
-  let inQuote = false;
-  let inRegex = false;
-  for (let i = 0; i < query.length; i++) {
-    const c = query[i];
-    if (c === '\\' && i + 1 < query.length) { i++; continue; }
-    if (c === '"' && !inRegex) { inQuote = !inQuote; continue; }
-    if (c === '/' && !inQuote) {
-      if (!inRegex) {
-        const before = query.slice(0, i).trimEnd();
-        if (before.endsWith('=') || before.endsWith('!=')) inRegex = true;
-      } else {
-        inRegex = false;
-      }
-      continue;
-    }
-    if (c === '|' && !inQuote && !inRegex) return i;
-  }
-  return -1;
+  return findFirstPipePosition(query);
 }

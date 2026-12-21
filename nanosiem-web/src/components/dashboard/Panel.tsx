@@ -12,6 +12,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useInView } from '@/hooks/use-in-view';
+import { resolveEnclaveUrl } from '@/lib/enclave-isolation';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -255,7 +256,7 @@ export function Panel({
       params.set('start', effectiveTimeRange.start);
       params.set('end', effectiveTimeRange.end);
     }
-    window.open(`/search#${params.toString()}`, '_blank');
+    window.open(resolveEnclaveUrl(`/search#${params.toString()}`), '_blank', 'noopener,noreferrer');
   };
 
   // DSH40: the result is capped/truncated when the backend says so, or when the

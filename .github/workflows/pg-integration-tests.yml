@@ -29,6 +29,9 @@ on:
       - "**/Cargo.toml"
       - "Cargo.lock"
       - "migrations/**"
+      # Bundled OCSF VRL parsers are validated by parser_ocsf_audit_gate,
+      # search_completeness_30_sources, and ocsf-forge's 64-parser contract suite.
+      - "deploy/parsers-ocsf/**"
       # The IR/SOC benchmark corpora are checked by soc_ir_corpus_tests.rs
       # (nanosiem-core lib tests): a corpus-only edit must run that gate too.
       - "benchmarks/results/soc_ir_corpus*.json"
@@ -47,6 +50,9 @@ on:
       - "**/Cargo.toml"
       - "Cargo.lock"
       - "migrations/**"
+      # Bundled OCSF VRL parsers are validated by parser_ocsf_audit_gate,
+      # search_completeness_30_sources, and ocsf-forge's 64-parser contract suite.
+      - "deploy/parsers-ocsf/**"
       # The IR/SOC benchmark corpora are checked by soc_ir_corpus_tests.rs
       # (nanosiem-core lib tests): a corpus-only edit must run that gate too.
       - "benchmarks/results/soc_ir_corpus*.json"
@@ -318,6 +324,9 @@ jobs:
               # feature, so the enterprise-only OpenAPI contract tests (hunts
               # recon surface, desktop wire spec) need their own run.
               cargo test -p nanosiem-api --features enterprise --lib openapi::tests
+              # Enterprise search retro-hunt PG fallback (ioc_list_indicators / ioc_lists)
+              # is gated on `nanosiem-search/enterprise`, which --workspace leaves off.
+              cargo test -p nanosiem-search --features enterprise --lib retro_indicator_source_failure_sets_truncated_and_emits_unavailable_warning -- --test-threads=1
               # NAN-5734: meloD config poller fingerprint (enterprise-only module;
               # its DB tests skip unless NANOSIEM_TEST_DATABASE_URL is set).
               NANOSIEM_TEST_DATABASE_URL="$DATABASE_URL" cargo test -p nanosiem-api --features enterprise --lib state::melod::config_poller_tests

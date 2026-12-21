@@ -289,16 +289,18 @@ parser_vrl: |
           class_name = "Process Activity"
           category_uid = 1
           category_name = "System Activity"
-          if exists(p.process_guid) {
+          if exists(p.process_guid) || contains(downcase(cb_type), "procstart") {
               activity_id = 1
               activity_name = "Launch"
           } else {
               activity_id = 99
               activity_name = "Other"
           }
-          # On a process-create the NEW process is `process`; its launcher is
-          # `actor.process`. Carbon Black only carries the immediate parent.
-          ocsf.process = detected_process
+          # On a process-create the NEW process is `process` (with `process.parent_process`
+          # populated alongside `actor.process`). Carbon Black only carries the immediate parent.
+          proc_out = detected_process
+          if activity_id == 1 && has_parent { proc_out.parent_process = parent_process }
+          ocsf.process = proc_out
           actor_process = if has_parent { parent_process } else { detected_process }
           ocsf.actor = { "process": actor_process, "user": { "name": user_name } }
           ocsf.device = device

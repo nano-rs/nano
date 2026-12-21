@@ -53,7 +53,9 @@ use crate::arrow::datatypes::{
 use crate::arrow::record_batch::RecordBatch;
 
 use crate::query::compat::{
-    extract_json_values, json_get_path, json_value_to_canonical_string, CompatAdapter,
+    extract_array_elems_owned, extract_json_leaf_strings, extract_json_values_owned,
+    find_json_string_parent_col, json_get_path, json_value_to_canonical_string,
+    try_parse_json_container_str, try_parse_json_primitive_array_str, CompatAdapter,
     ResolvedField, ValueTransform,
 };
 use crate::query::filter_eval::{
@@ -781,12 +783,45 @@ fn resolve_prunable_parquet_leaf(
     let class_uid = cref.map_or(0, |c| c.class_uid);
     let resolved =
         CompatAdapter::resolve_field(field, version, class_uid, cold_single_source_type(cref));
+    // P0-3: Never row-group-prune a column that has a JSON-string parent column in this Parquet
+    // file (mixed-shape), OR any ByteArray/string column in the `unmapped` / `ext` / bare-unmapped
+    // namespace (which may hold JSON-encoded primitive arrays like `["system:masters"]` whose
+    // min/max bytes start with `[` (0x5B) and would falsely refute element matches!).
+    // Native numeric/bool Parquet leaves (Int32/Int64/Float/Double/Boolean, e.g. `big_u32`)
+    // cannot hold JSON strings and keep full min/max zone-map pruning when always populated.
+    if resolved.candidates.iter().any(|c| {
+        find_json_string_parent_col(&c.physical_path, |p| leaf_map.contains_key(p)).is_some()
+    }) {
+        return None;
+    }
+    let may_hold_json_prim_array = field == "unmapped"
+        || field.starts_with("unmapped.")
+        || field == "ext"
+        || field.starts_with("ext.")
+        || CompatAdapter::is_bare_unmapped_fallback_eligible(field)
+        || resolved.needs_unmapped_tail
+        || resolved.candidates.iter().any(|c| {
+            c.may_be_in_unmapped_tail
+                || c.physical_path == "unmapped"
+                || c.physical_path.starts_with("unmapped.")
+                || c.physical_path == "ext"
+                || c.physical_path.starts_with("ext.")
+        });
+    let leaf_is_byte_array = |leaf_idx: usize| -> bool {
+        matches!(
+            rg.column(leaf_idx).column_descr().physical_type(),
+            parquet::basic::Type::BYTE_ARRAY | parquet::basic::Type::FIXED_LEN_BYTE_ARRAY
+        )
+    };
     if resolved.candidates.len() == 1
         && matches!(resolved.candidates[0].transform, ValueTransform::Identity)
         && resolved.candidates[0].source_type_hint.is_none()
         && !resolved.needs_unmapped_tail
     {
-        return leaf_map.get(&resolved.candidates[0].physical_path).copied();
+        return leaf_map
+            .get(&resolved.candidates[0].physical_path)
+            .copied()
+            .filter(|&idx| !(may_hold_json_prim_array && leaf_is_byte_array(idx)));
     }
     // Multi-candidate OCSF compat resolution: pruning on candidate 0 is 100% sound (0% FN) when
     // candidate 0 is an unconditional `Identity` physical column AND either:
@@ -796,6 +831,9 @@ fn resolve_prunable_parquet_leaf(
     if let Some(cand0) = resolved.candidates.first() {
         if matches!(cand0.transform, ValueTransform::Identity) && cand0.source_type_hint.is_none() {
             if let Some(&cand0_leaf) = leaf_map.get(&cand0.physical_path) {
+                if may_hold_json_prim_array && leaf_is_byte_array(cand0_leaf) {
+                    return None;
+                }
                 let has_json = leaf_map.contains_key("_ocsf_json")
                     || leaf_map.contains_key("unmapped_tail")
                     || leaf_map.contains_key("unmapped");
@@ -1103,7 +1141,11 @@ pub fn prune_parquet_row_groups(
                 }
             }
         }
-        // 2. Fail-closed tenant_id pruning (exact case-sensitive bytewise match).
+        // 2. Fail-closed tenant_id pruning (case-insensitive safe bound check):
+        //    Lowercasing Parquet bytewise min/max does NOT preserve ASCII ordering
+        //    (`"A" < "Z" < "a"`), so prune ONLY when the row group is single-tenant
+        //    (`mn_b == mx_b`) and does not match `req_tid` ASCII case-insensitively.
+        //    Multi-tenant row groups fall through to the case-insensitive row check.
         if let Some(ref req_tid) = rbac.tenant_id {
             if req_tid.is_empty() {
                 pruned += 1;
@@ -1111,8 +1153,7 @@ pub fn prune_parquet_row_groups(
             }
             if let Some(leaf_idx) = tenant_leaf {
                 if let Some((mn_b, mx_b, _)) = rg_bytes_min_max(rg, leaf_idx) {
-                    let tb = req_tid.as_bytes();
-                    if tb < mn_b || tb > mx_b {
+                    if mn_b == mx_b && !mn_b.eq_ignore_ascii_case(req_tid.as_bytes()) {
                         pruned += 1;
                         continue;
                     }
@@ -2223,6 +2264,10 @@ struct ParquetFilePlan {
     /// non-array, and identity/unhinted), so `ArrowBatchView` may short-circuit physical empty
     /// cells without parsing `_ocsf_json`.
     phys_complete_fields: HashSet<String>,
+    /// Mapping from logical field name (e.g. `authorization_info.granted`) to
+    /// `(parent_phys_col, child_sub_path)` when a promoted Parquet string column holds a
+    /// JSON-encoded object/array string (`unmapped.authorization_info`).
+    json_string_parent_map: HashMap<String, (String, String)>,
 }
 
 impl ParquetFilePlan {
@@ -2286,6 +2331,7 @@ fn build_parquet_projection_plan(
     let mut need_json = need_ocsf_json_explicit;
     let mut resolved_cache: HashMap<String, ResolvedField> = HashMap::new();
     let mut phys_complete_fields: HashSet<String> = HashSet::new();
+    let mut json_string_parent_map: HashMap<String, (String, String)> = HashMap::new();
 
     // Always project RBAC / time / class columns when required and present.
     if need_event_time {
@@ -2312,14 +2358,18 @@ fn build_parquet_projection_plan(
     let mut need_source_type_for_compat = false;
 
     for logical in logical_cols {
-        if split_array_bracket_path(logical).is_some() {
-            if let Some((arr_path, _)) = split_array_bracket_path(logical) {
-                if let Some(root_seg) = arr_path.split('.').next() {
-                    if let Some(&root_idx) = phys_to_root.get(root_seg) {
-                        if !is_supported_scalar_arrow_type(arrow_schema.field(root_idx).data_type())
-                        {
-                            return None;
-                        }
+        if let Some((arr_path, _)) = split_array_bracket_path(logical) {
+            if let Some(&idx) = phys_to_root.get(arr_path) {
+                needed_roots.insert(idx);
+            } else if CompatAdapter::is_bare_unmapped_fallback_eligible(arr_path) {
+                if let Some(&idx) = phys_to_root.get(format!("unmapped.{arr_path}").as_str()) {
+                    needed_roots.insert(idx);
+                }
+            }
+            if let Some(root_seg) = arr_path.split('.').next() {
+                if let Some(&root_idx) = phys_to_root.get(root_seg) {
+                    if !is_supported_scalar_arrow_type(arrow_schema.field(root_idx).data_type()) {
+                        return None;
                     }
                 }
             }
@@ -2367,9 +2417,23 @@ fn build_parquet_projection_plan(
             single_source_type.as_deref(),
         );
         let mut all_missing_provably_absent = true;
+        let mut found_parent_json: Option<(String, String)> = None;
         for cand in &rf.candidates {
             if cand.source_type_hint.is_some() {
                 need_source_type_for_compat = true;
+            }
+            if found_parent_json.is_none() {
+                if let Some((parent, sub)) =
+                    find_json_string_parent_col(&cand.physical_path, |p| {
+                        phys_to_root.contains_key(p)
+                    })
+                {
+                    if let Some(&parent_idx) = phys_to_root.get(parent.as_str()) {
+                        needed_roots.insert(parent_idx);
+                        all_missing_provably_absent = false;
+                        found_parent_json = Some((parent, sub));
+                    }
+                }
             }
             if let Some(&idx) = phys_to_root.get(cand.physical_path.as_str()) {
                 needed_roots.insert(idx);
@@ -2386,14 +2450,19 @@ fn build_parquet_projection_plan(
                 }
                 let cand_provably_absent = matches!(cand.transform, ValueTransform::Identity)
                     && cand.source_type_hint.is_none()
+                    && found_parent_json.is_none()
                     && completeness.is_provably_absent_scalar(&cand.physical_path, &phys_to_root);
                 if !cand_provably_absent {
                     all_missing_provably_absent = false;
                 }
             }
         }
+        if let Some(pair) = found_parent_json {
+            json_string_parent_map.insert(logical.clone(), pair);
+        }
         let logical_is_unmapped_or_array_or_parent = logical == "unmapped"
             || logical.starts_with("unmapped.")
+            || json_string_parent_map.contains_key(logical)
             || completeness.is_known_array_path(logical)
             || completeness.has_descendant_path(logical, &phys_to_root);
         // Only skip `_ocsf_json` (and allow `ArrowBatchView` physical short-circuiting) when EVERY
@@ -2479,58 +2548,59 @@ fn build_parquet_projection_plan(
         single_source_type,
         resolved_cache,
         phys_complete_fields,
+        json_string_parent_map,
     })
 }
 
 /// Extract JSON values from `doc` respecting [`JsonFallbackKind`] so `unmapped` objects strip the
 /// `"unmapped."` prefix and `unmapped_tail` handles both direct `unmapped.*` keys and
-/// `__spilled_root__` keys cleanly.
-fn extract_json_values_for_kind<'j>(
-    doc: &'j Value,
+/// `__spilled_root__` keys cleanly, while also descending into JSON-encoded string containers.
+fn extract_json_values_for_kind(
+    doc: &Value,
     kind: JsonFallbackKind,
     field: &str,
-) -> Vec<&'j Value> {
+) -> Vec<Value> {
     match kind {
         JsonFallbackKind::FullOcsfJson => {
-            let vals = extract_json_values(doc, field);
+            let vals = extract_json_values_owned(doc, field);
             if !vals.is_empty() {
                 return vals;
             }
             if CompatAdapter::is_bare_unmapped_fallback_eligible(field) {
                 if let Some(unmapped) = doc.get("unmapped") {
-                    return extract_json_values(unmapped, field);
+                    return extract_json_values_owned(unmapped, field);
                 }
             } else if let Some(bare) = field.strip_prefix("unmapped.") {
                 if CompatAdapter::is_bare_unmapped_fallback_eligible(bare) {
-                    return extract_json_values(doc, bare);
+                    return extract_json_values_owned(doc, bare);
                 }
             }
             Vec::new()
         }
         JsonFallbackKind::UnmappedTail => {
             if let Some(sub) = field.strip_prefix("unmapped.") {
-                let vals = extract_json_values(doc, sub);
+                let vals = extract_json_values_owned(doc, sub);
                 if !vals.is_empty() {
                     return vals;
                 }
-                extract_json_values(doc, field)
+                extract_json_values_owned(doc, field)
             } else {
                 if let Some(spilled) = doc.get("__spilled_root__") {
-                    let vals = extract_json_values(spilled, field);
+                    let vals = extract_json_values_owned(spilled, field);
                     if !vals.is_empty() {
                         return vals;
                     }
                 }
-                extract_json_values(doc, field)
+                extract_json_values_owned(doc, field)
             }
         }
         JsonFallbackKind::UnmappedObject => {
             if field == "unmapped" {
-                vec![doc]
+                vec![doc.clone()]
             } else if let Some(sub) = field.strip_prefix("unmapped.") {
-                extract_json_values(doc, sub)
+                extract_json_values_owned(doc, sub)
             } else if CompatAdapter::is_bare_unmapped_fallback_eligible(field) {
-                extract_json_values(doc, field)
+                extract_json_values_owned(doc, field)
             } else {
                 Vec::new()
             }
@@ -2588,6 +2658,7 @@ struct ArrowBatchView<'a> {
     col_map: &'a HashMap<String, usize>,
     resolved_cache: Option<&'a HashMap<String, ResolvedField>>,
     phys_complete_fields: Option<&'a HashSet<String>>,
+    json_string_parent_map: Option<&'a HashMap<String, (String, String)>>,
     ocsf_json_col: Option<(usize, JsonFallbackKind)>,
     version: OcsfVersion,
     class_uid: u32,
@@ -2608,6 +2679,7 @@ impl<'a> ArrowBatchView<'a> {
             col_map: &fp.col_name_to_batch_idx,
             resolved_cache: Some(&fp.resolved_cache),
             phys_complete_fields: Some(&fp.phys_complete_fields),
+            json_string_parent_map: Some(&fp.json_string_parent_map),
             ocsf_json_col: fp.ocsf_json_batch_idx,
             version: fp.version,
             class_uid: fp.class_uid,
@@ -2636,6 +2708,7 @@ impl<'a> ArrowBatchView<'a> {
             col_map,
             resolved_cache: None,
             phys_complete_fields: None,
+            json_string_parent_map: None,
             ocsf_json_col: None,
             version: OcsfVersion::V1_10,
             class_uid: 0,
@@ -2851,16 +2924,34 @@ impl<'a> ArrowBatchView<'a> {
             return TypedCell::Str(coalesced);
         }
 
+        // Check promoted parent JSON-encoded string column (e.g. `unmapped.authorization_info`).
+        if let Some((parent_col, sub_path)) =
+            self.json_string_parent_map.and_then(|m| m.get(field))
+        {
+            if let Some(c) = self.col(parent_col) {
+                let raw = c.get_str_cow(r);
+                if let Some(parsed) = try_parse_json_container_str(raw.as_ref()) {
+                    let expand =
+                        parent_col.starts_with("unmapped.") || parent_col.starts_with("ext.");
+                    let vals = extract_json_leaf_strings(&parsed, sub_path, expand);
+                    match vals.len() {
+                        0 => {}
+                        1 => return TypedCell::Str(vals.into_iter().next().unwrap()),
+                        _ => return TypedCell::StrList(vals),
+                    }
+                }
+            }
+        }
+
         // Fallback to `_ocsf_json` / `unmapped_tail` / `unmapped`.
         if let Some((doc, kind)) = self.get_or_parse_json_with_kind(r, json_cache) {
             let vals = extract_json_values_for_kind(doc, kind, field);
             if vals.len() == 1 {
-                return json_to_typed_cell(Some(vals[0]));
+                return json_to_typed_cell(Some(&vals[0]));
             } else if vals.len() > 1 {
                 let non_null: Vec<Value> = vals
                     .into_iter()
                     .filter(|v| !v.is_null())
-                    .cloned()
                     .collect();
                 return match non_null.len() {
                     0 => TypedCell::Null,
@@ -2973,43 +3064,58 @@ impl<'a> ArrowBatchView<'a> {
                     return op.eval_str("");
                 }
                 if let Some((arr_path, sub_path)) = split_array_bracket_path(field) {
-                    if let Some((doc, kind)) = self.get_or_parse_json_with_kind(r, json_cache) {
-                        let elems = extract_json_values_for_kind(doc, kind, arr_path);
-                        let mut leaf_vals: Vec<String> = Vec::new();
-                        for elem in elems {
-                            match elem {
-                                Value::Array(items) => {
-                                    for item in items {
-                                        if sub_path.is_empty() {
-                                            leaf_vals.push(json_value_to_canonical_string(item));
+                    let mut elems_owned: Vec<Value> = Vec::new();
+                    let col_opt = self.col(arr_path).or_else(|| {
+                        CompatAdapter::is_bare_unmapped_fallback_eligible(arr_path)
+                            .then(|| format!("unmapped.{arr_path}"))
+                            .and_then(|u| self.col(&u))
+                    });
+                    if let Some(c) = col_opt {
+                        let raw = c.get_str_cow(r);
+                        if let Some(Value::Array(items)) = try_parse_json_container_str(raw.as_ref())
+                        {
+                            elems_owned = items;
+                        }
+                    }
+                    if elems_owned.is_empty() {
+                        if let Some((doc, kind)) = self.get_or_parse_json_with_kind(r, json_cache) {
+                            let extracted = extract_json_values_for_kind(doc, kind, arr_path);
+                            for elem in extracted {
+                                match elem {
+                                    Value::Array(items) => elems_owned.extend(items),
+                                    Value::String(ref s) => {
+                                        if let Some(Value::Array(items)) =
+                                            try_parse_json_container_str(s)
+                                        {
+                                            elems_owned.extend(items);
                                         } else {
-                                            for v in extract_json_values(item, sub_path) {
-                                                leaf_vals.push(json_value_to_canonical_string(v));
-                                            }
+                                            elems_owned.push(elem);
                                         }
                                     }
-                                }
-                                other => {
-                                    if sub_path.is_empty() {
-                                        leaf_vals.push(json_value_to_canonical_string(other));
-                                    } else {
-                                        for v in extract_json_values(other, sub_path) {
-                                            leaf_vals.push(json_value_to_canonical_string(v));
-                                        }
-                                    }
+                                    other => elems_owned.push(other),
                                 }
                             }
                         }
-                        if leaf_vals.is_empty() {
-                            return op.eval_str("");
-                        }
-                        return if op.is_negated_neq() {
-                            leaf_vals.iter().all(|v| op.eval_str(v))
-                        } else {
-                            leaf_vals.iter().any(|v| op.eval_str(v))
-                        };
                     }
-                    return op.eval_str("");
+                    if elems_owned.is_empty() {
+                        return op.eval_str("");
+                    }
+                    let mut leaf_vals: Vec<String> = Vec::new();
+                    for item in &elems_owned {
+                        if sub_path.is_empty() {
+                            leaf_vals.push(json_value_to_canonical_string(item));
+                        } else {
+                            leaf_vals.extend(extract_json_leaf_strings(item, sub_path, false));
+                        }
+                    }
+                    if leaf_vals.is_empty() {
+                        return op.eval_str("");
+                    }
+                    return if op.is_negated_neq() {
+                        leaf_vals.iter().all(|v| op.eval_str(v))
+                    } else {
+                        leaf_vals.iter().any(|v| op.eval_str(v))
+                    };
                 }
                 if let Some(sys) = canonical_system_parquet_col(field) {
                     if let Some(c) = self.col(sys) {
@@ -3043,7 +3149,42 @@ impl<'a> ArrowBatchView<'a> {
                         }
                     }
                 }
-                // Check multi-candidate / JSON fallback (including multi-valued arrays in JSON!).
+                // Check promoted parent JSON-encoded string column (e.g. `unmapped.authorization_info`)
+                // only when no direct physical candidate is populated on row `r` (mixed-shape P0-5!).
+                let direct_non_empty_present = self
+                    .resolved_cache
+                    .and_then(|m| m.get(field))
+                    .is_some_and(|rf| {
+                        rf.candidates.iter().any(|cand| {
+                            self.col(&cand.physical_path)
+                                .is_some_and(|c| !c.get_typed_cell(r).is_null_or_empty_str())
+                        })
+                    });
+                if !direct_non_empty_present {
+                    if let Some((parent_col, sub_path)) =
+                        self.json_string_parent_map.and_then(|m| m.get(field))
+                    {
+                        if let Some(c) = self.col(parent_col) {
+                            let raw = c.get_str_cow(r);
+                            if let Some(parsed) = try_parse_json_container_str(raw.as_ref()) {
+                                let expand = parent_col == "unmapped"
+                                    || parent_col.starts_with("unmapped.")
+                                    || parent_col == "ext"
+                                    || parent_col.starts_with("ext.");
+                                let vals = extract_json_leaf_strings(&parsed, sub_path, expand);
+                                if !vals.is_empty() {
+                                    return if op.is_negated_neq() {
+                                        vals.iter().all(|v| op.eval_str(v))
+                                    } else {
+                                        vals.iter().any(|v| op.eval_str(v))
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                // Check multi-candidate / JSON fallback (including multi-valued arrays and
+                // JSON-encoded strings inside `_ocsf_json` / `unmapped_tail` / `unmapped`!).
                 if let Some((doc, kind)) = self.get_or_parse_json_with_kind(r, json_cache) {
                     let vals = extract_json_values_for_kind(doc, kind, field);
                     if vals.len() > 1 {
@@ -3057,9 +3198,29 @@ impl<'a> ArrowBatchView<'a> {
                     }
                 }
                 let cell = self.resolve_typed_cell(field, r, json_cache);
+                if let TypedCell::Str(ref s) = cell {
+                    if (field.starts_with("unmapped.")
+                        || field.starts_with("ext.")
+                        || CompatAdapter::is_bare_unmapped_fallback_eligible(field))
+                        && s.starts_with('[')
+                        && s.ends_with(']')
+                    {
+                        if let Some(elems) = try_parse_json_primitive_array_str(s) {
+                            return if op.is_negated_neq() {
+                                elems.iter().all(|v| op.eval_str(v)) && op.eval_str(s)
+                            } else {
+                                elems.iter().any(|v| op.eval_str(v)) || op.eval_str(s)
+                            };
+                        }
+                    }
+                }
                 eval_typed_cell_ci_op(&cell, op)
             }
-            CiFilterNode::Keyword { needle_lower, ac } => {
+            CiFilterNode::Keyword {
+                needle_lower,
+                ac,
+                glob_re,
+            } => {
                 if needle_lower.is_empty() {
                     return true;
                 }
@@ -3067,9 +3228,13 @@ impl<'a> ArrowBatchView<'a> {
                     if s.is_empty() {
                         return false;
                     }
-                    match ac {
-                        Some(automaton) if s.is_ascii() => automaton.is_match(s),
-                        _ => s.to_lowercase().contains(needle_lower.as_str()),
+                    if let Some(re) = glob_re {
+                        re.is_match(s)
+                    } else {
+                        match ac {
+                            Some(automaton) if s.is_ascii() => automaton.is_match(s),
+                            _ => s.to_lowercase().contains(needle_lower.as_str()),
+                        }
                     }
                 };
                 if let Some((doc, _)) = self.get_or_parse_json_with_kind(r, json_cache) {
@@ -3101,29 +3266,47 @@ impl<'a> ArrowBatchView<'a> {
                 array_path,
                 predicates,
             } => {
-                let Some((doc, kind)) = self.get_or_parse_json_with_kind(r, json_cache) else {
+                let mut items: Vec<Value> = Vec::new();
+                let col_opt = self.col(array_path).or_else(|| {
+                    CompatAdapter::is_bare_unmapped_fallback_eligible(array_path)
+                        .then(|| format!("unmapped.{array_path}"))
+                        .and_then(|u| self.col(&u))
+                });
+                if let Some(c) = col_opt {
+                    let raw = c.get_str_cow(r);
+                    if let Some(Value::Array(arr)) = try_parse_json_container_str(raw.as_ref()) {
+                        items = arr;
+                    }
+                }
+                if items.is_empty() {
+                    let Some((doc, kind)) = self.get_or_parse_json_with_kind(r, json_cache) else {
+                        return false;
+                    };
+                    items = match kind {
+                        JsonFallbackKind::FullOcsfJson => {
+                            extract_array_elems_owned(doc, array_path, None)
+                        }
+                        JsonFallbackKind::UnmappedTail | JsonFallbackKind::UnmappedObject => {
+                            let target = array_path.strip_prefix("unmapped.").unwrap_or(array_path);
+                            extract_array_elems_owned(doc, target, None)
+                        }
+                    };
+                }
+                if items.is_empty() {
                     return false;
-                };
-                let Some(Value::Array(items)) = json_get_path_for_kind(doc, kind, array_path)
-                else {
-                    return false;
-                };
+                }
                 items.iter().any(|elem| {
                     predicates.iter().all(|(sub, op)| {
                         if sub.is_empty() {
                             op.eval_str(&json_value_to_canonical_string(elem))
                         } else {
-                            let sub_vals = extract_json_values(elem, sub);
+                            let sub_vals = extract_json_leaf_strings(elem, sub, false);
                             if sub_vals.is_empty() {
                                 op.eval_str("")
                             } else if op.is_negated_neq() {
-                                sub_vals
-                                    .iter()
-                                    .all(|v| op.eval_str(&json_value_to_canonical_string(v)))
+                                sub_vals.iter().all(|v| op.eval_str(v))
                             } else {
-                                sub_vals
-                                    .iter()
-                                    .any(|v| op.eval_str(&json_value_to_canonical_string(v)))
+                                sub_vals.iter().any(|v| op.eval_str(v))
                             }
                         }
                     })
@@ -3350,7 +3533,11 @@ impl RowOverlay {
                     view.eval_filter_node(node, r, json_cache)
                 }
             }
-            CiFilterNode::Keyword { needle_lower, ac } => {
+            CiFilterNode::Keyword {
+                needle_lower,
+                ac,
+                glob_re,
+            } => {
                 if needle_lower.is_empty() {
                     return true;
                 }
@@ -3358,9 +3545,13 @@ impl RowOverlay {
                     if s.is_empty() {
                         return false;
                     }
-                    match ac {
-                        Some(automaton) if s.is_ascii() => automaton.is_match(s),
-                        _ => s.to_lowercase().contains(needle_lower.as_str()),
+                    if let Some(re) = glob_re {
+                        re.is_match(s)
+                    } else {
+                        match ac {
+                            Some(automaton) if s.is_ascii() => automaton.is_match(s),
+                            _ => s.to_lowercase().contains(needle_lower.as_str()),
+                        }
                     }
                 };
                 for (k, v) in &self.values {
@@ -5876,7 +6067,9 @@ fn cold_ref_time_and_rbac_fully_allowed(
         return false;
     }
     if let Some(ref tid) = rbac.tenant_id {
-        if cref.tenant_ids.is_empty() || !cref.tenant_ids.iter().all(|t| t == tid) {
+        if cref.tenant_ids.is_empty()
+            || !cref.tenant_ids.iter().all(|t| t.eq_ignore_ascii_case(tid))
+        {
             return false;
         }
     }
@@ -14431,7 +14624,7 @@ mod tests {
                 let bare_vals = extract_json_values_for_kind(doc, kind, bare);
                 let pref_vals = extract_json_values_for_kind(doc, kind, prefixed);
                 assert_eq!(bare_vals, pref_vals, "{kind:?} extract_json_values parity for {bare}");
-                assert_eq!(bare_vals, vec![&serde_json::json!(expected)]);
+                assert_eq!(bare_vals, vec![serde_json::json!(expected)]);
 
                 let bare_path = json_get_path_for_kind(doc, kind, bare);
                 let pref_path = json_get_path_for_kind(doc, kind, prefixed);
@@ -14447,17 +14640,295 @@ mod tests {
 
             // Collision guard: bare `status` MUST NOT read `unmapped.status`!
             let pref_status = extract_json_values_for_kind(doc, kind, "unmapped.status");
-            assert_eq!(pref_status, vec![&serde_json::json!("vendor_override")]);
+            assert_eq!(pref_status, vec![serde_json::json!("vendor_override")]);
             let bare_status = extract_json_values_for_kind(doc, kind, "status");
             match kind {
                 JsonFallbackKind::FullOcsfJson => {
-                    assert_eq!(bare_status, vec![&serde_json::json!("Success")]);
+                    assert_eq!(bare_status, vec![serde_json::json!("Success")]);
                 }
                 JsonFallbackKind::UnmappedObject => {
                     assert!(bare_status.is_empty());
                 }
                 JsonFallbackKind::UnmappedTail => unreachable!(),
             }
+        }
+
+        // JSON-encoded string arrays inside `_ocsf_json` / `unmapped` / `unmapped_tail`
+        let gcp_full = serde_json::json!({
+            "class_uid": 6003,
+            "unmapped": {
+                "authorization_info": "[{\"granted\":true,\"permission\":\"compute.firewalls.delete\"},{\"granted\":false,\"permission\":\"iam.roles.update\"}]"
+            }
+        });
+        let gcp_unmapped = gcp_full.get("unmapped").unwrap();
+        for (doc, kind) in [
+            (&gcp_full, JsonFallbackKind::FullOcsfJson),
+            (gcp_unmapped, JsonFallbackKind::UnmappedObject),
+            (gcp_unmapped, JsonFallbackKind::UnmappedTail),
+        ] {
+            let bare_granted = extract_json_values_for_kind(doc, kind, "authorization_info.granted");
+            let pref_granted =
+                extract_json_values_for_kind(doc, kind, "unmapped.authorization_info.granted");
+            assert_eq!(
+                bare_granted,
+                vec![serde_json::json!(true), serde_json::json!(false)],
+                "{kind:?} bare JSON-encoded string traversal"
+            );
+            assert_eq!(bare_granted, pref_granted);
+        }
+    }
+
+    #[test]
+    fn regression_p0_3_p0_5_cold_parquet_prim_array_no_prune_and_mixed_shape() {
+        let dir = TestDir::new("p0_3_p0_5_cold_json");
+        let pq_path = dir.path().join("prim_arr_and_mixed.parquet");
+
+        // Promoted Parquet columns where:
+        // - `unmapped.user_groups` holds ONLY `["system:masters","system:authenticated"]` (starts with `[`)
+        // - `unmapped.req.user` (nullable direct child) and `unmapped.req` (nullable JSON parent string)
+        //   coexist in the same file (P0-5 mixed-shape).
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Utf8, false),
+            Field::new("event_time_ms", DataType::Int64, false),
+            Field::new("class_uid", DataType::Int64, false),
+            Field::new("tenant_id", DataType::Utf8, false),
+            Field::new("source_type_id", DataType::Int64, false),
+            Field::new("unmapped.user_groups", DataType::Utf8, false),
+            Field::new("unmapped.req.user", DataType::Utf8, true),
+            Field::new("unmapped.req", DataType::Utf8, true),
+        ]));
+
+        {
+            let f = File::create(&pq_path).unwrap();
+            let mut w = ArrowWriter::try_new(f, Arc::clone(&schema), None).unwrap();
+            let b = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec!["id-0", "id-1", "id-2"])),
+                    Arc::new(Int64Array::from(vec![
+                        1_765_000_001_000i64,
+                        1_765_000_002_000,
+                        1_765_000_003_000,
+                    ])),
+                    Arc::new(Int64Array::from(vec![6003i64, 6003, 6003])),
+                    Arc::new(StringArray::from(vec!["default", "default", "default"])),
+                    Arc::new(Int64Array::from(vec![1i64, 1, 1])),
+                    Arc::new(StringArray::from(vec![
+                        r#"["system:masters","system:authenticated"]"#,
+                        r#"["system:masters","ops"]"#,
+                        r#"["system:authenticated"]"#,
+                    ])),
+                    Arc::new(StringArray::from(vec![Some("bob"), None, None])),
+                    Arc::new(StringArray::from(vec![
+                        None,
+                        Some(r#"{"user":"bob"}"#),
+                        Some(r#"{"user":"carol"}"#),
+                    ])),
+                ],
+            )
+            .unwrap();
+            w.write(&b).unwrap();
+            w.close().unwrap();
+        }
+
+        let cref = ColdSegmentRef {
+            segment_id: "cold-p03-p05".into(),
+            object_key: "cold/p03_p05.parquet".into(),
+            object_uri: "file://p03_p05.parquet".into(),
+            provider: ColdTierProvider::Local,
+            sha256: "4".repeat(64),
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            min_event_time_ms: 1_765_000_001_000,
+            max_event_time_ms: 1_765_000_003_000,
+            row_count: 3,
+            bytes: std::fs::metadata(&pq_path).unwrap().len(),
+            raw_wire_bytes: 512,
+            source_type_ids: vec![1],
+            source_type_names: BTreeMap::from([(1, "k8s_audit".into())]),
+            source_type_counts: BTreeMap::new(),
+            tenant_ids: vec!["default".into()],
+            tiered_at_ms: 1_765_000_010_000,
+            trailer_sha256: None,
+        };
+        let files = [(pq_path.as_path(), cref)];
+        let cfg = ColdGear1Config::default();
+
+        // P0-3: cold Parquet min/max zone map MUST NOT prune promoted `unmapped.user_groups`
+        // holding JSON-encoded primitive arrays!
+        for (q, expected_rows) in [
+            (r#"unmapped.user_groups = "system:masters" | table _id"#, 2usize),
+            (r#"user_groups = "system:masters" | table _id"#, 2usize),
+            // P0-5: mixed-shape cold Parquet file must return BOTH direct (`id-0`) and JSON-parent (`id-1`) rows!
+            (r#"unmapped.req.user = "bob" | table _id"#, 2usize),
+            (r#"unmapped.req.user != "bob" | table _id"#, 1usize),
+        ] {
+            let plan = optimize_plan(parse_npl(q).unwrap());
+            match execute_cold_parquet_files_direct(
+                None,
+                &plan,
+                &[],
+                &files,
+                &RbacScope::unrestricted(),
+                None,
+                (None, None),
+                None,
+                &cfg,
+                None,
+            )
+            .unwrap()
+            {
+                ColdGear1Outcome::Completed {
+                    result, telemetry, ..
+                } => {
+                    assert_eq!(
+                        telemetry.row_groups_pruned, 0,
+                        "P0-3/P0-5 must not prune row groups for `{q}`"
+                    );
+                    assert_eq!(
+                        result.table.rows.len(),
+                        expected_rows,
+                        "cold Parquet Gear-1 row count mismatch for `{q}`: {:?}",
+                        result.table.rows
+                    );
+                }
+                other => panic!("expected ColdGear1Outcome::Completed for `{q}`, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rc3_ws3_cold_parquet_gear1_matches_mixed_case_acme_row_group_and_prunes_foreign() {
+        let dir = TestDir::new("rc3_ws3_mixed_case_gear1");
+        let pq_path = dir.path().join("rc3_ws3_mixed_case.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Utf8, false),
+            Field::new("event_time_ms", DataType::Int64, false),
+            Field::new("class_uid", DataType::Int64, false),
+            Field::new("tenant_id", DataType::Utf8, false),
+            Field::new("source_type_id", DataType::Int64, false),
+        ]));
+
+        // Two separate single-tenant row groups: RG 0 = "Acme", RG 1 = "Globex".
+        {
+            let f = File::create(&pq_path).unwrap();
+            let mut w = ArrowWriter::try_new(f, Arc::clone(&schema), None).unwrap();
+            let b_acme = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec!["id-acme"])),
+                    Arc::new(Int64Array::from(vec![1_765_100_001_000i64])),
+                    Arc::new(Int64Array::from(vec![6003i64])),
+                    Arc::new(StringArray::from(vec!["Acme"])),
+                    Arc::new(Int64Array::from(vec![1i64])),
+                ],
+            )
+            .unwrap();
+            let b_globex = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec!["id-globex"])),
+                    Arc::new(Int64Array::from(vec![1_765_100_002_000i64])),
+                    Arc::new(Int64Array::from(vec![6003i64])),
+                    Arc::new(StringArray::from(vec!["Globex"])),
+                    Arc::new(Int64Array::from(vec![1i64])),
+                ],
+            )
+            .unwrap();
+            w.write(&b_acme).unwrap();
+            w.flush().unwrap();
+            w.write(&b_globex).unwrap();
+            w.close().unwrap();
+        }
+
+        let cref = ColdSegmentRef {
+            segment_id: "cold-rc3-ws3-gear1".into(),
+            object_key: "cold/rc3_ws3_gear1.parquet".into(),
+            object_uri: "file://rc3_ws3_gear1.parquet".into(),
+            provider: ColdTierProvider::Local,
+            sha256: "5".repeat(64),
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            min_event_time_ms: 1_765_100_001_000,
+            max_event_time_ms: 1_765_100_002_000,
+            row_count: 2,
+            bytes: std::fs::metadata(&pq_path).unwrap().len(),
+            raw_wire_bytes: 256,
+            source_type_ids: vec![1],
+            source_type_names: BTreeMap::from([(1, "k8s_audit".into())]),
+            source_type_counts: BTreeMap::new(),
+            tenant_ids: vec!["Acme".into(), "Globex".into()],
+            tiered_at_ms: 1_765_100_010_000,
+            trailer_sha256: None,
+        };
+        let files = [(pq_path.as_path(), cref)];
+        let cfg = ColdGear1Config::default();
+        let plan = optimize_plan(parse_npl("class_uid=6003 | table _id").unwrap());
+
+        // Normalized lowercase caller "acme" MUST NOT prune RG 0 ("Acme"), MUST prune RG 1 ("Globex").
+        let rbac_acme = RbacScope {
+            tenant_id: Some("acme".to_string()),
+            ..RbacScope::unrestricted()
+        };
+        match execute_cold_parquet_files_direct(
+            None,
+            &plan,
+            &[],
+            &files,
+            &rbac_acme,
+            None,
+            (None, None),
+            None,
+            &cfg,
+            None,
+        )
+        .unwrap()
+        {
+            ColdGear1Outcome::Completed {
+                result, telemetry, ..
+            } => {
+                assert_eq!(telemetry.row_groups_pruned, 1, "only Globex RG should be pruned");
+                assert_eq!(result.table.rows.len(), 1);
+                assert!(
+                    matches!(&result.table.rows[0][0], TypedCell::Str(s) if s == "id-acme"),
+                    "expected id-acme, got {:?}",
+                    result.table.rows[0][0]
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Foreign tenant "globex" MUST prune RG 0 ("Acme") and return only RG 1 ("Globex").
+        let rbac_globex = RbacScope {
+            tenant_id: Some("globex".to_string()),
+            ..RbacScope::unrestricted()
+        };
+        match execute_cold_parquet_files_direct(
+            None,
+            &plan,
+            &[],
+            &files,
+            &rbac_globex,
+            None,
+            (None, None),
+            None,
+            &cfg,
+            None,
+        )
+        .unwrap()
+        {
+            ColdGear1Outcome::Completed {
+                result, telemetry, ..
+            } => {
+                assert_eq!(telemetry.row_groups_pruned, 1, "only Acme RG should be pruned");
+                assert_eq!(result.table.rows.len(), 1);
+                assert!(
+                    matches!(&result.table.rows[0][0], TypedCell::Str(s) if s == "id-globex"),
+                    "expected id-globex, got {:?}",
+                    result.table.rows[0][0]
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
         }
     }
 }

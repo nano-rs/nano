@@ -5,9 +5,12 @@
 //! - `GET /api/settings/etch-auto-heal` (`settings:view`, `settings:system`, or `parsers:view`)
 //! - `PUT /api/settings/etch-auto-heal` (`settings:system`)
 //!
-//! Auto-heal is **ON by default** (`enabled: true`) using nano's deterministic offline
-//! synthesizer (`use_ai_provider: false`, $0 API cost, air-gap safe). Administrators can
-//! disable auto-heal at any time from Settings (or hard-lock it off via
+//! Auto-heal is **ON by default** (`enabled: true`). When an AI provider is configured,
+//! it defaults to AI-assisted synthesis (`use_ai_provider: true`) and verified `pivt`
+//! auto-migration (`impact_policy: "pivt_auto_migrate"`, `pivt_auto_migrate: true`).
+//! Deployments without an AI provider automatically fall back to nano's `$0` deterministic
+//! offline synthesizer and `review_required` staging with zero impact. Administrators can
+//! adjust or disable auto-heal at any time from Settings (or hard-lock it off via
 //! `NANO_ETCH_AUTO_HEAL_ENABLED=false` in `.env`).
 
 use axum::{extract::State, Extension, Json};
@@ -29,11 +32,11 @@ use crate::state::AppState;
 pub const ETCH_AUTO_HEAL_ENV: &str = "NANO_ETCH_AUTO_HEAL_ENABLED";
 
 pub const DEFAULT_ETCH_AUTO_HEAL_ENABLED: bool = true;
-pub const DEFAULT_ETCH_AUTO_HEAL_USE_AI: bool = false;
+pub const DEFAULT_ETCH_AUTO_HEAL_USE_AI: bool = true;
 pub const DEFAULT_ETCH_AUTO_HEAL_MAX_PER_DAY: i32 = 20;
 pub const DEFAULT_ETCH_AUTO_HEAL_MIN_SAMPLES: i32 = 10;
-pub const DEFAULT_ETCH_AUTO_HEAL_IMPACT_POLICY: &str = "review_required";
-pub const DEFAULT_ETCH_AUTO_HEAL_PIVT_AUTO_MIGRATE: bool = false;
+pub const DEFAULT_ETCH_AUTO_HEAL_IMPACT_POLICY: &str = "pivt_auto_migrate";
+pub const DEFAULT_ETCH_AUTO_HEAL_PIVT_AUTO_MIGRATE: bool = true;
 
 pub const VALID_ETCH_IMPACT_POLICIES: &[&str] = &[
     "review_required",
@@ -292,11 +295,11 @@ pub async fn load_etch_auto_heal_state(pool: &PgPool) -> Result<EtchAutoHealStor
         r#"
         SELECT
             COALESCE(etch_auto_heal_enabled, TRUE) AS enabled,
-            COALESCE(etch_auto_heal_use_ai, FALSE) AS use_ai_provider,
+            COALESCE(etch_auto_heal_use_ai, TRUE) AS use_ai_provider,
             COALESCE(etch_auto_heal_max_per_day, 20) AS max_heals_per_day,
             COALESCE(etch_auto_heal_min_samples, 10) AS min_quarantine_samples,
-            COALESCE(etch_auto_heal_impact_policy, 'review_required') AS impact_policy,
-            COALESCE(etch_auto_heal_pivt_auto_migrate, FALSE) AS pivt_auto_migrate,
+            COALESCE(etch_auto_heal_impact_policy, 'pivt_auto_migrate') AS impact_policy,
+            COALESCE(etch_auto_heal_pivt_auto_migrate, TRUE) AS pivt_auto_migrate,
             COALESCE(
                 etch_auto_heal_migrate_surfaces,
                 '["detection_rule","hunt","dashboard","saved_search","report"]'::jsonb
@@ -347,7 +350,7 @@ pub async fn load_etch_auto_heal_state(pool: &PgPool) -> Result<EtchAutoHealStor
                 r#"
                 SELECT
                     COALESCE(etch_auto_heal_enabled, TRUE) AS enabled,
-                    COALESCE(etch_auto_heal_use_ai, FALSE) AS use_ai_provider,
+                    COALESCE(etch_auto_heal_use_ai, TRUE) AS use_ai_provider,
                     COALESCE(etch_auto_heal_max_per_day, 20) AS max_heals_per_day,
                     COALESCE(etch_auto_heal_min_samples, 10) AS min_quarantine_samples,
                     etch_auto_heal_day_utc AS day_utc,
@@ -722,7 +725,7 @@ pub(crate) fn resolve_next_impact_settings(
         ("pivt_auto_migrate".to_string(), true)
     } else if req.pivt_auto_migrate == Some(false) {
         let p = if before.impact_policy == "pivt_auto_migrate" {
-            DEFAULT_ETCH_AUTO_HEAL_IMPACT_POLICY.to_string()
+            "review_required".to_string()
         } else {
             before.impact_policy.clone()
         };
@@ -932,15 +935,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_to_enabled_offline_mode() {
+    fn defaults_to_autonomous_soc_mode() {
         let state = EtchAutoHealStoredState::default();
         assert!(state.enabled, "etch auto-heal must be ON by default");
         assert!(
-            !state.use_ai_provider,
-            "background auto-heal must default to $0 offline deterministic synthesis"
+            state.use_ai_provider,
+            "background auto-heal defaults to AI-assisted synthesis (falling back to $0 offline when unconfigured)"
         );
-        assert_eq!(state.impact_policy, "review_required");
-        assert!(!state.pivt_auto_migrate);
+        assert_eq!(state.impact_policy, "pivt_auto_migrate");
+        assert!(state.pivt_auto_migrate);
         assert_eq!(
             state.migrate_surfaces,
             vec!["detection_rule", "hunt", "dashboard", "saved_search", "report"]
@@ -953,8 +956,8 @@ mod tests {
         assert_eq!(resp.max_heals_per_day, 20);
         assert_eq!(resp.min_quarantine_samples, 10);
         assert_eq!(resp.heals_today, 0);
-        assert_eq!(resp.impact_policy, "review_required");
-        assert!(!resp.pivt_auto_migrate);
+        assert_eq!(resp.impact_policy, "pivt_auto_migrate");
+        assert!(resp.pivt_auto_migrate);
         assert_eq!(resp.pending_review_count, 0);
     }
 
@@ -1038,7 +1041,9 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ApiError::BadRequest(_)));
 
-        let before = EtchAutoHealStoredState::default();
+        let mut before = EtchAutoHealStoredState::default();
+        before.impact_policy = "review_required".to_string();
+        before.pivt_auto_migrate = false;
         let unavailable_reason = "Configure an AI provider in Settings → AI Providers";
 
         // Enabling via impact_policy="pivt_auto_migrate" when pivt unavailable -> 400 with exact reason.

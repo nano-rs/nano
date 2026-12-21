@@ -52,20 +52,42 @@ parser_vrl: |
   } else {
       p = object!(parsed)
       props = object(p.properties) ?? {}
+      identity_obj = object(p.identity) ?? {}
       claims = object(p.claims) ?? {}
+      if length(claims) == 0 { claims = object(identity_obj.claims) ?? {} }
       http_req = object(p.httpRequest) ?? {}
+      if length(http_req) == 0 {
+          if is_object(props.httpRequest) {
+              http_req = object!(props.httpRequest)
+          } else if is_string(props.httpRequest) {
+              hp, hperr = parse_json(string!(props.httpRequest))
+              if hperr == null && is_object(hp) { http_req = object!(hp) }
+          }
+      }
 
-      # ---- time ----
+      # ---- time (supports ARM REST eventTimestamp and Event Hub time) ----
       time_ms = 0
-      ts_str = to_string(p.eventTimestamp) ?? to_string(p.time) ?? ""
+      ts_str = string(p.eventTimestamp) ?? ""
+      if ts_str == "" { ts_str = string(p.time) ?? "" }
       if ts_str != "" {
           t, terr = parse_timestamp(ts_str, "%+")
           if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
       }
 
-      # ---- operation ----
-      operation = to_string(get(p, ["operationName", "value"]) ?? "") ?? ""
-      if operation == "" { operation = to_string(get(p, ["eventName", "value"]) ?? "") ?? "" }
+      # ---- operation (supports both ARM {value} object and Event Hub string) ----
+      operation = ""
+      if is_object(p.operationName) {
+          operation = to_string(get(p, ["operationName", "value"]) ?? "") ?? ""
+      } else {
+          operation = to_string(p.operationName) ?? ""
+      }
+      if operation == "" {
+          if is_object(p.eventName) {
+              operation = to_string(get(p, ["eventName", "value"]) ?? "") ?? ""
+          } else {
+              operation = to_string(p.eventName) ?? ""
+          }
+      }
       if operation == "" { operation = "Unknown" }
 
       # ---- activity_id: explicit changeType wins, else the ARM verb ----
@@ -87,13 +109,19 @@ parser_vrl: |
       if change == "delete" { activity_id = 4; activity_name = "Delete" }
       if change == "read" { activity_id = 2; activity_name = "Read" }
 
-      # ---- status ----
-      status_raw = to_string(get(p, ["status", "value"]) ?? "") ?? ""
+      # ---- status (ARM status.value object OR Event Hub string / resultType) ----
+      status_raw = ""
+      if is_object(p.status) {
+          status_raw = to_string(get(p, ["status", "value"]) ?? "") ?? ""
+      } else {
+          status_raw = to_string(p.status) ?? ""
+      }
       if status_raw == "" { status_raw = to_string(p.resultType) ?? "" }
+      if status_raw == "" { status_raw = to_string(p.resultSignature) ?? "" }
       status_id = 0
       status_str = "Unknown"
       sl = downcase(status_raw)
-      if sl == "succeeded" || sl == "success" || sl == "accepted" || sl == "started" { status_id = 1; status_str = "Success" }
+      if sl == "succeeded" || sl == "success" || sl == "accept" || sl == "accepted" || sl == "started" || sl == "start" { status_id = 1; status_str = "Success" }
       if sl == "failed" || sl == "failure" { status_id = 2; status_str = "Failure" }
 
       # ---- severity from Azure `level` ----
@@ -108,6 +136,9 @@ parser_vrl: |
       caller = to_string(p.caller) ?? ""
       if caller == "" { caller = to_string(get(claims, ["http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn"]) ?? "") ?? "" }
       if caller == "" { caller = to_string(get(claims, ["http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name"]) ?? "") ?? "" }
+      if caller == "" { caller = to_string(claims.unique_name) ?? "" }
+      if caller == "" { caller = to_string(claims.name) ?? "" }
+      if caller == "" { caller = to_string(claims.appid) ?? "" }
       user = { "name": "unknown" }
       if caller != "" {
           user = { "name": caller, "uid": caller }
@@ -121,25 +152,39 @@ parser_vrl: |
 
       # ---- source endpoint ----
       client_ip = to_string(http_req.clientIpAddress) ?? ""
+      if client_ip == "" { client_ip = to_string(p.callerIpAddress) ?? "" }
       if client_ip == "" { client_ip = to_string(claims.ipaddr) ?? "" }
       src_endpoint = { "ip": "0.0.0.0" }
       if client_ip != "" { src_endpoint = { "ip": downcase(client_ip) } }
 
       # ---- cloud ----
+      res_id = to_string(p.resourceId) ?? ""
       cloud = { "provider": "Azure" }
       sub_id = to_string(p.subscriptionId) ?? ""
+      if sub_id == "" && res_id != "" {
+          sm_sub, sm_sub_err = parse_regex(res_id, r'(?i)/subscriptions/(?P<sub>[^/]+)')
+          if sm_sub_err == null { sub_id = string(sm_sub.sub) ?? "" }
+      }
       sub_name = to_string(p.subscriptionName) ?? ""
       account = {}
       if sub_id != "" { account.uid = sub_id }
       if sub_name != "" { account.name = sub_name }
       if length(keys(account)) > 0 { cloud.account = account }
       loc = to_string(p.resourceLocation) ?? ""
+      if loc == "" { loc = to_string(p.location) ?? "" }
       if loc != "" { cloud.region = loc }
       tenant_id = to_string(p.tenantId) ?? ""
+      if tenant_id == "" { tenant_id = to_string(get(claims, ["http://schemas.microsoft.com/identity/claims/tenantid"]) ?? "") ?? "" }
+      if tenant_id == "" { tenant_id = to_string(claims.tid) ?? "" }
       if tenant_id != "" { cloud.org = { "uid": tenant_id } }
 
       # ---- api ----
-      provider = to_string(get(p, ["resourceProviderName", "value"]) ?? "") ?? ""
+      provider = ""
+      if is_object(p.resourceProviderName) {
+          provider = to_string(get(p, ["resourceProviderName", "value"]) ?? "") ?? ""
+      } else {
+          provider = to_string(p.resourceProviderName) ?? ""
+      }
       if provider == "" && length(op_parts) > 0 {
           first, ferr = get(op_parts, [0])
           if ferr == null { provider = to_string(first) ?? "" }
@@ -148,13 +193,35 @@ parser_vrl: |
       op_id = to_string(p.operationId) ?? ""
       if op_id != "" { api_obj.request = { "uid": op_id } }
       status_code = to_string(props.statusCode) ?? ""
-      if status_code != "" { api_obj.response = { "error": status_code } }
+      if status_code == "" { status_code = to_string(p.resultSignature) ?? "" }
+      if status_code != "" {
+          sc_int, sci_err = parse_int(status_code)
+          if status_id == 2 {
+              resp = { "error": status_code }
+              if sci_err == null { resp.code = sc_int }
+              api_obj.response = resp
+          } else if sci_err == null {
+              api_obj.response = { "code": sc_int }
+          } else {
+              api_obj.response = { "message": status_code }
+          }
+      }
 
       # ---- resources ----
       resources = []
-      res_id = to_string(p.resourceId) ?? ""
+      rg = to_string(p.resourceGroupName) ?? ""
+      if rg == "" && res_id != "" {
+          rgm, rgmerr = parse_regex(res_id, r'(?i)/resourcegroups/(?P<rg>[^/]+)')
+          if rgmerr == null { rg = string(rgm.rg) ?? "" }
+      }
       if res_id != "" {
-          res = { "uid": res_id, "type": to_string(get(p, ["resourceType", "value"]) ?? "") ?? "" }
+          rtype = ""
+          if is_object(p.resourceType) {
+              rtype = to_string(get(p, ["resourceType", "value"]) ?? "") ?? ""
+          } else {
+              rtype = to_string(p.resourceType) ?? ""
+          }
+          res = { "uid": res_id, "type": rtype }
           res_name = to_string(p.resourceName) ?? ""
           if res_name == "" {
               rid_parts = split(res_id, "/")
@@ -163,7 +230,6 @@ parser_vrl: |
               if rgerr == null { res_name = to_string(rgot) ?? "" }
           }
           if res_name != "" { res.name = res_name }
-          rg = to_string(p.resourceGroupName) ?? ""
           if rg != "" { res.group = { "name": rg } }
           if loc != "" { res.region = loc }
           if sub_id != "" { res.namespace = sub_id }
@@ -215,21 +281,35 @@ parser_vrl: |
       if length(keys(http_request)) > 0 { ocsf.http_request = http_request }
 
       unmapped = {}
-      cat = to_string(get(p, ["category", "value"]) ?? "") ?? ""
+      cat = ""
+      if is_object(p.category) {
+          cat = to_string(get(p, ["category", "value"]) ?? "") ?? ""
+      } else {
+          cat = to_string(p.category) ?? ""
+      }
       if cat != "" { unmapped.azure_category = cat }
       if status_raw != "" { unmapped.azure_status = status_raw }
-      sub_status = to_string(get(p, ["subStatus", "value"]) ?? "") ?? ""
+      sub_status = ""
+      if is_object(p.subStatus) {
+          sub_status = to_string(get(p, ["subStatus", "value"]) ?? "") ?? ""
+      } else {
+          sub_status = to_string(p.subStatus) ?? ""
+      }
       if sub_status != "" { unmapped.sub_status = sub_status }
       if tenant_id != "" { unmapped.tenant_id = tenant_id }
-      rg2 = to_string(p.resourceGroupName) ?? ""
-      if rg2 != "" { unmapped.resource_group = rg2 }
+      if rg != "" { unmapped.resource_group = rg }
       iss = to_string(claims.iss) ?? ""
       if iss != "" { unmapped.issuer = iss }
       srid = to_string(props.serviceRequestId) ?? ""
       if srid != "" { unmapped.service_request_id = srid }
       drid = to_string(props.deletedResourceId) ?? ""
       if drid != "" { unmapped.deleted_resource_id = drid }
-      ev_name = to_string(get(p, ["eventName", "value"]) ?? "") ?? ""
+      ev_name = ""
+      if is_object(p.eventName) {
+          ev_name = to_string(get(p, ["eventName", "value"]) ?? "") ?? ""
+      } else {
+          ev_name = to_string(p.eventName) ?? ""
+      }
       if ev_name != "" { unmapped.event_name = ev_name }
       if length(keys(unmapped)) > 0 { ocsf.unmapped = unmapped }
 

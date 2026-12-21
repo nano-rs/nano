@@ -298,7 +298,7 @@ fn report_tenant_allows_caller_with_default(
         }
     });
     match report_tenant.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(tid) => effective_caller == tid,
+        Some(tid) => effective_caller.eq_ignore_ascii_case(tid),
         None => explicit.is_none() || caller_user_id == report_owner_id,
     }
 }

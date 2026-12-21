@@ -16,6 +16,7 @@ import { Navigate, useLocation } from 'react-router-dom';
 import { ShieldX } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { useAuth } from '@/contexts/AuthContext';
+import { resolveEnclaveUrl } from '@/lib/enclave-isolation';
 import { Button } from '@/components/ui/button';
 
 interface ProtectedRouteProps {
@@ -112,7 +113,9 @@ function ForbiddenPage() {
             Go Back
           </Button>
           <Button
-            onClick={() => window.location.href = '/'}
+            onClick={() => {
+              window.location.href = resolveEnclaveUrl('/');
+            }}
             className="bg-primary hover:bg-primary/90 text-foreground"
           >
             Go to Home

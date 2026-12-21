@@ -14,7 +14,7 @@ use crate::query::{BinaryOperator, Comparator, EvalExpression, SearchExpr, Value
 use crate::search::evaluator::helpers::parse_datetime_flexible;
 
 use super::eval::ip_in_cidr;
-use super::helpers::get_nested_value;
+use super::helpers::{get_nested_value, resolve_nested_value};
 
 /// A literal that is an actual CIDR (`a.b.c.d/n`, `x::/n`), not just any
 /// slash-containing text such as a URL or a path (NAN-4285 review).
@@ -359,12 +359,18 @@ fn evaluate_condition_tri_unguarded(condition: &SearchExpr, row: &serde_json::Va
         // existence test is not a comparison and stays two-valued).
         SearchExpr::FieldFilter { field, value, .. }
             if !matches!(value, Value::String(s) if s == "*")
-                && matches!(get_nested_value(row, field), Some(serde_json::Value::Null)) =>
+                && matches!(
+                    resolve_nested_value(row, field).as_deref(),
+                    Some(serde_json::Value::Null)
+                ) =>
         {
             return None
         }
         SearchExpr::InList { field, .. } | SearchExpr::FieldFunctionFilter { field, .. }
-            if matches!(get_nested_value(row, field), Some(serde_json::Value::Null)) =>
+            if matches!(
+                resolve_nested_value(row, field).as_deref(),
+                Some(serde_json::Value::Null)
+            ) =>
         {
             return None
         }
@@ -396,8 +402,10 @@ fn evaluate_condition_two_valued(condition: &SearchExpr, row: &serde_json::Value
         SearchExpr::FieldFilter {
             field, op, value, ..
         } => {
-            // Use get_nested_value to support dot-notation for nested fields like _prevalence.hash.artifact
-            let row_value = get_nested_value(row, field);
+            // Resolve nested / array-of-object / JSON-encoded-string / bare-unmapped fields
+            // cleanly with zero-alloc fast path on direct keys.
+            let row_value_cow = resolve_nested_value(row, field);
+            let row_value = row_value_cow.as_deref();
 
             // The residual path must use the same existence semantics as SQL.
             // In particular, zero/false are present, while null and empty arrays
@@ -490,18 +498,40 @@ fn evaluate_condition_two_valued(condition: &SearchExpr, row: &serde_json::Value
                 };
             }
 
+            let compare_f64 = |lhs: f64, cmp: &Comparator, rhs: f64| -> bool {
+                match cmp {
+                    Comparator::Eq => (lhs - rhs).abs() < f64::EPSILON,
+                    Comparator::Ne => (lhs - rhs).abs() >= f64::EPSILON,
+                    Comparator::Lt => lhs < rhs,
+                    Comparator::Lte => lhs <= rhs,
+                    Comparator::Gt => lhs > rhs,
+                    Comparator::Gte => lhs >= rhs,
+                    _ => false,
+                }
+            };
+            let json_to_f64 = |v: &serde_json::Value| -> Option<f64> {
+                match v {
+                    serde_json::Value::Number(n) => n.as_f64(),
+                    serde_json::Value::String(s) => {
+                        s.trim().parse::<f64>().ok().filter(|x| x.is_finite())
+                    }
+                    _ => None,
+                }
+            };
+            let json_matches_bool = |v: &serde_json::Value, target: bool| -> bool {
+                match v {
+                    serde_json::Value::Bool(b) => *b == target,
+                    serde_json::Value::String(s) => {
+                        s.eq_ignore_ascii_case(if target { "true" } else { "false" })
+                    }
+                    _ => false,
+                }
+            };
+
             match (row_value, value) {
                 (Some(serde_json::Value::Number(n)), Value::Number(target)) => {
                     let row_num = n.as_f64().unwrap_or(0.0);
-                    let result = match op {
-                        Comparator::Eq => (row_num - target).abs() < f64::EPSILON,
-                        Comparator::Ne => (row_num - target).abs() >= f64::EPSILON,
-                        Comparator::Lt => row_num < *target,
-                        Comparator::Lte => row_num <= *target,
-                        Comparator::Gt => row_num > *target,
-                        Comparator::Gte => row_num >= *target,
-                        _ => false,
-                    };
+                    let result = compare_f64(row_num, op, *target);
                     if field == "host_count" {
                         tracing::debug!(
                             "Number comparison: {} {:?} {} = {} (row_num={}, target={})",
@@ -514,6 +544,45 @@ fn evaluate_condition_two_valued(condition: &SearchExpr, row: &serde_json::Value
                         );
                     }
                     result
+                }
+                (Some(serde_json::Value::String(s)), Value::Number(target)) => {
+                    match s.trim().parse::<f64>().ok().filter(|x| x.is_finite()) {
+                        Some(row_num) => compare_f64(row_num, op, *target),
+                        None => matches!(op, Comparator::Ne),
+                    }
+                }
+                (Some(serde_json::Value::Number(n)), Value::String(target)) => {
+                    if matches!(
+                        op,
+                        Comparator::Eq
+                            | Comparator::Ne
+                            | Comparator::Lt
+                            | Comparator::Lte
+                            | Comparator::Gt
+                            | Comparator::Gte
+                    ) {
+                        if let Some(target_num) =
+                            target.trim().parse::<f64>().ok().filter(|x| x.is_finite())
+                        {
+                            compare_f64(n.as_f64().unwrap_or(0.0), op, target_num)
+                        } else if matches!(op, Comparator::Eq | Comparator::Ne) {
+                            ascii_fold_string_compare(&n.to_string(), op, target)
+                        } else {
+                            false
+                        }
+                    } else if matches!(
+                        op,
+                        Comparator::Contains
+                            | Comparator::NotContains
+                            | Comparator::StartsWith
+                            | Comparator::NotStartsWith
+                            | Comparator::EndsWith
+                            | Comparator::NotEndsWith
+                    ) {
+                        ascii_fold_string_compare(&n.to_string(), op, target)
+                    } else {
+                        false
+                    }
                 }
                 // NAN-4943: the SQL side is the nPL lowercase match
                 // (`lower(col) = / LIKE '<ch_lower(v)>'`, ASCII-only fold), so
@@ -529,6 +598,20 @@ fn evaluate_condition_two_valued(condition: &SearchExpr, row: &serde_json::Value
                     ) =>
                 {
                     ascii_fold_string_compare(s, op, target)
+                }
+                (Some(serde_json::Value::String(s)), Value::String(target))
+                    if matches!(
+                        op,
+                        Comparator::Lt | Comparator::Lte | Comparator::Gt | Comparator::Gte
+                    ) =>
+                {
+                    match op {
+                        Comparator::Lt => s.as_str() < target.as_str(),
+                        Comparator::Lte => s.as_str() <= target.as_str(),
+                        Comparator::Gt => s.as_str() > target.as_str(),
+                        Comparator::Gte => s.as_str() >= target.as_str(),
+                        _ => false,
+                    }
                 }
                 // An array matches when any element does; a negated operator
                 // when none does (`arrayExists` / `NOT arrayExists` in SQL).
@@ -547,17 +630,73 @@ fn evaluate_condition_two_valued(condition: &SearchExpr, row: &serde_json::Value
                         Comparator::NotEndsWith => Comparator::EndsWith,
                         other => *other,
                     };
+                    let target_num = matches!(positive, Comparator::Eq)
+                        .then(|| target.trim().parse::<f64>().ok().filter(|x| x.is_finite()))
+                        .flatten();
                     let hit = items.iter().any(|item| {
+                        if let (serde_json::Value::Number(n), Some(tn)) = (item, target_num) {
+                            if n.as_f64().is_some_and(|nf| (nf - tn).abs() < f64::EPSILON) {
+                                return true;
+                            }
+                        }
                         super::eval::json_scalar_string(item)
                             .is_some_and(|text| ascii_fold_string_compare(&text, &positive, target))
                     });
                     if positive == *op { hit } else { !hit }
                 }
+                (Some(serde_json::Value::Array(items)), Value::Bool(target)) => match op {
+                    Comparator::Eq => items.iter().any(|item| json_matches_bool(item, *target)),
+                    Comparator::Ne => !items.iter().any(|item| json_matches_bool(item, *target)),
+                    _ => false,
+                },
+                (Some(serde_json::Value::Array(items)), Value::Number(target)) => match op {
+                    Comparator::Eq => items.iter().any(|item| {
+                        json_to_f64(item)
+                            .is_some_and(|n| compare_f64(n, &Comparator::Eq, *target))
+                    }),
+                    Comparator::Ne => !items.iter().any(|item| {
+                        json_to_f64(item)
+                            .is_some_and(|n| compare_f64(n, &Comparator::Eq, *target))
+                    }),
+                    Comparator::Lt | Comparator::Lte | Comparator::Gt | Comparator::Gte => {
+                        items
+                            .iter()
+                            .any(|item| json_to_f64(item).is_some_and(|n| compare_f64(n, op, *target)))
+                    }
+                    _ => false,
+                },
                 (Some(serde_json::Value::Bool(b)), Value::Bool(target)) => match op {
                     Comparator::Eq => b == target,
                     Comparator::Ne => b != target,
                     _ => false,
                 },
+                (Some(serde_json::Value::Bool(b)), Value::Number(target)) => {
+                    let b_num = if *b { 1.0 } else { 0.0 };
+                    compare_f64(b_num, op, *target)
+                }
+                (Some(serde_json::Value::Number(n)), Value::Bool(target)) => {
+                    let t_num = if *target { 1.0 } else { 0.0 };
+                    n.as_f64().is_some_and(|nf| compare_f64(nf, op, t_num))
+                }
+                (Some(serde_json::Value::Bool(b)), Value::String(target))
+                    if matches!(
+                        op,
+                        Comparator::Eq | Comparator::Ne | Comparator::Contains | Comparator::NotContains
+                            | Comparator::StartsWith | Comparator::NotStartsWith
+                            | Comparator::EndsWith | Comparator::NotEndsWith
+                    ) =>
+                {
+                    let b_str = if *b { "true" } else { "false" };
+                    ascii_fold_string_compare(b_str, op, target)
+                }
+                (Some(serde_json::Value::String(s)), Value::Bool(target)) => {
+                    let target_str = if *target { "true" } else { "false" };
+                    match op {
+                        Comparator::Eq => s.eq_ignore_ascii_case(target_str),
+                        Comparator::Ne => !s.eq_ignore_ascii_case(target_str),
+                        _ => false,
+                    }
+                }
                 (None, _) => {
                     // Field doesn't exist - treat as false for most comparisons
                     matches!(op, Comparator::Ne)
@@ -572,8 +711,9 @@ fn evaluate_condition_two_valued(condition: &SearchExpr, row: &serde_json::Value
         } => {
             // For field function filters (field op function(args)), we need to evaluate the function
             // and compare it with the field value
-            // Use get_nested_value to support dot-notation for nested fields
-            let row_value = get_nested_value(row, field);
+            // Resolve nested / array-of-object / JSON-encoded-string / bare-unmapped fields
+            let row_value_cow = resolve_nested_value(row, field);
+            let row_value = row_value_cow.as_deref();
 
             // Evaluate the function expression to get a value
             let func_value = evaluate_expression_on_json(function, row);
@@ -705,8 +845,9 @@ fn evaluate_condition_two_valued(condition: &SearchExpr, row: &serde_json::Value
             values,
             negated,
         } => {
-            // Use get_nested_value to support dot-notation for nested fields
-            let row_value = get_nested_value(row, field);
+            // Resolve nested / array-of-object / JSON-encoded-string / bare-unmapped fields
+            let row_value_cow = resolve_nested_value(row, field);
+            let row_value = row_value_cow.as_deref();
             // NAN-4285: a CIDR entry is network membership on an IP-valued
             // operand; `NOT IN` with one only matches a row carrying the
             // field, as the SQL path does. Anything else -- a URL or path
@@ -716,32 +857,53 @@ fn evaluate_condition_two_valued(condition: &SearchExpr, row: &serde_json::Value
                 return false;
             }
             let ip = has_cidr.then(|| row_ip(row_value)).flatten();
-            // NAN-4943: string membership is the nPL lowercase match
-            // (`lower(col) IN ('<ch_lower>', …)`): ASCII-fold both sides. An
-            // array matches when any element is a member (`arrayExists`).
-            let scalar_member = |s: &str| {
-                values.iter().any(|v| match v {
-                    Value::String(target) => s.eq_ignore_ascii_case(target),
-                    Value::Number(target) => s.trim().parse::<f64>().is_ok_and(|n| (n - target).abs() < f64::EPSILON),
+            // NAN-4943 + P0-2: unified scalar/array membership with symmetric ASCII-fold string,
+            // boolean, numeric-string, and CIDR semantics so scalars and array elements behave
+            // identically for both `IN` and `NOT IN`.
+            let scalar_matches = |scalar: &serde_json::Value, scalar_ip: Option<std::net::IpAddr>| {
+                values.iter().any(|v| match (scalar, v) {
+                    (serde_json::Value::String(_), Value::String(target))
+                        if scalar_ip.is_some() && is_cidr_literal(target) =>
+                    {
+                        scalar_ip.is_some_and(|ip| ip_in_cidr(ip, target.trim()) == Some(true))
+                    }
+                    (serde_json::Value::String(s), Value::String(target)) => {
+                        s.eq_ignore_ascii_case(target)
+                    }
+                    (serde_json::Value::String(s), Value::Bool(target)) => {
+                        s.eq_ignore_ascii_case(if *target { "true" } else { "false" })
+                    }
+                    (serde_json::Value::String(s), Value::Number(target)) => s
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|x| x.is_finite())
+                        .is_some_and(|n| (n - target).abs() < f64::EPSILON),
+                    (serde_json::Value::Bool(b), Value::Bool(target)) => b == target,
+                    (serde_json::Value::Bool(b), Value::String(target)) => {
+                        target.eq_ignore_ascii_case(if *b { "true" } else { "false" })
+                    }
+                    (serde_json::Value::Number(n), Value::Number(target)) => n
+                        .as_f64()
+                        .is_some_and(|nf| (nf - target).abs() < f64::EPSILON),
+                    (serde_json::Value::Number(n), Value::String(target)) => target
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|x| x.is_finite())
+                        .map(|tf| n.as_f64().is_some_and(|nf| (nf - tf).abs() < f64::EPSILON))
+                        .unwrap_or_else(|| n.to_string().eq_ignore_ascii_case(target)),
                     _ => false,
                 })
             };
-            let matches = values.iter().any(|v| match (row_value, v) {
-                (Some(serde_json::Value::String(_)), Value::String(target))
-                    if ip.is_some() && is_cidr_literal(target) =>
-                {
-                    ip.is_some_and(|ip| ip_in_cidr(ip, target.trim()) == Some(true))
-                }
-                (Some(serde_json::Value::String(s)), Value::String(target)) => s.eq_ignore_ascii_case(target),
-                (Some(serde_json::Value::Number(n)), Value::Number(target)) => n
-                    .as_f64()
-                    .map(|nf| (nf - target).abs() < f64::EPSILON)
-                    .unwrap_or(false),
-                (Some(serde_json::Value::Array(items)), _) => items.iter().any(|item| {
-                    super::eval::json_scalar_string(item).is_some_and(|text| scalar_member(&text))
+            let matches = match row_value {
+                Some(serde_json::Value::Array(items)) => items.iter().any(|item| {
+                    let item_ip = has_cidr.then(|| row_ip(Some(item))).flatten();
+                    scalar_matches(item, item_ip)
                 }),
-                _ => false,
-            });
+                Some(scalar) => scalar_matches(scalar, ip),
+                None => false,
+            };
             if *negated {
                 !matches
             } else {
@@ -795,8 +957,7 @@ fn evaluate_expression_on_json_unguarded(
 ) -> Option<serde_json::Value> {
     match expr {
         EvalExpression::Field(field) => {
-            // Use get_nested_value to support dot-notation for nested fields
-            get_nested_value(row, field).cloned()
+            resolve_nested_value(row, field).map(|v| v.into_owned())
         }
         EvalExpression::Literal(value) => {
             match value {
@@ -986,24 +1147,22 @@ fn evaluate_expression_on_json_unguarded(
                     }
                     None
                 }
-                // Numbers compare by value: a row's integer 90 equals a literal 90.0.
+                // Symmetric bool/string, numeric/string, and array-element equality parity with `eval.rs`.
                 BinaryOperator::Eq | BinaryOperator::Ne => {
-                    let equal = match (left_val.as_f64(), right_val.as_f64()) {
-                        (Some(l), Some(r)) => l == r,
-                        _ => left_val == right_val,
-                    };
+                    let equal = super::eval::eval_values_equal(&left_val, &right_val);
                     Some(serde_json::Value::Bool(equal == matches!(op, BinaryOperator::Eq)))
                 }
                 BinaryOperator::Gt
                 | BinaryOperator::Lt
                 | BinaryOperator::Gte
                 | BinaryOperator::Lte => {
-                    let ordering = match (left_val.as_f64(), right_val.as_f64()) {
-                        (Some(left), Some(right)) => left.partial_cmp(&right),
-                        _ => match (left_val.as_str(), right_val.as_str()) {
-                            (Some(left), Some(right)) => Some(left.cmp(right)),
-                            _ => None,
-                        },
+                    let ordering = match (&left_val, &right_val) {
+                        (serde_json::Value::String(l), serde_json::Value::String(r)) => {
+                            Some(l.cmp(r))
+                        }
+                        _ => super::eval::eval_value_as_f64(&left_val)
+                            .zip(super::eval::eval_value_as_f64(&right_val))
+                            .and_then(|(l, r)| l.partial_cmp(&r)),
                     }?;
                     Some(serde_json::Value::Bool(match op {
                         BinaryOperator::Gt => ordering.is_gt(),
@@ -1269,6 +1428,67 @@ mod nan2361_post_stage_predicate_tests {
     }
 
     #[test]
+    fn unmapped_json_string_and_bool_string_filters_work_in_post_processing() {
+        let gcp_auth_info = serde_json::json!([
+            {
+                "granted": true,
+                "permission": "compute.firewalls.delete",
+                "resourceAttributes": { "service": "compute.googleapis.com" }
+            },
+            {
+                "granted": true,
+                "permission": "compute.networks.updatePolicy"
+            }
+        ])
+        .to_string();
+
+        let gcp_row = serde_json::json!({
+            "unmapped": {
+                "authorization_info": gcp_auth_info,
+                "user_groups": "[\"system:masters\",\"system:authenticated\"]",
+                "single_flag": true
+            }
+        });
+
+        let c_bare_bool = where_condition(r#"* | where authorization_info.granted = "true""#);
+        assert!(evaluate_condition_on_json(&c_bare_bool, &gcp_row));
+
+        let c_prefixed_bool =
+            where_condition(r#"* | where unmapped.authorization_info.granted = "true""#);
+        assert!(evaluate_condition_on_json(&c_prefixed_bool, &gcp_row));
+
+        let c_false = where_condition(r#"* | where authorization_info.granted = "false""#);
+        assert!(!evaluate_condition_on_json(&c_false, &gcp_row));
+
+        let c_neq_true = where_condition(r#"* | where authorization_info.granted != "true""#);
+        assert!(!evaluate_condition_on_json(&c_neq_true, &gcp_row));
+
+        let c_neq_false = where_condition(r#"* | where authorization_info.granted != "false""#);
+        assert!(evaluate_condition_on_json(&c_neq_false, &gcp_row));
+
+        let c_perm =
+            where_condition(r#"* | where authorization_info.permission = "compute.firewalls.delete""#);
+        assert!(evaluate_condition_on_json(&c_perm, &gcp_row));
+
+        let c_nested = where_condition(
+            r#"* | where authorization_info.resourceAttributes.service = "compute.googleapis.com""#,
+        );
+        assert!(evaluate_condition_on_json(&c_nested, &gcp_row));
+
+        let c_in = where_condition(r#"* | where authorization_info.granted IN ("true")"#);
+        assert!(evaluate_condition_on_json(&c_in, &gcp_row));
+
+        let c_groups = where_condition(r#"* | where user_groups = "system:masters""#);
+        assert!(evaluate_condition_on_json(&c_groups, &gcp_row));
+
+        let c_single_bool = where_condition(r#"* | where single_flag = "true""#);
+        assert!(evaluate_condition_on_json(&c_single_bool, &gcp_row));
+
+        let c_single_bool_in = where_condition(r#"* | where single_flag IN ("true")"#);
+        assert!(evaluate_condition_on_json(&c_single_bool_in, &gcp_row));
+    }
+
+    #[test]
     fn validate_deep_trees_and_flat_45k_case_on_small_stack() {
         std::thread::Builder::new()
             .stack_size(256 * 1024)
@@ -1321,5 +1541,210 @@ mod nan2361_post_stage_predicate_tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn regression_p0_2_p1_5_post_processing_json_traversal_arrays_and_coercion() {
+        use super::super::apply_post_prevalence_commands;
+        use super::super::helpers::resolve_nested_value;
+        use crate::query::{parse_query, Command, Query};
+
+        fn commands_of(npl: &str) -> Vec<Command> {
+            fn walk(q: &Query, out: &mut Vec<Command>) {
+                if let Query::Piped { source, command } = q {
+                    walk(source, out);
+                    out.push(command.clone());
+                }
+            }
+            let mut out = Vec::new();
+            walk(&parse_query(npl).unwrap(), &mut out);
+            out
+        }
+
+        // 1. `helpers::resolve_nested_value`: flat dotted fallback with unrelated sibling, `[]`
+        //    segments, `ext.*` symmetry, and non-short-circuiting on empty `""` direct hit.
+        let tricky_row = serde_json::json!({
+            "unmapped.authorization_info.granted": "",
+            "unmapped": {
+                "a": { "x": 1 },
+                "a.b": "v",
+                "fw.match_details": "[{\"conditionType\":\"IP\"}]",
+                "authorization_info": "[{\"granted\":true,\"permission\":\"compute.firewalls.delete\"},{\"granted\":true,\"permission\":\"iam.roles.update\"}]"
+            }
+        });
+        assert_eq!(
+            resolve_nested_value(&tricky_row, "unmapped.a.b").as_deref(),
+            Some(&serde_json::json!("v"))
+        );
+        assert_eq!(
+            resolve_nested_value(&tricky_row, "ext.a.b").as_deref(),
+            Some(&serde_json::json!("v"))
+        );
+        assert_eq!(
+            resolve_nested_value(&tricky_row, "unmapped.fw.match_details[].conditionType").as_deref(),
+            Some(&serde_json::json!("IP"))
+        );
+        assert_eq!(
+            resolve_nested_value(&tricky_row, "unmapped.authorization_info.granted").as_deref(),
+            Some(&serde_json::json!([true, true])),
+            "empty direct cell must not short-circuit JSON-string parent traversal"
+        );
+
+        // 2. P0-2: Two-element array compared with unquoted `true` / `false`, numbers, `!=`,
+        //    string vs number (`"7" > 5`, `443 = "443"`), and unified `InList`!
+        let multi_row = serde_json::json!({
+            "timestamp": "2026-12-18T01:00:00Z",
+            "port": 443,
+            "count_str": "7",
+            "unmapped": {
+                "authorization_info": "[{\"granted\":true,\"code\":200,\"permission\":\"p1\"},{\"granted\":true,\"code\":403,\"permission\":\"p2\"}]",
+                "mixed_auth": "[{\"granted\":true},{\"granted\":false}]",
+                "user_groups": "[\"system:masters\",\"ops\"]",
+                "req": "{\"user\":\"alice\",\"latency\":150,\"msg\":\"code=403 actor=alice\"}"
+            }
+        });
+        let single_row = serde_json::json!({
+            "timestamp": "2026-12-18T01:00:00Z",
+            "port": 80,
+            "count_str": "3",
+            "unmapped": {
+                "authorization_info": "[{\"granted\":false,\"code\":500,\"permission\":\"p3\"}]",
+                "user_groups": "[\"dev\"]",
+                "req": "{\"user\":\"bob\",\"latency\":50,\"msg\":\"code=500 actor=bob\"}"
+            }
+        });
+        let eval_where = |npl: &str, row: &serde_json::Value| -> bool {
+            let cmds = commands_of(npl);
+            let res = apply_post_prevalence_commands(vec![row.clone()], &cmds).unwrap();
+            !res.results.is_empty()
+        };
+
+        assert!(eval_where("* | where authorization_info.granted = true", &multi_row));
+        assert!(eval_where("* | where authorization_info.granted != false", &multi_row));
+        assert!(!eval_where("* | where authorization_info.granted != true", &multi_row));
+        assert!(!eval_where("* | where mixed_auth.granted != false", &multi_row));
+        assert!(eval_where("* | where authorization_info.code = 403", &multi_row));
+        assert!(!eval_where("* | where authorization_info.code != 403", &multi_row));
+        assert!(eval_where("* | where authorization_info.code > 300", &multi_row));
+        assert!(eval_where("* | where count_str > 5", &multi_row));
+        assert!(!eval_where("* | where count_str > 5", &single_row));
+        assert!(eval_where(r#"* | where port = "443""#, &multi_row));
+        assert!(eval_where(r#"* | where count_str IN (7, 9)"#, &multi_row));
+        assert!(eval_where(r#"* | where port IN ("443", "8443")"#, &multi_row));
+        assert!(eval_where(r#"* | where authorization_info.code IN (403, 500)"#, &multi_row));
+
+        // 3. P1-5: `eval` lookup + symmetric bool/string & numeric/string coercion, `stats`,
+        //    `sort`, `table`, `dedup`, `fields`, `fillnull`, `top`, `timechart`, `rex`!
+        let eval_res = apply_post_prevalence_commands(
+            vec![multi_row.clone()],
+            &commands_of(
+                r#"* | eval g = authorization_info.granted, is_hi = if(count_str > 5, 1, 0), bmatch = if(g == "true", 1, 0), pmatch = if(port == "443", 1, 0) | where is_hi = 1 AND bmatch = 1 AND pmatch = 1"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(eval_res.results.len(), 1);
+
+        let rows = vec![multi_row.clone(), single_row.clone()];
+        let stats_res = apply_post_prevalence_commands(
+            rows.clone(),
+            &commands_of(
+                r#"* | stats count, dc(unmapped.user_groups) as ugrp, values(unmapped.user_groups) as grps, sum(unmapped.req.latency) as total_lat"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(stats_res.results.len(), 1);
+        assert_eq!(stats_res.results[0]["ugrp"], serde_json::json!(3));
+        assert_eq!(stats_res.results[0]["total_lat"], serde_json::json!(200.0));
+
+        let sort_res = apply_post_prevalence_commands(
+            rows.clone(),
+            &commands_of(r#"* | sort -unmapped.req.latency | table unmapped.req.user"#),
+        )
+        .unwrap();
+        assert_eq!(sort_res.results[0]["unmapped.req.user"], serde_json::json!("alice"));
+
+        let dedup_res = apply_post_prevalence_commands(
+            rows.clone(),
+            &commands_of(r#"* | dedup unmapped.req.user"#),
+        )
+        .unwrap();
+        assert_eq!(dedup_res.results.len(), 2, "dedup must distinguish alice vs bob");
+
+        let fields_res = apply_post_prevalence_commands(
+            vec![multi_row.clone()],
+            &commands_of(r#"* | fields unmapped.req.user"#),
+        )
+        .unwrap();
+        assert_eq!(fields_res.results[0]["unmapped.req.user"], serde_json::json!("alice"));
+
+        let fill_res = apply_post_prevalence_commands(
+            vec![multi_row.clone()],
+            &commands_of(r#"* | fillnull value="NONE" unmapped.req.user, unmapped.req.missing"#),
+        )
+        .unwrap();
+        assert_eq!(fill_res.results[0].get("unmapped.req.user"), None, "present JSON-string field must not be overwritten with NONE");
+        assert_eq!(fill_res.results[0]["unmapped.req.missing"], serde_json::json!("NONE"));
+
+        let rex_res = apply_post_prevalence_commands(
+            vec![multi_row.clone()],
+            &commands_of(r#"* | rex field=unmapped.req.msg "actor=(?<who>\w+)""#),
+        )
+        .unwrap();
+        assert_eq!(rex_res.results[0]["who"], serde_json::json!("alice"));
+
+        let top_res = apply_post_prevalence_commands(
+            rows.clone(),
+            &commands_of(r#"* | top unmapped.user_groups"#),
+        )
+        .unwrap();
+        assert_eq!(top_res.results.len(), 3);
+
+        let tc_res = apply_post_prevalence_commands(
+            rows,
+            &commands_of(r#"* | timechart span=1h count by unmapped.req.user"#),
+        )
+        .unwrap();
+        assert_eq!(tc_res.results.len(), 2);
+    }
+
+    #[test]
+    fn rc3_ws2_condition_two_valued_string_ordering_and_bool_number_eq() {
+        let row = serde_json::json!({
+            "ts": "2026-06-15T12:00:00Z",
+            "label": "banana",
+            "enabled": true,
+            "disabled": false,
+            "one": 1,
+            "zero": 0
+        });
+
+        // Lexicographical String `<`, `<=`, `>`, `>=` (e.g. ISO-8601 dates & strings).
+        for (npl, want) in [
+            (r#"ts > "2026-06-01T00:00:00Z""#, true),
+            (r#"ts >= "2026-06-15T12:00:00Z""#, true),
+            (r#"ts < "2026-06-01T00:00:00Z""#, false),
+            (r#"label < "cherry""#, true),
+            (r#"label <= "banana""#, true),
+            (r#"label > "cherry""#, false),
+            // Bool == Number / Bool != Number parity (ClickHouse UInt8 0/1 vs JSON bool).
+            ("enabled=1", true),
+            ("enabled=0", false),
+            ("enabled!=0", true),
+            ("disabled=0", true),
+            ("disabled=1", false),
+            ("one=true", true),
+            ("one=false", false),
+            ("zero=false", true),
+            ("zero!=true", true),
+        ] {
+            let crate::query::Query::Search(expr) = crate::query::parse_query(npl).unwrap() else {
+                panic!("expected Search for {npl}");
+            };
+            assert_eq!(
+                evaluate_condition_on_json(&expr, &row),
+                want,
+                "post-processing condition `{npl}` mismatch"
+            );
+        }
     }
 }

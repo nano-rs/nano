@@ -51,10 +51,10 @@ fn plus_operand(
                 return PlusOperand::Unknown;
             }
             let field = gen.canonicalize_field(name);
-            if gen.is_numeric_field(field) {
+            if gen.is_numeric_field(field.as_ref()) {
                 return PlusOperand::Number;
             }
-            match gen.profile.field_type(field) {
+            match gen.profile.field_type(field.as_ref()) {
                 Some(
                     FieldType::Integer
                     | FieldType::Long
@@ -648,6 +648,13 @@ fn eval_expression_to_sql_inner_unguarded(
             })? {
                 return Ok(sql);
             }
+            if let Some(sql) =
+                bool_literal_comparison(gen, left, *op, right, field_override, |side| {
+                    eval_expression_to_sql_inner(gen, side, false, field_override)
+                })?
+            {
+                return Ok(sql);
+            }
             if let Some(sql) = string_literal_comparison(left, *op, right, |side| {
                 eval_expression_to_sql_inner(gen, side, false, field_override)
             })? {
@@ -987,6 +994,91 @@ fn enum_label_comparison(
     Ok(Some(format!(
         "({subject_sql} {} {id})",
         if op == BinaryOperator::Eq { "=" } else { "!=" }
+    )))
+}
+
+/// P1-12 & 3.7: Symmetric boolean comparisons in `eval` / `if()` / `case()`.
+///
+/// - A schema `FieldType::Boolean` column (OCSF `Bool` such as `is_mfa`, or UDM `UInt8` such as
+///   `mfa_used` / `ioc_matched`) compared against `"true"`/`"false"` or `true`/`false` compares
+///   directly as `1`/`0`, NEVER `lower(col)` (ClickHouse Code 43 on `Bool`) and NEVER
+///   `lower(toString(u8_col)) = 'true'` (which is `'1' = 'true'` -> false on UDM).
+/// - A `Value::Bool(b)` literal compared against a String / JSON-tail / dynamic expression
+///   compares via `lower(toString(subject)) = 'true'/'false'` instead of `<String> = 1`
+///   (ClickHouse `NO_COMMON_TYPE` crash), matching both JSON booleans and `"true"`/`"false"` strings.
+fn bool_literal_comparison(
+    gen: &ClickHouseSqlGenerator,
+    left: &EvalExpression,
+    op: BinaryOperator,
+    right: &EvalExpression,
+    field_override: Option<&EvalFieldOverride<'_>>,
+    lower_side: impl Fn(&EvalExpression) -> Result<String, SqlGenError>,
+) -> Result<Option<String>, SqlGenError> {
+    if !matches!(op, BinaryOperator::Eq | BinaryOperator::Ne) {
+        return Ok(None);
+    }
+    let op_sql = if op == BinaryOperator::Eq { "=" } else { "!=" };
+    let field_is_schema_bool = |name: &str| -> bool {
+        if gen.is_computed_field(name)
+            || gen.is_upstream_computed_field(name)
+            || field_override.is_some_and(|resolve| resolve(name, false).is_some())
+        {
+            return false;
+        }
+        let canon = gen.canonicalize_field(name);
+        // Gate numeric `= 1`/`= 0` strictly on ExplicitColumn booleans; unpromoted OCSF
+        // `boolean_t` JsonPath fields extract as `'true'`/`'false'` Strings (avoiding CH Code 386).
+        match gen.profile.resolve(canon.as_ref()) {
+            crate::schema::FieldResolution::ExplicitColumn(col) => {
+                gen.profile.field_type(canon.as_ref()) == Some(crate::schema::FieldType::Boolean)
+                    || gen.profile.field_type(&col) == Some(crate::schema::FieldType::Boolean)
+                    || super::is_boolean_field(canon.as_ref())
+                    || super::is_boolean_field(&col)
+            }
+            _ => false,
+        }
+    };
+
+    // Case 1: Schema boolean field compared against `"true"` / `"false"` string literal.
+    if let (subject @ EvalExpression::Field(name), EvalExpression::Literal(Value::String(s)))
+    | (EvalExpression::Literal(Value::String(s)), subject @ EvalExpression::Field(name)) =
+        (left, right)
+    {
+        if field_is_schema_bool(name) {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("true") {
+                let subject_sql = lower_side(subject)?;
+                return Ok(Some(format!("({subject_sql} {op_sql} 1)")));
+            }
+            if trimmed.eq_ignore_ascii_case("false") {
+                let subject_sql = lower_side(subject)?;
+                return Ok(Some(format!("({subject_sql} {op_sql} 0)")));
+            }
+        }
+    }
+
+    // Case 2: Any non-literal expression compared against a `Value::Bool(b)` literal.
+    let (subject, b) = match (left, right) {
+        (EvalExpression::Literal(_), EvalExpression::Literal(_)) => return Ok(None),
+        (subject, EvalExpression::Literal(Value::Bool(b)))
+        | (EvalExpression::Literal(Value::Bool(b)), subject) => (subject, *b),
+        _ => return Ok(None),
+    };
+    let subject_sql = lower_side(subject)?;
+    if let EvalExpression::Field(name) = subject {
+        if field_is_schema_bool(name)
+            || (!gen.is_computed_field(name)
+                && !gen.is_upstream_computed_field(name)
+                && field_override.is_none_or(|resolve| resolve(name, false).is_none())
+                && gen.profile.is_numeric_field(gen.canonicalize_field(name).as_ref()))
+        {
+            let int_lit = if b { 1 } else { 0 };
+            return Ok(Some(format!("({subject_sql} {op_sql} {int_lit})")));
+        }
+    }
+    let bool_str = if b { "true" } else { "false" };
+    Ok(Some(format!(
+        "(lower(toString({subject_sql})) {op_sql} '{bool_str}')"
     )))
 }
 
@@ -2014,6 +2106,13 @@ fn eval_function_to_sql(
             let arg = arg_sqls
                 .first()
                 .ok_or_else(|| SqlGenError::InvalidQuery("isnull() requires 1 argument".into()))?;
+            if let [EvalExpression::Field(field)] = args {
+                if (!gen.is_upstream_computed_field(field) && gen.profile.is_array_field(field))
+                    || gen.upstream_array_operand(field, field).is_some()
+                {
+                    return Ok(format!("empty({arg})"));
+                }
+            }
             if gen.profile.id() == crate::schema::SchemaId::Ocsf {
                 // NAN-5277: OCSF columns are non-Nullable (an absent string is
                 // '') and unmapped-tail reads default to '', so a bare
@@ -2027,6 +2126,13 @@ fn eval_function_to_sql(
             let arg = arg_sqls.first().ok_or_else(|| {
                 SqlGenError::InvalidQuery("isnotnull() requires 1 argument".into())
             })?;
+            if let [EvalExpression::Field(field)] = args {
+                if (!gen.is_upstream_computed_field(field) && gen.profile.is_array_field(field))
+                    || gen.upstream_array_operand(field, field).is_some()
+                {
+                    return Ok(format!("notEmpty({arg})"));
+                }
+            }
             if gen.profile.id() == crate::schema::SchemaId::Ocsf {
                 // NAN-5277: the complement of the OCSF `isnull` above.
                 return Ok(format!("(isNotNull({arg}) AND toString({arg}) != '')"));
@@ -2059,7 +2165,7 @@ fn eval_function_to_sql(
             if let [EvalExpression::Field(field)] = args {
                 if !gen.is_upstream_computed_field(field)
                     && field_override.is_none_or(|resolve| resolve(field, false).is_none())
-                    && gen.profile.field_type(gen.canonicalize_field(field))
+                    && gen.profile.field_type(gen.canonicalize_field(field).as_ref())
                         == Some(crate::schema::FieldType::Boolean)
                 {
                     return Ok(format!("isNotNull({arg})"));

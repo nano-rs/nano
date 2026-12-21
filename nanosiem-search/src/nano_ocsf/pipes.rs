@@ -2363,21 +2363,21 @@ fn extract_in_subsearch_values_checked(rows: &[Value], field: &str) -> (Vec<Core
     let mut truncated = false;
 
     for row in rows {
-        let candidate = get_row_field(row, field)
+        let candidate: Option<Cow<'_, Value>> = resolve_row_field(row, field)
             .or_else(|| {
                 if mapped.as_ref() != field {
-                    get_row_field(row, mapped.as_ref())
+                    resolve_row_field(row, mapped.as_ref())
                 } else {
                     None
                 }
             })
-            .or_else(|| single_non_system_value(row));
+            .or_else(|| single_non_system_value(row).map(Cow::Borrowed));
 
         let Some(val) = candidate else {
             continue;
         };
         let before = values.len();
-        push_core_values_from_json(val, &mut seen, &mut values);
+        push_core_values_from_json(val.as_ref(), &mut seen, &mut values);
         if values.len() > MAX_SUBSEARCH_VALUES {
             values.truncate(MAX_SUBSEARCH_VALUES);
             truncated = true;
@@ -2404,11 +2404,11 @@ fn single_non_system_value(row: &Value) -> Option<&Value> {
         if is_system_metadata_key(k) {
             continue;
         }
-        if found.is_some() {
-            // Multiple non-system columns; pick the first non-null column cleanly.
-            return found;
-        }
         if !v.is_null() {
+            if found.is_some() {
+                // Multiple non-system columns present: do not guess an unrelated column.
+                return None;
+            }
             found = Some(v);
         }
     }
@@ -3216,15 +3216,15 @@ fn apply_resolve_identity_stage(
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut distinct_vals: Vec<String> = Vec::new();
     for row in &rows {
-        let raw_val = get_row_field(row, field)
+        let raw_val = resolve_row_field(row, field)
             .or_else(|| {
                 if mapped.as_ref() != field {
-                    get_row_field(row, mapped.as_ref())
+                    resolve_row_field(row, mapped.as_ref())
                 } else {
                     None
                 }
             })
-            .map(json_to_raw_string)
+            .map(|v| json_to_raw_string(v.as_ref()))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let event_ts_ms = extract_row_timestamp_ms(row).unwrap_or(ctx.now_ms);
@@ -3965,7 +3965,7 @@ enum StreamRowSample<'a> {
     /// Conditional aggregate with no field/expr (`count(eval(c))`, `sum(eval(c))`, `avg(eval(c))`).
     UnitMatch,
     /// Row passed and yielded an optional field/expression value (None = field absent or count(*)).
-    Present(Option<&'a Value>),
+    Present(Option<Cow<'a, Value>>),
 }
 
 enum PreEvalStreamInput {
@@ -4041,12 +4041,12 @@ impl PreEvalStreamInput {
                 let Some(f) = field.as_deref() else {
                     return StreamRowSample::Present(None);
                 };
-                let val = get_row_field(row, f)
-                    .or_else(|| mapped.as_deref().and_then(|m| get_row_field(row, m)));
+                let val = resolve_row_field(row, f)
+                    .or_else(|| mapped.as_deref().and_then(|m| resolve_row_field(row, m)));
                 StreamRowSample::Present(val)
             }
             Self::ExprValues(vals) | Self::NumericCondValues(vals) => {
-                StreamRowSample::Present(vals.get(row_idx))
+                StreamRowSample::Present(vals.get(row_idx).map(Cow::Borrowed))
             }
             Self::Filtered {
                 pass,
@@ -4490,11 +4490,12 @@ impl StreamAggAcc {
         };
         let min_valid_seq = win_cap.map(|w| seq.saturating_add(1).saturating_sub(w));
 
-        let (excluded, unit_match, val_opt) = match sample {
+        let (excluded, unit_match, val_cow) = match sample {
             StreamRowSample::Excluded => (true, false, None),
             StreamRowSample::UnitMatch => (false, true, None),
             StreamRowSample::Present(v) => (false, false, v),
         };
+        let val_opt = val_cow.as_deref();
 
         match &mut self.state {
             StreamAggState::Count { n, ring } => {
@@ -5534,13 +5535,20 @@ fn apply_rex_stage(
     let mut active: Vec<ActiveRowState> = Vec::with_capacity(out.len());
     for (row_idx, row) in out.iter().enumerate() {
         if row.is_object() {
-            if let Some(text) = get_row_field(row, src_field).and_then(Value::as_str) {
-                active.push(ActiveRowState {
-                    row_idx,
-                    text: text.to_string(),
-                    cursor: 0,
-                    per_group: vec![Vec::new(); group_names.len()],
-                });
+            if let Some(val) = resolve_row_field(row, src_field) {
+                let text = match val.as_ref() {
+                    Value::String(s) => s.clone(),
+                    other if is_non_empty_json_value(other) => json_to_raw_string(other),
+                    _ => String::new(),
+                };
+                if !text.is_empty() {
+                    active.push(ActiveRowState {
+                        row_idx,
+                        text,
+                        cursor: 0,
+                        per_group: vec![Vec::new(); group_names.len()],
+                    });
+                }
             }
         }
     }
@@ -5655,15 +5663,15 @@ fn apply_spath_stage_with_budget(
         if idx % 256 == 0 {
             check_post_pipe_cancelled()?;
         }
-        // Pass raw `input` to `get_row_field`, which checks top-level derived keys first
-        // (`row.get(raw_input)`) before falling back to `map_udm_to_ocsf_field` (`unmapped.*`).
+        // Pass raw `input` to `resolve_row_field`, which checks top-level derived keys first
+        // before descending into JSON-encoded strings and `unmapped.*` fallbacks.
         let parsed_doc: Option<Value> = if let Some(field) = input {
-            get_row_field(&row, field).and_then(parse_json_or_clone)
+            resolve_row_field(&row, field).and_then(|v| parse_json_or_clone(v.as_ref()))
         } else {
             // Default SPL/OCSF fallback chain: `raw_data` -> `event` -> `message` -> `unmapped` -> row itself.
             ["raw_data", "event", "message", "unmapped"]
                 .iter()
-                .find_map(|f| get_row_field(&row, f).and_then(parse_json_or_clone))
+                .find_map(|f| resolve_row_field(&row, f).and_then(|v| parse_json_or_clone(v.as_ref())))
                 .or_else(|| Some(row.clone()))
         };
 
@@ -6193,8 +6201,8 @@ fn apply_transaction_stage_with_budgets(
     for (idx, row) in rows.iter().enumerate() {
         let mut key_parts = Vec::with_capacity(fields.len());
         for f in fields {
-            let v = get_row_field(row, f)
-                .map(json_to_raw_string)
+            let v = resolve_row_field(row, f)
+                .map(|v| json_to_raw_string(v.as_ref()))
                 .unwrap_or_default();
             key_parts.push(v);
         }
@@ -6210,7 +6218,9 @@ fn apply_transaction_stage_with_budgets(
         let mut field_vals = Vec::with_capacity(fields.len());
         let mut entry_bytes = key.len().saturating_add(64);
         for f in fields {
-            let v = get_row_field(row, f).cloned().unwrap_or(Value::Null);
+            let v = resolve_row_field(row, f)
+                .map(Cow::into_owned)
+                .unwrap_or(Value::Null);
             entry_bytes = entry_bytes
                 .saturating_add(f.len())
                 .saturating_add(estimate_json_value_bytes(&v))
@@ -6514,7 +6524,14 @@ fn apply_sequence_stage(
         let key = build_group_key(row, group_opt);
         let gvals: Vec<(String, Value)> = group_by
             .iter()
-            .map(|f| (f.clone(), get_row_field(row, f).cloned().unwrap_or(Value::Null)))
+            .map(|f| {
+                (
+                    f.clone(),
+                    resolve_row_field(row, f)
+                        .map(Cow::into_owned)
+                        .unwrap_or(Value::Null),
+                )
+            })
             .collect();
         groups
             .entry(key)
@@ -6602,7 +6619,9 @@ fn apply_sequence_stage(
             obj.insert(format!("step{step_num}_event_id"), Value::String(eid));
             for f in &step_fields[step_idx] {
                 let sanitized = f.replace('.', "_");
-                let val = get_row_field(r, f).cloned().unwrap_or(Value::Null);
+                let val = resolve_row_field(r, f)
+                    .map(Cow::into_owned)
+                    .unwrap_or(Value::Null);
                 obj.insert(format!("step{step_num}_{sanitized}"), val);
             }
         }
@@ -6765,11 +6784,15 @@ fn extract_funnel_dropper_attr(row: &Value, canonical_field: &str) -> Option<Str
         "dest_port" => &["dst_endpoint.port", "dest_port"],
         "user" => &["actor.user.name", "user.name", "user"],
         "action" => &["activity_name", "action"],
-        other => return get_row_field(row, other).map(json_to_raw_string).filter(|s| !s.is_empty()),
+        other => {
+            return resolve_row_field(row, other)
+                .map(|v| json_to_raw_string(v.as_ref()))
+                .filter(|s| !s.is_empty())
+        }
     };
     for &c in candidates {
-        if let Some(v) = get_row_field(row, c) {
-            let s = json_to_raw_string(v);
+        if let Some(v) = resolve_row_field(row, c) {
+            let s = json_to_raw_string(v.as_ref());
             if !s.is_empty() && s != "0" {
                 return Some(s);
             }
@@ -6839,9 +6862,12 @@ fn apply_anomaly_stage(
             // by pushed-down `anomaly <agg>(...) by ...`. Never fall back to categorical frequency
             // counting when an aggregated metric is non-numeric (e.g. `min(user.name)`) or all-null;
             // return `[]` cleanly to match pre-pushdown behavior 100%.
-            let any_numeric = rows
-                .iter()
-                .any(|r| get_row_field(r, field).and_then(json_to_f64).is_some());
+            let any_numeric = rows.iter().any(|r| {
+                resolve_row_field(r, field)
+                    .as_deref()
+                    .and_then(json_to_f64)
+                    .is_some()
+            });
             if any_numeric || field == "_anomaly_metric" {
                 (rows, field.to_string(), by_fields.to_vec())
             } else {
@@ -6872,7 +6898,10 @@ fn apply_anomaly_stage(
     let gb_opt = (!score_group_by.is_empty()).then_some(score_group_by.as_slice());
     let mut group_values: HashMap<String, Vec<f64>> = HashMap::new();
     for row in &working_rows {
-        if let Some(v) = get_row_field(row, &target_col).and_then(json_to_f64) {
+        if let Some(v) = resolve_row_field(row, &target_col)
+            .as_deref()
+            .and_then(json_to_f64)
+        {
             let gk = build_group_key(row, gb_opt);
             group_values.entry(gk).or_default().push(v);
         }
@@ -6919,7 +6948,10 @@ fn apply_anomaly_stage(
 
     let mut scored: Vec<(f64, Value)> = Vec::new();
     for mut row in working_rows {
-        let Some(val) = get_row_field(&row, &target_col).and_then(json_to_f64) else {
+        let Some(val) = resolve_row_field(&row, &target_col)
+            .as_deref()
+            .and_then(json_to_f64)
+        else {
             continue;
         };
         let gk = build_group_key(&row, gb_opt);
@@ -7253,10 +7285,10 @@ fn build_join_key(row: &Value, fields: &[String]) -> Option<String> {
     let mut parts = Vec::with_capacity(fields.len());
     for f in fields {
         let mapped = map_udm_to_ocsf_field(f);
-        let val = get_row_field(row, f)
+        let val = resolve_row_field(row, f)
             .or_else(|| {
                 if mapped.as_ref() != f {
-                    get_row_field(row, mapped.as_ref())
+                    resolve_row_field(row, mapped.as_ref())
                 } else {
                     None
                 }
@@ -7264,7 +7296,7 @@ fn build_join_key(row: &Value, fields: &[String]) -> Option<String> {
         if val.is_null() {
             return None;
         }
-        let s = json_to_raw_string(val);
+        let s = json_to_raw_string(val.as_ref());
         if s.is_empty() {
             return None;
         }
@@ -7375,11 +7407,13 @@ pub fn apply_stats_stage_with_limits(
             Some(fields) => fields
                 .iter()
                 .map(|f| {
-                    let v = match get_row_field(row, f) {
-                        Some(Value::String(s)) if s.len() > MAX_GROUP_KEY_BYTES => {
-                            Value::String(truncate_utf8_bytes(s, MAX_GROUP_KEY_BYTES).to_string())
-                        }
-                        Some(other) => other.clone(),
+                    let v = match resolve_row_field(row, f) {
+                        Some(cow) => match cow.as_ref() {
+                            Value::String(s) if s.len() > MAX_GROUP_KEY_BYTES => {
+                                Value::String(truncate_utf8_bytes(s, MAX_GROUP_KEY_BYTES).to_string())
+                            }
+                            _ => cow.into_owned(),
+                        },
                         None => Value::Null,
                     };
                     (f.clone(), v)
@@ -7600,8 +7634,8 @@ fn apply_timechart_stage(
         let mut series_bytes: usize = 0;
         for row in rows {
             let s = bound_group_key(
-                get_row_field(row, split_col)
-                    .map(json_to_raw_string)
+                resolve_row_field(row, split_col)
+                    .map(|v| json_to_raw_string(v.as_ref()))
                     .unwrap_or_default(),
             );
             if let Some(cnt) = series_counts.get_mut(&s) {
@@ -7639,8 +7673,8 @@ fn apply_timechart_stage(
         let mut folded_other = false;
         for (i, col) in split_by.iter().enumerate() {
             let mut v = bound_group_key(
-                get_row_field(row, col)
-                    .map(json_to_raw_string)
+                resolve_row_field(row, col)
+                    .map(|v| json_to_raw_string(v.as_ref()))
                     .unwrap_or_default(),
             );
             if i == 0 {
@@ -7706,8 +7740,8 @@ fn apply_timechart_stage(
             } else {
                 group_rows
                     .first()
-                    .and_then(|r| get_row_field(r, col))
-                    .map(json_to_raw_string)
+                    .and_then(|r| resolve_row_field(r, col))
+                    .map(|v| json_to_raw_string(v.as_ref()))
                     .unwrap_or_default()
             };
             obj.insert(col.clone(), Value::String(display));
@@ -7752,10 +7786,10 @@ fn apply_top_rare_stage(
     let mut total = 0u64;
     let mut capped = false;
     for row in rows {
-        let Some(fv) = get_row_field(row, field) else {
+        let Some(fv) = resolve_row_field(row, field) else {
             continue;
         };
-        if !is_non_empty_json_value(fv) {
+        if !is_non_empty_json_value(fv.as_ref()) {
             continue;
         }
         total += 1;
@@ -7771,11 +7805,13 @@ fn apply_top_rare_stage(
         let vals: Vec<(String, Value)> = key_fields
             .iter()
             .map(|f| {
-                let v = match get_row_field(row, f) {
-                    Some(Value::String(s)) if s.len() > MAX_GROUP_KEY_BYTES => {
-                        Value::String(truncate_utf8_bytes(s, MAX_GROUP_KEY_BYTES).to_string())
-                    }
-                    Some(other) => other.clone(),
+                let v = match resolve_row_field(row, f) {
+                    Some(cow) => match cow.as_ref() {
+                        Value::String(s) if s.len() > MAX_GROUP_KEY_BYTES => {
+                            Value::String(truncate_utf8_bytes(s, MAX_GROUP_KEY_BYTES).to_string())
+                        }
+                        _ => cow.into_owned(),
+                    },
                     None => Value::Null,
                 };
                 (f.clone(), v)
@@ -7958,32 +7994,51 @@ fn compute_rich_aggregation_with_budgets(
             CoreAggFunc::Values => {
                 let mut uniq: BTreeSet<String> = BTreeSet::new();
                 let mut cell_bytes = 0usize;
-                for r in rows {
+                let mut push_elem = |item: &Value| -> bool {
                     if uniq.len() >= max_group_array_size {
-                        break;
+                        return false;
                     }
-                    let Some(v) = get_row_field(r, field)
-                        .or_else(|| mapped_ref.and_then(|m| get_row_field(r, m)))
-                    else {
-                        continue;
-                    };
-                    if !is_non_empty_json_value(v) {
-                        continue;
+                    if !is_non_empty_json_value(item) {
+                        return true;
                     }
-                    let s = json_to_raw_string(v);
+                    let s = json_to_raw_string(item);
                     if s.is_empty() || uniq.contains(&s) {
-                        continue;
+                        return true;
                     }
                     let sep = if uniq.is_empty() { 0 } else { 2 };
                     if uniq.is_empty() && s.len() > max_cell_bytes {
                         uniq.insert(truncate_utf8_bytes(&s, max_cell_bytes).to_string());
-                        break;
+                        return false;
                     }
                     if cell_bytes.saturating_add(sep).saturating_add(s.len()) > max_cell_bytes {
-                        break;
+                        return false;
                     }
                     cell_bytes = cell_bytes.saturating_add(sep).saturating_add(s.len());
                     uniq.insert(s);
+                    uniq.len() < max_group_array_size
+                };
+                if max_group_array_size > 0 {
+                    'rows_values: for r in rows {
+                        let Some(v) = resolve_row_field(r, field)
+                            .or_else(|| mapped_ref.and_then(|m| resolve_row_field(r, m)))
+                        else {
+                            continue;
+                        };
+                        match v.as_ref() {
+                            Value::Array(items) => {
+                                for item in items {
+                                    if !push_elem(item) {
+                                        break 'rows_values;
+                                    }
+                                }
+                            }
+                            other => {
+                                if !push_elem(other) {
+                                    break 'rows_values;
+                                }
+                            }
+                        }
+                    }
                 }
                 let joined: Vec<String> = uniq.into_iter().collect();
                 Ok(Value::String(joined.join(", ")))
@@ -7991,35 +8046,54 @@ fn compute_rich_aggregation_with_budgets(
             CoreAggFunc::List => {
                 let mut joined = String::new();
                 let mut count = 0usize;
-                for r in rows {
+                let mut push_elem = |item: &Value| -> bool {
                     if count >= max_group_array_size {
-                        break;
+                        return false;
                     }
-                    let Some(v) = get_row_field(r, field)
-                        .or_else(|| mapped_ref.and_then(|m| get_row_field(r, m)))
-                    else {
-                        continue;
-                    };
-                    if !is_non_empty_json_value(v) {
-                        continue;
+                    if !is_non_empty_json_value(item) {
+                        return true;
                     }
-                    let s = json_to_raw_string(v);
+                    let s = json_to_raw_string(item);
                     if s.is_empty() {
-                        continue;
+                        return true;
                     }
                     let sep = if joined.is_empty() { 0 } else { 2 };
                     if joined.is_empty() && s.len() > max_cell_bytes {
                         joined.push_str(truncate_utf8_bytes(&s, max_cell_bytes));
-                        break;
+                        return false;
                     }
                     if joined.len().saturating_add(sep).saturating_add(s.len()) > max_cell_bytes {
-                        break;
+                        return false;
                     }
                     if sep > 0 {
                         joined.push_str(", ");
                     }
                     joined.push_str(&s);
                     count += 1;
+                    count < max_group_array_size
+                };
+                if max_group_array_size > 0 {
+                    'rows_list: for r in rows {
+                        let Some(v) = resolve_row_field(r, field)
+                            .or_else(|| mapped_ref.and_then(|m| resolve_row_field(r, m)))
+                        else {
+                            continue;
+                        };
+                        match v.as_ref() {
+                            Value::Array(items) => {
+                                for item in items {
+                                    if !push_elem(item) {
+                                        break 'rows_list;
+                                    }
+                                }
+                            }
+                            other => {
+                                if !push_elem(other) {
+                                    break 'rows_list;
+                                }
+                            }
+                        }
+                    }
                 }
                 Ok(Value::String(joined))
             }
@@ -8041,15 +8115,15 @@ fn compute_rich_aggregation_with_budgets(
         let mapped = map_udm_to_ocsf_field(field);
         rows.iter()
             .map(|r| {
-                get_row_field(r, field)
+                resolve_row_field(r, field)
                     .or_else(|| {
                         if mapped.as_ref() != field {
-                            get_row_field(r, mapped.as_ref())
+                            resolve_row_field(r, mapped.as_ref())
                         } else {
                             None
                         }
                     })
-                    .cloned()
+                    .map(Cow::into_owned)
                     .unwrap_or(Value::Null)
             })
             .collect()
@@ -8072,8 +8146,18 @@ fn compute_rich_aggregation_with_budgets(
         CoreAggFunc::Dc | CoreAggFunc::EstDc => {
             let mut set = HashSet::new();
             for v in &extracted_values {
-                if is_non_empty_json_value(v) {
-                    set.insert(json_to_raw_string(v));
+                match v {
+                    Value::Array(items) => {
+                        for item in items {
+                            if is_non_empty_json_value(item) {
+                                set.insert(json_to_raw_string(item));
+                            }
+                        }
+                    }
+                    other if is_non_empty_json_value(other) => {
+                        set.insert(json_to_raw_string(other));
+                    }
+                    _ => {}
                 }
             }
             Ok(json!(set.len()))
@@ -8087,75 +8171,125 @@ fn compute_rich_aggregation_with_budgets(
         | CoreAggFunc::Stdev
         | CoreAggFunc::Var
         | CoreAggFunc::Range => {
-            let mut nums: Vec<f64> = extracted_values.iter().filter_map(json_to_f64).collect();
+            let mut nums: Vec<f64> = Vec::with_capacity(extracted_values.len());
+            for v in &extracted_values {
+                match v {
+                    Value::Array(items) => {
+                        for item in items {
+                            if let Some(n) = json_to_f64(item) {
+                                nums.push(n);
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(n) = json_to_f64(other) {
+                            nums.push(n);
+                        }
+                    }
+                }
+            }
             Ok(compute_numeric_agg(&agg.func, &mut nums))
         }
         CoreAggFunc::Min => {
-            let nums: Vec<f64> = extracted_values.iter().filter_map(json_to_f64).collect();
-            if !nums.is_empty()
-                && nums.len()
-                    == extracted_values
-                        .iter()
-                        .filter(|v| is_non_empty_json_value(v))
-                        .count()
-            {
+            let mut flat: Vec<&Value> = Vec::with_capacity(extracted_values.len());
+            for v in &extracted_values {
+                match v {
+                    Value::Array(items) => {
+                        for item in items {
+                            if is_non_empty_json_value(item) {
+                                flat.push(item);
+                            }
+                        }
+                    }
+                    other if is_non_empty_json_value(other) => flat.push(other),
+                    _ => {}
+                }
+            }
+            let nums: Vec<f64> = flat.iter().filter_map(|v| json_to_f64(v)).collect();
+            if !nums.is_empty() && nums.len() == flat.len() {
                 Ok(nums
                     .into_iter()
                     .min_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
                     .map(f64_to_json)
                     .unwrap_or(Value::Null))
             } else {
-                Ok(extracted_values
+                Ok(flat
                     .into_iter()
-                    .filter(is_non_empty_json_value)
-                    .min_by(cmp_json_values)
+                    .min_by(|a, b| cmp_json_values(a, b))
+                    .cloned()
                     .unwrap_or(Value::Null))
             }
         }
         CoreAggFunc::Max => {
-            let nums: Vec<f64> = extracted_values.iter().filter_map(json_to_f64).collect();
-            if !nums.is_empty()
-                && nums.len()
-                    == extracted_values
-                        .iter()
-                        .filter(|v| is_non_empty_json_value(v))
-                        .count()
-            {
+            let mut flat: Vec<&Value> = Vec::with_capacity(extracted_values.len());
+            for v in &extracted_values {
+                match v {
+                    Value::Array(items) => {
+                        for item in items {
+                            if is_non_empty_json_value(item) {
+                                flat.push(item);
+                            }
+                        }
+                    }
+                    other if is_non_empty_json_value(other) => flat.push(other),
+                    _ => {}
+                }
+            }
+            let nums: Vec<f64> = flat.iter().filter_map(|v| json_to_f64(v)).collect();
+            if !nums.is_empty() && nums.len() == flat.len() {
                 Ok(nums
                     .into_iter()
                     .max_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
                     .map(f64_to_json)
                     .unwrap_or(Value::Null))
             } else {
-                Ok(extracted_values
+                Ok(flat
                     .into_iter()
-                    .filter(is_non_empty_json_value)
-                    .max_by(cmp_json_values)
+                    .max_by(|a, b| cmp_json_values(a, b))
+                    .cloned()
                     .unwrap_or(Value::Null))
             }
         }
         CoreAggFunc::Values => {
             let mut uniq: BTreeSet<String> = BTreeSet::new();
             let mut cell_bytes = 0usize;
-            for v in &extracted_values {
+            let mut push_elem = |item: &Value| -> bool {
                 if uniq.len() >= max_group_array_size {
-                    break;
+                    return false;
                 }
-                if is_non_empty_json_value(v) {
-                    let s = json_to_raw_string(v);
-                    if s.is_empty() || uniq.contains(&s) {
-                        continue;
+                if !is_non_empty_json_value(item) {
+                    return true;
+                }
+                let s = json_to_raw_string(item);
+                if s.is_empty() || uniq.contains(&s) {
+                    return true;
+                }
+                let sep = if uniq.is_empty() { 0 } else { 2 };
+                if uniq.is_empty() && s.len() > max_cell_bytes {
+                    uniq.insert(truncate_utf8_bytes(&s, max_cell_bytes).to_string());
+                    return false;
+                }
+                if cell_bytes.saturating_add(sep).saturating_add(s.len()) > max_cell_bytes {
+                    return false;
+                }
+                cell_bytes = cell_bytes.saturating_add(sep).saturating_add(s.len());
+                uniq.insert(s);
+                true
+            };
+            'vals_loop: for v in &extracted_values {
+                match v {
+                    Value::Array(items) => {
+                        for item in items {
+                            if !push_elem(item) {
+                                break 'vals_loop;
+                            }
+                        }
                     }
-                    let sep = if uniq.is_empty() { 0 } else { 2 };
-                    if uniq.is_empty() && s.len() > max_cell_bytes {
-                        uniq.insert(truncate_utf8_bytes(&s, max_cell_bytes).to_string());
-                        break;
+                    other => {
+                        if !push_elem(other) {
+                            break 'vals_loop;
+                        }
                     }
-                    if cell_bytes.saturating_add(sep).saturating_add(s.len()) > max_cell_bytes {
-                        break;
-                    }
-                    cell_bytes = cell_bytes.saturating_add(sep).saturating_add(s.len());
-                    uniq.insert(s);
                 }
             }
             let joined: Vec<String> = uniq.into_iter().collect();
@@ -8164,28 +8298,46 @@ fn compute_rich_aggregation_with_budgets(
         CoreAggFunc::List => {
             let mut joined = String::new();
             let mut count = 0usize;
-            for v in &extracted_values {
+            let mut push_elem = |item: &Value| -> bool {
                 if count >= max_group_array_size {
-                    break;
+                    return false;
                 }
-                if is_non_empty_json_value(v) {
-                    let s = json_to_raw_string(v);
-                    if s.is_empty() {
-                        continue;
+                if !is_non_empty_json_value(item) {
+                    return true;
+                }
+                let s = json_to_raw_string(item);
+                if s.is_empty() {
+                    return true;
+                }
+                let sep = if joined.is_empty() { 0 } else { 2 };
+                if joined.is_empty() && s.len() > max_cell_bytes {
+                    joined.push_str(truncate_utf8_bytes(&s, max_cell_bytes));
+                    return false;
+                }
+                if joined.len().saturating_add(sep).saturating_add(s.len()) > max_cell_bytes {
+                    return false;
+                }
+                if sep > 0 {
+                    joined.push_str(", ");
+                }
+                joined.push_str(&s);
+                count += 1;
+                true
+            };
+            'list_loop: for v in &extracted_values {
+                match v {
+                    Value::Array(items) => {
+                        for item in items {
+                            if !push_elem(item) {
+                                break 'list_loop;
+                            }
+                        }
                     }
-                    let sep = if joined.is_empty() { 0 } else { 2 };
-                    if joined.is_empty() && s.len() > max_cell_bytes {
-                        joined.push_str(truncate_utf8_bytes(&s, max_cell_bytes));
-                        break;
+                    other => {
+                        if !push_elem(other) {
+                            break 'list_loop;
+                        }
                     }
-                    if joined.len().saturating_add(sep).saturating_add(s.len()) > max_cell_bytes {
-                        break;
-                    }
-                    if sep > 0 {
-                        joined.push_str(", ");
-                    }
-                    joined.push_str(&s);
-                    count += 1;
                 }
             }
             Ok(Value::String(joined))
@@ -8444,14 +8596,14 @@ fn resolve_typeof_in_eval_expr(row: &Value, expr: &EvalExpression) -> Result<Eva
                 ) => "string",
                 EvalExpression::Field(fname) => {
                     let mapped = map_udm_to_ocsf_field(fname);
-                    let val = get_row_field(row, fname).or_else(|| {
+                    let val = resolve_row_field(row, fname).or_else(|| {
                         if mapped.as_ref() != fname {
-                            get_row_field(row, mapped.as_ref())
+                            resolve_row_field(row, mapped.as_ref())
                         } else {
                             None
                         }
                     });
-                    json_value_typeof(val)
+                    json_value_typeof(val.as_deref())
                 }
                 other => {
                     let computed = row.as_object().and_then(|obj| {
@@ -8938,11 +9090,11 @@ fn normalize_post_field_name(field: &str) -> String {
 fn apply_sort_stage(rows: &mut Vec<Value>, fields: &[SortField], limit: Option<usize>) {
     rows.sort_by(|a, b| {
         for sf in fields {
-            let av = get_row_field(a, &sf.field);
-            let bv = get_row_field(b, &sf.field);
+            let av = resolve_row_field(a, &sf.field);
+            let bv = resolve_row_field(b, &sf.field);
             // Carbon-13 P1-9: match DuckDB `NULLS LAST` on BOTH ascending and descending sorts
             // (previously `cmp.reverse()` flipped missing/NULL values to sort FIRST on DESC).
-            let ordered = match (av, bv) {
+            let ordered = match (av.as_deref(), bv.as_deref()) {
                 (None, None) => Ordering::Equal,
                 (None, Some(_)) => Ordering::Greater,
                 (Some(_), None) => Ordering::Less,
@@ -9042,9 +9194,9 @@ fn apply_table_stage(rows: Vec<Value>, fields: &[TableField]) -> (Vec<Value>, Ve
                     continue;
                 }
                 let out_name = tf.alias.as_deref().unwrap_or(&tf.name);
-                let val = get_row_field(&row, &tf.name)
-                    .or_else(|| get_row_field(&row, &normalize_post_field_name(&tf.name)))
-                    .cloned()
+                let val = resolve_row_field(&row, &tf.name)
+                    .or_else(|| resolve_row_field(&row, &normalize_post_field_name(&tf.name)))
+                    .map(Cow::into_owned)
                     .unwrap_or(Value::Null);
                 new_obj.insert(out_name.to_string(), val);
             }
@@ -9069,10 +9221,10 @@ fn apply_fields_stage(rows: Vec<Value>, fields: &[String], keep: bool) -> Vec<Va
                                 new_obj.insert(k.clone(), v.clone());
                             }
                         }
-                    } else if let Some(v) =
-                        get_row_field(&row, f).or_else(|| get_row_field(&row, &normalize_post_field_name(f)))
+                    } else if let Some(v) = resolve_row_field(&row, f)
+                        .or_else(|| resolve_row_field(&row, &normalize_post_field_name(f)))
                     {
-                        new_obj.insert(f.clone(), v.clone());
+                        new_obj.insert(f.clone(), v.into_owned());
                     }
                 }
             } else {
@@ -9142,7 +9294,7 @@ fn apply_bin_stage(
             Ok(rows
                 .into_iter()
                 .map(|mut row| {
-                    if let Some(v) = get_row_field(&row, src).and_then(json_to_f64) {
+                    if let Some(v) = resolve_row_field(&row, src).as_deref().and_then(json_to_f64) {
                         let binned = (v / *step).floor() * *step;
                         if let Some(obj) = row.as_object_mut() {
                             obj.insert(out_col.clone(), f64_to_json(binned));
@@ -9236,8 +9388,8 @@ fn apply_return_stage(
             }
         } else {
             for f in fields {
-                if let Some(v) = get_row_field(&row, f) {
-                    obj.insert(f.clone(), v.clone());
+                if let Some(v) = resolve_row_field(&row, f) {
+                    obj.insert(f.clone(), v.into_owned());
                 }
             }
         }
@@ -9395,17 +9547,24 @@ fn apply_lookup_stage(
         // Zero-clone O(1) enrichment directly against cached `Arc<IndexedLookupTable>`!
         let index = indexed_table.index_for(effective_key_field.as_ref(), case_insensitive);
         for row in rows.iter_mut() {
+            let key_str: String = match resolve_row_field(row, &resolved_event_field) {
+                Some(v) => match v.as_ref() {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    Value::Bool(b) => b.to_string(),
+                    Value::Array(items) => match items.first() {
+                        Some(first) if is_non_empty_json_value(first) => json_to_raw_string(first),
+                        _ => continue,
+                    },
+                    _ => continue,
+                },
+                None => continue,
+            };
             let Some(obj) = row.as_object_mut() else {
                 continue;
             };
-            let key_str: Cow<'_, str> = match lookup_event_field_value(obj, &resolved_event_field) {
-                Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
-                Some(Value::Number(n)) => Cow::Owned(n.to_string()),
-                Some(Value::Bool(b)) => Cow::Owned(b.to_string()),
-                _ => continue,
-            };
             if let Some(matched_row) =
-                indexed_table.get_object_via_index(&index, key_str.as_ref(), case_insensitive)
+                indexed_table.get_object_via_index(&index, key_str.as_str(), case_insensitive)
             {
                 match eff_output_fields {
                     Some(fields) => {
@@ -9558,7 +9717,7 @@ fn apply_inputlookup_stage(
                 // Zero-clone O(1) enrichment via cached `IndexedLookupTable` index!
                 let index = indexed_table.index_for(kf, false);
                 for row in &mut rows {
-                    if let Some(kv) = get_row_field(row, kf).map(json_to_raw_string) {
+                    if let Some(kv) = resolve_row_field(row, kf).map(|v| json_to_raw_string(v.as_ref())) {
                         if let Some(found) = indexed_table.get_object_via_index(&index, &kv, false) {
                             if let Some(obj) = row.as_object_mut() {
                                 for (k, v) in found {
@@ -9581,7 +9740,7 @@ fn apply_inputlookup_stage(
                     }
                 }
                 for row in &mut rows {
-                    if let Some(kv) = get_row_field(row, kf).map(json_to_raw_string) {
+                    if let Some(kv) = resolve_row_field(row, kf).map(|v| json_to_raw_string(v.as_ref())) {
                         if let Some(found) = index.get(&kv) {
                             if let Some(obj) = row.as_object_mut() {
                                 for (k, v) in *found {
@@ -9778,14 +9937,14 @@ fn apply_prevalence_stage(
                 kind = PrevalenceEntityKind::WebSrcIp;
             }
 
-            if let Some(val) = get_row_field(&row, tf) {
+            if let Some(val) = resolve_row_field(&row, tf) {
                 if kind == PrevalenceEntityKind::WebSrcIp {
-                    if let Some(ip) = extract_first_public_xff_value(val) {
+                    if let Some(ip) = extract_first_public_xff_value(val.as_ref()) {
                         probe_normalized(kind, &ip);
                     }
                 } else {
                     let mut raw_values = Vec::new();
-                    collect_row_field_strings(val, &mut raw_values);
+                    collect_row_field_strings(val.as_ref(), &mut raw_values);
                     for raw in raw_values {
                         if let Some(norm) = normalize_prevalence_lookup_strict(kind, raw) {
                             probe_normalized(kind, &norm);
@@ -9828,11 +9987,11 @@ fn apply_prevalence_stage(
             }
 
             for (col, kind) in probe_cols {
-                let Some(val) = get_row_field(&row, col) else {
+                let Some(val) = resolve_row_field(&row, col) else {
                     continue;
                 };
                 let mut raw_values = Vec::new();
-                collect_row_field_strings(val, &mut raw_values);
+                collect_row_field_strings(val.as_ref(), &mut raw_values);
                 for raw in raw_values {
                     if let Some(norm) = normalize_prevalence_lookup_strict(kind, raw) {
                         probe_normalized(kind, &norm);
@@ -10038,6 +10197,73 @@ pub fn get_row_field<'a>(row: &'a Value, path: &str) -> Option<&'a Value> {
     None
 }
 
+fn try_parse_primitive_json_array_val(s: &str) -> Option<Vec<Value>> {
+    let trimmed = s.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    let Value::Array(items) = parsed else {
+        return None;
+    };
+    if items.is_empty()
+        || !items
+            .iter()
+            .all(|v| matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_)))
+    {
+        return None;
+    }
+    Some(items)
+}
+
+/// Owned/borrowed field resolver extending [`get_row_field`] to transparently descend through
+/// intermediate arrays of objects, JSON-encoded string containers (e.g.
+/// `unmapped.authorization_info = "[{\"granted\":true,...}]"`), primitive JSON-array strings
+/// (`unmapped.user_groups = "[\"system:masters\",\"ops\"]"`), and bare `unmapped.*` vendor
+/// fallbacks.
+pub fn resolve_row_field<'a>(row: &'a Value, path: &str) -> Option<Cow<'a, Value>> {
+    let expand_prim_arr = path == "unmapped"
+        || path.starts_with("unmapped.")
+        || path == "ext"
+        || path.starts_with("ext.")
+        || nano_spool::query::compat::CompatAdapter::is_bare_unmapped_fallback_eligible(path);
+    let direct = get_row_field(row, path);
+    if let Some(v) = direct {
+        if !v.is_null() && v.as_str() != Some("") {
+            if expand_prim_arr {
+                if let Value::String(s) = v {
+                    if let Some(items) = try_parse_primitive_json_array_val(s) {
+                        return Some(Cow::Owned(Value::Array(items)));
+                    }
+                }
+            }
+            return Some(Cow::Borrowed(v));
+        }
+    }
+    let vals = nano_spool::query::compat::CompatAdapter::extract_values_from_json(
+        row,
+        path,
+        nano_spool::types::OcsfVersion::V1_9,
+        0,
+        None,
+    );
+    match vals.len() {
+        0 => direct.map(Cow::Borrowed),
+        1 => {
+            let single = vals.into_iter().next().unwrap();
+            if expand_prim_arr {
+                if let Some(items) = try_parse_primitive_json_array_val(&single) {
+                    return Some(Cow::Owned(Value::Array(items)));
+                }
+            }
+            Some(Cow::Owned(Value::String(single)))
+        }
+        _ => Some(Cow::Owned(Value::Array(
+            vals.into_iter().map(Value::String).collect(),
+        ))),
+    }
+}
+
 pub fn extract_row_timestamp_ms(row: &Value) -> Option<i64> {
     if let Some(ms) = row.get("event_time_ms").and_then(json_to_i64) {
         return Some(ms);
@@ -10074,8 +10300,8 @@ fn build_group_key(row: &Value, group_by: Option<&[String]>) -> String {
     fields
         .iter()
         .map(|f| {
-            get_row_field(row, f)
-                .map(json_to_raw_string)
+            resolve_row_field(row, f)
+                .map(|v| json_to_raw_string(v.as_ref()))
                 .unwrap_or_default()
         })
         .collect::<Vec<_>>()
@@ -13508,8 +13734,8 @@ mod tests {
         let mut ea_vals = Vec::new();
         let mut la_vals = Vec::new();
         for (seq, (ts, tag)) in samples.iter().enumerate() {
-            ea_acc.push(seq, Some(*ts), StreamRowSample::Present(Some(tag)));
-            la_acc.push(seq, Some(*ts), StreamRowSample::Present(Some(tag)));
+            ea_acc.push(seq, Some(*ts), StreamRowSample::Present(Some(Cow::Borrowed(tag))));
+            la_acc.push(seq, Some(*ts), StreamRowSample::Present(Some(Cow::Borrowed(tag))));
             ea_vals.push(ea_acc.value());
             la_vals.push(la_acc.value());
         }
@@ -15037,5 +15263,118 @@ mod tests {
                 == 22,
             "all 22 tunnel candidate rows must be preserved"
         );
+    }
+
+    #[test]
+    fn regression_pipes_resolve_row_field_json_strings_arrays_and_in_subsearch() {
+        let rows = vec![
+            json!({
+                "timestamp": "2026-12-18T01:00:00Z",
+                "event_time_ms": 1_766_019_600_000i64,
+                "device.hostname": "host-1",
+                "unmapped": {
+                    "authorization_info": "[{\"granted\":true,\"permission\":\"compute.firewalls.delete\",\"cost\":10},{\"granted\":true,\"permission\":\"iam.roles.update\",\"cost\":20}]",
+                    "user_groups": "[\"system:masters\",\"ops\"]",
+                    "req": "{\"user\":\"alice\",\"latency\":150,\"msg\":\"user=alice action=allow\"}"
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-18T01:01:00Z",
+                "event_time_ms": 1_766_019_660_000i64,
+                "device.hostname": "host-2",
+                "unmapped": {
+                    "authorization_info": "[{\"granted\":false,\"permission\":\"storage.buckets.get\",\"cost\":5}]",
+                    "user_groups": "[\"ops\",\"dev\"]",
+                    "req": "{\"user\":\"bob\",\"latency\":50,\"msg\":\"user=bob action=deny\"}"
+                }
+            }),
+        ];
+        let ctx = PostPipeContext::standalone(200);
+
+        // 1. `stats values(...) dc(...) sum(...) count` over JSON-encoded strings & primitive arrays!
+        let out_stats = run_query_on_rows(
+            r#"* | stats count, dc(unmapped.user_groups) as unique_groups, values(unmapped.user_groups) as groups, sum(unmapped.authorization_info.cost) as total_cost"#,
+            rows.clone(),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(out_stats.rows.len(), 1);
+        assert_eq!(out_stats.rows[0]["count"], json!(2));
+        assert_eq!(out_stats.rows[0]["unique_groups"], json!(3));
+        assert_eq!(out_stats.rows[0]["total_cost"].as_f64(), Some(35.0));
+        let groups_debug = format!("{:?}", out_stats.rows[0]["groups"]);
+        assert!(
+            groups_debug.contains("system:masters")
+                && groups_debug.contains("ops")
+                && groups_debug.contains("dev"),
+            "stats values() must flatten JSON primitive array elements: {groups_debug}"
+        );
+
+        // 2. `sort` & `streamstats` & `bin` & `rex` & `spath` & `return` over JSON-encoded strings!
+        let out_sort = run_query_on_rows(
+            r#"* | sort -unmapped.req.latency | head 1"#,
+            rows.clone(),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(out_sort.rows[0]["device.hostname"], json!("host-1"));
+
+        let out_rex = run_query_on_rows(
+            r#"* | rex field=unmapped.req.msg "action=(?<extracted_action>\w+)" | sort device.hostname"#,
+            rows.clone(),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(out_rex.rows[0]["extracted_action"], json!("allow"));
+        assert_eq!(out_rex.rows[1]["extracted_action"], json!("deny"));
+
+        let out_stream = run_query_on_rows(
+            r#"* | streamstats sum(unmapped.req.latency) as cum_lat | sort device.hostname"#,
+            rows.clone(),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(out_stream.rows[1]["cum_lat"].as_f64(), Some(200.0));
+
+        let out_return = run_query_on_rows(
+            r#"* | return 2 unmapped.req.user"#,
+            rows.clone(),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(out_return.rows.len(), 2);
+        assert_eq!(out_return.rows[0]["unmapped.req.user"], json!("alice"));
+
+        // 3. `timechart` split-by on JSON-encoded string field
+        let out_tc = run_query_on_rows(
+            r#"* | timechart span=1h count by unmapped.req.user"#,
+            rows.clone(),
+            &ctx,
+        )
+        .unwrap();
+        assert!(
+            out_tc.rows.iter().any(|r| r.get("alice").is_some())
+                || out_tc.rows.iter().any(|r| r.get("unmapped.req.user") == Some(&json!("alice"))),
+            "timechart split-by must resolve JSON-encoded string field: {:?}",
+            out_tc.rows
+        );
+
+        // 4. `extract_in_subsearch_values_checked` must NOT fall back to an arbitrary wrong column
+        //    when a multi-column subsearch lacks the target field, AND must resolve JSON-string fields!
+        let multi_col_rows = vec![json!({
+            "other_col_a": "wrong-a",
+            "other_col_b": "wrong-b",
+        })];
+        let (vals_wrong, _) = extract_in_subsearch_values_checked(&multi_col_rows, "target_field");
+        assert!(
+            vals_wrong.is_empty(),
+            "IN [subsearch] must NOT pick an unrelated column when >1 non-system columns exist: {vals_wrong:?}"
+        );
+        let json_sub_rows = vec![json!({
+            "unmapped": { "req": "{\"user\":\"alice\"}" },
+            "other": "ignored"
+        })];
+        let (vals_json, _) = extract_in_subsearch_values_checked(&json_sub_rows, "unmapped.req.user");
+        assert_eq!(vals_json, vec![nanosiem_core::query::Value::String("alice".to_string())]);
     }
 }

@@ -33,6 +33,8 @@ pub enum UserRepositoryError {
     InvalidResetToken,
     #[error("Password reset token expired")]
     ResetTokenExpired,
+    #[error("MFA is already enabled for this user")]
+    MfaAlreadyEnabled,
     #[error("grant authority changed during validation; retry the request")]
     GrantAuthorityChanged,
     /// NAN-5707: the caller would remove their own administrator access.
@@ -690,6 +692,7 @@ impl UserRepository {
                         backup_codes_encrypted = NULL,
                         backup_codes_nonce = NULL,
                         mfa_setup_pending = FALSE,
+                        last_totp_step = NULL,
                         updated_at = NOW()
                     WHERE id = $1
                     "#,
@@ -1161,10 +1164,83 @@ impl UserRepository {
         Ok(())
     }
 
+    /// Atomically activate MFA for a pending setup while recording the
+    /// confirmed TOTP time step (`last_totp_step`) so the setup verification
+    /// code cannot be replayed during subsequent login within the 90s skew
+    /// window (or under concurrent verify-setup requests).
+    ///
+    /// Returns `Ok(true)` if MFA was activated and the step advanced, or
+    /// `Ok(false)` if MFA was already enabled, no pending setup existed, or
+    /// `totp_step` was already consumed.
+    pub async fn enable_mfa_with_step(
+        &self,
+        user_id: Uuid,
+        totp_encrypted: &[u8],
+        totp_nonce: &str,
+        backup_encrypted: &[u8],
+        backup_nonce: &str,
+        totp_step: i64,
+    ) -> Result<bool, UserRepositoryError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE users SET
+                mfa_enabled = TRUE,
+                totp_secret_encrypted = $2,
+                totp_secret_nonce = $3,
+                backup_codes_encrypted = $4,
+                backup_codes_nonce = $5,
+                mfa_setup_pending = FALSE,
+                last_totp_step = $6,
+                updated_at = NOW()
+            WHERE id = $1
+              AND mfa_enabled = FALSE
+              AND mfa_setup_pending = TRUE
+              AND (last_totp_step IS NULL OR last_totp_step < $6)
+            "#,
+        )
+        .bind(user_id)
+        .bind(totp_encrypted)
+        .bind(totp_nonce)
+        .bind(backup_encrypted)
+        .bind(backup_nonce)
+        .bind(totp_step)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Atomically advance `users.last_totp_step` to `totp_step` iff it strictly
+    /// exceeds the previously consumed step (`last_totp_step IS NULL OR last_totp_step < $1`).
+    ///
+    /// Returns `Ok(true)` if the step was fresh and recorded, or `Ok(false)` on
+    /// replay (same/older step or lost concurrent race).
+    pub async fn consume_totp_step(
+        &self,
+        user_id: Uuid,
+        totp_step: i64,
+    ) -> Result<bool, UserRepositoryError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE users
+               SET last_totp_step = $1,
+                   updated_at = NOW()
+             WHERE id = $2
+               AND (last_totp_step IS NULL OR last_totp_step < $1)
+            "#,
+        )
+        .bind(totp_step)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Store a pending TOTP secret before MFA is activated (setup phase).
-    /// Sets `mfa_setup_pending = TRUE` atomically — `verify_mfa_setup`
-    /// gates on this flag so a half-finished setup can't be advanced
-    /// from a stale request.
+    /// Sets `mfa_setup_pending = TRUE` atomically and guards `mfa_enabled = FALSE`
+    /// so a concurrent setup request can never overwrite an already-enabled TOTP
+    /// secret or clear its `last_totp_step` replay watermark.
     pub async fn store_pending_totp_secret(
         &self,
         user_id: Uuid,
@@ -1177,8 +1253,10 @@ impl UserRepository {
                 totp_secret_encrypted = $2,
                 totp_secret_nonce = $3,
                 mfa_setup_pending = TRUE,
+                last_totp_step = NULL,
                 updated_at = NOW()
             WHERE id = $1
+              AND mfa_enabled = FALSE
             "#,
         )
         .bind(user_id)
@@ -1188,7 +1266,15 @@ impl UserRepository {
         .await?;
 
         if result.rows_affected() == 0 {
-            return Err(UserRepositoryError::NotFound(user_id));
+            let exists: Option<bool> =
+                sqlx::query_scalar("SELECT mfa_enabled FROM users WHERE id = $1")
+                    .bind(user_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            return match exists {
+                Some(true) => Err(UserRepositoryError::MfaAlreadyEnabled),
+                _ => Err(UserRepositoryError::NotFound(user_id)),
+            };
         }
         Ok(())
     }
@@ -1204,6 +1290,7 @@ impl UserRepository {
                 backup_codes_encrypted = NULL,
                 backup_codes_nonce = NULL,
                 mfa_setup_pending = FALSE,
+                last_totp_step = NULL,
                 updated_at = NOW()
             WHERE id = $1
             "#,
@@ -1252,7 +1339,7 @@ impl UserRepository {
         Ok(())
     }
 
-    /// Update backup codes (after one is used)
+    /// Update backup codes (after regeneration)
     pub async fn update_backup_codes(
         &self,
         user_id: Uuid,
@@ -1278,6 +1365,39 @@ impl UserRepository {
             return Err(UserRepositoryError::NotFound(user_id));
         }
         Ok(())
+    }
+
+    /// Atomically replace encrypted backup codes using compare-and-swap on the
+    /// previously observed ciphertext and nonce so concurrent MFA logins cannot
+    /// spend the same single-use backup code twice.
+    pub async fn consume_backup_codes_cas(
+        &self,
+        user_id: Uuid,
+        expected_encrypted: &[u8],
+        expected_nonce: &str,
+        new_encrypted: &[u8],
+        new_nonce: &str,
+    ) -> Result<bool, UserRepositoryError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE users SET
+                backup_codes_encrypted = $4,
+                backup_codes_nonce = $5,
+                updated_at = NOW()
+            WHERE id = $1
+              AND backup_codes_encrypted = $2
+              AND backup_codes_nonce = $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(expected_encrypted)
+        .bind(expected_nonce)
+        .bind(new_encrypted)
+        .bind(new_nonce)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() == 1)
     }
 
     /// Check if MFA is required globally

@@ -377,8 +377,9 @@ export interface RetroPivotRow {
 
 /**
  * Retro warning item. The backend emits structured `QueryWarning` objects
- * (`RETRO_INDICATOR_SOURCE_UNAVAILABLE`, `RETRO_INDICATORS_TRUNCATED`,
- * `RETRO_SCAN_TRUNCATED`); string warnings are also accepted defensively.
+ * (`RETRO_INDICATOR_SOURCE_UNAVAILABLE`, `RETRO_INDICATOR_SOURCE_EMPTY`,
+ * `RETRO_INDICATORS_TRUNCATED`, `RETRO_SCAN_TRUNCATED`); string warnings are
+ * also accepted defensively.
  */
 export type RetroWarning = QueryWarning | string;
 
@@ -8826,8 +8827,12 @@ export interface PlaybookAnalytics {
  * The well-known "Everyone" system group. Granting a restricted source_type to
  * this group re-opens it for every user (it stays in the registry, but the
  * grant makes it effectively un-restricted).
+ *
+ * API responses return the canonical `group_…` TypeID (`EVERYONE_GROUP_TYPEID`);
+ * `EVERYONE_GROUP_ID` is the raw UUID form retained for N-1 compatibility.
  */
 export const EVERYONE_GROUP_ID = '00000000-0000-0000-0000-000000000001';
+export const EVERYONE_GROUP_TYPEID = 'group_00000000000000000000000001';
 
 /**
  * A `source_type` listed in the restricted registry. An EMPTY registry means

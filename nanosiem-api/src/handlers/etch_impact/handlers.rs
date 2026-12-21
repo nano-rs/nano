@@ -1439,6 +1439,7 @@ pub async fn approve_etch_proposal(
                     let rb = rollback_claimed_proposal_and_items(
                         &state,
                         &auth,
+                        Some(&auth),
                         Some(&client),
                         &promoting_proposal,
                         &applied_items,
@@ -1547,6 +1548,7 @@ pub async fn approve_etch_proposal(
                 let rb = rollback_claimed_proposal_and_items(
                     &state,
                     &auth,
+                    Some(&auth),
                     Some(&client),
                     &promoting_proposal,
                     &latest_items,
@@ -1992,6 +1994,7 @@ pub async fn rollback_etch_proposal(
     let outcome = match rollback_claimed_proposal_and_items(
         &state,
         &auth,
+        Some(&auth),
         Some(&client),
         &fresh_proposal,
         &fresh_items,

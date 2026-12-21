@@ -103,6 +103,49 @@ const TONE_TILE: Record<Tone, string> = {
   neutral: 'bg-foreground/8 text-muted-foreground',
 };
 
+const AUTO_UPDATE_GOOD_KINDS = new Set([
+  'proposal_auto_promoted_clean',
+  'proposal_auto_promoted_beneficial',
+  'proposal_pivt_auto_migrated',
+  'proposal_promoted_after_review',
+  'etch_quarantine_auto_forged',
+  'content_channel_auto_synced',
+  'agent_detection_created',
+]);
+
+const AUTO_UPDATE_WARN_KINDS = new Set([
+  'proposal_auto_promoted_with_impact',
+  'proposal_pending_review',
+  'proposal_rejected',
+  'proposal_rolled_back',
+  'proposal_rollback_incomplete',
+  'agent_detection_auto_paused',
+]);
+
+/**
+ * Resolve the icon and visual tone for a notification row, giving `system`
+ * auto-update events (Etch auto-heal/forge, content-channel rule/parser syncs,
+ * autonomous hunt detections) dedicated refresh/warning styling via `metadata.kind`.
+ */
+export function resolveNotificationVisual(
+  notification: Pick<Notification, 'notification_type' | 'metadata'>,
+): { Icon: typeof Bell; tone: Tone } {
+  if (notification.notification_type === 'system') {
+    const kind =
+      typeof notification.metadata?.kind === 'string' ? notification.metadata.kind : '';
+    if (AUTO_UPDATE_GOOD_KINDS.has(kind)) {
+      return { Icon: RefreshCw, tone: 'good' };
+    }
+    if (AUTO_UPDATE_WARN_KINDS.has(kind)) {
+      return { Icon: AlertTriangle, tone: 'warn' };
+    }
+  }
+  return {
+    Icon: NOTIFICATION_ICONS[notification.notification_type] || Bell,
+    tone: NOTIFICATION_TONE[notification.notification_type] ?? 'attention',
+  };
+}
+
 interface LinkGate {
   prefix: string;
   permissions?: string | readonly string[];
@@ -148,7 +191,8 @@ const NOTIFICATION_LINK_GATES: LinkGate[] = [
   { prefix: '/risk', permissions: 'risk:view', capability: 'risk' },
   { prefix: '/prevalence', permissions: 'prevalence:view' },
   { prefix: '/platform/health', permissions: 'settings:system' },
-  { prefix: '/ingestion/pipelines', permissions: 'parsers:view' },
+  { prefix: '/ingestion/log-sources/repositories', permissions: 'parsers:view' },
+  { prefix: '/ingestion/pipelines', permissions: 'log_sources:view' },
   { prefix: '/ingestion/log-sources', permissions: ['log_sources:view', 'source_configs:view', 'credentials:view'] },
   { prefix: '/marketplace', permissions: 'enrichments:view' },
   { prefix: '/enrichments', permissions: 'enrichments:view' },
@@ -363,9 +407,7 @@ export function NotificationBell() {
           ) : (
             <div>
               {notifications.map((notification) => {
-                const Icon = NOTIFICATION_ICONS[notification.notification_type] || Bell;
-                const tone =
-                  NOTIFICATION_TONE[notification.notification_type] ?? 'attention';
+                const { Icon, tone } = resolveNotificationVisual(notification);
                 const isUnread = !notification.read_at;
 
                 return (

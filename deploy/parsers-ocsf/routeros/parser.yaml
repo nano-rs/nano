@@ -56,9 +56,25 @@ parser_vrl: |
       bm, be = parse_regex(body, r'^(?P<ts>[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+(?P<rest>.*)$')
       if be == null && bm != null {
           body = string!(bm.rest)
-          full = string!(bm.ts) + " " + format_timestamp!(now(), "%Y")
-          ts3, ts3_err = parse_timestamp(full, "%b %d %H:%M:%S %Y")
-          if ts3_err == null { time_ms = to_int(to_unix_timestamp(ts3, unit: "milliseconds")) }
+          ts_str = string!(bm.ts)
+          now_ts = now()
+          now_ms = to_int(to_unix_timestamp(now_ts, unit: "milliseconds"))
+          cur_y = to_int(format_timestamp!(now_ts, "%Y")) ?? 2026
+          ts3, ts3_err = parse_timestamp(ts_str + " " + to_string(cur_y), "%b %d %H:%M:%S %Y")
+          if ts3_err != null {
+              ts3, ts3_err = parse_timestamp(ts_str + " " + to_string(cur_y - 1), "%b %d %H:%M:%S %Y")
+          }
+          if ts3_err == null {
+              cand_ms = to_int(to_unix_timestamp(ts3, unit: "milliseconds"))
+              if cand_ms > now_ms + 2592000000 {
+                  tp, tperr = parse_timestamp(ts_str + " " + to_string(cur_y - 1), "%b %d %H:%M:%S %Y")
+                  if tperr == null { cand_ms = to_int(to_unix_timestamp(tp, unit: "milliseconds")) }
+              } else if cand_ms < now_ms - 31104000000 {
+                  tn, tnerr = parse_timestamp(ts_str + " " + to_string(cur_y + 1), "%b %d %H:%M:%S %Y")
+                  if tnerr == null { cand_ms = to_int(to_unix_timestamp(tn, unit: "milliseconds")) }
+              }
+              time_ms = cand_ms
+          }
       }
   }
 

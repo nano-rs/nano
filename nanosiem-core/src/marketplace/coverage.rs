@@ -706,12 +706,42 @@ pub fn partition_recommended_providers(
     (have, missing)
 }
 
+#[cfg(feature = "enterprise")]
+async fn load_enabled_threat_intel_providers(pool: &PgPool) -> Vec<String> {
+    let has_ti_table: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.threat_intel_providers') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+    if !has_ti_table {
+        return Vec::new();
+    }
+    match sqlx::query_scalar::<_, String>(
+        "SELECT provider FROM threat_intel_providers WHERE enabled = true",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            warn!(error = %err, "marketplace_coverage: could not read threat_intel_providers");
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(not(feature = "enterprise"))]
+async fn load_enabled_threat_intel_providers(_pool: &PgPool) -> Vec<String> {
+    Vec::new()
+}
+
 /// Load every active enrichment provider counted by the Marketplace Coverage
 /// Hero:
 /// 1. `marketplace_catalog WHERE installed = true`
 /// 2. Active feeds in `platform_feed_state` (`ipinfo_lite`, `threatfox`, `tor_exit_nodes`)
-/// 3. Enabled providers in `threat_intel_providers` (enterprise table; skipped
-///    gracefully on open-core installs where the table does not exist).
+/// 3. Enabled providers in `threat_intel_providers` (enterprise builds only;
+///    open-core builds return an empty list without referencing the table).
 pub async fn load_covered_provider_slugs(
     pool: &PgPool,
 ) -> Result<Vec<(String, String)>, MarketplaceError> {
@@ -739,26 +769,7 @@ pub async fn load_covered_provider_slugs(
         }
     }
 
-    let mut enabled_threat_intel = Vec::new();
-    let has_ti_table: bool = sqlx::query_scalar(
-        "SELECT to_regclass('public.threat_intel_providers') IS NOT NULL",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap_or(false);
-    if has_ti_table {
-        match sqlx::query_scalar::<_, String>(
-            "SELECT provider FROM threat_intel_providers WHERE enabled = true",
-        )
-        .fetch_all(pool)
-        .await
-        {
-            Ok(rows) => enabled_threat_intel = rows,
-            Err(err) => {
-                warn!(error = %err, "marketplace_coverage: could not read threat_intel_providers");
-            }
-        }
-    }
+    let enabled_threat_intel = load_enabled_threat_intel_providers(pool).await;
 
     Ok(merge_covered_providers(
         &catalog_installed,

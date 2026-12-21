@@ -16,20 +16,28 @@
 # Base: Rust with cargo-chef and build tools (cached layer)
 # -----------------------------------------------------------------------------
 FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS chef
+ARG TARGETARCH
 
 # NAN-5409: cargo-auditable embeds each binary's exact crate list (name, version,
 # source; feature-resolved for that build) in a section of the binary, so syft,
 # grype, trivy and the BuildKit SBOM attestation see the Rust dependencies of the
 # shipped images. Pinned version, --locked. It wraps only workspace crates
 # (RUSTC_WORKSPACE_WRAPPER), so the cooked dependency layer below stays cached.
-RUN cargo install cargo-chef --locked \
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-chef,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH}-chef,target=/usr/local/cargo/git,sharing=locked \
+    cargo install cargo-chef --locked \
     && cargo install cargo-auditable --locked --version 0.7.7 \
-    && apt-get update && apt-get install -y \
+    && apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
         mold \
     && rm -rf /var/lib/apt/lists/*
 
 ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+# Pin rustup to the digest-pinned base image's pre-installed toolchain so
+# `rust-toolchain.toml` (`channel = "1.100"`) after `COPY . .` never triggers
+# an unpinned rustup auto-install (e.g. 1.100.1) that busts `cargo chef cook`.
+ENV RUSTUP_TOOLCHAIN=1.100.0
+ENV RUSTUP_AUTO_INSTALL=0
 
 WORKDIR /app
 
@@ -46,6 +54,8 @@ RUN cargo chef prepare --recipe-path recipe.json
 # -----------------------------------------------------------------------------
 FROM chef AS builder
 
+ARG TARGETARCH
+
 # Edition flag (NAN-745). `enterprise` (default) compiles in the
 # nanosiem-enterprise crate (cases, melod, notebooks, risk, incidents,
 # tuning AI, custom + agent enrichment, AI siem health). `open` builds
@@ -55,42 +65,59 @@ ARG EDITION=enterprise
 RUN test "$EDITION" = "enterprise" || test "$EDITION" = "open" \
     || (echo "Invalid EDITION='$EDITION' (expected 'enterprise' or 'open')" >&2 && exit 1)
 
-# Air-gap bundle signing public key (NAN-1210). nanosiem-core/build.rs embeds
-# this at compile time so verify_bundle trusts it; left empty -> the release
-# guard refuses the dev placeholder (no bundles verify). Non-secret (it's the
-# public half), passed as a build-arg from the build workflow. ENV so the
-# `cargo build` step below (where build.rs runs) sees it.
-ARG AIRGAP_BUNDLE_PUBLIC_KEY_HEX=""
-ENV AIRGAP_BUNDLE_PUBLIC_KEY_HEX=${AIRGAP_BUNDLE_PUBLIC_KEY_HEX}
-
 # Cook dependencies (cached unless Cargo.toml/Cargo.lock change).
 #
-# Deliberately workspace-wide, unlike the scoped build below (NAN-2363). Cook
-# only warms the dependency cache; cargo will not reuse a unit compiled with a
-# different feature set, so a wider cook cannot leak features into the shipped
-# binaries — it just warms some units the scoped build won't use. Scoping this
-# too would trade that small waste for a colder cache on the enterprise path.
-COPY --from=planner /app/recipe.json recipe.json
+# Copy `.cargo/config.toml` and `vendor/` BEFORE `recipe.json` so:
+#   1. `cargo chef cook` uses the exact same release profile (`lto = "thin"`,
+#      `strip = true`, `incremental = false`) as `cargo auditable build` below
+#      instead of rebuilding every crate from scratch once `COPY . .` lands;
+#   2. `COPY .cargo` and `COPY vendor` stay BuildKit-cached across version bumps.
+#
+# NAN-2363: `/app/target` cache mount is strictly scoped per
+# `(TARGETARCH, EDITION, STAGE)` (`id=nano-target-${TARGETARCH}-${EDITION}-api`)
+# so an `open` build can never mount an `enterprise` target directory, and
+# `cargo chef cook` is scoped with `-p nanosiem-api` so feature unification
+# matches the build below. Persistent target mounts keep all ~600 precompiled
+# crates.io dependencies (including `libduckdb-sys` C++) warm even when
+# `auto-version` bumps `[workspace.package] version` in `recipe.json`.
+COPY .cargo ./.cargo
 # NAN-4983: the workspace [patch.crates-io] points at vendor/sqlx-core (NAN-4955);
 # chef cook needs that path dependency present before the source copy.
 COPY vendor ./vendor
-RUN if [ "$EDITION" = "enterprise" ]; then \
-        cargo chef cook --release --features enterprise --recipe-path recipe.json; \
+COPY --from=planner /app/recipe.json recipe.json
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-${EDITION}-api,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH}-${EDITION}-api,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=nano-target-${TARGETARCH}-${EDITION}-api,target=/app/target,sharing=locked \
+    if [ "$EDITION" = "enterprise" ]; then \
+        cargo chef cook --release --features enterprise -p nanosiem-api --recipe-path recipe.json; \
     else \
-        cargo chef cook --release --recipe-path recipe.json; \
+        cargo chef cook --release -p nanosiem-api --recipe-path recipe.json; \
     fi
 
-# Build application (only source code recompiles).
-# Built sequentially per-bin so the linker (mold) only holds one binary's
-# objects in memory at a time — keeps peak RSS under Docker Desktop's
-# default VM allocation. cargo's incremental compilation caches keep this
-# ~as fast as a single multi-bin invocation.
+# Air-gap bundle signing public key (NAN-1210). nanosiem-core/build.rs embeds
+# this at compile time so verify_bundle trusts it; left empty -> the release
+# guard refuses the dev placeholder (no bundles verify). Non-secret (it's the
+# public half), passed as a build-arg from the build workflow. Declared after
+# `cargo chef cook` so key changes do not bust the dependency cook layer.
+ARG AIRGAP_BUNDLE_PUBLIC_KEY_HEX=""
+ENV AIRGAP_BUNDLE_PUBLIC_KEY_HEX=${AIRGAP_BUNDLE_PUBLIC_KEY_HEX}
+
+# Build application (only workspace + vendored path crates recompile; crates.io
+# deps stay warm in the persistent BuildKit cache mount).
 #
-# NOTE: Local Docker Desktop may still OOM during the full-LTO link step
-# (~3-5GB peak per binary). If you hit "cannot allocate memory", either
-# bump Docker Desktop's VM allocation to 6GB+ in Settings > Resources, or
-# temporarily prepend `ENV CARGO_PROFILE_RELEASE_LTO=false` to the RUN
-# commands below. CI has plenty of memory and uses the default (LTO on).
+# The three `nanosiem-api` binaries are built in one invocation (sharing graph
+# resolution and `libnanosiem_api`; thin LTO + `mold` per NAN-3450 keeps link
+# RSS bounded), followed by `nanosiem-search` in its own invocation so peak RSS
+# stays well inside 20-22 GiB release runners (CT 104 / ci-arm64). Workspace and
+# `vendor/*` path crates are cleaned from the persistent target mount before
+# building so stale or backdated-mtime artifacts can never survive across
+# commits, and compiled binaries are copied to `/out/` inside the same `RUN`
+# step so zero multi-GB `/app/target` data enters any image layer.
+#
+# NOTE: Local Docker Desktop with a small VM may still OOM during thin-LTO link
+# steps. If you hit "cannot allocate memory", either bump Docker Desktop's VM
+# allocation to 6GB+ in Settings > Resources, or temporarily prepend
+# `ENV CARGO_PROFILE_RELEASE_LTO=false` to the RUN command below.
 COPY . .
 # The stripped open-core mirror deliberately has no enterprise overlay. Keep
 # the runtime mount source present there so one conditional, ephemeral mount
@@ -113,24 +140,38 @@ RUN mkdir -p /app/clickhouse-enterprise
 # (nanosiem-api/Cargo.toml:13-23), hence `-p nanosiem-api` for all three.
 #
 # `cargo auditable build` (NAN-5409): same build, plus the embedded crate list.
-RUN if [ "$EDITION" = "enterprise" ]; then \
-        cargo auditable build --release --features enterprise -p nanosiem-api --bin nanosiem-api \
-        && cargo auditable build --release --features enterprise -p nanosiem-search --bin nanosiem-search \
-        && cargo auditable build --release --features enterprise -p nanosiem-api --bin nanosiem-jobs \
-        && cargo auditable build --release --features enterprise -p nanosiem-api --bin clickhouse_migrator; \
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-${EDITION}-api,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH}-${EDITION}-api,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=nano-target-${TARGETARCH}-${EDITION}-api,target=/app/target,sharing=locked \
+    set -eu; \
+    mkdir -p /out; \
+    cargo update --workspace --offline || cargo update --workspace; \
+    cargo fetch --locked; \
+    tree_out=$(cargo tree --workspace --depth 0 --prefix none --offline); \
+    pkgs=$(printf '%s\n' "$tree_out" | awk 'NF && !seen[$1]++ {printf " -p %s", $1}'); \
+    test -n "$pkgs" || { echo "error: failed to discover workspace packages" >&2; exit 1; }; \
+    for vm in vendor/*/Cargo.toml; do \
+        [ -f "$vm" ] || continue; \
+        vpkg=$(awk -F'"' '/^name[[:space:]]*=/ {print $2; exit}' "$vm"); \
+        [ -n "$vpkg" ] && pkgs="$pkgs -p $vpkg"; \
+    done; \
+    cargo clean --release --offline $pkgs; \
+    rm -f /app/target/release/nanosiem-api /app/target/release/nanosiem-search /app/target/release/nanosiem-jobs /app/target/release/clickhouse_migrator; \
+    if [ "$EDITION" = "enterprise" ]; then \
+        cargo auditable build --release --locked --features enterprise -p nanosiem-api --bin nanosiem-api --bin nanosiem-jobs --bin clickhouse_migrator \
+        && cargo auditable build --release --locked --features enterprise -p nanosiem-search --bin nanosiem-search; \
     else \
-        cargo auditable build --release -p nanosiem-api --bin nanosiem-api \
-        && cargo auditable build --release -p nanosiem-search --bin nanosiem-search \
-        && cargo auditable build --release -p nanosiem-api --bin nanosiem-jobs \
-        && cargo auditable build --release -p nanosiem-api --bin clickhouse_migrator; \
-    fi
+        cargo auditable build --release --locked -p nanosiem-api --bin nanosiem-api --bin nanosiem-jobs --bin clickhouse_migrator \
+        && cargo auditable build --release --locked -p nanosiem-search --bin nanosiem-search; \
+    fi; \
+    cp /app/target/release/nanosiem-api /app/target/release/nanosiem-search /app/target/release/nanosiem-jobs /app/target/release/clickhouse_migrator /out/
 
 # NAN-5094: the wasm sandbox's save-time compiler (enterprise only). Pinned
 # Node plus the exact-pinned componentize-js worker go to /opt/nano-sandbox.
 # The api and jobs stages copy that directory; in the open edition it stays
 # empty. Customer code never runs in Node: it is compiled here and executed in
 # the embedded wasmtime sandbox. See scripts/ci/install-node-sandbox-compiler.sh.
-ARG TARGETARCH
+# (`TARGETARCH` is declared at the top of this stage.)
 RUN mkdir -p /opt/nano-sandbox \
     && if [ "$EDITION" = "enterprise" ]; then \
         bash scripts/ci/install-node-sandbox-compiler.sh nanosiem-enterprise/sandbox-compiler /opt/nano-sandbox; \
@@ -195,8 +236,8 @@ COPY --from=builder /opt/nano-sandbox /opt/nano-sandbox
 # The api image hosts the migrator binary so the same image can be used as
 # the entrypoint for the K8s pre-deploy Job / docker-compose `clickhouse-migrate`
 # service — no separate image build / version drift between api and migrator.
-COPY --from=builder /app/target/release/nanosiem-api /usr/local/bin/
-COPY --from=builder /app/target/release/clickhouse_migrator /usr/local/bin/
+COPY --from=builder /out/nanosiem-api /usr/local/bin/
+COPY --from=builder /out/clickhouse_migrator /usr/local/bin/
 
 # Upgrade coordinators use this immutable image capability marker to decide
 # whether API mutations can be drained in place. Older source images lack it,
@@ -284,7 +325,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy binary from builder
-COPY --from=builder /app/target/release/nanosiem-search /usr/local/bin/
+COPY --from=builder /out/nanosiem-search /usr/local/bin/
 
 # Copy ClickHouse schema (init.sql + numbered migrations) for runtime schema management.
 # PostgreSQL migrations are bundled into the binary by sqlx::migrate! at compile time,
@@ -337,7 +378,7 @@ ARG EDITION=enterprise
 COPY --from=builder /opt/nano-sandbox /opt/nano-sandbox
 
 # Copy binary from builder
-COPY --from=builder /app/target/release/nanosiem-jobs /usr/local/bin/
+COPY --from=builder /out/nanosiem-jobs /usr/local/bin/
 
 # Copy ClickHouse schema (init.sql + numbered migrations) for runtime schema management.
 # PostgreSQL migrations are bundled into the binary by sqlx::migrate! at compile time,
@@ -393,19 +434,45 @@ CMD ["nanosiem-jobs"]
 # feature, so the image is identical for both editions. One binary: the
 # runner re-execs itself as the sandboxed VRL worker (`vrl-worker`).
 FROM chef AS connector-builder
+ARG TARGETARCH
+ARG EDITION=enterprise
+RUN test "$EDITION" = "enterprise" || test "$EDITION" = "open" \
+    || (echo "Invalid EDITION='$EDITION' (expected 'enterprise' or 'open')" >&2 && exit 1)
 RUN apt-get update && apt-get install -y --no-install-recommends cmake clang \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=planner /app/recipe.json recipe.json
+COPY .cargo ./.cargo
 COPY vendor ./vendor
-RUN cargo chef cook --release --recipe-path recipe.json -p nano-connector
+COPY --from=planner /app/recipe.json recipe.json
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-${EDITION}-connector,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH}-${EDITION}-connector,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=nano-target-${TARGETARCH}-${EDITION}-connector,target=/app/target,sharing=locked \
+    cargo chef cook --release --recipe-path recipe.json -p nano-connector
 COPY . .
 # The open-core tree is stripped of the nanosiem-enterprise workspace member,
 # so its Cargo.lock still lists that member and the deps only it pulled in.
-# Prune those stale workspace entries offline (every remaining dependency is
-# already cooked above, and `-w` never bumps a dependency version), then keep
-# --locked so any other drift still fails the build. A no-op for the source tree.
-RUN cargo update --workspace --offline \
-    && cargo auditable build --release --locked -p nano-connector --bin nano-connector-runner
+# Prune those stale workspace entries (`-w` never bumps a dependency version),
+# fetch any missing locked crates if the registry mount was cold/GC'd, clean
+# workspace + vendored path crates, then keep --locked so any other drift still
+# fails the build. A no-op for the source tree.
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-${EDITION}-connector,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH}-${EDITION}-connector,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=nano-target-${TARGETARCH}-${EDITION}-connector,target=/app/target,sharing=locked \
+    set -eu; \
+    mkdir -p /out; \
+    cargo update --workspace --offline || cargo update --workspace; \
+    cargo fetch --locked; \
+    tree_out=$(cargo tree --workspace --depth 0 --prefix none --offline); \
+    pkgs=$(printf '%s\n' "$tree_out" | awk 'NF && !seen[$1]++ {printf " -p %s", $1}'); \
+    test -n "$pkgs" || { echo "error: failed to discover workspace packages" >&2; exit 1; }; \
+    for vm in vendor/*/Cargo.toml; do \
+        [ -f "$vm" ] || continue; \
+        vpkg=$(awk -F'"' '/^name[[:space:]]*=/ {print $2; exit}' "$vm"); \
+        [ -n "$vpkg" ] && pkgs="$pkgs -p $vpkg"; \
+    done; \
+    cargo clean --release --offline $pkgs; \
+    rm -f /app/target/release/nano-connector-runner; \
+    cargo auditable build --release --locked -p nano-connector --bin nano-connector-runner; \
+    cp /app/target/release/nano-connector-runner /out/
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS connector-runner
 
@@ -421,7 +488,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && useradd -r -u 999 -s /bin/false nanosiem \
     && mkdir -p /run/nano-connector && chown 999:999 /run/nano-connector
 
-COPY --from=connector-builder /app/target/release/nano-connector-runner /usr/local/bin/
+COPY --from=connector-builder /out/nano-connector-runner /usr/local/bin/
 
 USER 999
 ENV RUST_LOG=info
@@ -435,12 +502,37 @@ ENTRYPOINT ["/usr/local/bin/nano-connector-runner"]
 # explicitly with `-p nano-spool` so workspace feature unification never
 # pulls in enterprise features (NAN-2363).
 FROM chef AS ocsf-builder
-COPY --from=planner /app/recipe.json recipe.json
+ARG TARGETARCH
+ARG EDITION=enterprise
+RUN test "$EDITION" = "enterprise" || test "$EDITION" = "open" \
+    || (echo "Invalid EDITION='$EDITION' (expected 'enterprise' or 'open')" >&2 && exit 1)
+COPY .cargo ./.cargo
 COPY vendor ./vendor
-RUN cargo chef cook --release --recipe-path recipe.json -p nano-spool
+COPY --from=planner /app/recipe.json recipe.json
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-${EDITION}-ocsf,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH}-${EDITION}-ocsf,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=nano-target-${TARGETARCH}-${EDITION}-ocsf,target=/app/target,sharing=locked \
+    cargo chef cook --release --recipe-path recipe.json -p nano-spool
 COPY . .
-RUN cargo update --workspace --offline \
-    && cargo auditable build --release --locked -p nano-spool --bin nano-spool
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH}-${EDITION}-ocsf,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH}-${EDITION}-ocsf,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=nano-target-${TARGETARCH}-${EDITION}-ocsf,target=/app/target,sharing=locked \
+    set -eu; \
+    mkdir -p /out; \
+    cargo update --workspace --offline || cargo update --workspace; \
+    cargo fetch --locked; \
+    tree_out=$(cargo tree --workspace --depth 0 --prefix none --offline); \
+    pkgs=$(printf '%s\n' "$tree_out" | awk 'NF && !seen[$1]++ {printf " -p %s", $1}'); \
+    test -n "$pkgs" || { echo "error: failed to discover workspace packages" >&2; exit 1; }; \
+    for vm in vendor/*/Cargo.toml; do \
+        [ -f "$vm" ] || continue; \
+        vpkg=$(awk -F'"' '/^name[[:space:]]*=/ {print $2; exit}' "$vm"); \
+        [ -n "$vpkg" ] && pkgs="$pkgs -p $vpkg"; \
+    done; \
+    cargo clean --release --offline $pkgs; \
+    rm -f /app/target/release/nano-spool; \
+    cargo auditable build --release --locked -p nano-spool --bin nano-spool; \
+    cp /app/target/release/nano-spool /out/
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS ocsf
 
@@ -474,7 +566,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
                                   /var/lib/nanosiem \
                                   /etc/nanosiem/parsers
 
-COPY --from=ocsf-builder /app/target/release/nano-spool /usr/local/bin/nano-spool
+COPY --from=ocsf-builder /out/nano-spool /usr/local/bin/nano-spool
 COPY --chown=nanosiem:nanosiem deploy/parsers-ocsf /etc/nanosiem/parsers
 
 USER 999

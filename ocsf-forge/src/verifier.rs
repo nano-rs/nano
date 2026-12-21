@@ -283,6 +283,45 @@ pub fn execute_vrl_on_sample(program: &Program, raw_sample: &str) -> Result<Valu
         .map_err(|e| format!("failed to serialize VRL output value to JSON: {e}"))
 }
 
+/// Execute a compiled VRL 0.38 [`Program`] against one raw log line (placed in `.message`)
+/// using UTC timezone, optionally applying the Rust `ocsf_derive` + `ocsf_cast` + `unmapped`
+/// spill post-pass when `ocsf_auto_normalize` is enabled.
+pub fn execute_vrl_on_sample_normalized(
+    program: &Program,
+    raw_sample: &str,
+    contract: &OcsfContract,
+    ocsf_auto_normalize: bool,
+) -> Result<Value, String> {
+    execute_vrl_on_sample_normalized_with_hints(
+        program,
+        raw_sample,
+        contract,
+        ocsf_auto_normalize,
+        crate::ocsf_normalize::OcsfNormalizeHints::default(),
+    )
+}
+
+/// Variant of [`execute_vrl_on_sample_normalized`] forwarding optional parser-header
+/// `vendor_name`/`product_name` hints so verification matches `nano-spool` runtime normalization.
+pub fn execute_vrl_on_sample_normalized_with_hints(
+    program: &vrl::compiler::Program,
+    raw_sample: &str,
+    contract: &OcsfContract,
+    ocsf_auto_normalize: bool,
+    hints: crate::ocsf_normalize::OcsfNormalizeHints<'_>,
+) -> std::result::Result<Value, String> {
+    let mut out = execute_vrl_on_sample(program, raw_sample)?;
+    if ocsf_auto_normalize {
+        crate::ocsf_normalize::normalize_ocsf_event_in_place_with_hints(
+            &mut out,
+            contract,
+            crate::ocsf_normalize::OcsfNormalizeOptions::all(),
+            hints,
+        );
+    }
+    Ok(out)
+}
+
 /// Run the full 5-Gate Verification Harness with default coverage threshold (`0.55`)
 /// against the embedded [`OcsfContract::global()`].
 pub fn verify_parser(
@@ -362,6 +401,33 @@ pub(crate) fn failed_compile_verification_report(
     });
     report.counterexample_diff = build_counterexample_diff(&report, &[]);
     report
+}
+
+/// Run the full 5-Gate Verification Harness against `contract` with optional
+/// `ocsf_auto_normalize` post-VRL normalization (`ocsf_derive` + `ocsf_cast` + `unmapped` spill).
+pub fn verify_parser_with_contract_and_auto_normalize(
+    profile: &FeedProfile,
+    ir: &OcsfParserIr,
+    parser_vrl: &str,
+    samples: &[String],
+    min_coverage: f64,
+    contract: &OcsfContract,
+    ocsf_auto_normalize: bool,
+) -> VerificationReport {
+    let compiled = match compile_vrl_safe(parser_vrl) {
+        Ok(c) => c,
+        Err(formatted) => return failed_compile_verification_report(samples.len(), &formatted),
+    };
+    verify_compiled_parser_with_contract_and_outputs_opts(
+        &compiled,
+        profile,
+        ir,
+        samples,
+        min_coverage,
+        contract,
+        ocsf_auto_normalize,
+    )
+    .0
 }
 
 /// Internal variant returning both the [`VerificationReport`] and the evaluated per-sample JSON
@@ -618,6 +684,20 @@ pub(crate) fn verify_compiled_parser_with_contract_and_outputs(
     min_coverage: f64,
     contract: &OcsfContract,
 ) -> (VerificationReport, Vec<Value>) {
+    verify_compiled_parser_with_contract_and_outputs_opts(
+        compiled, profile, ir, samples, min_coverage, contract, false,
+    )
+}
+
+pub(crate) fn verify_compiled_parser_with_contract_and_outputs_opts(
+    compiled: &CompiledVrl,
+    profile: &FeedProfile,
+    ir: &OcsfParserIr,
+    samples: &[String],
+    min_coverage: f64,
+    contract: &OcsfContract,
+    ocsf_auto_normalize: bool,
+) -> (VerificationReport, Vec<Value>) {
     let mut report = VerificationReport {
         samples_tested: samples.len(),
         gate1_compile_ok: true,
@@ -638,8 +718,19 @@ pub(crate) fn verify_compiled_parser_with_contract_and_outputs(
     let mut intentional_base_flags: Vec<bool> = vec![false; samples.len()];
     let mut first_runtime_err: Option<String> = None;
 
+    let norm_hints = crate::ocsf_normalize::OcsfNormalizeHints {
+        vendor_name: (!ir.vendor_name.trim().is_empty()).then_some(ir.vendor_name.as_str()),
+        product_name: (!ir.product_name.trim().is_empty()).then_some(ir.product_name.as_str()),
+    };
+
     for (idx, raw) in samples.iter().enumerate() {
-        match execute_vrl_on_sample(&compiled.program, raw) {
+        match execute_vrl_on_sample_normalized_with_hints(
+            &compiled.program,
+            raw,
+            contract,
+            ocsf_auto_normalize,
+            norm_hints,
+        ) {
             Ok(out) => {
                 let class_uid = extract_u32(&out, "class_uid");
                 if let Some(uid) = class_uid {
@@ -775,7 +866,13 @@ pub(crate) fn verify_compiled_parser_with_contract_and_outputs(
     }
 
     // Execute injected garbage payload to verify Base Event fallback.
-    let garbage_output = match execute_vrl_on_sample(&compiled.program, GARBAGE_INJECTION_PAYLOAD) {
+    let garbage_output = match execute_vrl_on_sample_normalized_with_hints(
+        &compiled.program,
+        GARBAGE_INJECTION_PAYLOAD,
+        contract,
+        ocsf_auto_normalize,
+        norm_hints,
+    ) {
         Ok(out) => {
             let class_is_base = extract_u32(&out, "class_uid") == Some(0);
             let raw_non_empty = out

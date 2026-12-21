@@ -123,5 +123,27 @@ describe('sender templates', () => {
       expect(rendered).toContain('https://siem.example/v1/direct-ocsf');
       expect(rendered).toContain('nit_ocsf');
     }
+
+    // The curl test snippet uses a live POSIX epoch-ms timestamp (never a stale hardcoded
+    // 2023 epoch that triggers clock-skew clamping) and expands to valid OCSF 1.10.0 JSON.
+    const curlTpl = SENDER_TEMPLATES.find((t) => t.id === 'curl-direct-ocsf')!;
+    const renderedCurl = renderSenderTemplate(curlTpl, values);
+    expect(renderedCurl).toContain('"time":\'"$(date +%s)000"\'');
+    expect(renderedCurl).not.toContain('1700000000000');
+    const dataMatch = renderedCurl.match(/-d '(.+)'$/m);
+    expect(dataMatch).not.toBeNull();
+    const expandedJson = dataMatch![1].replace(`'"$(date +%s)000"'`, String(Date.now()));
+    const parsed = JSON.parse(expandedJson);
+    expect(parsed).toMatchObject({
+      class_uid: 0,
+      category_uid: 0,
+      activity_id: 0,
+      type_uid: 0,
+      severity_id: 1,
+      metadata: { version: '1.10.0' },
+      message: 'hello direct ocsf',
+    });
+    expect(typeof parsed.time).toBe('number');
+    expect(parsed.time).toBeGreaterThan(1_700_000_000_000);
   });
 });

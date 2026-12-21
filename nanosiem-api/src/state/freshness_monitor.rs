@@ -64,6 +64,7 @@ const MONITOR_SOURCE: &str = "freshness_monitor";
 /// Bounded `LEFT JOIN LATERAL` query for custom enrichment freshness & trailing failures.
 /// Uses index seeks on `custom_enrichment_runs(enrichment_id)` per enabled enrichment
 /// instead of scanning the entire run history table across multiple full-table CTEs.
+#[cfg(feature = "enterprise")]
 pub(crate) const CUSTOM_ENRICHMENT_FRESHNESS_SQL: &str = r#"
 SELECT e.id,
        e.name,
@@ -818,6 +819,7 @@ async fn collect_platform_feeds(
     Ok(platform_ioc_last_success)
 }
 
+#[cfg(feature = "enterprise")]
 #[derive(sqlx::FromRow)]
 struct CustomEnrichmentFreshnessRow {
     id: Uuid,
@@ -832,6 +834,7 @@ struct CustomEnrichmentFreshnessRow {
     consecutive_failures: i32,
 }
 
+#[cfg(feature = "enterprise")]
 async fn collect_custom_enrichments(
     pool: &PgPool,
     sla_config: &FeedSlaConfig,
@@ -889,6 +892,16 @@ async fn collect_custom_enrichments(
     feeds.retain(|k, _| !k.starts_with("custom_enrichment:") || live_ids.contains(k));
     global_feed_freshness_tracker().remove_stale_with_prefix("custom_enrichment:", &live_ids);
     Ok(true)
+}
+
+#[cfg(not(feature = "enterprise"))]
+async fn collect_custom_enrichments(
+    _pool: &PgPool,
+    _sla_config: &FeedSlaConfig,
+    _now: DateTime<Utc>,
+    _feeds: &mut BTreeMap<String, FeedRecord>,
+) -> Result<bool, sqlx::Error> {
+    Ok(false)
 }
 
 #[derive(sqlx::FromRow)]
@@ -1012,6 +1025,7 @@ async fn collect_and_prune_auth_circuit_resources(pool: &PgPool) -> LiveAuthCirc
         }
     }
 
+    #[cfg(feature = "enterprise")]
     if let Ok(true) = table_exists(pool, "public.custom_enrichments").await {
         if let Ok(ids) = sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM custom_enrichments WHERE enabled = TRUE AND enrichment_type = 'data'",
@@ -1028,6 +1042,7 @@ async fn collect_and_prune_auth_circuit_resources(pool: &PgPool) -> LiveAuthCirc
         }
     }
 
+    #[cfg(feature = "enterprise")]
     if let Ok(true) = table_exists(pool, "public.integration_instances").await {
         if let Ok(ids) = sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM integration_instances WHERE enabled = TRUE",
@@ -1103,6 +1118,7 @@ async fn collect_and_prune_auth_circuit_resources(pool: &PgPool) -> LiveAuthCirc
         }
     }
 
+    #[cfg(feature = "enterprise")]
     if let Ok(true) = table_exists(pool, "public.soar_connections").await {
         if let Ok(ids) = sqlx::query_scalar::<_, Uuid>("SELECT id FROM soar_connections")
             .fetch_all(pool)
@@ -1292,6 +1308,7 @@ async fn collect_credential_expiry_targets(
     }
 
     // 3. Enterprise Agent Lane bearer tokens (unrevoked, not yet expired/dropped)
+    #[cfg(feature = "enterprise")]
     match table_exists(pool, "public.agentlane_tokens").await {
         Ok(true) => match sqlx::query_as::<_, NamedExpiryRow>(
             "SELECT id, name, created_at, expires_at FROM agentlane_tokens WHERE revoked_at IS NULL AND expired_at IS NULL",
@@ -1430,6 +1447,7 @@ pub(crate) fn extract_config_expires_at(config: &serde_json::Value) -> Option<Da
 ///    monthly, and arbitrary crons without false alerts.
 /// 3. Legacy `refresh_interval_hours` / `interval_hours` fallback
 ///    (`max(default_sla_secs, 2 * hours)`).
+#[cfg(any(feature = "enterprise", test))]
 fn extract_custom_enrichment_sla_override(
     config: &serde_json::Value,
     default_sla_secs: u64,
@@ -1462,6 +1480,7 @@ fn extract_custom_enrichment_sla_override(
 
 /// Compute the wait (in seconds) from `anchor` (typically `last_success_at`) until
 /// the very next scheduled execution of a 5-field or 6-field cron expression.
+#[cfg(any(feature = "enterprise", test))]
 fn cron_next_run_gap_secs(expression: &str, anchor: DateTime<Utc>) -> Option<u64> {
     use std::str::FromStr;
 
@@ -1659,6 +1678,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "enterprise")]
     #[test]
     fn custom_enrichment_query_uses_bounded_lateral_joins_not_full_table_ctes() {
         assert!(

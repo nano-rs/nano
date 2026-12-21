@@ -371,7 +371,12 @@ pub(crate) async fn evaluate_and_gate_auto_heal_candidate(
     }
 
     // 2. Verified `pivt_auto_migrate` path (strict fail-closed).
+    //    Zero-impact non-AI guard: if no AI / pivt provider is configured in this
+    //    deployment, skip AI auto-migration cleanly and fall through to human
+    //    `pending_review` staging identically to `review_required`.
     if matches!(route, GuardedAutoHealRoute::AttemptPivtAutoMigrate) {
+        let (pivt_ready, pivt_reason) = is_pivt_migration_ready(state).await;
+        if pivt_ready {
         // Deduplicate against an identical pending_review proposal that already failed
         // closed under pivt auto-migration so repeated ticks don't spam proposals or burn LLM calls.
         if let Some(ref existing) = existing_match {
@@ -420,7 +425,6 @@ pub(crate) async fn evaluate_and_gate_auto_heal_candidate(
         )
         .await?;
 
-        let (pivt_ready, pivt_reason) = is_pivt_migration_ready(state).await;
         let system_scope = ScopeSet::unrestricted();
         let mut migrated_items = Vec::with_capacity(items.len());
         let mut failed_migrations = 0usize;
@@ -566,6 +570,7 @@ pub(crate) async fn evaluate_and_gate_auto_heal_candidate(
             failed_migrations,
             reason,
         });
+        }
     }
 
     // 3. Stage-for-review path (`review_required`, incomplete diff, unparseable/SQL items,
@@ -760,40 +765,54 @@ pub(crate) async fn finalize_auto_promoted_proposal(
     )
     .await;
 
-    if updated.breaking_count > 0 || updated.beneficial_count > 0 {
-        let items = repo::get_proposal_with_items(&state.pool, tenant_id, proposal_id)
+    let items = if updated.breaking_count > 0 || updated.beneficial_count > 0 {
+        repo::get_proposal_with_items(&state.pool, tenant_id, proposal_id)
             .await
             .ok()
             .flatten()
             .map(|(_, items)| items)
-            .unwrap_or_default();
-        let (kind, title, message) = if updated.breaking_count > 0 {
-            (
-                "proposal_auto_promoted_with_impact",
-                format!(
-                    "Parser `{}` auto-promoted ({} impacted)",
-                    updated.parser_name, updated.breaking_count
-                ),
-                format!(
-                    "Auto-heal promoted `{}` under auto_promote_notify with {} breaking downstream query item(s) requiring follow-up.",
-                    updated.parser_name, updated.breaking_count
-                ),
-            )
-        } else {
-            (
-                "proposal_auto_promoted_beneficial",
-                format!(
-                    "Parser `{}` updated ({} unblocked)",
-                    updated.parser_name, updated.beneficial_count
-                ),
-                format!(
-                    "Auto-heal updated `{}` with zero breaking changes, unblocking {} downstream query item(s).",
-                    updated.parser_name, updated.beneficial_count
-                ),
-            )
-        };
-        repo::notify_proposal_event(&state.pool, &updated, &items, kind, title, message).await;
-    }
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let rev_suffix = promoted_revision
+        .map(|r| format!(" (rev {r})"))
+        .unwrap_or_default();
+    let (kind, title, message) = if updated.breaking_count > 0 {
+        (
+            "proposal_auto_promoted_with_impact",
+            format!(
+                "Parser `{}` auto-promoted ({} impacted)",
+                updated.parser_name, updated.breaking_count
+            ),
+            format!(
+                "Auto-heal promoted `{}`{} under auto_promote_notify with {} breaking downstream query item(s) requiring follow-up.",
+                updated.parser_name, rev_suffix, updated.breaking_count
+            ),
+        )
+    } else if updated.beneficial_count > 0 {
+        (
+            "proposal_auto_promoted_beneficial",
+            format!(
+                "Parser `{}` updated ({} unblocked)",
+                updated.parser_name, updated.beneficial_count
+            ),
+            format!(
+                "Auto-heal updated `{}`{} with zero breaking changes, unblocking {} downstream query item(s).",
+                updated.parser_name, rev_suffix, updated.beneficial_count
+            ),
+        )
+    } else {
+        (
+            "proposal_auto_promoted_clean",
+            format!("Parser `{}` auto-updated by Etch", updated.parser_name),
+            format!(
+                "Etch auto-healed and promoted `{}`{} with zero breaking downstream impact.",
+                updated.parser_name, rev_suffix
+            ),
+        )
+    };
+    repo::notify_proposal_event(&state.pool, &updated, &items, kind, title, message).await;
 
     Ok(())
 }

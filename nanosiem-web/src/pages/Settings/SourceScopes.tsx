@@ -40,6 +40,7 @@ import { usePivtPage } from '@/contexts/pivt-page';
 import {
   api,
   EVERYONE_GROUP_ID,
+  EVERYONE_GROUP_TYPEID,
   type RestrictedSource,
   type SourceScopeGrant,
   type GroupDetail,
@@ -68,7 +69,7 @@ import { formatUTC } from '@/lib/date-utils';
 import { Term } from '@/components/ui/term';
 
 function isEveryone(groupId: string): boolean {
-  return groupId === EVERYONE_GROUP_ID;
+  return groupId === EVERYONE_GROUP_TYPEID || groupId === EVERYONE_GROUP_ID;
 }
 
 // ---------------------------------------------------------------------------

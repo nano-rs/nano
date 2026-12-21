@@ -267,12 +267,33 @@ pub async fn remove_all_imported(
     // `detections:delete`. Enforced before the imports are loaded so a denied
     // caller learns nothing about how many targets exist.
     ensure_target_effects(&auth, &[TargetEffect::DetectionDelete])?;
+    // Fail closed immediately if caller carries a malformed/conflicting tenant claim.
+    ensure_remove_all_targets_authorized(&auth, std::iter::empty())?;
 
     let service = get_rule_repo_service(&state)?;
     let repo = service.get_repository(*id).await?;
 
     // Get all imports for this repository
     let imports = service.get_imports_for_repository(*id).await?;
+
+    // Pass 1 (preflight): load ALL target detection rules' tags and enforce
+    // tenant-scope ownership on EVERY target BEFORE deleting or archiving a
+    // single rule, so a mixed batch containing even one out-of-scope rule fails
+    // closed with 403 Forbidden.
+    if !imports.is_empty() {
+        let rule_ids: Vec<uuid::Uuid> = imports.iter().map(|i| i.detection_rule_id).collect();
+        let target_tags: Vec<Vec<String>> = sqlx::query_scalar(
+            "SELECT COALESCE(tags, '{}'::text[]) FROM detection_rules WHERE id = ANY($1)",
+        )
+        .bind(&rule_ids)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| ApiError::InternalError(format!("Failed to load imported rule tags: {e}")))?;
+        ensure_remove_all_targets_authorized(
+            &auth,
+            target_tags.iter().map(|tags| tags.as_slice()),
+        )?;
+    }
 
     let mut removed = 0usize;
     let mut failed = Vec::new();
@@ -359,4 +380,119 @@ async fn archive_rule_for_nano_batch(
         return Err(DetectionError::RuleNotFound(id));
     }
     Ok(())
+}
+
+/// Fail-closed preflight across every target detection rule in `remove_all_imported`
+/// BEFORE any deletion or archive executes.
+fn ensure_remove_all_targets_authorized<'a, I>(
+    auth: &AuthContext,
+    target_tags: I,
+) -> Result<(), ApiError>
+where
+    I: IntoIterator<Item = &'a [String]>,
+{
+    if auth.explicit_tenant_id().as_deref() == Some(nanosiem_core::auth::INVALID_TENANT_SENTINEL) {
+        return Err(ApiError::Forbidden(
+            nanosiem_core::auth::RuleTenantTagError::InvalidCallerTenant.to_string(),
+        ));
+    }
+    for tags in target_tags {
+        crate::handlers::detections::crud::ensure_caller_can_mutate_rule_scope(auth, tags)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanosiem_core::auth::token::{DEFAULT_TOKEN_AUDIENCE, DEFAULT_TOKEN_ISSUER};
+    use nanosiem_core::auth::TokenClaims;
+    use uuid::Uuid;
+
+    fn test_auth(roles: &[&str], perms: &[&str]) -> AuthContext {
+        AuthContext::from_jwt(TokenClaims {
+            sid: None,
+            iss: DEFAULT_TOKEN_ISSUER.to_string(),
+            aud: DEFAULT_TOKEN_AUDIENCE.to_string(),
+            sub: Uuid::now_v7(),
+            roles: roles.iter().map(|r| (*r).to_string()).collect(),
+            permissions: perms.iter().map(|p| (*p).to_string()).collect(),
+            exp: i64::MAX,
+            iat: 0,
+            jti: Uuid::now_v7(),
+            purpose: "access".to_string(),
+        })
+    }
+
+    #[test]
+    fn remove_all_imported_preflight_rejects_whole_batch_on_any_out_of_scope_rule() {
+        let acme = test_auth(
+            &["tenant:acme"],
+            &[
+                permissions::RULE_REPOSITORIES_MANAGE,
+                permissions::DETECTIONS_DELETE,
+            ],
+        );
+        let unscoped_editor = test_auth(
+            &["editor"],
+            &[
+                permissions::RULE_REPOSITORIES_MANAGE,
+                permissions::DETECTIONS_DELETE,
+            ],
+        );
+        let platform_admin = test_auth(
+            &["admin"],
+            &[
+                permissions::RULE_REPOSITORIES_MANAGE,
+                permissions::DETECTIONS_DELETE,
+                permissions::SETTINGS_SYSTEM,
+            ],
+        );
+        let bad_caller = test_auth(
+            &["tenant:acme", "tenant:globex"],
+            &[permissions::SETTINGS_SYSTEM, permissions::DETECTIONS_DELETE],
+        );
+
+        let acme_rule = vec!["nano".to_string(), "tenant:acme".to_string()];
+        let victim_rule = vec!["nano".to_string(), "tenant:victim".to_string()];
+        let unpinned_rule = vec!["nano".to_string()];
+
+        assert!(ensure_remove_all_targets_authorized(&acme, [acme_rule.as_slice()]).is_ok());
+        assert!(matches!(
+            ensure_remove_all_targets_authorized(
+                &acme,
+                [acme_rule.as_slice(), victim_rule.as_slice()]
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            ensure_remove_all_targets_authorized(
+                &acme,
+                [acme_rule.as_slice(), unpinned_rule.as_slice()]
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(ensure_remove_all_targets_authorized(&unscoped_editor, [unpinned_rule.as_slice()])
+            .is_ok());
+        assert!(matches!(
+            ensure_remove_all_targets_authorized(
+                &unscoped_editor,
+                [unpinned_rule.as_slice(), victim_rule.as_slice()]
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(ensure_remove_all_targets_authorized(
+            &platform_admin,
+            [
+                acme_rule.as_slice(),
+                victim_rule.as_slice(),
+                unpinned_rule.as_slice(),
+            ]
+        )
+        .is_ok());
+        assert!(matches!(
+            ensure_remove_all_targets_authorized(&bad_caller, std::iter::empty()),
+            Err(ApiError::Forbidden(_))
+        ));
+    }
 }

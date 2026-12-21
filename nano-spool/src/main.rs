@@ -2900,6 +2900,29 @@ async fn async_main() -> Result<()> {
                                 });
                             server_cfg.fdr_lookups_handler = Some(fdr_handler);
                         }
+                        // Wire `POST /internal/wal/ingest-batch` on Multi-VM `--role ingest`
+                        // nodes to force an immediate object-store + catalog segment flush via
+                        // `MultiVmIngestFlusher::flush_ready(true)` BEFORE acking DO-WAL batches.
+                        {
+                            let mv_flusher = Arc::clone(&flusher);
+                            let wal_flush_handler: nano_spool::ingest::WalFlushNowHandler =
+                                Arc::new(move || {
+                                    let flusher_cl = Arc::clone(&mv_flusher);
+                                    Box::pin(async move {
+                                        flusher_cl
+                                            .flush_ready(true)
+                                            .await
+                                            .map_err(|err| format!("{err:#}"))
+                                    })
+                                });
+                            server_cfg.wal_flush_handler = Some(wal_flush_handler);
+                            let mv_flusher_gen = Arc::clone(&flusher);
+                            server_cfg.wal_commit_gen_probe =
+                                Some(Arc::new(move || mv_flusher_gen.commit_generation()));
+                            if !eff_cold_tier.prefix.trim().is_empty() {
+                                server_cfg.wal_cold_tier_prefix = Some(eff_cold_tier.prefix.clone());
+                            }
+                        }
                         // Round 3 #7: physical GDPR erasure on a multi-VM ingest node (its buffer
                         // and WAL, then the tenant's segments in the shared object store).
                         {
@@ -4915,7 +4938,7 @@ fn execute_cli_reparse(
             }
         }
         if let Some(tid) = target_tenant {
-            if entry.tenant_id != tid {
+            if !entry.tenant_id.eq_ignore_ascii_case(tid) {
                 continue;
             }
         }
@@ -4988,6 +5011,13 @@ fn execute_cli_reparse(
                     updated_records.push(orig);
                     continue;
                 }
+            }
+            // Direct OCSF events (`POST /v1/direct-ocsf`) are already OCSF-normalized upstream and
+            // must not be overwritten by CLI VRL reparse.
+            if nano_spool::types::is_direct_ocsf_marked_payload(&orig.payload) {
+                report.rows_unchanged = report.rows_unchanged.saturating_add(1);
+                updated_records.push(orig);
+                continue;
             }
 
             let raw_text = orig
@@ -5408,6 +5438,91 @@ mod tests {
             .segments
             .iter()
             .any(|s| s.segment_id == "seg_a_t2" && s.class_uid == 0));
+    }
+
+    #[test]
+    fn cli_reparse_skips_direct_ocsf_marked_base_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let t1 = 1_797_700_000_000i64;
+        let payload = serde_json::json!({
+            "class_uid": 0,
+            "category_uid": 0,
+            "activity_id": 0,
+            "type_uid": 0,
+            "severity_id": 3,
+            "time": t1,
+            "device": { "hostname": "edge-cli-01" },
+            "metadata": { "version": "1.10.0", "log_source": "vendor_cli" },
+            "message": "direct base cli event",
+            "unmapped": {
+                "vendor_tag": "KEEPME",
+                "_nano_direct_ocsf": true
+            }
+        });
+        let rec = nano_spool::types::OcsfRecord {
+            id: nano_spool::types::mint_uuidv8(t1, 0, 0, 555),
+            event_time_ms: t1,
+            ingest_time_ms: t1 + 5,
+            class_uid: 0,
+            ocsf_version: nano_spool::types::OcsfVersion::V1_10,
+            source_type_id: nano_spool::ingest::deterministic_source_type_id("vendor_cli"),
+            source_type: "vendor_cli".to_string(),
+            payload: payload.clone(),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        let coord = ManifestCoordinator::open(data_dir).unwrap();
+        let fname = "seg_direct_c0.seg".to_string();
+        let seg_path = data_dir.join(&fname);
+        let cfg = WriterConfig {
+            segment_id: "seg_direct_c0".to_string(),
+            tenant_id: "acme".to_string(),
+            logical_path: Some(seg_path.to_string_lossy().into_owned()),
+            ..WriterConfig::default()
+        };
+        let (meta, _) = write_segment_atomic_with_sidecar(&seg_path, vec![rec], cfg).unwrap();
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, fname, "l0"), None)
+            .unwrap();
+        coord.checkpoint().unwrap();
+
+        let reg = ParserRegistry::new();
+        let vrl = ".class_uid = 4001\n.category_uid = 4\n.activity_id = 1\n.type_uid = 400101";
+        reg.hot_swap_compiled_parser_with_metadata(
+            "vendor_cli_ocsf",
+            nano_spool::ingest::registry::compile_vrl(vrl).unwrap(),
+            vrl.len(),
+            "1.10.0",
+            &["vendor_cli".to_string()],
+            None,
+            nano_spool::ingest::HotSwapParserMetadata {
+                tenant_scope: Some("acme".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let filter = ReparseCliFilter {
+            source_type: Some("vendor_cli".to_string()),
+            class_uid: Some(0),
+            tenant_id: Some("acme".to_string()),
+            fingerprint: None,
+            from_ms: None,
+            to_ms: None,
+            dry_run: false,
+            gc_grace_secs: 0,
+        };
+        let rep = execute_cli_reparse(data_dir, &reg, &filter).unwrap();
+        assert_eq!(rep.rows_reparsed, 0);
+        assert_eq!(rep.rows_reclassified, 0);
+        assert_eq!(rep.rows_unchanged, 1);
+
+        let reader = SegmentReader::open_local(&seg_path).unwrap();
+        let recs = read_all_records_from_segment(&reader).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].class_uid, 0);
+        assert_eq!(recs[0].payload["device"]["hostname"], serde_json::json!("edge-cli-01"));
+        assert_eq!(recs[0].payload["unmapped"]["vendor_tag"], serde_json::json!("KEEPME"));
     }
 
     #[test]

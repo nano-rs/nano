@@ -4,6 +4,29 @@
 
 ### Changed
 
+- **Change in behavior — Full-lifecycle autonomous SOC defaults (AI-configured deployments):**
+  Deployments with a configured AI provider now run the full autonomous SOC loop out of the box
+  instead of requiring separate opt-ins across each subsystem:
+  - **Hunts:** New and untouched default hunts now open cases directly on verified reviewer
+    escalations (`escalation_mode = 'case'`, `judge_escalation_enabled = true`, day-1
+    `judge_escalation_calibration_gate = false` with full citation verification and live
+    calibration telemetry) and enable hunt-authored live agent detections
+    (`agent_detections_enabled = true`). Operators can still switch any hunt to `notify`/`off` or
+    opt into the strict 20-sample / 90% precision calibration gate via
+    `POST /api/hunts/{id}/escalation-mode`.
+  - **Auto-Tuning:** Detection rules with auto-tuning enabled now default to
+    `auto_apply_enabled = true` (retaining validation proof, true-positive preservation,
+    critical-rule protection, 7-day auto-revert, and notification-bell alerts). Toggle per-rule in
+    Rule Editor or globally in **Settings → AI Tuning**.
+  - **Case Auto-Investigation:** `case_auto_investigate_enabled` now defaults to `true` so new
+    cases are automatically triaged into their case notebook. Toggle in **Settings → Cases**.
+  - **nano/etch Auto-Heal:** Defaults now enable configured AI synthesis
+    (`etch_auto_heal_use_ai = true`) and verified `pivt` auto-migration for breaking parser drift
+    (`etch_auto_heal_impact_policy = 'pivt_auto_migrate'`, `etch_auto_heal_pivt_auto_migrate = true`).
+    Toggle in **Settings → Parser Auto-Heal**.
+  - **Zero impact when AI is not configured:** All autonomous loops check AI provider availability
+    before executing. Deployments without an AI provider continue to operate identically with no
+    errors, no background AI retries, and `$0` deterministic offline Etch synthesis.
 - nanostore: all query engines now share one set of comparison rules (numbers compare as
   numbers, text ignores case, lists match any element), and regular expressions are
   case-insensitive by default; write `(?-i)` for a case-sensitive match. See

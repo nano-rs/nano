@@ -40,6 +40,7 @@ const BAD_IP: &str = "198.51.100.66";
 struct Env {
     server: IngestServerHandle,
     pipeline: LiveIngestHandle,
+    registry: Arc<ParserRegistry>,
     tokens: Arc<DynamicIngestTokenStore>,
     pause: Arc<IngestPauseGate>,
     client: reqwest::Client,
@@ -147,8 +148,15 @@ if .activity_id == 99 {
         ..IngestServerConfig::for_unauthenticated_tests()
     };
     configure(&mut config);
-    let server = serve_with_config("127.0.0.1:0".parse().unwrap(), registry, None, config).await.unwrap();
-    Env { server, pipeline, tokens, pause, client: reqwest::Client::new(), dir }
+    let server = serve_with_config(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&registry),
+        None,
+        config,
+    )
+    .await
+    .unwrap();
+    Env { server, pipeline, registry, tokens, pause, client: reqwest::Client::new(), dir }
 }
 
 fn event(marker: &str) -> Value {
@@ -175,8 +183,8 @@ impl Env {
         read(self.post(token, body)).await
     }
 
-    /// Flushes and searches as `tenant` would.
-    fn search(&self, tenant: &str, marker: &str) -> Vec<Value> {
+    /// Flushes and executes an nPL query on Gear 1 (default engine) under `scope`.
+    fn query_npl(&self, npl: &str, scope: &RbacScope) -> Vec<Value> {
         self.pipeline.flush_now().unwrap();
         let store = LiveOcsfStore::open(self.dir.path()).unwrap();
         let readers: Vec<_> = store
@@ -184,11 +192,29 @@ impl Env {
             .iter()
             .map(|s| store.get_or_open_reader(&s.file_name).unwrap())
             .collect();
-        let scope = RbacScope { tenant_id: Some(tenant.to_string()), ..RbacScope::default() };
+        let (res, _) = QueryEngine::default().execute_npl(npl, &readers, scope).unwrap();
+        res.rows.iter().map(|r| serde_json::to_value(r).unwrap()).collect()
+    }
+
+    /// Flushes and executes an nPL query FORCED onto Gear 2 DuckDB under `scope`.
+    fn query_npl_gear2(&self, npl: &str, scope: &RbacScope) -> Vec<Value> {
+        self.pipeline.flush_now().unwrap();
+        let store = LiveOcsfStore::open(self.dir.path()).unwrap();
+        let readers: Vec<_> = store
+            .manifest_segments()
+            .iter()
+            .map(|s| store.get_or_open_reader(&s.file_name).unwrap())
+            .collect();
         let (res, _) = QueryEngine::default()
-            .execute_npl(&format!(r#"message="{marker}""#), &readers, &scope)
+            .execute_npl_forced_gear2(npl, &readers, scope)
             .unwrap();
         res.rows.iter().map(|r| serde_json::to_value(r).unwrap()).collect()
+    }
+
+    /// Flushes and searches as `tenant` would.
+    fn search(&self, tenant: &str, marker: &str) -> Vec<Value> {
+        let scope = RbacScope { tenant_id: Some(tenant.to_string()), ..RbacScope::default() };
+        self.query_npl(&format!(r#"message="{marker}""#), &scope)
     }
 
     fn one(&self, marker: &str) -> Value {
@@ -199,9 +225,15 @@ impl Env {
 }
 
 async fn read(req: reqwest::RequestBuilder) -> (u16, Value) {
+    let (status, _, body) = read_with_headers(req).await;
+    (status, body)
+}
+
+async fn read_with_headers(req: reqwest::RequestBuilder) -> (u16, reqwest::header::HeaderMap, Value) {
     let resp = req.send().await.unwrap();
     let status = resp.status().as_u16();
-    (status, resp.json().await.unwrap_or(Value::Null))
+    let headers = resp.headers().clone();
+    (status, headers, resp.json().await.unwrap_or(Value::Null))
 }
 
 fn gzip(data: &[u8]) -> Vec<u8> {
@@ -647,4 +679,931 @@ async fn p2_03_direct_ocsf_idempotency_retry_preserves_partial_outcome_across_re
     .await;
     assert_eq!(st_ok, 200, "{resp_ok}");
     assert_eq!(resp_ok["deduplicated"], true, "{resp_ok}");
+}
+
+fn base_event(marker: &str, log_source: &str) -> Value {
+    json!({
+        "class_uid": 0,
+        "category_uid": 0,
+        "activity_id": 0,
+        "type_uid": 0,
+        "severity_id": 1,
+        "time": chrono::Utc::now().timestamp_millis() - 1_000,
+        "metadata": { "version": "1.10.0", "log_source": log_source },
+        "message": marker,
+        "unmapped": {
+            "vendor_tag": format!("tag-{marker}"),
+            "_fingerprint": "vendor-device-fp",
+        }
+    })
+}
+
+fn ocsf_event_for_class(class_uid: u32, marker: &str, log_source: &str) -> Value {
+    let category_uid = if class_uid == 0 {
+        0
+    } else {
+        (class_uid % 100_000) / 1_000
+    };
+    let activity_id = if class_uid == 0 { 0 } else { 1 };
+    json!({
+        "class_uid": class_uid,
+        "category_uid": category_uid,
+        "activity_id": activity_id,
+        "type_uid": class_uid * 100 + activity_id,
+        "severity_id": 1,
+        "time": chrono::Utc::now().timestamp_millis() - 1_000,
+        "metadata": { "version": "1.10.0", "log_source": log_source },
+        "message": marker,
+        "unmapped": { "marker_key": marker }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn base_event_flows_end_to_end_through_wal_gear1_gear2_tier0_and_rbac() {
+    use nano_spool::ingest::deterministic_source_type_id;
+    use nano_spool::query::resolve_by_uuidv8_over_segments;
+
+    let env = start().await;
+
+    // Register a Tier-0 detection rule targeting Base Events (`class_uid=0`).
+    let rules = json!([{
+        "rule_id": 42,
+        "rule_uid": "r42-base",
+        "name": "base_event_probe",
+        "severity": "medium",
+        "npl_query": "class_uid=0 message=\"base-tier0-hit\"",
+    }]);
+    let base = env.server.base_url();
+    assert_eq!(
+        read(env.client.put(format!("{base}/internal/detections/tier0/rules")).json(&rules))
+            .await
+            .0,
+        200
+    );
+
+    // Register a deliberately failing tenant pipeline on `broken_pipe` so we verify genuine
+    // pipeline failures STILL quarantine while healthy Base Events do NOT.
+    env.registry
+        .hot_swap_pipeline_parser(
+            TENANT,
+            "broken_pipe",
+            compile_vrl("abort").unwrap(),
+            5,
+            None,
+            "1.10.0",
+            &["broken_pipe".to_string()],
+        )
+        .unwrap();
+
+    // 1. Direct Base Event via default `direct_ocsf` token (`skip_pipelines=true`).
+    let (st1, hdr1, r1) = read_with_headers(
+        env.post(DIRECT, base_event("base-tier0-hit", "tenzir_base").to_string()),
+    )
+    .await;
+    assert_eq!(st1, 200, "{r1}");
+    assert_eq!(r1["accepted"], 1, "{r1}");
+    assert_eq!(r1["rejected"], 0, "{r1}");
+    assert_eq!(r1["unknown_quarantined"], 0, "{r1}");
+    assert!(hdr1.get("x-nano-rejected-events").is_none());
+
+    // 2. Direct Base Event via `DIRECT_FULL` (`skip_pipelines=false`) carrying vendor
+    //    `unmapped._fingerprint` on a healthy pipeline (`edge_fw`) -> MUST NOT falsely quarantine!
+    let (st2, _, r2) = read_with_headers(
+        env.post(DIRECT_FULL, base_event("base-full-clean", "edge_fw").to_string()),
+    )
+    .await;
+    assert_eq!(st2, 200, "{r2}");
+    assert_eq!(r2["accepted"], 1, "{r2}");
+    assert_eq!(r2["unknown_quarantined"], 0, "clean Base Event must not be flagged quarantined: {r2}");
+
+    // 3. Direct Base Event via `DIRECT_BOUND` (`bound_feed`).
+    let (st3, _, r3) = read_with_headers(
+        env.post(DIRECT_BOUND, base_event("base-bound-ev", "ignored_src").to_string()),
+    )
+    .await;
+    assert_eq!(st3, 200, "{r3}");
+    assert_eq!(r3["accepted"], 1, "{r3}");
+    assert_eq!(r3["unknown_quarantined"], 0, "{r3}");
+
+    // 4. Genuine pipeline failure (`abort`) on `broken_pipe` STILL counts as quarantined.
+    let (st4, _, r4) = read_with_headers(
+        env.post(DIRECT_FULL, base_event("base-pipe-fail", "broken_pipe").to_string()),
+    )
+    .await;
+    assert_eq!(st4, 200, "{r4}");
+    assert_eq!(r4["accepted"], 1, "{r4}");
+    assert_eq!(r4["unknown_quarantined"], 1, "genuine pipeline failure must still quarantine: {r4}");
+
+    // Registry unknown_quarantined_events (auto-forge quarantine) must stay 0.
+    assert_eq!(env.registry.stats().unknown_quarantined_events, 0);
+
+    // Tier-0 real-time detection fired on the `class_uid=0` Base Event.
+    let (_, signals) = read(env.client.get(format!("{base}/internal/detections/tier0/signals"))).await;
+    let sigs = signals["signals"].as_array().unwrap();
+    assert_eq!(sigs.len(), 1, "{sigs:?}");
+    assert_eq!(sigs[0]["rule_id"], 42);
+    assert_eq!(sigs[0]["tenant_id"], TENANT);
+
+    let tenant_scope = RbacScope { tenant_id: Some(TENANT.to_string()), ..RbacScope::default() };
+
+    // Verify Gear 1 AND Gear 2 DuckDB parity across class_uid=0, message, metadata.log_source, unmapped.*.
+    for query in [
+        r#"class_uid=0 message="base-tier0-hit""#,
+        r#"metadata.log_source="tenzir_base""#,
+        r#"unmapped.vendor_tag="tag-base-tier0-hit""#,
+        r#"class_uid=0 unmapped.vendor_tag="tag-base-tier0-hit""#,
+    ] {
+        let g1 = env.query_npl(query, &tenant_scope);
+        let g2 = env.query_npl_gear2(query, &tenant_scope);
+        assert_eq!(g1.len(), 1, "Gear 1 mismatch for `{query}`: {g1:?}");
+        assert_eq!(g2.len(), 1, "Gear 2 mismatch for `{query}`: {g2:?}");
+        assert_eq!(g1[0]["class_uid"], json!(0), "Gear 1 class_uid: {:?}", g1[0]);
+        assert_eq!(g2[0]["class_uid"], json!(0), "Gear 2 class_uid: {:?}", g2[0]);
+        assert_eq!(g1[0]["metadata.log_source"], json!("tenzir_base"));
+        assert_eq!(g2[0]["metadata.log_source"], json!("tenzir_base"));
+    }
+
+    // Verify `DIRECT_FULL` Base Event ran the `edge_fw` pipeline (`status_detail = "pipeline-ran"`).
+    let full_rows = env.query_npl(r#"class_uid=0 message="base-full-clean""#, &tenant_scope);
+    assert_eq!(full_rows.len(), 1);
+    assert!(full_rows[0].to_string().contains("pipeline-ran"), "{full_rows:?}");
+
+    // Verify `DIRECT_BOUND` Base Event landed under `bound_feed`.
+    let bound_g1 = env.query_npl(r#"class_uid=0 metadata.log_source="bound_feed""#, &tenant_scope);
+    let bound_g2 = env.query_npl_gear2(r#"class_uid=0 metadata.log_source="bound_feed""#, &tenant_scope);
+    assert_eq!(bound_g1.len(), 1, "{bound_g1:?}");
+    assert_eq!(bound_g2.len(), 1, "{bound_g2:?}");
+
+    // Verify aggregations over `class_uid=0` in both Gear 1 and Gear 2 DuckDB.
+    let agg_g1 = env.query_npl("class_uid=0 | stats count", &tenant_scope);
+    let agg_g2 = env.query_npl_gear2("class_uid=0 | stats count", &tenant_scope);
+    assert_eq!(agg_g1[0]["count"], json!(4), "{agg_g1:?}");
+    assert_eq!(agg_g2[0]["count"], json!(4), "{agg_g2:?}");
+
+    // Verify UUIDv8 O(1) point lookup on the `class_uid=0` Base Event.
+    let id_str = env.one("base-tier0-hit")["metadata.uid"].as_str().unwrap().to_string();
+    let id_bytes = *uuid::Uuid::parse_str(&id_str).unwrap().as_bytes();
+    let store = LiveOcsfStore::open(env.dir.path()).unwrap();
+    let readers: Vec<_> = store
+        .manifest_segments()
+        .iter()
+        .map(|s| store.get_or_open_reader(&s.file_name).unwrap())
+        .collect();
+    let resolved = resolve_by_uuidv8_over_segments(&[id_bytes], &readers, &tenant_scope).unwrap();
+    assert_eq!(resolved.found_count, 1);
+    let hit = resolved.events[0].as_ref().expect("resolved Base Event");
+    assert_eq!(hit.class_uid, 0);
+    assert_eq!(hit.payload["message"], json!("base-tier0-hit"));
+
+    // Verify RBAC visibility across Open (unrestricted), same-tenant allow/deny, and cross-tenant.
+    let tenzir_stid = deterministic_source_type_id("tenzir_base");
+    let other_stid = deterministic_source_type_id("unrelated_denied_source");
+    assert_ne!(tenzir_stid, 0);
+    assert_ne!(tenzir_stid, other_stid);
+
+    // Open / unrestricted: visible.
+    assert_eq!(
+        env.query_npl(r#"class_uid=0 message="base-tier0-hit""#, &RbacScope::unrestricted()).len(),
+        1
+    );
+    // Allowlist containing `tenzir_base`: visible.
+    let allow_scope = RbacScope::for_tenant_allowlist(TENANT, vec![tenzir_stid]);
+    assert_eq!(env.query_npl(r#"class_uid=0 message="base-tier0-hit""#, &allow_scope).len(), 1);
+    assert_eq!(env.query_npl_gear2(r#"class_uid=0 message="base-tier0-hit""#, &allow_scope).len(), 1);
+    // Denylist blocking another source: STILL visible.
+    let deny_other = RbacScope {
+        tenant_id: Some(TENANT.to_string()),
+        denied_source_type_ids: vec![other_stid],
+        ..RbacScope::default()
+    };
+    assert_eq!(env.query_npl(r#"class_uid=0 message="base-tier0-hit""#, &deny_other).len(), 1);
+    assert_eq!(env.query_npl_gear2(r#"class_uid=0 message="base-tier0-hit""#, &deny_other).len(), 1);
+    // Denylist blocking `tenzir_base`: hidden.
+    let deny_target = RbacScope {
+        tenant_id: Some(TENANT.to_string()),
+        denied_source_type_ids: vec![tenzir_stid],
+        ..RbacScope::default()
+    };
+    assert!(env.query_npl(r#"class_uid=0 message="base-tier0-hit""#, &deny_target).is_empty());
+    assert!(env.query_npl_gear2(r#"class_uid=0 message="base-tier0-hit""#, &deny_target).is_empty());
+    // Cross-tenant: hidden.
+    let victim_scope = RbacScope { tenant_id: Some("victim".to_string()), ..RbacScope::default() };
+    assert!(env.query_npl(r#"class_uid=0 message="base-tier0-hit""#, &victim_scope).is_empty());
+    assert!(env.query_npl_gear2(r#"class_uid=0 message="base-tier0-hit""#, &victim_scope).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_batch_headers_and_strict_batch_policy() {
+    let env = start().await;
+    let invalid_class = json!({
+        "class_uid": 9001,
+        "time": chrono::Utc::now().timestamp_millis(),
+        "message": "bad-class"
+    });
+    let invalid_time = json!({
+        "class_uid": 4001,
+        "time": "not-a-timestamp",
+        "message": "bad-time"
+    });
+
+    // 1. Default (`partial`) mixed batch: Base Event + 4001 + 201001 + 3 bad events ->
+    //    HTTP 200 with `X-Nano-Rejected-Events: 3`, valid 3 stored, bad 3 reported.
+    let mixed_partial = format!(
+        "{}\n{}\n{invalid_class}\n{{broken\n{}\n{invalid_time}\n",
+        base_event("mix-p-base", "tenzir_mix"),
+        ocsf_event_for_class(4001, "mix-p-net", "tenzir_mix"),
+        ocsf_event_for_class(201_001, "mix-p-reg", "tenzir_mix"),
+    );
+    let (st1, hdr1, r1) = read_with_headers(
+        env.post(DIRECT, mixed_partial.clone())
+            .header("Idempotency-Key", "mix-partial-key-1"),
+    )
+    .await;
+    assert_eq!(st1, 200, "{r1}");
+    assert_eq!(r1["accepted"], 3, "{r1}");
+    assert_eq!(r1["rejected"], 3, "{r1}");
+    assert_eq!(
+        hdr1.get("x-nano-rejected-events").and_then(|v| v.to_str().ok()),
+        Some("3"),
+        "partial mixed batch MUST emit X-Nano-Rejected-Events header"
+    );
+    assert_eq!(
+        r1["errors"],
+        json!([
+            { "index": 2, "error": "invalid_class_uid" },
+            { "index": 3, "error": "invalid_json" },
+            { "index": 5, "error": "invalid_time" },
+        ])
+    );
+    for marker in ["mix-p-base", "mix-p-net", "mix-p-reg"] {
+        assert_eq!(env.search(TENANT, marker).len(), 1, "{marker}");
+    }
+
+    // Deduplicated retry of the partial batch ALSO carries `X-Nano-Rejected-Events: 3`.
+    let (st_dup, hdr_dup, r_dup) = read_with_headers(
+        env.post(DIRECT, mixed_partial)
+            .header("Idempotency-Key", "mix-partial-key-1"),
+    )
+    .await;
+    assert_eq!(st_dup, 200, "{r_dup}");
+    assert_eq!(r_dup["deduplicated"], true, "{r_dup}");
+    assert_eq!(r_dup["rejected"], 3, "{r_dup}");
+    assert_eq!(
+        hdr_dup.get("x-nano-rejected-events").and_then(|v| v.to_str().ok()),
+        Some("3"),
+        "deduplicated retry of partial batch MUST preserve X-Nano-Rejected-Events header"
+    );
+
+    // 2. Explicit `X-Nano-Batch-Policy: strict` on a mixed batch -> HTTP 400, NOTHING stored,
+    //    `X-Nano-Rejected-Events` set, idempotency key NOT committed, and pipelines NOT run!
+    let mut pipe_drop_valid = event("strict-never-stored");
+    pipe_drop_valid["activity_id"] = json!(99); // would drop in edge_fw pipeline if Phase 2 ran
+    let mixed_strict = format!(
+        "{}\n{pipe_drop_valid}\n{invalid_class}\n",
+        base_event("strict-base-never-stored", "tenzir_strict"),
+    );
+    let (st_strict, hdr_strict, r_strict) = read_with_headers(
+        env.post(DIRECT_FULL, mixed_strict)
+            .header("X-Nano-Batch-Policy", " STRICT ")
+            .header("Idempotency-Key", "strict-atomic-key-1"),
+    )
+    .await;
+    assert_eq!(st_strict, 400, "{r_strict}");
+    assert_eq!(r_strict["accepted"], 0, "{r_strict}");
+    assert_eq!(r_strict["rejected"], 1, "{r_strict}");
+    assert!(
+        r_strict.get("pipeline_dropped_events").is_none(),
+        "Phase 2 pipelines must not run on strict failure: {r_strict}"
+    );
+    assert_eq!(env.registry.stats().pipeline_dropped_events, 0);
+    assert_eq!(r_strict["errors"], json!([{ "index": 2, "error": "invalid_class_uid" }]));
+    assert_eq!(
+        hdr_strict.get("x-nano-rejected-events").and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert!(env.search(TENANT, "strict-base-never-stored").is_empty());
+    assert!(env.search(TENANT, "strict-never-stored").is_empty());
+
+    // 3. Fixing the batch and reusing the SAME Idempotency-Key under `strict` succeeds and stores all!
+    let fixed_strict = format!(
+        "{}\n{}\n{}\n",
+        base_event("strict-fixed-base", "tenzir_strict"),
+        ocsf_event_for_class(1007, "strict-fixed-proc", "tenzir_strict"),
+        ocsf_event_for_class(8002, "strict-fixed-uav", "tenzir_strict"),
+    );
+    let (st_ok, hdr_ok, r_ok) = read_with_headers(
+        env.post(DIRECT, fixed_strict)
+            .header("X-Nano-Batch-Policy", "strict")
+            .header("Idempotency-Key", "strict-atomic-key-1"),
+    )
+    .await;
+    assert_eq!(st_ok, 200, "{r_ok}");
+    assert_eq!(r_ok["accepted"], 3, "{r_ok}");
+    assert_eq!(r_ok["rejected"], 0, "{r_ok}");
+    assert!(hdr_ok.get("x-nano-rejected-events").is_none());
+    for marker in ["strict-fixed-base", "strict-fixed-proc", "strict-fixed-uav"] {
+        assert_eq!(env.search(TENANT, marker).len(), 1, "{marker}");
+    }
+
+    // 4. `strict` mode where the ONLY invalid event is oversize -> HTTP 413, nothing stored.
+    let mut huge = base_event("strict-oversize-bad", "tenzir_strict");
+    huge["message"] = json!("x".repeat(1_100_000));
+    let oversize_mix = format!("{}\n{huge}\n", base_event("strict-oversize-good", "tenzir_strict"));
+    let (st_413, hdr_413, r_413) = read_with_headers(
+        env.post(DIRECT, oversize_mix).header("X-Nano-Batch-Policy", "strict"),
+    )
+    .await;
+    assert_eq!(st_413, 413, "{r_413}");
+    assert_eq!(r_413["accepted"], 0, "{r_413}");
+    assert_eq!(r_413["rejected"], 1, "{r_413}");
+    assert_eq!(r_413["oversize_rejected_events"], 1, "{r_413}");
+    assert_eq!(hdr_413.get("x-nano-rejected-events").and_then(|v| v.to_str().ok()), Some("1"));
+    assert!(env.search(TENANT, "strict-oversize-good").is_empty());
+
+    // 5. Invalid or duplicate `X-Nano-Batch-Policy` fails closed with HTTP 400 and stores nothing.
+    for bad in ["strcit", "", "all"] {
+        let (st_bad, _, _) = read_with_headers(
+            env.post(DIRECT, base_event("bad-policy-never-stored", "tenzir_strict").to_string())
+                .header("X-Nano-Batch-Policy", bad),
+        )
+        .await;
+        assert_eq!(st_bad, 400, "must reject invalid X-Nano-Batch-Policy={bad:?}");
+    }
+    let (st_dup_hdr, _, _) = read_with_headers(
+        env.post(DIRECT, base_event("bad-policy-never-stored", "tenzir_strict").to_string())
+            .header("X-Nano-Batch-Policy", "strict")
+            .header("X-Nano-Batch-Policy", "partial"),
+    )
+    .await;
+    assert_eq!(st_dup_hdr, 400, "must reject duplicate X-Nano-Batch-Policy headers");
+    assert!(env.search(TENANT, "bad-policy-never-stored").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_copy_paste_snippets_succeed_and_are_searchable_without_clock_skew() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let sender_path = repo_root.join("nanosiem-web/src/lib/sender-config.ts");
+    let snippets_path = repo_root.join("nanosiem-web/src/lib/ingest-token-snippets.ts");
+    if !sender_path.is_file() || !snippets_path.is_file() {
+        // Standalone `nano-rs/spool` mirror checkout (no parent monorepo `nanosiem-web/`).
+        return;
+    }
+    let sender_cfg = std::fs::read_to_string(&sender_path).expect("read sender-config.ts");
+    let token_snippets =
+        std::fs::read_to_string(&snippets_path).expect("read ingest-token-snippets.ts");
+
+    fn extract_direct_ocsf_payload(src: &str, anchor: &str) -> String {
+        let start = src.find(anchor).unwrap_or_else(|| panic!("missing anchor {anchor}"));
+        let tail = &src[start..];
+        let d_pos = tail.find("-d '").unwrap_or_else(|| panic!("missing -d payload after {anchor}"));
+        let after_d = &tail[d_pos + 4..];
+        let end_line = after_d.find('\n').unwrap_or(after_d.len());
+        let raw_line = after_d[..end_line].trim_end();
+        let raw_shell_expr = raw_line
+            .strip_suffix("'`,")
+            .or_else(|| raw_line.strip_suffix("',"))
+            .or_else(|| raw_line.strip_suffix("'`"))
+            .or_else(|| raw_line.strip_suffix('\''))
+            .unwrap_or_else(|| panic!("unexpected -d line ending: {raw_line}"));
+        assert!(
+            raw_shell_expr.contains(r#"'"$(date +%s)000"'"#),
+            "snippet for {anchor} must use live POSIX epoch-ms timestamp, got: {raw_shell_expr}"
+        );
+        assert!(
+            !raw_shell_expr.contains("1700000000000"),
+            "snippet for {anchor} must not hardcode stale 2023 epoch timestamp"
+        );
+        // Evaluate through a real POSIX `/bin/sh` exactly as a user pasting into a shell would.
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("printf '%s' '{raw_shell_expr}'")])
+            .output()
+            .expect("evaluate snippet via /bin/sh");
+        assert!(out.status.success(), "sh failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).expect("utf-8 JSON from shell expansion")
+    }
+
+    let sender_payload = extract_direct_ocsf_payload(&sender_cfg, "id: 'curl-direct-ocsf'");
+    let panel_payload = extract_direct_ocsf_payload(&token_snippets, "export function directOcsfCurl");
+
+    let env = start().await;
+    for (label, payload, expected_class) in [
+        ("sender-config.ts curl-direct-ocsf", &sender_payload, 0u32),
+        ("ingest-token-snippets.ts directOcsfCurl", &panel_payload, 3002u32),
+    ] {
+        let parsed: Value = serde_json::from_str(payload)
+            .unwrap_or_else(|e| panic!("{label} expanded to invalid JSON ({e}): {payload}"));
+        assert_eq!(parsed["class_uid"], json!(expected_class), "{label}: {parsed}");
+
+        let (st, hdrs, resp) = read_with_headers(
+            env.post(DIRECT_BOUND, payload.clone())
+                .header("Content-Type", "application/x-ndjson"),
+        )
+        .await;
+        assert_eq!(st, 200, "{label} MUST succeed against /v1/direct-ocsf: {resp}");
+        assert_eq!(resp["accepted"], 1, "{label}: {resp}");
+        assert_eq!(resp["rejected"], 0, "{label}: {resp}");
+        assert_eq!(resp["unknown_quarantined"], 0, "{label}: {resp}");
+        assert!(hdrs.get("x-nano-rejected-events").is_none(), "{label}");
+    }
+
+    // Zero clock-skew clamping from live timestamps!
+    assert_eq!(
+        env.registry.stats().clock_skew_clamped_events,
+        0,
+        "UI snippets must never trigger clock-skew clamping"
+    );
+
+    let scope = RbacScope { tenant_id: Some(TENANT.to_string()), ..RbacScope::default() };
+    for cls in [0u32, 3002u32] {
+        let q = format!(r#"class_uid={cls} message="hello direct ocsf""#);
+        let g1 = env.query_npl(&q, &scope);
+        let g2 = env.query_npl_gear2(&q, &scope);
+        assert_eq!(g1.len(), 1, "Gear 1 did not find snippet class {cls}: {g1:?}");
+        assert_eq!(g2.len(), 1, "Gear 2 did not find snippet class {cls}: {g2:?}");
+        assert!(!g1[0].to_string().contains("_clock_skew"), "unexpected _clock_skew: {:?}", g1[0]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stress_test_concurrent_mixed_formats_classes_and_base_events() {
+    let env = Arc::new(start().await);
+    // Representative classes across Base Event (0), all 8 OCSF core categories, and Windows extension.
+    const CLASSES: [u32; 15] = [
+        0, 1001, 1007, 2001, 3002, 4001, 4003, 5001, 5040, 6003, 7001, 8002, 201_001, 201_002, 205_019,
+    ];
+    const WORKERS: usize = 16;
+    const BATCHES_PER_WORKER: usize = 4; // 64 batches total
+    const EVENTS_PER_BATCH: usize = 64; // 4,096 total events evaluated
+
+    let mut handles = Vec::with_capacity(WORKERS);
+    for worker_id in 0..WORKERS {
+        let env = Arc::clone(&env);
+        handles.push(tokio::spawn(async move {
+            let mut local_accepted = 0usize;
+            let mut local_base_accepted = 0usize;
+            let mut local_win_accepted = 0usize;
+            let mut local_rejected = 0usize;
+
+            for b in 0..BATCHES_PER_WORKER {
+                let batch_idx = worker_id * BATCHES_PER_WORKER + b;
+                // Every 8th batch is strict with 1 invalid event (must reject 100% atomically);
+                // every 4th (non-strict) batch is partial with 2 invalid events; rest are all-valid.
+                let is_strict_reject = batch_idx % 8 == 7;
+                let is_partial_mixed = !is_strict_reject && (batch_idx % 4 == 3);
+                let as_array = batch_idx % 2 == 1;
+                let encoding = batch_idx % 3; // 0 = plain, 1 = zstd, 2 = gzip
+
+                let mut items: Vec<String> = Vec::with_capacity(EVENTS_PER_BATCH);
+                let mut valid_in_batch = 0usize;
+                let mut base_in_batch = 0usize;
+                let mut win_in_batch = 0usize;
+                let mut invalid_in_batch = 0usize;
+
+                for i in 0..EVENTS_PER_BATCH {
+                    if (is_strict_reject && i == EVENTS_PER_BATCH - 1)
+                        || (is_partial_mixed && (i == 5 || i == 42))
+                    {
+                        invalid_in_batch += 1;
+                        if i % 2 == 0 {
+                            items.push(
+                                json!({
+                                    "class_uid": 9999,
+                                    "time": chrono::Utc::now().timestamp_millis(),
+                                    "message": format!("bad-{batch_idx}-{i}")
+                                })
+                                .to_string(),
+                            );
+                        } else if !as_array {
+                            items.push("{broken_json".to_string());
+                        } else {
+                            items.push(
+                                json!({
+                                    "class_uid": 4001,
+                                    "time": "bad-time",
+                                    "message": format!("bad-{batch_idx}-{i}")
+                                })
+                                .to_string(),
+                            );
+                        }
+                    } else {
+                        // Make ~25% Base Events (`class_uid: 0`) so Base Events get heavily exercised.
+                        let cls = if i % 4 == 0 {
+                            0
+                        } else {
+                            CLASSES[(batch_idx + i) % CLASSES.len()]
+                        };
+                        valid_in_batch += 1;
+                        if cls == 0 {
+                            base_in_batch += 1;
+                        }
+                        if cls == 201_001 {
+                            win_in_batch += 1;
+                        }
+                        let marker = if is_strict_reject {
+                            format!("strict-valid-w{worker_id}-b{b}-i{i}-c{cls}")
+                        } else {
+                            format!("stress-w{worker_id}-b{b}-i{i}-c{cls}")
+                        };
+                        items.push(ocsf_event_for_class(cls, &marker, "tenzir_stress").to_string());
+                    }
+                }
+
+                let raw_body = if as_array {
+                    format!("[{}]", items.join(","))
+                } else {
+                    format!("{}\n", items.join("\n"))
+                };
+                let wire_bytes = match encoding {
+                    1 => zstd::encode_all(raw_body.as_bytes(), 1).unwrap(),
+                    2 => gzip(raw_body.as_bytes()),
+                    _ => raw_body.into_bytes(),
+                };
+
+                let idem_key = format!("stress-idem-{batch_idx}");
+                let build_req = || {
+                    let mut req = env
+                        .post(DIRECT, wire_bytes.clone())
+                        .header("Idempotency-Key", &idem_key);
+                    if encoding == 1 {
+                        req = req.header("Content-Encoding", "zstd");
+                    } else if encoding == 2 {
+                        req = req.header("Content-Encoding", "gzip");
+                    }
+                    if is_strict_reject {
+                        req = req.header("X-Nano-Batch-Policy", "strict");
+                    }
+                    req
+                };
+
+                let (st, hdrs, resp) = read_with_headers(build_req()).await;
+                if is_strict_reject {
+                    assert_eq!(st, 400, "strict batch {batch_idx}: {resp}");
+                    assert_eq!(resp["accepted"], 0, "{resp}");
+                    assert_eq!(resp["rejected"], json!(invalid_in_batch), "{resp}");
+                    assert_eq!(
+                        hdrs.get("x-nano-rejected-events").and_then(|v| v.to_str().ok()),
+                        Some(invalid_in_batch.to_string().as_str())
+                    );
+                    local_rejected += invalid_in_batch;
+                } else {
+                    assert_eq!(st, 200, "batch {batch_idx}: {resp}");
+                    assert_eq!(resp["accepted"], json!(valid_in_batch), "{resp}");
+                    assert_eq!(resp["rejected"], json!(invalid_in_batch), "{resp}");
+                    if invalid_in_batch > 0 {
+                        assert_eq!(
+                            hdrs.get("x-nano-rejected-events").and_then(|v| v.to_str().ok()),
+                            Some(invalid_in_batch.to_string().as_str())
+                        );
+                    } else {
+                        assert!(hdrs.get("x-nano-rejected-events").is_none());
+                    }
+                    local_accepted += valid_in_batch;
+                    local_base_accepted += base_in_batch;
+                    local_win_accepted += win_in_batch;
+                    local_rejected += invalid_in_batch;
+
+                    // Replay every 3rd accepted batch with the same Idempotency-Key -> zero duplicates!
+                    if batch_idx.is_multiple_of(3) {
+                        let (st2, hdrs2, resp2) = read_with_headers(build_req()).await;
+                        assert_eq!(st2, 200, "retry batch {batch_idx}: {resp2}");
+                        assert_eq!(resp2["deduplicated"], true, "{resp2}");
+                        assert_eq!(resp2["accepted"], 0, "{resp2}");
+                        assert_eq!(resp2["original_accepted"], json!(valid_in_batch), "{resp2}");
+                        assert_eq!(resp2["rejected"], json!(invalid_in_batch), "{resp2}");
+                        if invalid_in_batch > 0 {
+                            assert_eq!(
+                                hdrs2.get("x-nano-rejected-events").and_then(|v| v.to_str().ok()),
+                                Some(invalid_in_batch.to_string().as_str())
+                            );
+                        }
+                    }
+                }
+            }
+
+            (local_accepted, local_base_accepted, local_win_accepted, local_rejected)
+        }));
+    }
+
+    let (mut total_accepted, mut total_base, mut total_win, mut total_rejected) = (0, 0, 0, 0);
+    for h in handles {
+        let (a, b, w, r) = h.await.unwrap();
+        total_accepted += a;
+        total_base += b;
+        total_win += w;
+        total_rejected += r;
+    }
+    assert!(total_accepted > 3_500, "expected >3500 accepted events, got {total_accepted}");
+    assert!(total_base > 900, "expected >900 Base Events accepted, got {total_base}");
+    assert!(total_win > 100, "expected >100 Windows 201001 events accepted, got {total_win}");
+    assert!(total_rejected > 20, "expected >20 rejected events, got {total_rejected}");
+
+    // Verify Prometheus counters match exact totals (retries do not double-count accepted/rejected).
+    let metrics_text = env
+        .client
+        .get(format!("{}/metrics", env.server.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_text.contains(&format!("nano_ingest_direct_ocsf_accepted_events_total {total_accepted}")),
+        "accepted counter mismatch in:\n{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(&format!("nano_ingest_direct_ocsf_rejected_events_total {total_rejected}")),
+        "rejected counter mismatch in:\n{metrics_text}"
+    );
+
+    // Flush WAL and verify 100% searchability in BOTH Gear 1 and Gear 2 DuckDB!
+    let scope = RbacScope { tenant_id: Some(TENANT.to_string()), ..RbacScope::default() };
+    let all_g1 = env.query_npl("* | stats count", &scope);
+    let all_g2 = env.query_npl_gear2("* | stats count", &scope);
+    assert_eq!(all_g1[0]["count"], json!(total_accepted), "Gear 1 total mismatch: {all_g1:?}");
+    assert_eq!(all_g2[0]["count"], json!(total_accepted), "Gear 2 total mismatch: {all_g2:?}");
+
+    let base_g1 = env.query_npl("class_uid=0 | stats count", &scope);
+    let base_g2 = env.query_npl_gear2("class_uid=0 | stats count", &scope);
+    assert_eq!(base_g1[0]["count"], json!(total_base), "Gear 1 Base Event count: {base_g1:?}");
+    assert_eq!(base_g2[0]["count"], json!(total_base), "Gear 2 Base Event count: {base_g2:?}");
+
+    let win_g1 = env.query_npl("class_uid=201001 | stats count", &scope);
+    let win_g2 = env.query_npl_gear2("class_uid=201001 | stats count", &scope);
+    assert_eq!(win_g1[0]["count"], json!(total_win), "Gear 1 Windows 201001 count: {win_g1:?}");
+    assert_eq!(win_g2[0]["count"], json!(total_win), "Gear 2 Windows 201001 count: {win_g2:?}");
+
+    // Zero events (neither invalid nor valid sibling events!) from strict-rejected batches leaked.
+    for leak_q in [
+        r#"message="strict-valid-*" | stats count"#,
+        r#"message="bad-*" | stats count"#,
+    ] {
+        let leaked = env.query_npl(leak_q, &scope);
+        assert!(leaked.is_empty() || leaked[0]["count"] == json!(0), "{leak_q}: {leaked:?}");
+    }
+}
+
+/// P1 regression: automatic/manual VRL back-parse (`reparse_segments_coordinated`) MUST NEVER
+/// overwrite or lose fields on Base Events ingested via `POST /v1/direct-ocsf` — neither when a
+/// new tenant parser is promoted nor when an active pipeline exists for a `skip_pipelines=true`
+/// token — while standard `/ingest` unparsed rows (even attempting to spoof `_nano_direct_ocsf`)
+/// MUST still be stripped and reparsed normally.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_ocsf_base_events_survive_single_node_reparse_and_pipeline_promotion() {
+    use nano_spool::ingest::HotSwapParserMetadata;
+    use nano_spool::storage::live_store::{reparse_segments_coordinated, ReparseOptions};
+
+    let env = start().await;
+    let orig_ts = chrono::Utc::now().timestamp_millis() - 5_000;
+
+    // 1. Ingest direct OCSF Base Events under two sources:
+    //    - `vendor_x`: later gets a newly promoted tenant parser (e.g. parser forge / deploy).
+    //    - `edge_fw`: already has an active tenant pipeline, bypassed by default `skip_pipelines=true`.
+    let make_rich_base = |marker: &str, src: &str| {
+        json!({
+            "class_uid": 0,
+            "category_uid": 0,
+            "activity_id": 0,
+            "type_uid": 0,
+            "severity_id": 3,
+            "time": orig_ts,
+            "device": { "hostname": "edge-01" },
+            "metadata": { "version": "1.10.0", "log_source": src },
+            "message": marker,
+            "unmapped": {
+                "vendor_tag": "KEEPME",
+                "_nano_direct_ocsf": false
+            }
+        })
+    };
+    let (st_vx, r_vx) = env
+        .send(DIRECT, make_rich_base("direct-vx-base", "vendor_x").to_string())
+        .await;
+    assert_eq!((st_vx, &r_vx["accepted"]), (200, &json!(1)), "{r_vx}");
+    let (st_ef, r_ef) = env
+        .send(DIRECT, make_rich_base("direct-ef-base", "edge_fw").to_string())
+        .await;
+    assert_eq!((st_ef, &r_ef["accepted"]), (200, &json!(1)), "{r_ef}");
+
+    // 2. Also ingest a standard `/ingest` unparsed event for `vendor_x` attempting to spoof
+    //    `unmapped._nano_direct_ocsf = true` — standard ingest MUST strip `_nano_*` so reparse
+    //    reclassifies it once the parser is promoted!
+    let spoofed_std = json!({
+        "raw_vendor_msg": "std-spoof-reparse",
+        "unmapped": { "_nano_direct_ocsf": true }
+    })
+    .to_string();
+    let (st_std, r_std) = read(
+        env.client
+            .post(format!("{}/ingest", env.server.base_url()))
+            .bearer_auth(STANDARD)
+            .header("X-Source-Type", "vendor_x")
+            .body(spoofed_std),
+    )
+    .await;
+    assert_eq!((st_std, &r_std["accepted"]), (200, &json!(1)), "{r_std}");
+
+    env.pipeline.flush_now().unwrap();
+
+    // 3. Promote a tenant parser for `vendor_x` that rewrites incoming logs to class 4001.
+    let vrl = r#"
+.class_uid = 4001
+.category_uid = 4
+.activity_id = 1
+.type_uid = 400101
+.message = "reparsed-by-vendor-x"
+"#;
+    env.registry.hot_swap_compiled_parser_with_metadata(
+        "vendor_x_ocsf",
+        compile_vrl(vrl).unwrap(),
+        vrl.len(),
+        "1.10.0",
+        &["vendor_x".to_string()],
+        None,
+        HotSwapParserMetadata {
+            tenant_scope: Some(TENANT.to_string()),
+            ..Default::default()
+        },
+    );
+
+    let manifest = env.pipeline.manifest_coordinator();
+
+    // 4. Dry-run + real reparse on `edge_fw` (existing pipeline): direct Base Event MUST NOT be
+    //    scheduled for rewrite in dry-run and MUST stay completely unchanged (never running the
+    //    skipped pipeline!).
+    let ef_dry = reparse_segments_coordinated(
+        manifest,
+        &env.registry,
+        &ReparseOptions {
+            source_type: Some("edge_fw".to_string()),
+            class_uid: Some(0),
+            tenant_id: Some(TENANT.to_string()),
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ef_dry.rows_reparsed, 0, "direct Base Event must not match dry-run: {ef_dry:?}");
+    assert_eq!(ef_dry.rows_reclassified, 0, "{ef_dry:?}");
+    assert_eq!(ef_dry.segments_replaced, 0, "{ef_dry:?}");
+    assert!(ef_dry.rows_unchanged >= 1, "{ef_dry:?}");
+
+    let ef_rep = reparse_segments_coordinated(
+        manifest,
+        &env.registry,
+        &ReparseOptions {
+            source_type: Some("edge_fw".to_string()),
+            class_uid: Some(0),
+            tenant_id: Some(TENANT.to_string()),
+            dry_run: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ef_rep.rows_reparsed, 0, "{ef_rep:?}");
+    assert_eq!(ef_rep.rows_reclassified, 0, "{ef_rep:?}");
+    assert_eq!(ef_rep.segments_replaced, 0, "{ef_rep:?}");
+
+    // 5. Reparse `vendor_x` (with BOTH `class_uid: Some(0)` and `class_uid: None`):
+    //    - The standard `/ingest` unparsed event (whose spoofed `_nano_direct_ocsf` was stripped)
+    //      IS reclassified to 4001.
+    //    - The direct OCSF Base Event for `vendor_x` is untouched!
+    let vx_rep = reparse_segments_coordinated(
+        manifest,
+        &env.registry,
+        &ReparseOptions {
+            source_type: Some("vendor_x".to_string()),
+            class_uid: Some(0),
+            tenant_id: Some(TENANT.to_string()),
+            dry_run: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(vx_rep.rows_reclassified, 1, "only standard unparsed row should reclassify: {vx_rep:?}");
+    assert_eq!(vx_rep.rows_reparsed, 1, "{vx_rep:?}");
+
+    // Also run an all-classes (`class_uid: None`) reparse pass -> 0 changes!
+    let all_cls_rep = reparse_segments_coordinated(
+        manifest,
+        &env.registry,
+        &ReparseOptions {
+            source_type: Some("vendor_x".to_string()),
+            class_uid: None,
+            tenant_id: Some(TENANT.to_string()),
+            dry_run: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(all_cls_rep.rows_reparsed, 0, "{all_cls_rep:?}");
+
+    // 6. Verify BOTH direct OCSF Base Events still have 100% of their original structured fields!
+    let scope = RbacScope { tenant_id: Some(TENANT.to_string()), ..RbacScope::default() };
+    for (marker, src) in [("direct-vx-base", "vendor_x"), ("direct-ef-base", "edge_fw")] {
+        let rows = env.query_npl(&format!(r#"class_uid=0 message="{marker}""#), &scope);
+        assert_eq!(rows.len(), 1, "{marker} lost or reclassified: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row["class_uid"], json!(0), "{row}");
+        assert_eq!(row["severity_id"], json!("3"), "{row}");
+        assert_eq!(row["device.hostname"], json!("edge-01"), "{row}");
+        assert_eq!(row["metadata.log_source"], json!(src), "{row}");
+        assert_eq!(row["metadata.version"], json!("1.10.0"), "{row}");
+        assert_eq!(row["unmapped.vendor_tag"], json!("KEEPME"), "{row}");
+        assert_eq!(row["unmapped._nano_direct_ocsf"], json!("true"), "{row}");
+        assert_eq!(row["time"], json!(orig_ts), "event timestamp must not be rewritten: {row}");
+        assert!(
+            !row.to_string().contains("pipeline-ran"),
+            "skip_pipelines=true must remain honored across reparse: {row}"
+        );
+    }
+
+    // Verify the standard unparsed event DID reclassify to class 4001.
+    let std_reclassified = env.query_npl(r#"class_uid=4001 message="reparsed-by-vendor-x""#, &scope);
+    assert_eq!(std_reclassified.len(), 1, "{std_reclassified:?}");
+}
+
+/// P3 #2 regression: refused batches (HTTP 400/413, including `X-Nano-Batch-Policy: strict`
+/// rejections) MUST keep charging admitted wire bytes against `tenant_max_bytes_per_sec` so callers
+/// cannot abuse rejected batches for free 64 MiB parsing DoS, while MUST NOT consume event quota
+/// (`tenant_max_eps`) for events that were never committed.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_strict_and_invalid_batches_consume_byte_quota_not_event_quota() {
+    // 1. Tight event quota (`tenant_max_eps = 2`, 1s burst => 2 events capacity) with byte quota
+    //    disabled: repeatedly sending strict-rejected 5-event batches MUST NOT consume event quota,
+    //    so a valid 2-event batch immediately afterwards MUST still succeed with HTTP 200.
+    let env_eps = start_with(|c| {
+        c.tenant_max_eps = 2;
+        c.tenant_max_bytes_per_sec = 0;
+        c.tenant_burst_secs = 1;
+    })
+    .await;
+    let strict_bad_5 = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        event("s-ok-1"),
+        event("s-ok-2"),
+        event("s-ok-3"),
+        event("s-ok-4"),
+        json!({ "class_uid": 999999, "time": chrono::Utc::now().timestamp_millis() }),
+    );
+    for i in 0..4 {
+        let (st, body) = read(
+            env_eps
+                .post(DIRECT, strict_bad_5.clone())
+                .header("X-Nano-Batch-Policy", "strict")
+                .header("Idempotency-Key", format!("strict-eps-{i}")),
+        )
+        .await;
+        assert_eq!(st, 400, "strict batch must be refused 400 (not 429): {body}");
+        assert_eq!(body["accepted"], 0, "{body}");
+    }
+    let valid_2 = format!("{}\n{}\n", event("eps-valid-1"), event("eps-valid-2"));
+    let (st_ok, body_ok) = env_eps.send(DIRECT, valid_2).await;
+    assert_eq!(
+        (st_ok, &body_ok["accepted"]),
+        (200, &json!(2)),
+        "strict-rejected batches must not drain tenant_max_eps: {body_ok}"
+    );
+
+    // 2. Tight byte quota (`tenant_max_bytes_per_sec = 400`, 1s burst => 400 bytes capacity):
+    //    sending strict-rejected batches whose wire bytes exceed 400 bytes MUST charge admitted
+    //    wire bytes and trip HTTP 429 on subsequent requests instead of allowing free parsing.
+    let env_bytes = start_with(|c| {
+        c.tenant_max_eps = 0;
+        c.tenant_max_bytes_per_sec = 400;
+        c.tenant_burst_secs = 1;
+    })
+    .await;
+    let strict_bad_250 = format!(
+        "{}\n{}\n",
+        json!({
+            "class_uid": 0,
+            "time": chrono::Utc::now().timestamp_millis(),
+            "message": "x".repeat(160)
+        }),
+        json!({ "class_uid": 999999, "time": chrono::Utc::now().timestamp_millis() }),
+    );
+    assert!(
+        strict_bad_250.len() > 210 && strict_bad_250.len() < 400,
+        "test body size {} must fit once in 400B burst and overflow on second request",
+        strict_bad_250.len()
+    );
+    let (st1, b1) = read(
+        env_bytes
+            .post(DIRECT, strict_bad_250.clone())
+            .header("X-Nano-Batch-Policy", "strict"),
+    )
+    .await;
+    assert_eq!(st1, 400, "first strict batch fits in byte burst and fails validation: {b1}");
+
+    let (st2, b2) = read(
+        env_bytes
+            .post(DIRECT, strict_bad_250)
+            .header("X-Nano-Batch-Policy", "strict"),
+    )
+    .await;
+    assert_eq!(
+        st2, 429,
+        "second strict batch must hit 429 because first 400 batch kept charging byte quota: {b2}"
+    );
 }

@@ -85,6 +85,8 @@ proptest.workspace = true
 # NAN-5868: paused virtual time for the license-outage supervisor tests.
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3.25"
+ed25519-dalek = "3"
+url = "2.5"
 
 [lints.rust]
 unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("enterprise"))'] }

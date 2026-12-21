@@ -2336,17 +2336,12 @@ impl ClickHouseSqlGenerator {
             || is_known_metadata_field(field)
     }
 
-    /// Canonicalize an nPL field token for the value/group/filter seams (NAN-1555).
-    /// Spans canonicalize through the `SpansProfile` (`duration` → `duration_ns`,
-    /// and crucially NO UDM aliasing so `service_name` stays itself rather than
-    /// becoming `cloud_service`). Logs (UDM/OCSF) keep the exact free
-    /// `normalize_field_name` alias map, so every logs statement is byte-identical.
-    pub(crate) fn canonicalize_field<'a>(&self, field: &'a str) -> &'a str {
-        match self.profile.id() {
-            crate::schema::SchemaId::Spans => crate::schema::canonicalize_span_field(field),
-            crate::schema::SchemaId::Metrics => crate::schema::canonicalize_metric_field(field),
-            _ => normalize_field_name(field),
-        }
+    /// Canonicalize an nPL field token through the active `SchemaProfile` (NAN-1555).
+    /// Delegates to `self.profile.canonicalize(field)` across all profiles (UDM, OCSF, Spans,
+    /// Metrics) so dotted OCSF paths like `cloud.provider` are never rewritten backwards to UDM
+    /// `cloud_provider`, and mixed-case known OCSF paths normalize cleanly.
+    pub(crate) fn canonicalize_field<'a>(&self, field: &'a str) -> std::borrow::Cow<'a, str> {
+        self.profile.canonicalize(field)
     }
 
     /// The column `bin` buckets/reads for a given user field token (NAN-1721 / O7).
@@ -3325,7 +3320,12 @@ impl ClickHouseSqlGenerator {
             where_clause,
             order_clause,
             limit,
-            ctx.settings_clause(generate_settings(ctx.use_cache, selective, false)),
+            ctx.settings_clause(generate_settings(
+                ctx.use_cache,
+                ctx.time_range.end,
+                selective,
+                false,
+            )),
         ))
     }
 
@@ -3391,7 +3391,12 @@ impl ClickHouseSqlGenerator {
                     where_clause,
                     order_clause,
                     limit_clause,
-                    ctx.settings_clause(generate_settings(ctx.use_cache, selective, false)),
+                    ctx.settings_clause(generate_settings(
+                        ctx.use_cache,
+                        ctx.time_range.end,
+                        selective,
+                        false,
+                    )),
                 ))
             }
             QueryStage::Command(_) => Err(SqlGenError::UnsupportedOperation(
@@ -3821,8 +3826,12 @@ impl ClickHouseSqlGenerator {
             matches!(s, QueryStage::Search(expr) if has_selective_indexed_eq(expr, self.profile.as_ref()))
         });
         let last_cte = self.stage_cte_name(stages.len() - 1);
-        let mut settings =
-            generate_settings(ctx.use_cache, selective, has_non_timechart_aggregation);
+        let mut settings = generate_settings(
+            ctx.use_cache,
+            ctx.time_range.end,
+            selective,
+            has_non_timechart_aggregation,
+        );
         // An append UNION can produce Variant-typed columns when the arms carry
         // different types under the same name (e.g. a numeric group-by column
         // unioned with an eval'd string literal). ClickHouse rejects ORDER
@@ -4394,6 +4403,7 @@ impl ClickHouseSqlGenerator {
         shape: &OutputShape,
     ) -> String {
         let normalized = resolver.canonicalize_field(field);
+        let normalized = normalized.as_ref();
         if let OutputShape::Wide(extra) | OutputShape::WideJoined(extra) = shape {
             if !extra.iter().any(|c| c == normalized) {
                 if let Some(col) = resolver.class_split_column(normalized) {
@@ -4417,6 +4427,7 @@ impl ClickHouseSqlGenerator {
     /// String.
     fn join_key_reads_json_path(resolver: &ClickHouseSqlGenerator, field: &str, shape: &OutputShape) -> bool {
         let normalized = resolver.canonicalize_field(field);
+        let normalized = normalized.as_ref();
         match shape {
             OutputShape::Columns(_) => return false,
             OutputShape::Wide(extra) | OutputShape::WideJoined(extra) if extra.iter().any(|c| c == normalized) => {
@@ -4708,7 +4719,7 @@ impl ClickHouseSqlGenerator {
                 // so canonicalize the key names through the SAME profile to match
                 // (spans/metrics keep `service_name`; logs map through the free
                 // alias table — byte-identical for the same-table path).
-                let key_names: Vec<&str> =
+                let key_names: Vec<std::borrow::Cow<'_, str>> =
                     fields.iter().map(|f| sub_gen.canonicalize_field(f)).collect();
                 // NAN-4284 review: a subsearch column the main side ALSO
                 // carries must come out as ONE column. `main.*, sub.c AS c`
@@ -4730,7 +4741,10 @@ impl ClickHouseSqlGenerator {
                 };
                 let mut clashing = Vec::new();
                 let mut sub_cols = Vec::new();
-                for c in cols.iter().filter(|c| !key_names.contains(&c.as_str())) {
+                for c in cols
+                    .iter()
+                    .filter(|c| !key_names.iter().any(|k| k.as_ref() == c.as_str()))
+                {
                     let escaped = escape_identifier(c);
                     if main_has(c) {
                         if overwrite {

@@ -1490,10 +1490,12 @@ pub(crate) async fn load_gdpr_redaction_context(
         resolve_default_gdpr_tenant_id,
     };
 
-    let caller_tenant = tenant_id
-        .map(normalize_gdpr_tenant_id)
-        .or_else(current_gdpr_tenant)
-        .unwrap_or_else(resolve_default_gdpr_tenant_id);
+    let caller_tenant = normalize_gdpr_tenant_id(
+        &tenant_id
+            .map(str::to_string)
+            .or_else(current_gdpr_tenant)
+            .unwrap_or_else(resolve_default_gdpr_tenant_id),
+    );
     let cache = global_gdpr_redaction_cache();
     let tombstones = cache.tombstones_for_tenant(&caller_tenant).await;
     if tombstones.is_empty() {
@@ -1596,7 +1598,7 @@ pub(crate) async fn check_identity_job_gdpr_invalidation(
                 SELECT MAX(COALESCE(r.completed_at, t.created_at)), COUNT(*)
                 FROM gdpr_erasure_tombstones t
                 LEFT JOIN gdpr_anonymization_requests r ON r.id = t.request_id
-                WHERE t.tenant_id = $1 AND t.active = TRUE
+                WHERE lower(t.tenant_id) = $1 AND t.active = TRUE
                 "#,
             )
             .bind(&caller_tenant)
@@ -1614,7 +1616,7 @@ pub(crate) async fn check_identity_job_gdpr_invalidation(
                         r#"
                         SELECT MAX(created_at), COUNT(*)
                         FROM gdpr_erasure_tombstones
-                        WHERE tenant_id = $1 AND active = TRUE
+                        WHERE lower(tenant_id) = $1 AND active = TRUE
                         "#,
                     )
                     .bind(&caller_tenant)

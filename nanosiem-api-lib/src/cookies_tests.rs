@@ -52,3 +52,47 @@ fn clearing_refresh_cookie_also_clears_presence_cookie() {
     assert!(cookies[1].contains("Path=/;"));
     assert!(cookies[1].contains("Max-Age=0"));
 }
+
+#[test]
+fn parse_cookie_base_path_accepts_only_canonical_enclave_prefix() {
+    assert_eq!(parse_cookie_base_path(None), "");
+    assert_eq!(parse_cookie_base_path(Some("")), "");
+    assert_eq!(parse_cookie_base_path(Some("/")), "");
+    assert_eq!(parse_cookie_base_path(Some("/t/acme")), "/t/acme");
+    assert_eq!(parse_cookie_base_path(Some("/t/acme/")), "/t/acme");
+    assert_eq!(parse_cookie_base_path(Some("/t/cust-1")), "/t/cust-1");
+    // Rejects injection, traversal, uppercase, double-hyphen, trailing hyphen, non-/t/ prefixes
+    assert_eq!(parse_cookie_base_path(Some("/t/acme; Domain=evil")), "");
+    assert_eq!(parse_cookie_base_path(Some("/t/bad--slug")), "");
+    assert_eq!(parse_cookie_base_path(Some("/t/bad-")), "");
+    assert_eq!(parse_cookie_base_path(Some("/t/ACME")), "");
+    assert_eq!(parse_cookie_base_path(Some("/t/a")), "");
+    assert_eq!(parse_cookie_base_path(Some("/other/acme")), "");
+}
+
+#[test]
+fn enclave_base_path_scopes_all_cookies_to_tenant_prefix() {
+    let base = parse_cookie_base_path(Some("/t/acme"));
+    assert_eq!(base, "/t/acme");
+
+    let access = build_access_token_cookie_with_base("jwt-a", 900, &base);
+    assert!(access.contains("Path=/t/acme/;"), "{access}");
+
+    let clear_access = clear_access_token_cookie_with_base(&base);
+    assert!(clear_access.contains("Path=/t/acme/;"), "{clear_access}");
+
+    let refresh = build_refresh_token_cookie_with_base("ref-a", 3600, &base);
+    assert!(refresh.contains("Path=/t/acme/api/auth;"), "{refresh}");
+
+    let clear_refresh = clear_refresh_token_cookie_with_base(&base);
+    assert!(
+        clear_refresh.contains("Path=/t/acme/api/auth;"),
+        "{clear_refresh}"
+    );
+
+    let presence = build_session_presence_cookie_with_base(3600, &base);
+    assert!(presence.contains("Path=/t/acme/;"), "{presence}");
+
+    let clear_presence = clear_session_presence_cookie_with_base(&base);
+    assert!(clear_presence.contains("Path=/t/acme/;"), "{clear_presence}");
+}

@@ -14,7 +14,10 @@
 //!   zero-drift [`CompiledFilter::compile`]. Supports `< 1 ms` atomic rule hot-swaps with bad-rule
 //!   isolation and atomic evaluation telemetry.
 
-use crate::query::compat::{json_get_path, json_value_to_canonical_string, CompatAdapter};
+use crate::query::compat::{
+    extract_array_elems_owned, extract_json_leaf_strings, json_value_to_canonical_string,
+    CompatAdapter,
+};
 use crate::query::filter_eval::{
     split_array_bracket_path, CompiledFilterNode, CompiledOp,
 };
@@ -187,7 +190,21 @@ pub const LEGACY_ALIAS_KEYS: &[&str] = &[
 ///   `prevalence_domain`, `prevalence_file_hash`) while still matching records stamped with the
 ///   ClickHouse column name directly.
 pub fn legacy_alias_candidates(field: &str, class_hint: Option<u32>) -> Option<Vec<&'static str>> {
-    Some(match field.trim() {
+    let trimmed = field.trim();
+    let lower_owned;
+    let key = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower_owned = trimmed.to_ascii_lowercase();
+        lower_owned.as_str()
+    } else {
+        trimmed
+    };
+    Some(match key {
+        // Empirical RC-1: UI rows display `_id` (UUIDv8) as `id`, while cloud/K8s parsers store
+        // vendor-native event IDs in `metadata.uid`. Match BOTH on `id` / `_id` filters.
+        "id" | "_id" => vec!["_id", "metadata.uid"],
+        // Empirical RC-4: OCSF native top-level `action` must NOT be hijacked by UDM `activity_name`;
+        // match native `action` first while preserving legacy UDM `action` -> `activity_name`.
+        "action" => vec!["action", "activity_name"],
         "user" | "src_user" | "username" => match class_hint {
             Some(3002 | 3003) => vec!["user.name"],
             Some(1007) => vec!["actor.user.name"],
@@ -198,6 +215,35 @@ pub fn legacy_alias_candidates(field: &str, class_hint: Option<u32>) -> Option<V
             Some(4002) => vec!["http_request.url.hostname"],
             _ => vec!["query.hostname", "http_request.url.hostname"],
         },
+        // Class-split parent process aliases (12 endpoint/EDR parsers write launcher to
+        // `actor.process.*` while canonical OCSF also uses `process.parent_process.*` /
+        // `actor.process.parent_process.*`).
+        "parent_process_name" => vec![
+            "process.parent_process.name",
+            "actor.process.name",
+            "actor.process.parent_process.name",
+        ],
+        "parent_command_line" => vec![
+            "process.parent_process.cmd_line",
+            "actor.process.cmd_line",
+            "actor.process.parent_process.cmd_line",
+        ],
+        "parent_process_id" | "ppid" => vec![
+            "process.parent_process.pid",
+            "actor.process.pid",
+            "actor.process.parent_process.pid",
+        ],
+        // Class-split process / endpoint / URL aliases across OCSF classes (e.g. File 1001 /
+        // Network 4001 put initiating process under `actor.process.*` while Process 1007 uses
+        // `process.*`).
+        "process_name" => vec!["process.name", "actor.process.name"],
+        "command_line" | "cmd_line" | "cmdline" => vec!["process.cmd_line", "actor.process.cmd_line"],
+        "process_id" | "pid" => vec!["process.pid", "actor.process.pid"],
+        "process_path" => vec!["process.file.path", "actor.process.file.path"],
+        "process_guid" => vec!["process.uid", "actor.process.uid"],
+        "process_hash" => vec!["process.file.hashes.value", "actor.process.file.hashes.value"],
+        "src_host" => vec!["device.hostname", "src_endpoint.hostname"],
+        "url" => vec!["http_request.url.url_string", "url.url_string"],
         "status_code" => vec!["status_code", "http_response.code"],
         "prevalence_dest_ip" => vec!["prevalence_dst_ip", "prevalence_dest_ip"],
         "prevalence_dest_domain" => vec!["prevalence_domain", "prevalence_dest_domain"],
@@ -226,7 +272,15 @@ pub fn legacy_eval_field(field: &str, class_hint: Option<u32>) -> Option<EvalExp
 }
 
 pub fn legacy_alias_to_ocsf(field: &str) -> Option<&'static str> {
-    Some(match field.trim() {
+    let trimmed = field.trim();
+    let lower_owned;
+    let key = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower_owned = trimmed.to_ascii_lowercase();
+        lower_owned.as_str()
+    } else {
+        trimmed
+    };
+    Some(match key {
         "src_ip" => "src_endpoint.ip",
         "dest_ip" | "dst_ip" => "dst_endpoint.ip",
         "src_port" => "src_endpoint.port",
@@ -239,6 +293,7 @@ pub fn legacy_alias_to_ocsf(field: &str) -> Option<&'static str> {
         "process_id" | "pid" => "process.pid",
         "process_path" => "process.file.path",
         "process_guid" => "process.uid",
+        "process_hash" => "process.file.hashes.value",
         "parent_process_name" => "process.parent_process.name",
         "parent_process_id" | "ppid" => "process.parent_process.pid",
         "parent_command_line" => "process.parent_process.cmd_line",
@@ -614,7 +669,9 @@ impl CompiledTier0Rule {
     fn allows_tenant(&self, tenant_id: Option<&str>) -> bool {
         match (&self.tenant_id, tenant_id) {
             (None, _) => true,
-            (Some(rule_tenant), Some(event_tenant)) => rule_tenant == event_tenant,
+            (Some(rule_tenant), Some(event_tenant)) => {
+                rule_tenant.eq_ignore_ascii_case(event_tenant)
+            }
             // Carbon-16 P0-1: fail closed — tenant-pinned rules MUST NOT evaluate against
             // unscoped batches (`tenant_id == None`).
             (Some(_), None) => false,
@@ -683,7 +740,11 @@ impl BucketPrefilter {
         for rule in rules {
             match rule.tenant_id.as_deref() {
                 None => global_rule_count += 1,
-                Some(tid) => *tenant_rule_counts.entry(tid.to_string()).or_insert(0) += 1,
+                Some(tid) => {
+                    *tenant_rule_counts
+                        .entry(tid.to_ascii_lowercase())
+                        .or_insert(0) += 1
+                }
             }
         }
 
@@ -851,7 +912,15 @@ impl BucketPrefilter {
         match tenant_id {
             None => self.total_rule_count,
             Some(tid) => {
-                self.global_rule_count + self.tenant_rule_counts.get(tid).copied().unwrap_or(0)
+                let tenant_count = if tid.bytes().any(|b| b.is_ascii_uppercase()) {
+                    self.tenant_rule_counts
+                        .get(&tid.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    self.tenant_rule_counts.get(tid).copied().unwrap_or(0)
+                };
+                self.global_rule_count + tenant_count
             }
         }
     }
@@ -1176,6 +1245,7 @@ fn collect_conjunctive_prefilter_clauses(
         CompiledFilterNode::Keyword {
             needle_lower,
             ac: Some(_),
+            glob_re: None,
         } => {
             if !needle_lower.is_empty() && needle_lower.is_ascii() {
                 out.push(PrefilterClause::Keyword {
@@ -3623,48 +3693,6 @@ pub(crate) fn is_nano_replay_record(record: &OcsfRecord) -> bool {
         == Some(true)
 }
 
-/// Extract all canonical string leaf values along a dotted JSON path, traversing through JSON
-/// arrays of objects or primitives (e.g. `file.hashes.value`, `observables.value`,
-/// `enrichments.value`, `process.file.hashes.value`) while preserving flat-dotted-key fallback.
-fn collect_json_path_values(doc: &Value, path: &str, out: &mut Vec<String>) {
-    if path.is_empty() {
-        return;
-    }
-    if let Some(obj) = doc.as_object() {
-        if let Some(v) = obj.get(path) {
-            push_leaf_values(v, out);
-            return;
-        }
-    }
-    let parts: Vec<&str> = path.split('.').collect();
-    walk_json_path_parts(doc, &parts, out);
-}
-
-fn walk_json_path_parts(cur: &Value, parts: &[&str], out: &mut Vec<String>) {
-    if parts.is_empty() {
-        push_leaf_values(cur, out);
-        return;
-    }
-    match cur {
-        Value::Array(arr) => {
-            for elem in arr {
-                walk_json_path_parts(elem, parts, out);
-            }
-        }
-        Value::Object(obj) => {
-            if let Some(next) = obj.get(parts[0]) {
-                walk_json_path_parts(next, &parts[1..], out);
-            } else if parts.len() > 1 {
-                let rem = parts.join(".");
-                if let Some(next) = obj.get(&rem) {
-                    push_leaf_values(next, out);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 fn push_leaf_values(val: &Value, out: &mut Vec<String>) {
     match val {
         Value::Null => {}
@@ -3736,22 +3764,7 @@ fn collect_compat_array_values(
     class_uid: u32,
     source_type: Option<&str>,
 ) -> Vec<String> {
-    let resolved = CompatAdapter::resolve_field(logical_path, version, class_uid, source_type);
-    let mut out = Vec::new();
-    for cand in &resolved.candidates {
-        if let Some(req_src) = cand.source_type_hint {
-            if let Some(actual_src) = source_type {
-                if !actual_src.to_ascii_lowercase().contains(req_src) {
-                    continue;
-                }
-            }
-        }
-        collect_json_path_values(payload, &cand.physical_path, &mut out);
-        if !out.is_empty() {
-            break;
-        }
-    }
-    out
+    CompatAdapter::extract_values_from_json(payload, logical_path, version, class_uid, source_type)
 }
 
 #[inline]
@@ -3771,7 +3784,15 @@ pub(crate) fn eval_node_on_record(node: &CiFilterNode, record: &OcsfRecord) -> b
         CiFilterNode::True => true,
         CiFilterNode::Compare { field, op } => {
             if let Some((arr_path, sub_path)) = split_array_bracket_path(field) {
-                return eval_array_single_field_json(&record.payload, arr_path, sub_path, op);
+                let src_opt =
+                    (!record.source_type.is_empty()).then_some(record.source_type.as_str());
+                return eval_array_single_field_json(
+                    &record.payload,
+                    arr_path,
+                    sub_path,
+                    op,
+                    Some((record.ocsf_version, record.class_uid, src_opt)),
+                );
             }
             let vals = extract_field_values_for_record(field, record);
             eval_op_on_values(op, vals.as_slice())
@@ -3780,8 +3801,14 @@ pub(crate) fn eval_node_on_record(node: &CiFilterNode, record: &OcsfRecord) -> b
             array_path,
             predicates,
         } => {
-            // Round 3 #8: `a[].b` paths flatten nested arrays (`elem(attacks[].tactics, ...)`).
-            let elems = collect_array_path_elems(&record.payload, array_path);
+            // Round 3 #8: `a[].b` paths flatten nested arrays (`elem(attacks[].tactics, ...)`);
+            // also descends into bare `unmapped.*` and JSON-encoded array strings.
+            let src_opt = (!record.source_type.is_empty()).then_some(record.source_type.as_str());
+            let elems = extract_array_elems_owned(
+                &record.payload,
+                array_path,
+                Some((record.ocsf_version, record.class_uid, src_opt)),
+            );
             if elems.is_empty() {
                 return false;
             }
@@ -3790,20 +3817,29 @@ pub(crate) fn eval_node_on_record(node: &CiFilterNode, record: &OcsfRecord) -> b
                     if sub.is_empty() {
                         op.eval_str(&json_value_to_canonical_string(elem))
                     } else {
-                        let mut vals = Vec::new();
-                        collect_json_path_values(elem, sub, &mut vals);
+                        let vals = extract_json_leaf_strings(elem, sub, false);
                         eval_op_on_values(op, &vals)
                     }
                 })
             })
         }
-        CiFilterNode::Keyword { needle_lower, ac } => {
+        CiFilterNode::Keyword {
+            needle_lower,
+            ac,
+            glob_re,
+        } => {
             if needle_lower.is_empty() {
                 return true;
             }
-            json_any_leaf_matches(&record.payload, &|s| match ac {
-                Some(a) if s.is_ascii() => a.is_match(s),
-                _ => s.to_lowercase().contains(needle_lower.as_str()),
+            json_any_leaf_matches(&record.payload, &|s| {
+                if let Some(re) = glob_re {
+                    re.is_match(s)
+                } else {
+                    match ac {
+                        Some(a) if s.is_ascii() => a.is_match(s),
+                        _ => s.to_lowercase().contains(needle_lower.as_str()),
+                    }
+                }
             })
         }
         CiFilterNode::And(children) => {
@@ -3924,30 +3960,6 @@ fn lookup_tier0_scalar(
     vals.as_slice().first().cloned().unwrap_or_default()
 }
 
-/// Elements of the array at `path`, flattening every `[]` step (`attacks[].tactics` -> all
-/// tactics of all attacks).
-fn collect_array_path_elems<'a>(payload: &'a Value, path: &str) -> Vec<&'a Value> {
-    let mut cur: Vec<&Value> = vec![payload];
-    let steps: Vec<&str> = path.split("[]").collect();
-    for (i, step) in steps.iter().enumerate() {
-        let step = step.trim_start_matches('.');
-        let mut next = Vec::new();
-        for v in cur {
-            let got = if step.is_empty() { Some(v) } else { json_get_path(v, step) };
-            match got {
-                Some(Value::Array(items)) => next.extend(items.iter()),
-                Some(other) if i + 1 < steps.len() && !step.is_empty() => {
-                    // A `[]` step on a non-array: nothing to flatten.
-                    let _ = other;
-                }
-                _ => {}
-            }
-        }
-        cur = next;
-    }
-    cur
-}
-
 fn eval_node_on_record_with_overlay(
     node: &CiFilterNode,
     record: &OcsfRecord,
@@ -3984,13 +3996,23 @@ fn eval_node_on_record_with_overlay(
         CiFilterNode::Not(inner) => {
             !eval_node_on_record_with_overlay(inner, record, overlay, hidden)
         }
-        CiFilterNode::Keyword { needle_lower, ac } => {
+        CiFilterNode::Keyword {
+            needle_lower,
+            ac,
+            glob_re,
+        } => {
             if needle_lower.is_empty() {
                 return true;
             }
-            let matcher = |s: &str| match ac {
-                Some(a) if s.is_ascii() => a.is_match(s),
-                _ => s.to_lowercase().contains(needle_lower.as_str()),
+            let matcher = |s: &str| {
+                if let Some(re) = glob_re {
+                    re.is_match(s)
+                } else {
+                    match ac {
+                        Some(a) if s.is_ascii() => a.is_match(s),
+                        _ => s.to_lowercase().contains(needle_lower.as_str()),
+                    }
+                }
             };
             if overlay.iter().any(|(k, v)| {
                 !k.starts_with("__nano_where_")
@@ -4074,25 +4096,24 @@ fn eval_array_single_field_json(
     arr_path: &str,
     sub_path: &str,
     op: &CiOp,
+    compat: Option<(crate::types::OcsfVersion, u32, Option<&str>)>,
 ) -> bool {
-    match json_get_path(doc, arr_path) {
-        Some(Value::Array(elems)) if !elems.is_empty() => {
-            let check = |elem: &Value| {
-                if sub_path.is_empty() {
-                    op.eval_str(&json_value_to_canonical_string(elem))
-                } else {
-                    let mut vals = Vec::new();
-                    collect_json_path_values(elem, sub_path, &mut vals);
-                    eval_op_on_values(op, &vals)
-                }
-            };
-            if op.is_negated_neq() {
-                elems.iter().all(check)
-            } else {
-                elems.iter().any(check)
-            }
+    let elems = extract_array_elems_owned(doc, arr_path, compat);
+    if elems.is_empty() {
+        return op.eval_str("");
+    }
+    let check = |elem: &Value| {
+        if sub_path.is_empty() {
+            op.eval_str(&json_value_to_canonical_string(elem))
+        } else {
+            let vals = extract_json_leaf_strings(elem, sub_path, false);
+            eval_op_on_values(op, &vals)
         }
-        _ => op.eval_str(""),
+    };
+    if op.is_negated_neq() {
+        elems.iter().all(check)
+    } else {
+        elems.iter().any(check)
     }
 }
 
@@ -5851,5 +5872,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_tier0_matches_unmapped_json_encoded_strings_and_arrays() {
+        let auth_info = serde_json::json!([
+            {
+                "granted": true,
+                "permission": "compute.firewalls.delete",
+                "resourceAttributes": { "service": "compute.googleapis.com" }
+            },
+            {
+                "granted": false,
+                "permission": "iam.roles.update"
+            }
+        ])
+        .to_string();
+        let waf_match = serde_json::json!({
+            "conditionType": "SQL_INJECTION",
+            "location": "BODY"
+        })
+        .to_string();
+
+        let rec = make_record(
+            1_750_000_000_000,
+            1_750_000_000_010,
+            6003,
+            OcsfVersion::V1_10,
+            serde_json::json!({
+                "class_uid": 6003,
+                "firewall_rule": { "match_details": [waf_match] },
+                "unmapped": {
+                    "authorization_info": auth_info,
+                    "user_groups": "[\"system:masters\",\"system:authenticated\"]"
+                }
+            }),
+        );
+
+        let (engine, rep) = Tier0DetectionEngine::with_rules(vec![
+            rule(
+                101,
+                "gcp_auth_granted",
+                r#"authorization_info.granted = "true" AND authorization_info.permission = "compute.firewalls.delete""#,
+            ),
+            rule(
+                102,
+                "gcp_elem_same_element",
+                r#"elem(authorization_info, granted="true" AND permission="compute.firewalls.delete")"#,
+            ),
+            rule(
+                103,
+                "gcp_elem_cross_element_must_not_match",
+                r#"elem(authorization_info, granted="true" AND permission="iam.roles.update")"#,
+            ),
+            rule(104, "k8s_json_groups", r#"user_groups = "system:masters""#),
+            rule(
+                105,
+                "aws_waf_match_details",
+                r#"firewall_rule.match_details.conditionType = "SQL_INJECTION""#,
+            ),
+        ])
+        .unwrap();
+        assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+        let hits = engine.evaluate_batch(&[rec]);
+        let hit_ids: Vec<u32> = hits.iter().map(|m| m.rule_id).collect();
+        assert!(hit_ids.contains(&101), "expected rule 101 hit, got {hit_ids:?}");
+        assert!(hit_ids.contains(&102), "expected rule 102 hit, got {hit_ids:?}");
+        assert!(!hit_ids.contains(&103), "cross-element rule 103 must NOT match");
+        assert!(hit_ids.contains(&104), "expected rule 104 hit, got {hit_ids:?}");
+        assert!(hit_ids.contains(&105), "expected rule 105 hit, got {hit_ids:?}");
+    }
+
+    #[test]
+    fn rc3_ws3_tier0_allows_tenant_is_case_insensitive_and_fails_closed_when_unscoped() {
+        let mut r = rule(201, "acme_proc", r#"process.name = "mimikatz.exe""#);
+        r.tenant_id = Some("Acme".to_string());
+        let (engine, rep) = Tier0DetectionEngine::with_rules(vec![r]).unwrap();
+        assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+
+        let rec = OcsfRecord {
+            id: *uuid::Uuid::new_v4().as_bytes(),
+            event_time_ms: 1_765_100_000_000,
+            ingest_time_ms: 1_765_100_000_010,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 7,
+            source_type: "sysmon_ocsf".to_string(),
+            payload: serde_json::json!({"class_uid": 1007, "process": {"name": "mimikatz.exe"}}),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+
+        assert_eq!(
+            engine.evaluate_batch_for_tenant("acme", std::slice::from_ref(&rec)).len(),
+            1,
+            "mixed-case rule tenant 'Acme' must match normalized event tenant 'acme'"
+        );
+        assert_eq!(
+            engine.evaluate_batch_for_tenant("ACME", std::slice::from_ref(&rec)).len(),
+            1,
+            "mixed-case rule tenant 'Acme' must match uppercase event tenant 'ACME'"
+        );
+        assert!(
+            engine.evaluate_batch_for_tenant("globex", std::slice::from_ref(&rec)).is_empty(),
+            "foreign tenant must NOT match"
+        );
+        assert!(
+            engine.evaluate_batch(std::slice::from_ref(&rec)).is_empty(),
+            "unscoped batch must fail closed for tenant-pinned rule"
+        );
     }
 }

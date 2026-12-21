@@ -123,6 +123,8 @@ pub async fn pause_detection(
     body: Bytes,
 ) -> Result<(HeaderMap, Json<DetectionRule>), ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_PROMOTE)?;
+    let existing_rule = state.detection_service.get_rule(*id).await?;
+    super::crud::ensure_caller_can_mutate_rule_scope(&auth, &existing_rule.tags)?;
 
     let expected_mode = parse_lifecycle_transition(&body)?;
     let legacy_bodyless = expected_mode.is_none();
@@ -195,6 +197,8 @@ pub async fn resume_detection(
     body: Bytes,
 ) -> Result<(HeaderMap, Json<DetectionRule>), ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_PROMOTE)?;
+    let existing_rule = state.detection_service.get_rule(*id).await?;
+    super::crud::ensure_caller_can_mutate_rule_scope(&auth, &existing_rule.tags)?;
 
     let expected_mode = parse_lifecycle_transition(&body)?;
     let legacy_bodyless = expected_mode.is_none();
@@ -269,6 +273,8 @@ pub async fn promote_detection(
     body: Bytes,
 ) -> Result<(HeaderMap, Json<DetectionRule>), ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_PROMOTE)?;
+    let existing_rule = state.detection_service.get_rule(*id).await?;
+    super::crud::ensure_caller_can_mutate_rule_scope(&auth, &existing_rule.tags)?;
 
     let expected_mode = parse_lifecycle_transition(&body)?;
     let legacy_bodyless = expected_mode.is_none();
@@ -341,6 +347,8 @@ pub async fn demote_detection(
     body: Bytes,
 ) -> Result<(HeaderMap, Json<DetectionRule>), ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_PROMOTE)?;
+    let existing_rule = state.detection_service.get_rule(*id).await?;
+    super::crud::ensure_caller_can_mutate_rule_scope(&auth, &existing_rule.tags)?;
 
     let expected_mode = parse_lifecycle_transition(&body)?;
     let legacy_bodyless = expected_mode.is_none();
@@ -487,6 +495,7 @@ pub async fn reset_detection_circuit_breaker(
     ensure_permission(&auth, permissions::DETECTIONS_EDIT)?;
 
     let rule = state.detection_service.get_rule(*id).await?;
+    super::crud::ensure_caller_can_mutate_rule_scope(&auth, &rule.tags)?;
     let (previous, postgres_reset) = clear_rule_circuit_breaker_everywhere(&state, *id).await;
     let previous_state = format_breaker_state_label(previous.as_ref()).to_string();
     let cleared_in_process = previous.is_some();

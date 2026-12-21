@@ -75,6 +75,12 @@ parser_vrl: |
           if match(cand, ip_re) { dst_ip = cand } else if cand != "" { dst_host = cand }
           if length(ua) >= 2 { dst_port = to_int(ua[1]) ?? 0 }
       }
+      if dst_host == "" {
+          jh = string(j.host) ?? ""
+          if jh == "" { jh = string(j.http_host) ?? "" }
+          if jh == "" { jh = string(j.server_name) ?? "" }
+          if jh != "" && jh != "-" { dst_host = jh }
+      }
 
       request_line = string(j.request) ?? ""
       if request_line != "" {
@@ -88,12 +94,39 @@ parser_vrl: |
               if length(up) == 2 { query_string = string(up[1]) ?? "" }
           }
           if length(rp) >= 3 { http_version = string(rp[2]) ?? "" }
+      } else {
+          rm = string(j.request_method) ?? ""
+          if rm == "" { rm = string(j.method) ?? "" }
+          if rm != "" { method = upcase(rm); have_request = true }
+          ru_raw = string(j.request_uri) ?? ""
+          if ru_raw == "" { ru_raw = string(j.uri) ?? "" }
+          if ru_raw != "" {
+              have_request = true
+              up2 = split(ru_raw, "?", limit: 2)
+              uri_path = string(up2[0]) ?? ""
+              if length(up2) == 2 { query_string = string(up2[1]) ?? "" }
+          }
       }
 
       tl = string(j.time_local) ?? ""
       if tl != "" {
           t, terr = parse_timestamp(tl, "%d/%b/%Y:%H:%M:%S %z")
           if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
+      }
+      if time_ms == 0 {
+          tiso = string(j.time_iso8601) ?? ""
+          if tiso == "" { tiso = string(j.timestamp) ?? "" }
+          if tiso != "" {
+              t2, terr2 = parse_timestamp(tiso, "%+")
+              if terr2 == null { time_ms = to_unix_timestamp(t2, unit: "milliseconds") }
+          } else if is_integer(j.timestamp) || is_float(j.timestamp) {
+              tf = to_float(j.timestamp) ?? 0.0
+              if tf >= 100000000000.0 {
+                  time_ms = to_int(round(tf))
+              } else if tf > 0.0 {
+                  time_ms = to_int(round(tf * 1000.0))
+              }
+          }
       }
   } else {
       c, cerr = parse_nginx_log(raw_log, "combined")

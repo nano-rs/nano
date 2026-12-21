@@ -424,5 +424,25 @@ describe('Dashboard & search visualization vendor field labels', () => {
       { baseQuery: 'class_uid=6003' },
     );
     expect(decodeURIComponent(url)).toContain('q=class_uid=6003+gcp_resource_type="gce_instance"');
+
+    // RC3 P0-2: constructFilterQuery uses lossless exact equality/inequality
+    // (single quotes for `"`, IN/NOT IN for `*`/`?`, anchored regex for mixed quotes/newlines).
+    expect(
+      constructFilterQuery([
+        { field: 'process.cmd_line', value: 'cmd.exe /c "whoami"' },
+        { field: 'http_request.url.url_string', value: 'https://e.com/?q=1&x=*' },
+        { field: 'actor.user.name', value: '*', operator: '!=' },
+      ]),
+    ).toBe(
+      `process.cmd_line='cmd.exe /c "whoami"' http_request.url.url_string IN ("https://e.com/?q=1&x=*") actor.user.name NOT IN ("*")`,
+    );
+
+    const orUrl = buildSearchUrl(
+      [{ field: 'class_uid', value: '3002' }],
+      { baseQuery: 'actor.user.name="alice" OR user.name="alice"' },
+    );
+    expect(decodeURIComponent(orUrl)).toContain(
+      'q=(actor.user.name="alice"+OR+user.name="alice")+class_uid="3002"',
+    );
   });
 });

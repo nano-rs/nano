@@ -382,29 +382,56 @@ pub fn build_tier0_rule_specs(rules: &[DetectionRule]) -> Vec<Tier0RuleSpec> {
     specs
 }
 
-/// The explicit `tenant:<id>` or `tenant=<id>` tag on a rule, if any (trimmed, case-insensitive prefix).
-fn rule_tenant_tag(rule: &DetectionRule) -> Option<String> {
-    rule.tags.iter().find_map(|tag| {
-        let trimmed = tag.trim();
-        let rest = trimmed
-            .get(..6)
-            .filter(|p| p.eq_ignore_ascii_case("tenant"))
-            .map(|_| trimmed[6..].trim_start())?;
-        let val = rest
-            .strip_prefix(':')
-            .or_else(|| rest.strip_prefix('='))?
-            .trim();
-        (!val.is_empty()).then(|| val.to_string())
-    })
+/// Log a structured warning (once per rule ID, bounded set) when a detection rule
+/// carries malformed or conflicting reserved `tenant:` / `tenant=` tags and fails
+/// closed to [`nanosiem_core::auth::INVALID_TENANT_SENTINEL`], so misconfigured or
+/// legacy rules are observable without flooding hot signal loops.
+fn warn_invalid_rule_tenant_tags_once(rule: &DetectionRule) {
+    static WARNED_RULES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<Uuid>>> =
+        std::sync::OnceLock::new();
+    const MAX_TRACKED_RULES: usize = 1024;
+
+    let cache = WARNED_RULES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let should_log = match cache.lock() {
+        Ok(mut seen) => {
+            if seen.contains(&rule.id) {
+                false
+            } else {
+                if seen.len() >= MAX_TRACKED_RULES {
+                    seen.clear();
+                }
+                seen.insert(rule.id);
+                true
+            }
+        }
+        Err(_) => true,
+    };
+    if should_log {
+        tracing::warn!(
+            rule_id = %rule.id,
+            rule_name = %rule.name,
+            "Detection rule has malformed or conflicting reserved tenant tags; failing closed to unmatchable tenant sentinel"
+        );
+    }
 }
 
 /// Mythos f026: the ONE tenant a detection rule may evaluate events of and raise alerts for —
-/// its explicit `tenant:<id>` tag, else this deployment's default tenant
-/// (`NANO_TENANT_ID` -> `NANO_DEFAULT_TENANT_ID` -> `"default"`, the same resolution the search
-/// path uses for unscoped callers). Never "all tenants".
+/// its explicit `tenant:<id>` / `tenant=<id>` tag (parsed by the single canonical
+/// [`nanosiem_core::auth::rule_tenant_scope_from_tags`] shared with write-time tag validation),
+/// else this deployment's default tenant (`NANO_TENANT_ID` -> `NANO_DEFAULT_TENANT_ID` ->
+/// `"default"`, the same resolution the search path uses for unscoped callers). Never "all tenants".
+/// Malformed or conflicting reserved tenant tags fail closed to [`nanosiem_core::auth::INVALID_TENANT_SENTINEL`].
 pub fn rule_tenant_scope(rule: &DetectionRule) -> String {
-    let raw = rule_tenant_tag(rule).unwrap_or_else(crate::middleware::resolve_default_tenant_id);
-    nano_spool::storage::otel_store::normalize_otel_tenant(&raw)
+    match nanosiem_core::auth::rule_tenant_scope_from_tags(&rule.tags) {
+        Some(t) if t == nanosiem_core::auth::INVALID_TENANT_SENTINEL => {
+            warn_invalid_rule_tenant_tags_once(rule);
+            t
+        }
+        Some(t) => nano_spool::storage::otel_store::normalize_otel_tenant(&t),
+        None => nano_spool::storage::otel_store::normalize_otel_tenant(
+            &crate::middleware::resolve_default_tenant_id(),
+        ),
+    }
 }
 
 /// Symmetric variant of [`rule_tenant_scope`] honoring an explicit `tenant:<id>` / `tenant=<id>`
@@ -412,23 +439,33 @@ pub fn rule_tenant_scope(rule: &DetectionRule) -> String {
 /// default tenant. Used by Tier-1 scheduled / back-check / retro-hunt evaluators so Tier-0 and
 /// Tier-1 share identical tenant-isolation semantics.
 pub fn rule_tenant_scope_with_fallback(rule: &DetectionRule, deployment_tenant_id: &str) -> String {
-    let raw = rule_tenant_tag(rule).unwrap_or_else(|| {
-        let trimmed = deployment_tenant_id.trim();
-        if trimmed.is_empty() {
-            crate::middleware::resolve_default_tenant_id()
-        } else {
-            trimmed.to_string()
+    match nanosiem_core::auth::rule_tenant_scope_from_tags(&rule.tags) {
+        Some(t) if t == nanosiem_core::auth::INVALID_TENANT_SENTINEL => {
+            warn_invalid_rule_tenant_tags_once(rule);
+            t
         }
-    });
-    nano_spool::storage::otel_store::normalize_otel_tenant(&raw)
+        Some(t) => nano_spool::storage::otel_store::normalize_otel_tenant(&t),
+        None => {
+            let trimmed = deployment_tenant_id.trim();
+            let raw = if trimmed.is_empty() {
+                crate::middleware::resolve_default_tenant_id()
+            } else {
+                trimmed.to_string()
+            };
+            nano_spool::storage::otel_store::normalize_otel_tenant(&raw)
+        }
+    }
 }
 
 /// Mythos f026: whether a drained Tier-0 signal's tenant is inside `rule`'s tenant scope.
 /// A signal from any other tenant (a stale engine rule set, a mis-pinned spec, a spoofed ring
-/// entry) is refused before it can become an alert, case or `2004` finding.
+/// entry) or a rule carrying a fail-closed sentinel scope is refused before it can become an
+/// alert, case or `2004` finding.
 pub fn signal_tenant_in_rule_scope(rule: &DetectionRule, signal_tenant: &str) -> bool {
-    nano_spool::storage::otel_store::normalize_otel_tenant(signal_tenant)
-        == rule_tenant_scope(rule)
+    let scope = rule_tenant_scope(rule);
+    scope != nanosiem_core::auth::INVALID_TENANT_SENTINEL
+        && nano_spool::storage::otel_store::normalize_otel_tenant(signal_tenant)
+            .eq_ignore_ascii_case(&scope)
 }
 
 /// Compute a deterministic SHA-256 fingerprint over a rule set so the sync loop only pushes
@@ -11207,6 +11244,40 @@ mod tests {
     }
 
     #[test]
+    fn rc3_ws3_mixed_case_tenant_rule_evaluates_to_alert_ready_for_acme_and_mixed_case_signal() {
+        let mut eval = NanoSignalEvaluator::new(60, 64);
+        let mut pinned = sample_rule(RuleMode::Alerting, AlertMode::Grouped, DetectionMode::RealTime);
+        pinned.tags = vec!["tenant:Acme".to_string()];
+        let now = Utc::now();
+
+        // Both a pre-upgrade mixed-case `"Acme"` signal AND a normalized `"acme"` signal must
+        // pass the rule-tenant gate and become `AlertReady`, while `"globex"` is refused.
+        let mut sig_mixed = sample_signal(1, now.timestamp_millis(), "10.0.0.10", pinned.id);
+        sig_mixed.tenant_id = "Acme".to_string();
+        assert!(signal_tenant_in_rule_scope(&pinned, &sig_mixed.tenant_id));
+        assert_eq!(
+            eval.evaluate_tier0_signal(&pinned, &sig_mixed, 1.0, now).outcome,
+            NanoSignalOutcome::AlertReady
+        );
+
+        let mut sig_lower = sample_signal(2, now.timestamp_millis() + 1, "10.0.0.11", pinned.id);
+        sig_lower.tenant_id = "acme".to_string();
+        assert!(signal_tenant_in_rule_scope(&pinned, &sig_lower.tenant_id));
+        assert_eq!(
+            eval.evaluate_tier0_signal(&pinned, &sig_lower, 1.0, now).outcome,
+            NanoSignalOutcome::AlertReady
+        );
+
+        let mut sig_foreign = sample_signal(3, now.timestamp_millis() + 2, "10.0.0.12", pinned.id);
+        sig_foreign.tenant_id = "globex".to_string();
+        assert!(!signal_tenant_in_rule_scope(&pinned, &sig_foreign.tenant_id));
+        assert_eq!(
+            eval.evaluate_tier0_signal(&pinned, &sig_foreign, 1.0, now).outcome,
+            NanoSignalOutcome::RuleMissing
+        );
+    }
+
+    #[test]
     fn findings_retry_honors_inflight_409_and_retry_after_floor() {
         let err_409_ra = anyhow!(
             "POST http://nano-spool:18080/ingest returned HTTP 409 Conflict [retry_after=1s]: \
@@ -11416,6 +11487,90 @@ mod tests {
 
         rule.tags = vec![" TENANT = beta-corp ".to_string()];
         assert_eq!(rule_tenant_scope_with_fallback(&rule, "prod-tenant"), "beta-corp");
+    }
+
+    #[test]
+    fn p0_1_rule_tenant_scope_and_reserved_tag_validator_have_zero_parser_differential() {
+        use nanosiem_core::auth::{
+            is_reserved_tenant_tag, reconcile_rule_tags_for_create, INVALID_TENANT_SENTINEL,
+        };
+
+        let mut rule = sample_rule(RuleMode::Alerting, AlertMode::Grouped, DetectionMode::Scheduled);
+        let fallback = "prod-fallback";
+
+        // Every tag the consumer recognizes as a reserved tenant scope MUST ALSO be
+        // flagged by `is_reserved_tenant_tag` and rejected for non-platform callers.
+        let cases: &[(&str, bool, &str)] = &[
+            ("tenant:victim", true, "victim"),
+            ("tenant=victim", true, "victim"),
+            ("tenant :victim", true, "victim"),
+            ("tenant  =victim", true, "victim"),
+            ("TENANT\t:victim", true, "victim"),
+            (" TENANT = beta-corp ", true, "beta-corp"),
+            ("tenant:", true, INVALID_TENANT_SENTINEL),
+            ("tenant :", true, INVALID_TENANT_SENTINEL),
+            ("tenant=", true, INVALID_TENANT_SENTINEL),
+            ("tenant=..", true, INVALID_TENANT_SENTINEL),
+            ("tenant:a/b", true, INVALID_TENANT_SENTINEL),
+            ("tenant:a b", true, INVALID_TENANT_SENTINEL),
+            ("tenant:__invalid_tenant__", true, INVALID_TENANT_SENTINEL),
+            // Non-reserved ordinary tags must fall through to fallback on BOTH sides.
+            ("tenants:list", false, fallback),
+            ("env:prod", false, fallback),
+            ("my-tenant:acme", false, fallback),
+        ];
+
+        for &(tag, expected_reserved, expected_scope) in cases {
+            assert_eq!(
+                is_reserved_tenant_tag(tag),
+                expected_reserved,
+                "is_reserved_tenant_tag({tag:?})"
+            );
+
+            // Non-platform unscoped caller validation must reject iff reserved.
+            let non_platform =
+                reconcile_rule_tags_for_create(Some(vec![tag.to_string()]), None, false);
+            assert_eq!(
+                non_platform.is_err(),
+                expected_reserved,
+                "non-platform create validation parity for {tag:?}"
+            );
+
+            // Consumer (`rule_tenant_scope_with_fallback`) must agree 100%.
+            rule.tags = vec![tag.to_string()];
+            assert_eq!(
+                rule_tenant_scope_with_fallback(&rule, fallback),
+                expected_scope,
+                "rule_tenant_scope_with_fallback({tag:?})"
+            );
+
+            // Fail-closed sentinel rules must NEVER match any signal (even spoofed sentinel).
+            if expected_scope == INVALID_TENANT_SENTINEL {
+                assert_eq!(rule_tenant_scope(&rule), INVALID_TENANT_SENTINEL);
+                assert!(!signal_tenant_in_rule_scope(&rule, fallback));
+                assert!(!signal_tenant_in_rule_scope(&rule, INVALID_TENANT_SENTINEL));
+            }
+        }
+
+        // Conflicting reserved tags across whitespace/delimiter variants fail closed on BOTH sides.
+        for conflict in [
+            vec!["tenant:acme".to_string(), "tenant:globex".to_string()],
+            vec!["tenant:acme".to_string(), "tenant :globex".to_string()],
+            vec!["tenant:acme".to_string(), "TENANT\t=..".to_string()],
+        ] {
+            assert!(
+                reconcile_rule_tags_for_create(Some(conflict.clone()), None, true).is_err(),
+                "platform admin create must reject conflicting/malformed tags {conflict:?}"
+            );
+            rule.tags = conflict.clone();
+            assert_eq!(
+                rule_tenant_scope_with_fallback(&rule, fallback),
+                INVALID_TENANT_SENTINEL,
+                "consumer must fail closed for {conflict:?}"
+            );
+            assert!(!signal_tenant_in_rule_scope(&rule, "acme"));
+            assert!(!signal_tenant_in_rule_scope(&rule, INVALID_TENANT_SENTINEL));
+        }
     }
 
     #[tokio::test]

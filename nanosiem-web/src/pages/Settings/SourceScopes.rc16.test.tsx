@@ -14,7 +14,8 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/api', () => ({
-  EVERYONE_GROUP_ID: '00000000-0000-0000-0000-000000000000',
+  EVERYONE_GROUP_ID: '00000000-0000-0000-0000-000000000001',
+  EVERYONE_GROUP_TYPEID: 'group_00000000000000000000000001',
   api: {
     sourceScopes: {
       listRestricted: (...a: unknown[]) => mocks.listRestrictedSources(...a),
@@ -78,5 +79,29 @@ describe('SourceScopes (P1/P2)', () => {
     );
     const status = await screen.findByRole('status');
     expect(status.textContent).toContain('Schema catalog unavailable');
+  });
+
+  it('recognizes Everyone grants encoded as a group_ TypeID or raw UUID', async () => {
+    for (const everyoneId of [
+      'group_00000000000000000000000001',
+      '00000000-0000-0000-0000-000000000001',
+    ]) {
+      cleanup();
+      mocks.listRestrictedSources.mockResolvedValue({
+        restricted: [{ source_type: 'aws_cloudtrail', description: 'CloudTrail', created_at: '2026-01-01T00:00:00Z' }],
+      });
+      mocks.listSourceGrants.mockResolvedValue([
+        { group_id: everyoneId, group_name: 'Everyone', source_type: 'aws_cloudtrail', created_at: '2026-01-01T00:00:00Z' },
+      ]);
+
+      render(
+        <MemoryRouter>
+          <SourceScopes />
+        </MemoryRouter>,
+      );
+
+      expect(await screen.findByText('Visible to everyone')).toBeTruthy();
+      expect(await screen.findByText('effectively un-restricted')).toBeTruthy();
+    }
   });
 });

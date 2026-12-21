@@ -53,8 +53,12 @@ impl std::error::Error for FieldValidationError {}
 /// ```
 /// Check that a field name has a safe syntactic format (no parentheses, SQL operators, etc.)
 ///
-/// Field names must match `^[a-zA-Z_]([a-zA-Z0-9_.]|~[01])*$`. This prevents injection of
-/// function calls like `version()` or SQL fragments through field name positions.
+/// Ordinary field names must match `^[a-zA-Z_]([a-zA-Z0-9_.]|~[01])*$`.
+/// Under `unmapped.*` / `ext.*` (whose segments are always emitted as quoted
+/// JSON path segments in ClickHouse SQL), safe vendor-key characters
+/// (`-`, `/`, `:`, `@`, `$`, ASCII space `' '`, and leading digits after the
+/// prefix) are also permitted, while control characters, NULs, invalid `~`
+/// escapes, and SQL-injection metacharacters remain blocked.
 pub fn validate_field_name_format(field_name: &str) -> Result<(), FieldValidationError> {
     if field_name.is_empty() {
         return Err(FieldValidationError {
@@ -75,6 +79,39 @@ pub fn validate_field_name_format(field_name: &str) -> Result<(), FieldValidatio
             ),
             suggestions: vec![],
         });
+    }
+
+    // Vendor JSON paths (`unmapped.*` / `ext.*`) carry native producer keys such
+    // as HTTP headers (`x-forwarded-for`), Kubernetes labels (`app.kubernetes.io/name`),
+    // AWS condition keys (`aws:SourceIp`), Logstash fields (`@timestamp`),
+    // Mongo/JSON-LD keys (`$id`), Windows labels with spaces, or numeric segments.
+    // Codegen quotes every JSON path segment, so these safe vendor characters
+    // never reach SQL bare; control chars, NULs, quotes, parens, semicolons, and
+    // SQL operators remain strictly forbidden.
+    if let Some(tail) = field_name
+        .strip_prefix("unmapped.")
+        .or_else(|| field_name.strip_prefix("ext."))
+    {
+        let mut chars = tail.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '~' && matches!(chars.peek(), Some('0' | '1')) {
+                chars.next();
+                continue;
+            }
+            if !ch.is_ascii_alphanumeric()
+                && !matches!(ch, '_' | '.' | '-' | '/' | ':' | '@' | '$' | ' ')
+            {
+                return Err(FieldValidationError {
+                    field_name: field_name.to_string(),
+                    message: format!(
+                        "Invalid field name '{}': contains illegal character '{}'. Vendor field paths may only contain letters, digits, underscores, dots, '-', '/', ':', '@', '$', and spaces.",
+                        field_name, ch
+                    ),
+                    suggestions: vec![],
+                });
+            }
+        }
+        return Ok(());
     }
 
     // Remaining characters must be alphanumeric, underscore, or dot (for nested
@@ -2255,5 +2292,154 @@ mod tests {
                 "explicit `unmapped.{typo}` must validate cleanly"
             );
         }
+    }
+
+    #[test]
+    fn vendor_key_characters_allowed_under_unmapped_and_ext_only() {
+        for good in [
+            "unmapped.x-forwarded-for",
+            "unmapped.kubernetes.labels.app.kubernetes.io/name",
+            "unmapped.aws:SourceIp",
+            "unmapped.@timestamp",
+            "unmapped.$id",
+            "unmapped.Event Data",
+            "unmapped.0.metric",
+            "unmapped.123_code",
+            "ext.x-custom-header",
+            "ext.aws:PrincipalArn",
+            "ext.@metadata.beat",
+            "ext.$schema",
+            "ext.User Agent",
+            "ext.404_count",
+            "unmapped.a~1b",
+            "unmapped.a~0b~1c",
+        ] {
+            assert!(
+                validate_field_name_format(good).is_ok(),
+                "expected valid vendor field: {good}"
+            );
+        }
+
+        // Control chars, NULs, SQL metacharacters, and invalid `~` escapes remain blocked
+        // even inside `unmapped.*` and `ext.*`.
+        for bad in [
+            "unmapped.foo()",
+            "unmapped.a;DROP TABLE logs",
+            "unmapped.a' OR 1=1",
+            "unmapped.a\"b",
+            "unmapped.a`b",
+            "unmapped.a\\b",
+            "unmapped.a\nb",
+            "unmapped.a\rb",
+            "unmapped.a\tb",
+            "unmapped.a\0b",
+            "unmapped.a=1",
+            "unmapped.a,version()",
+            "unmapped.a/*comment*/",
+            "unmapped.a~2b",
+            "unmapped.a~",
+            "ext.foo()",
+            "ext.a;b",
+            // Non-vendor fields still reject vendor punctuation.
+            "x-forwarded-for",
+            "aws:SourceIp",
+            "foo/bar",
+            "foo bar",
+            "foo@bar",
+            "foo$bar",
+            "123_field",
+        ] {
+            assert!(
+                validate_field_name_format(bad).is_err(),
+                "expected rejected field: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_lhs_fields_parse_and_validate_in_in_list_word_and_regex_filters() {
+        let ocsf = crate::schema::OcsfProfile::new();
+        for q in [
+            r#"unmapped."x-forwarded-for"="10.0.0.1""#,
+            r#"unmapped."kubernetes.labels.app.kubernetes.io/name"="web""#,
+            r#"unmapped."aws:SourceIp" IN ("10.0.0.1", "10.0.0.2")"#,
+            r#""unmapped.aws:SourceIp" NOT IN ("*")"#,
+            r#""ext.Event Data" CONTAINS "login""#,
+            r#"unmapped."@timestamp" STARTSWITH "2026""#,
+            r#""unmapped.$id" LIKE "abc%""#,
+            r#"unmapped."Event Data"=/^line1\nline2$/"#,
+            r#""ext.User Agent"!=/^it\x27s \x22bot\x22$/"#,
+            r#""unmapped.x-forwarded-for" =~ "^10\\.""#,
+        ] {
+            let parsed = parse_query(q).unwrap_or_else(|e| panic!("failed to parse `{q}`: {e}"));
+            let errs = validate_query_fields_with_profile(&parsed, Some(&ocsf));
+            assert!(
+                errs.is_empty(),
+                "unexpected validation errors for `{q}`: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_ext_and_unmapped_equality_filters_parse_as_field_filters_not_literals() {
+        use crate::query::ast::{Comparator, Query, SearchExpr, Value};
+        use crate::query::{ClickHouseSqlGenerator, TimeRange};
+        use chrono::{Duration, Utc};
+        use std::sync::Arc;
+
+        let ocsf = Arc::new(crate::schema::OcsfProfile::new());
+        let gen = ClickHouseSqlGenerator::new().with_profile(ocsf.clone());
+        let now = Utc::now();
+        let tr = TimeRange::new(now - Duration::hours(1), now);
+
+        for (query, expected_field, expected_op) in [
+            (r#""ext.User Agent"="v""#, "ext.User Agent", Comparator::Eq),
+            (r#""ext.User Agent"!="v""#, "ext.User Agent", Comparator::Ne),
+            (
+                r#""unmapped.User Agent"="v""#,
+                "unmapped.User Agent",
+                Comparator::Eq,
+            ),
+            (
+                r#""unmapped.User Agent"!="v""#,
+                "unmapped.User Agent",
+                Comparator::Ne,
+            ),
+        ] {
+            let parsed = parse_query(query)
+                .unwrap_or_else(|e| panic!("failed to parse `{query}`: {e}"));
+            match &parsed {
+                Query::Search(SearchExpr::FieldFilter { field, op, value }) => {
+                    assert_eq!(field, expected_field, "query: {query}");
+                    assert_eq!(*op, expected_op, "query: {query}");
+                    assert_eq!(*value, Value::String("v".to_string()), "query: {query}");
+                }
+                other => panic!("expected Query::Search(FieldFilter) for `{query}`, got {other:?}"),
+            }
+            let errs = validate_query_fields_with_profile(&parsed, Some(ocsf.as_ref()));
+            assert!(errs.is_empty(), "unexpected validation errors for `{query}`: {errs:?}");
+
+            let sql = gen
+                .generate(&parsed, &tr)
+                .unwrap_or_else(|e| panic!("failed to generate SQL for `{query}`: {e}"));
+            assert!(
+                sql.contains(r#"unmapped."User Agent""#),
+                "expected field access to unmapped.\"User Agent\" for `{query}`, got:\n{sql}"
+            );
+            assert!(
+                !sql.contains("'ext.User Agent'") && !sql.contains("'unmapped.User Agent'"),
+                "quoted extension field must not compile as a string constant for `{query}`, got:\n{sql}"
+            );
+        }
+
+        // Parameter-expansion constant comparisons like `"$user"="*"` stay LiteralComparison.
+        let param_parsed = parse_query(r#""$user"="*""#).unwrap();
+        assert!(
+            matches!(
+                param_parsed,
+                Query::Search(SearchExpr::LiteralComparison { .. })
+            ),
+            "expected LiteralComparison for parameter check, got {param_parsed:?}"
+        );
     }
 }

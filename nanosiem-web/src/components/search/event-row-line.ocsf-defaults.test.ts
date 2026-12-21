@@ -133,6 +133,31 @@ describe('Event Inspector flatten (OCSF)', () => {
     expect(entries['attacks.tactics.name']).toEqual(['Credential Access', 'Lateral Movement']);
     expect(entries['attacks.tactics.uid']).toEqual(['TA0006', 'TA0008']);
   });
+
+  it('uses dotted metadata.<key> paths on OCSF rows while keeping metadata_<key> on UDM (RC3 P2-2)', () => {
+    const ocsfRow = {
+      class_uid: 3002,
+      metadata: {
+        uid: 'evt-99',
+        version: '1.1.0',
+        product: { name: 'Okta', vendor_name: 'Okta Inc' },
+      },
+    };
+    const ocsfEntries = Object.fromEntries(flattenEventFields(ocsfRow, true));
+    expect(ocsfEntries['metadata.uid']).toBe('evt-99');
+    expect(ocsfEntries['metadata.version']).toBe('1.1.0');
+    expect(ocsfEntries['metadata.product.name']).toBe('Okta');
+    expect(ocsfEntries['metadata.product.vendor_name']).toBe('Okta Inc');
+    expect(ocsfEntries['metadata_uid']).toBeUndefined();
+    expect(ocsfEntries['metadata_version']).toBeUndefined();
+
+    const udmRow = {
+      metadata: { uid: 'udm-1', vendor: 'acme' },
+    };
+    const udmEntries = Object.fromEntries(flattenEventFields(udmRow, false));
+    expect(udmEntries['metadata_uid']).toBe('udm-1');
+    expect(udmEntries['metadata_vendor']).toBe('acme');
+  });
 });
 
 describe('eventDetailEntries (rule-test EVENT DETAIL)', () => {

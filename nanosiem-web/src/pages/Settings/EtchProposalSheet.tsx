@@ -35,6 +35,7 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { DetailSheet } from '@/components/ui/detail-sheet';
+import { Term } from '@/components/ui/term';
 import { Textarea } from '@/components/ui/textarea';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { formatUTCCompact } from '@/lib/date-utils';
@@ -1072,7 +1073,7 @@ export function EtchProposalSheet({
                             <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 pt-1">
                               <div className="min-w-0 space-y-1">
                                 <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
-                                  Before (current nPL)
+                                  Before (current <Term id="npl">nPL</Term>)
                                 </div>
                                 <pre className="overflow-x-auto rounded border border-border bg-card/70 p-2 font-mono text-[11px] leading-relaxed text-foreground/90 whitespace-pre-wrap break-all">
                                   {item.original_query}

@@ -105,6 +105,11 @@ impl UserApiError {
                 "last_admin_required",
                 "At least one active administrator is required.",
             ),
+            UserRepositoryError::MfaAlreadyEnabled => (
+                StatusCode::CONFLICT,
+                "already_enabled",
+                "MFA is already enabled for this account",
+            ),
             // NAN-5721: a record still points at this user through a foreign
             // key that does not detach deleted users. The constraint name goes
             // to the server log, not the client.

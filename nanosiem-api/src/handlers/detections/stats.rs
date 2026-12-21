@@ -59,6 +59,7 @@ pub async fn trigger_detection(
 
     // A deleted (archived) rule never runs again, not even by hand (NAN-5672).
     let rule = state.detection_service.get_active_rule(*id).await?;
+    super::crud::ensure_caller_can_mutate_rule_scope(&auth, &rule.tags)?;
 
     // Calculate lookback window
     let end = chrono::Utc::now();
@@ -1117,7 +1118,7 @@ async fn trigger_detection_nano_ocsf(
         let processor = state.shared_nano_signal_processor();
         // Carbon-33 P0-1 + Wave 2 P1 #11: pin manual retro-hunt triggers fail-closed to the
         // caller's tenant scope (never `None` / cross-tenant).
-        let caller_tenant = crate::handlers::parsers_forge::derive_tenant_id(auth);
+        let caller_tenant = crate::handlers::parsers_forge::try_derive_tenant_id(auth)?;
         let scoped_nano = nano.for_tenant(Some(caller_tenant));
         super::retro_hunt::execute_nano_retro_hunt_rule(&state.pool, &scoped_nano, &processor, rule)
             .await?;
@@ -1152,7 +1153,7 @@ async fn trigger_detection_nano_ocsf(
         }
     }
 
-    let tenant_id = crate::handlers::parsers_forge::derive_tenant_id(auth);
+    let tenant_id = crate::handlers::parsers_forge::try_derive_tenant_id(auth)?;
     let alerts = if effective_dataset != Dataset::Logs {
         evaluate_nano_dataset_rule_with_lane(
             nano,

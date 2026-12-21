@@ -318,6 +318,34 @@ impl SecurityAuditOutbox {
         Ok(())
     }
 
+    /// Record a security-critical event inside the caller's transaction with `next_attempt_at = NOW()`
+    /// so the outbox drainer can claim it immediately once the transaction commits.
+    pub async fn enqueue_tx_due_now(
+        tx: &mut Transaction<'_, Postgres>,
+        event: &AuditEvent,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            INSERT INTO security_audit_events
+                (event_id, occurred_at, source, action, actor_id, resource_type, success,
+                 event, next_attempt_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+            ON CONFLICT (event_id) DO NOTHING
+            "#,
+        )
+        .bind(event.event_id)
+        .bind(event.occurred_at)
+        .bind(event.source.to_string())
+        .bind(&event.action)
+        .bind(event.actor_id)
+        .bind(&event.resource_type)
+        .bind(event.success)
+        .bind(sqlx::types::Json(event))
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
     /// Stamp a row delivered after a successful inline ClickHouse write.
     /// `ocsf_required` is false when the deployment writes no OCSF mirror.
     pub async fn mark_delivered(

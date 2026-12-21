@@ -17,7 +17,9 @@ import {
   flattenEventFields,
   buildFieldCategories,
   isFieldHidden,
+  extractDistinctPrimitiveArrayValues,
 } from './event-flatten';
+import { extractRowEventTimestamp } from '@/lib/time-range';
 import { FieldName } from '@/components/ui/field-label';
 import { resolveRawView } from './event-raw-text';
 import { keywordsForField, type HighlightTerms } from './keyword-highlight';
@@ -32,6 +34,7 @@ import { extractRowIdentityGuards } from './identity-confidence';
 interface SearchResult {
   id: string;
   timestamp: Date;
+  hasEventTimestamp?: boolean;
   source: string;
   fields: Record<string, unknown>;
 }
@@ -40,13 +43,14 @@ interface FieldValueMenuProps {
   fieldName: string;
   value: unknown;
   displayValue: string;
-  onAddToQuery: (field: string, value: string, exclude: boolean) => void;
+  onAddToQuery: (field: string, value: string, exclude: boolean, eventTimestamp?: Date) => void;
   onSetQuery?: (query: string) => void;
   query?: string;
   highlightKeywords?: string[];
   className?: string;
   notebookActive?: boolean;
   onAddToNotebook?: (entityType: string, value: string) => void;
+  eventTimestamp?: Date;
   knownSchemaFields?: ReadonlySet<string>;
   isOcsf?: boolean;
 }
@@ -57,7 +61,7 @@ export interface EventInspectorPanelProps {
   isLoadingFullData?: boolean;
   onClose: () => void;
   onNavigate: (direction: 'prev' | 'next') => void;
-  onAddToQuery: (field: string, value: string, exclude: boolean) => void;
+  onAddToQuery: (field: string, value: string, exclude: boolean, eventTimestamp?: Date) => void;
   onSetQuery?: (query: string) => void;
   query?: string;
   highlightKeywords?: string[];
@@ -195,6 +199,11 @@ export function EventInspectorPanel({
   const displayFields = fullLogData
     ? { ...event.fields, ...fullLogData }
     : event.fields;
+  // RC3 P1-1: only pass an event timestamp when the row carries a parseable
+  // timestamp (never fabricate "now" for `| fields` projection rows).
+  const eventClickTimestamp =
+    extractRowEventTimestamp(displayFields) ??
+    (event.hasEventTimestamp === true ? event.timestamp : undefined);
 
   // NAN-1528: OTLP log↔trace correlation. When a log row carries a non-empty
   // trace_id (the column added to logs/ocsf_logs), surface a "View trace" pivot
@@ -456,6 +465,7 @@ export function EventInspectorPanel({
                     className={accent ? 'text-primary font-semibold' : 'text-str'}
                     notebookActive={notebookActive}
                     onAddToNotebook={onAddToNotebook}
+                    eventTimestamp={eventClickTimestamp}
                   />
                 </span>
               </span>
@@ -568,29 +578,67 @@ export function EventInspectorPanel({
                           {/* Value: full panel width on its own line, slightly
                               indented to separate it from the next field's key. */}
                           <div className="min-w-0 break-all whitespace-pre-wrap pl-3">
-                            <FieldValueMenu
-                              fieldName={k}
-                              knownSchemaFields={knownSchemaFields}
-                              isOcsf={isOcsf}
-                              value={v}
-                              displayValue={truncatedValue}
-                              onAddToQuery={onAddToQuery}
-                              onSetQuery={onSetQuery}
-                              query={query}
-                              highlightKeywords={fieldKeywords(k)}
-                              className="text-str"
-                              notebookActive={notebookActive}
-                              onAddToNotebook={onAddToNotebook}
-                            />
-                            {shouldTruncate && (
-                              <button
-                                onClick={() => setExpandedValues(prev => new Set(prev).add(detailKey))}
-                                className="ml-1 text-muted-foreground hover:text-primary cursor-pointer"
-                                title="Show full value"
-                              >
-                                ...
-                              </button>
-                            )}
+                            {(() => {
+                              const distinctItems = extractDistinctPrimitiveArrayValues(v) ?? [];
+
+                              if (distinctItems.length > 1) {
+                                return (
+                                  <span className="inline-flex flex-wrap items-baseline gap-x-1 gap-y-0.5">
+                                    {distinctItems.map((item, idx) => (
+                                      <React.Fragment key={`${k}:${idx}:${item}`}>
+                                        <FieldValueMenu
+                                          fieldName={k}
+                                          knownSchemaFields={knownSchemaFields}
+                                          isOcsf={isOcsf}
+                                          value={item}
+                                          displayValue={item}
+                                          onAddToQuery={onAddToQuery}
+                                          onSetQuery={onSetQuery}
+                                          query={query}
+                                          highlightKeywords={fieldKeywords(k)}
+                                          className="text-str"
+                                          notebookActive={notebookActive}
+                                          onAddToNotebook={onAddToNotebook}
+                                          eventTimestamp={eventClickTimestamp}
+                                        />
+                                        {idx < distinctItems.length - 1 && (
+                                          <span className="text-muted-foreground/60 select-none">,</span>
+                                        )}
+                                      </React.Fragment>
+                                    ))}
+                                  </span>
+                                );
+                              }
+
+                              return (
+                                <>
+                                  <FieldValueMenu
+                                    fieldName={k}
+                                    knownSchemaFields={knownSchemaFields}
+                                    isOcsf={isOcsf}
+                                    value={v}
+                                    displayValue={truncatedValue}
+                                    onAddToQuery={onAddToQuery}
+                                    onSetQuery={onSetQuery}
+                                    query={query}
+                                    highlightKeywords={fieldKeywords(k)}
+                                    className="text-str"
+                                    notebookActive={notebookActive}
+                                    onAddToNotebook={onAddToNotebook}
+                                    eventTimestamp={eventClickTimestamp}
+                                  />
+                                  {shouldTruncate && (
+                                    <button
+                                      onClick={() => setExpandedValues(prev => new Set(prev).add(detailKey))}
+                                      className="ml-1 text-muted-foreground hover:text-primary cursor-pointer"
+                                      title="Show full value"
+                                    >
+                                      ...
+                                    </button>
+                                  )}
+                                </>
+                              );
+                            })()}
                           </div>
                         </div>
                       );

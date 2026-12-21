@@ -22,6 +22,7 @@ pub mod google_sso;
 pub mod grant_authority;
 pub mod login_throttle;
 pub mod mfa;
+pub mod mssp_session;
 #[cfg(feature = "enterprise")]
 pub mod oidc;
 #[cfg(feature = "enterprise")]
@@ -76,6 +77,11 @@ pub use credential_use::CredentialUseGrant;
 pub use google_sso::*;
 pub use grant_authority::*;
 pub use mfa::*;
+pub use mssp_session::{
+    has_mssp_role, is_forbidden_for_mssp_grant, mssp_enclave_admin_permissions,
+    mssp_soc_analyst_permissions, MsspSessionCheckError, MsspSessionVerifier,
+    PgMsspSessionVerifier, MSSP_ROLE_ENCLAVE_ADMIN, MSSP_ROLE_SOC_ANALYST,
+};
 #[cfg(feature = "enterprise")]
 pub use oidc::*;
 #[cfg(feature = "enterprise")]

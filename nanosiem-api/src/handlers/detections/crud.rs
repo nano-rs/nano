@@ -196,6 +196,7 @@ pub async fn create_detection(
     Json(mut request): Json<NewDetectionRule>,
 ) -> Result<Json<DetectionResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_CREATE)?;
+    request.tags = reconcile_rule_tags_for_create_caller(&auth, request.tags)?;
 
     // Production-activation fields require detections:promote, matching the gate
     // on update/lifecycle/bulk-update. Without it, a create-only key could mint
@@ -416,8 +417,11 @@ pub async fn update_detection(
 ) -> Result<Json<DetectionResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_EDIT)?;
 
-    // Fetch current rule state for audit diff
+    // Fetch current rule state for audit diff and tenant-tag preservation checks.
     let old_rule = state.detection_service.get_rule(*id).await?;
+    let raw_requested_tags = request.tags.clone();
+    request.tags =
+        reconcile_rule_tags_for_update_caller(&auth, &old_rule.tags, raw_requested_tags.clone())?;
 
     // NAN-5672: archiving IS deleting (NAN-3816). `{"archived": true}` (the
     // console's Archive action) runs the delete teardown, so the rule is
@@ -503,6 +507,11 @@ pub async fn update_detection(
             .acquire_rule_runtime_lock(*id)
             .await?;
         let locked_old_rule = state.detection_service.get_rule(*id).await?;
+        request.tags = reconcile_rule_tags_for_update_caller(
+            &auth,
+            &locked_old_rule.tags,
+            raw_requested_tags,
+        )?;
         if requires_promote_for_update(&locked_old_rule, &request)
             && !auth.has_permission(permissions::DETECTIONS_PROMOTE)
         {
@@ -789,13 +798,11 @@ pub async fn delete_detection(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_DELETE)?;
 
-    // Get the rule name and mode before archiving for audit
-    let (rule_name, rule_mode) = state
-        .detection_service
-        .get_rule(*id)
-        .await
-        .map(|r| (r.name, Some(r.mode)))
-        .unwrap_or_else(|_| ("unknown".to_string(), None));
+    // Fetch existing rule BEFORE deleting so we enforce tenant-scope ownership
+    // and capture rule name + mode for audit.
+    let existing_rule = state.detection_service.get_rule(*id).await?;
+    ensure_caller_can_mutate_rule_scope(&auth, &existing_rule.tags)?;
+    let (rule_name, rule_mode) = (existing_rule.name, Some(existing_rule.mode));
 
     // Tear down the execution tier, then archive (history is kept)
     if state.nano_ocsf.is_some() {
@@ -895,6 +902,77 @@ pub(crate) async fn record_nano_rule_version(
             "Failed to record rule version in nano/spool mode"
         );
     }
+}
+
+/// Enforce fail-closed tenant-scope ownership before any mutation of an existing
+/// detection rule (DELETE, PUT, lifecycle pause/resume/promote/demote, circuit
+/// breaker reset, bulk-update, version revert, retro-hunt update, manual trigger).
+///
+/// Delegates to the single canonical [`nanosiem_core::auth::check_caller_can_mutate_rule_scope`]:
+/// - Malformed/conflicting caller tenant -> `403 Forbidden`.
+/// - Tenant-scoped caller (`Some(caller_tid)`): allowed ONLY if the rule is pinned to
+///   `caller_tid` (`Some(caller_tid)`). Rejects foreign-pinned, unpinned/default-tenant,
+///   and malformed-sentinel rules with `403 Forbidden`.
+/// - Unscoped caller without `settings:system`: allowed ONLY on unpinned rules (`None`).
+/// - Unscoped `settings:system` admin: allowed.
+pub(crate) fn ensure_caller_can_mutate_rule_scope(
+    auth: &AuthContext,
+    rule_tags: &[String],
+) -> Result<(), ApiError> {
+    let caller_tenant = auth.explicit_tenant_id();
+    let is_unscoped_system_admin =
+        auth.has_permission(permissions::SETTINGS_SYSTEM) && caller_tenant.is_none();
+    nanosiem_core::auth::check_caller_can_mutate_rule_scope(
+        rule_tags,
+        caller_tenant.as_deref(),
+        is_unscoped_system_admin,
+    )
+    .map_err(|e| ApiError::Forbidden(e.to_string()))
+}
+
+/// Validate and canonicalize detection-rule tags on CREATE / IMPORT using the
+/// single canonical parser in [`nanosiem_core::auth::reconcile_rule_tags_for_create`].
+///
+/// - Tenant-scoped callers (`auth.explicit_tenant_id() == Some(tid)`): reject any
+///   foreign or malformed reserved `tenant:` / `tenant=` tag (including whitespace
+///   variants like `"tenant :victim"`) and server-stamp canonical `tenant:<tid>` so
+///   scoped authors' rules are always pinned to their own tenant.
+/// - Unscoped callers without `settings:system`: reject any reserved tenant tag.
+/// - Unscoped `settings:system` admins: allow valid non-conflicting tenant tags;
+///   reject malformed/conflicting tags.
+pub(super) fn reconcile_rule_tags_for_create_caller(
+    auth: &AuthContext,
+    tags: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>, ApiError> {
+    let caller_tenant = auth.explicit_tenant_id();
+    let is_unscoped_system_admin =
+        auth.has_permission(permissions::SETTINGS_SYSTEM) && caller_tenant.is_none();
+    nanosiem_core::auth::reconcile_rule_tags_for_create(
+        tags,
+        caller_tenant.as_deref(),
+        is_unscoped_system_admin,
+    )
+    .map_err(|e| ApiError::Forbidden(e.to_string()))
+}
+
+/// Validate and reconcile detection-rule tags on UPDATE using the single canonical
+/// parser in [`nanosiem_core::auth::reconcile_rule_tags_for_update`], ensuring no
+/// non-platform caller can ever add, change, or strip a rule's `rule_tenant_scope`.
+pub(super) fn reconcile_rule_tags_for_update_caller(
+    auth: &AuthContext,
+    existing_tags: &[String],
+    requested_tags: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>, ApiError> {
+    let caller_tenant = auth.explicit_tenant_id();
+    let is_unscoped_system_admin =
+        auth.has_permission(permissions::SETTINGS_SYSTEM) && caller_tenant.is_none();
+    nanosiem_core::auth::reconcile_rule_tags_for_update(
+        existing_tags,
+        requested_tags,
+        caller_tenant.as_deref(),
+        is_unscoped_system_admin,
+    )
+    .map_err(|e| ApiError::Forbidden(e.to_string()))
 }
 
 /// An archive request carries nothing else, because the archive runs the
@@ -1531,5 +1609,342 @@ mod tests {
             r#"class_uid = 4001 | prevalence field=src_endpoint.ip"#
         )
         .is_err());
+    }
+
+    fn test_auth(roles: &[&str], perms: &[&str]) -> AuthContext {
+        use nanosiem_core::auth::token::{DEFAULT_TOKEN_AUDIENCE, DEFAULT_TOKEN_ISSUER};
+        use nanosiem_core::auth::TokenClaims;
+
+        AuthContext::from_jwt(TokenClaims {
+            sid: None,
+            iss: DEFAULT_TOKEN_ISSUER.to_string(),
+            aud: DEFAULT_TOKEN_AUDIENCE.to_string(),
+            sub: Uuid::now_v7(),
+            roles: roles.iter().map(|r| (*r).to_string()).collect(),
+            permissions: perms.iter().map(|p| (*p).to_string()).collect(),
+            exp: i64::MAX,
+            iat: 0,
+            jti: Uuid::now_v7(),
+            purpose: "access".to_string(),
+        })
+    }
+
+    #[test]
+    fn tenant_tags_enforced_across_create_update_and_whitespace_variants() {
+        use nanosiem_core::auth::{is_reserved_tenant_tag, rule_tenant_scope_from_tags};
+
+        let spoofed_foreign_tags = [
+            "tenant:victim",
+            "tenant=victim",
+            "tenant :victim",
+            "tenant  =victim",
+            "TENANT\t:victim",
+            "  TeNaNt = victim  ",
+            "tenant:",
+            "tenant :",
+            "tenant=",
+            "tenant=..",
+        ];
+
+        // Every variant above MUST be recognized by the shared canonical predicate
+        // (zero parser differential with `nanosiem_search::nano_ocsf::signals::rule_tenant_scope`).
+        for tag in spoofed_foreign_tags {
+            assert!(
+                is_reserved_tenant_tag(tag),
+                "shared parser must recognize reserved tag {tag:?}"
+            );
+        }
+
+        // 1. Normal unscoped detections:create / detections:edit caller without settings:system.
+        let normal_editor = test_auth(
+            &["editor"],
+            &[permissions::DETECTIONS_CREATE, permissions::DETECTIONS_EDIT],
+        );
+        for tag in spoofed_foreign_tags {
+            let tags = vec!["mitre".to_string(), tag.to_string()];
+            assert!(
+                matches!(
+                    reconcile_rule_tags_for_create_caller(&normal_editor, Some(tags.clone())),
+                    Err(ApiError::Forbidden(_))
+                ),
+                "normal editor must not attach reserved tag {tag:?} on create"
+            );
+            assert!(
+                matches!(
+                    reconcile_rule_tags_for_update_caller(&normal_editor, &["mitre".into()], Some(tags)),
+                    Err(ApiError::Forbidden(_))
+                ),
+                "normal editor must not attach reserved tag {tag:?} on update"
+            );
+        }
+
+        // 2. Tenant-scoped (`acme`) author (even if granted settings:system!):
+        //    - Creating an untagged rule server-stamps `tenant:acme` (`rule_tenant_scope == Some("acme")`).
+        //    - Creating with own `tenant :acme` canonicalizes cleanly to `tenant:acme`.
+        //    - Creating with foreign or malformed reserved tenant tags returns 403 Forbidden.
+        let tenant_caller = test_auth(
+            &["tenant:acme", "admin"],
+            &[
+                permissions::DETECTIONS_CREATE,
+                permissions::DETECTIONS_EDIT,
+                permissions::SETTINGS_SYSTEM,
+            ],
+        );
+        let created_from_none = reconcile_rule_tags_for_create_caller(&tenant_caller, None)
+            .expect("acme-scoped author creating untagged rule must succeed")
+            .expect("server must stamp tenant:acme");
+        assert_eq!(
+            rule_tenant_scope_from_tags(&created_from_none).as_deref(),
+            Some("acme")
+        );
+        assert_eq!(created_from_none, vec!["tenant:acme".to_string()]);
+
+        let created_with_benign = reconcile_rule_tags_for_create_caller(
+            &tenant_caller,
+            Some(vec!["mitre:T1059".into(), "TENANT = acme".into()]),
+        )
+        .expect("acme-scoped author supplying own tenant tag must succeed")
+        .unwrap();
+        assert_eq!(
+            rule_tenant_scope_from_tags(&created_with_benign).as_deref(),
+            Some("acme")
+        );
+        assert_eq!(
+            created_with_benign,
+            vec!["mitre:T1059".to_string(), "tenant:acme".to_string()]
+        );
+
+        for tag in spoofed_foreign_tags {
+            assert!(
+                matches!(
+                    reconcile_rule_tags_for_create_caller(&tenant_caller, Some(vec![tag.to_string()])),
+                    Err(ApiError::Forbidden(_))
+                ),
+                "acme-scoped caller must not attach foreign/malformed tag {tag:?}"
+            );
+        }
+
+        // 3. Tenant-tag stripping prevention on PUT (`update_detection`):
+        //    - Scoped `acme` editor sending `tags: ["foo"]` on an `acme`-pinned rule preserves `tenant:acme`.
+        //    - Unscoped non-platform editor sending `tags: ["foo"]` on an `acme`-pinned rule is rejected 403!
+        //    - Scoped `acme` editor cannot touch a `victim`-pinned rule (even with `tags: None`).
+        let existing_acme = vec!["old".to_string(), "tenant:acme".to_string()];
+        let updated_by_acme = reconcile_rule_tags_for_update_caller(
+            &tenant_caller,
+            &existing_acme,
+            Some(vec!["foo".to_string()]),
+        )
+        .expect("acme editor updating own pinned rule must preserve tenant:acme")
+        .unwrap();
+        assert_eq!(
+            rule_tenant_scope_from_tags(&updated_by_acme).as_deref(),
+            Some("acme")
+        );
+        assert!(updated_by_acme.iter().any(|t| t == "foo"));
+
+        assert!(
+            matches!(
+                reconcile_rule_tags_for_update_caller(
+                    &normal_editor,
+                    &existing_acme,
+                    Some(vec!["foo".to_string()]),
+                ),
+                Err(ApiError::Forbidden(_))
+            ),
+            "unscoped non-platform editor must NOT be able to drop tenant:acme on PUT"
+        );
+        assert!(
+            matches!(
+                reconcile_rule_tags_for_update_caller(
+                    &normal_editor,
+                    &existing_acme,
+                    Some(vec!["foo".to_string(), "tenant:victim".to_string()]),
+                ),
+                Err(ApiError::Forbidden(_))
+            ),
+            "unscoped non-platform editor must NOT be able to re-pin tenant:acme to tenant:victim"
+        );
+        assert!(
+            matches!(
+                reconcile_rule_tags_for_update_caller(
+                    &tenant_caller,
+                    &["tenant:victim".to_string()],
+                    None,
+                ),
+                Err(ApiError::Forbidden(_))
+            ),
+            "acme-scoped caller must NOT update a victim-pinned rule"
+        );
+
+        // 4. Caller with malformed/conflicting tenant role + settings:system fails closed.
+        let malformed_tenant_admin = test_auth(
+            &["tenant:../bad"],
+            &[permissions::SETTINGS_SYSTEM],
+        );
+        assert!(matches!(
+            reconcile_rule_tags_for_create_caller(
+                &malformed_tenant_admin,
+                Some(vec!["tenant:victim".into()])
+            ),
+            Err(ApiError::Forbidden(_))
+        ));
+
+        // 5. Unscoped settings:system admin IS allowed valid tenant tags, but rejected on
+        //    malformed or conflicting tenant tags.
+        let platform_admin = test_auth(&["admin"], &[permissions::SETTINGS_SYSTEM]);
+        for valid in ["tenant:victim", "tenant=victim", "tenant :victim", "TENANT\t=victim"] {
+            assert!(
+                reconcile_rule_tags_for_create_caller(&platform_admin, Some(vec![valid.into()]))
+                    .is_ok(),
+                "unscoped settings:system admin should be permitted valid tag {valid:?}"
+            );
+        }
+        for bad in [
+            vec!["tenant:".to_string()],
+            vec!["tenant :".to_string()],
+            vec!["tenant=..".to_string()],
+            vec!["tenant:acme".to_string(), "tenant:globex".to_string()],
+        ] {
+            assert!(
+                matches!(
+                    reconcile_rule_tags_for_create_caller(&platform_admin, Some(bad.clone())),
+                    Err(ApiError::Forbidden(_))
+                ),
+                "platform admin must still be rejected on malformed/conflicting tags {bad:?}"
+            );
+        }
+
+        // 6. Benign tags and omitted tags (`None`) are permitted for unscoped non-platform callers.
+        let benign = vec![
+            "lateral-movement".to_string(),
+            "mitre:T1059".to_string(),
+            "my_tenant".to_string(),
+            "tenants:list".to_string(),
+        ];
+        assert!(reconcile_rule_tags_for_create_caller(&normal_editor, Some(benign.clone())).is_ok());
+        assert!(reconcile_rule_tags_for_create_caller(&normal_editor, None).is_ok());
+        assert!(reconcile_rule_tags_for_update_caller(&normal_editor, &benign, Some(benign.clone())).is_ok());
+    }
+
+    #[test]
+    fn rule_mutation_scope_gate_enforces_tenant_isolation_across_all_mutation_handlers() {
+        let acme_caller = test_auth(
+            &["tenant:acme"],
+            &[
+                permissions::DETECTIONS_EDIT,
+                permissions::DETECTIONS_DELETE,
+                permissions::DETECTIONS_PROMOTE,
+            ],
+        );
+        // Even a tenant-scoped caller holding `settings:system` stays tenant-isolated!
+        let acme_with_sys = test_auth(
+            &["tenant:acme"],
+            &[permissions::SETTINGS_SYSTEM, permissions::DETECTIONS_DELETE],
+        );
+        let unscoped_editor = test_auth(
+            &["editor"],
+            &[
+                permissions::DETECTIONS_EDIT,
+                permissions::DETECTIONS_DELETE,
+                permissions::DETECTIONS_PROMOTE,
+            ],
+        );
+        let platform_admin = test_auth(
+            &["admin"],
+            &[
+                permissions::SETTINGS_SYSTEM,
+                permissions::DETECTIONS_EDIT,
+                permissions::DETECTIONS_DELETE,
+                permissions::DETECTIONS_PROMOTE,
+            ],
+        );
+        let bad_caller = test_auth(
+            &["tenant:acme", "tenant:globex"],
+            &[permissions::SETTINGS_SYSTEM, permissions::DETECTIONS_DELETE],
+        );
+
+        let acme_rule = vec!["mitre".to_string(), "tenant:acme".to_string()];
+        let acme_variant_rule = vec!["TENANT = acme".to_string()];
+        let victim_rule = vec!["mitre".to_string(), "tenant:victim".to_string()];
+        let unpinned_rule = vec!["mitre".to_string()];
+        let empty_tags_rule: Vec<String> = Vec::new();
+        let sentinel_rule = vec!["tenant:acme".to_string(), "tenant:victim".to_string()];
+        let malformed_rule = vec!["tenant:".to_string()];
+
+        // 1. `acme`-scoped caller (with or without `settings:system`):
+        //    - Allowed on `acme`-pinned rules.
+        //    - 403 Forbidden on `victim`-pinned, unpinned/default-tenant, AND malformed/sentinel rules!
+        for caller in [&acme_caller, &acme_with_sys] {
+            assert!(ensure_caller_can_mutate_rule_scope(caller, &acme_rule).is_ok());
+            assert!(ensure_caller_can_mutate_rule_scope(caller, &acme_variant_rule).is_ok());
+
+            for forbidden in [
+                &victim_rule,
+                &unpinned_rule,
+                &empty_tags_rule,
+                &sentinel_rule,
+                &malformed_rule,
+            ] {
+                assert!(
+                    matches!(
+                        ensure_caller_can_mutate_rule_scope(caller, forbidden),
+                        Err(ApiError::Forbidden(_))
+                    ),
+                    "acme-scoped caller must get 403 mutating rule with tags {forbidden:?}"
+                );
+                assert!(
+                    matches!(
+                        reconcile_rule_tags_for_update_caller(caller, forbidden, None),
+                        Err(ApiError::Forbidden(_))
+                    ),
+                    "acme-scoped caller must get 403 on PUT for rule with tags {forbidden:?}"
+                );
+            }
+        }
+
+        // 2. Unscoped non-`settings:system` caller:
+        //    - Allowed on unpinned/default-tenant rules.
+        //    - 403 Forbidden on any tenant-pinned or malformed/sentinel rule!
+        assert!(ensure_caller_can_mutate_rule_scope(&unscoped_editor, &unpinned_rule).is_ok());
+        assert!(ensure_caller_can_mutate_rule_scope(&unscoped_editor, &empty_tags_rule).is_ok());
+        for forbidden in [&acme_rule, &victim_rule, &sentinel_rule, &malformed_rule] {
+            assert!(
+                matches!(
+                    ensure_caller_can_mutate_rule_scope(&unscoped_editor, forbidden),
+                    Err(ApiError::Forbidden(_))
+                ),
+                "unscoped non-platform editor must get 403 mutating pinned/sentinel rule {forbidden:?}"
+            );
+            assert!(
+                matches!(
+                    reconcile_rule_tags_for_update_caller(&unscoped_editor, forbidden, None),
+                    Err(ApiError::Forbidden(_))
+                ),
+                "unscoped non-platform editor must get 403 on PUT for pinned/sentinel rule {forbidden:?}"
+            );
+        }
+
+        // 3. Unscoped `settings:system` admin: allowed on all rules.
+        for tags in [
+            &acme_rule,
+            &victim_rule,
+            &unpinned_rule,
+            &empty_tags_rule,
+            &sentinel_rule,
+            &malformed_rule,
+        ] {
+            assert!(
+                ensure_caller_can_mutate_rule_scope(&platform_admin, tags).is_ok(),
+                "unscoped platform admin should be permitted to mutate rule {tags:?}"
+            );
+        }
+
+        // 4. Conflicting/malformed caller tenant fails closed on ALL rules (even with settings:system).
+        for tags in [&acme_rule, &unpinned_rule] {
+            assert!(matches!(
+                ensure_caller_can_mutate_rule_scope(&bad_caller, tags),
+                Err(ApiError::Forbidden(_))
+            ));
+        }
     }
 }

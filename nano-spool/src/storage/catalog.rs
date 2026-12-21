@@ -330,13 +330,22 @@ pub(crate) fn write_prevalence_generation_marker(
 pub const ENTITY_DIR_DEFAULT_TENANT_ENV: &str = "NANO_DEFAULT_TENANT_ID";
 
 /// Resolve the default tenant ID pinned for Postgres `user_registry` and `lookup_assets` sync
-/// (`NANO_DEFAULT_TENANT_ID`, falling back to `"default"`).
+/// (`NANO_ENCLAVE_ID` -> `NANO_TENANT_ID` -> `NANO_DEFAULT_TENANT_ID`, normalized lowercase,
+/// falling back to `"default"`).
 pub fn resolve_default_entity_dir_tenant() -> String {
-    std::env::var(ENTITY_DIR_DEFAULT_TENANT_ENV)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "default".to_string())
+    for key in [
+        "NANO_ENCLAVE_ID",
+        "NANO_TENANT_ID",
+        ENTITY_DIR_DEFAULT_TENANT_ENV,
+    ] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_ascii_lowercase();
+            }
+        }
+    }
+    "default".to_string()
 }
 
 /// Read the storage-side entity-directory erasure generation marker (`entity_directory/entity_dir.gen`).
@@ -1585,7 +1594,11 @@ impl CatalogSegmentRecord {
     /// Fail-closed RBAC check against [`RbacScope`].
     pub fn allows_rbac(&self, rbac: &RbacScope) -> bool {
         if let Some(ref req_tenant) = rbac.tenant_id {
-            if !self.tenant_ids.iter().any(|t| t == req_tenant) {
+            if !self
+                .tenant_ids
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(req_tenant))
+            {
                 return false;
             }
         }
@@ -1632,8 +1645,11 @@ impl CatalogFilter {
             return false;
         }
         if let Some(ref tid) = self.tenant_id {
-            let matches_tenant = rec.tenant_ids.iter().any(|t| t == tid)
-                || (tid == "default" && rec.tenant_ids.is_empty());
+            let matches_tenant = rec
+                .tenant_ids
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(tid))
+                || (tid.eq_ignore_ascii_case("default") && rec.tenant_ids.is_empty());
             if !matches_tenant {
                 return false;
             }
@@ -2851,8 +2867,12 @@ pub trait SegmentCatalog: Send + Sync {
             .into_iter()
             .filter(|rec| {
                 rec.tombstoned_at_ms.is_some()
-                    && (rec.tenant_ids.iter().any(|t| t == norm_tenant)
-                        || (norm_tenant == "default" && rec.tenant_ids.is_empty()))
+                    && (rec
+                        .tenant_ids
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(norm_tenant))
+                        || (norm_tenant.eq_ignore_ascii_case("default")
+                            && rec.tenant_ids.is_empty()))
             })
             .collect())
     }
@@ -4590,7 +4610,7 @@ impl SegmentCatalog for InMemorySegmentCatalog {
             .filter(|p| {
                 let pt = p.tenant_id.trim();
                 let pt_norm = if pt.is_empty() { "default" } else { pt };
-                pt_norm == norm_tenant
+                pt_norm.eq_ignore_ascii_case(norm_tenant)
             })
             .cloned()
             .collect();
@@ -4627,7 +4647,21 @@ impl SegmentCatalog for InMemorySegmentCatalog {
             .pending_gdpr_deletes
             .remove(&(tenant_id.to_string(), object_key.to_string(), bucket_tier))
             .is_some();
-        Ok(raw)
+        if raw {
+            return Ok(true);
+        }
+        let matching_key = guard
+            .pending_gdpr_deletes
+            .keys()
+            .find(|(t, k, bt)| {
+                let pt = t.trim();
+                let pt_norm = if pt.is_empty() { "default" } else { pt };
+                pt_norm.eq_ignore_ascii_case(norm_tenant) && k == object_key && *bt == bucket_tier
+            })
+            .cloned();
+        Ok(matching_key
+            .and_then(|k| guard.pending_gdpr_deletes.remove(&k))
+            .is_some())
     }
 
     async fn prevalence_erasure_generation(&self, namespace: &str) -> Result<u64> {
@@ -4674,8 +4708,12 @@ impl SegmentCatalog for InMemorySegmentCatalog {
             .values()
             .filter(|rec| {
                 rec.tombstoned_at_ms.is_some()
-                    && (rec.tenant_ids.iter().any(|t| t == norm_tenant)
-                        || (norm_tenant == "default" && rec.tenant_ids.is_empty()))
+                    && (rec
+                        .tenant_ids
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(norm_tenant))
+                        || (norm_tenant.eq_ignore_ascii_case("default")
+                            && rec.tenant_ids.is_empty()))
             })
             .cloned()
             .collect();
@@ -4717,8 +4755,11 @@ impl SegmentCatalog for InMemorySegmentCatalog {
             if seg.tombstoned_at_ms.is_none() {
                 continue;
             }
-            let matches_tenant = seg.tenant_ids.iter().any(|t| t == norm_tenant)
-                || (norm_tenant == "default" && seg.tenant_ids.is_empty());
+            let matches_tenant = seg
+                .tenant_ids
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(norm_tenant))
+                || (norm_tenant.eq_ignore_ascii_case("default") && seg.tenant_ids.is_empty());
             if !matches_tenant {
                 continue;
             }
@@ -4728,7 +4769,7 @@ impl SegmentCatalog for InMemorySegmentCatalog {
             }
             to_enroll.push(PendingGdprDelete {
                 job_id: job_id.to_string(),
-                tenant_id: norm_tenant.to_string(),
+                tenant_id: norm_tenant.to_ascii_lowercase(),
                 object_key: obj_key,
                 bucket_tier: seg.tier,
                 created_at_ms: seg.tombstoned_at_ms.unwrap_or_else(now_unix_ms),
@@ -5464,7 +5505,7 @@ impl PgSegmentCatalog {
                 if trimmed.is_empty() {
                     "default".to_string()
                 } else {
-                    trimmed.to_string()
+                    trimmed.to_ascii_lowercase()
                 }
             })
             .collect();
@@ -6218,14 +6259,15 @@ impl SegmentCatalog for PgSegmentCatalog {
         );
 
         if let Some(ref tid) = filter.tenant_id {
-            if tid == "default" {
-                qb.push(" AND (")
-                    .push_bind(tid.clone())
-                    .push(" = ANY(tenant_ids) OR cardinality(tenant_ids) = 0)");
+            let tid_lc = tid.trim().to_ascii_lowercase();
+            if tid_lc == "default" {
+                qb.push(" AND (EXISTS (SELECT 1 FROM unnest(tenant_ids) AS t WHERE lower(t) = ")
+                    .push_bind(tid_lc)
+                    .push(") OR cardinality(tenant_ids) = 0)");
             } else {
-                qb.push(" AND ")
-                    .push_bind(tid.clone())
-                    .push(" = ANY(tenant_ids)");
+                qb.push(" AND EXISTS (SELECT 1 FROM unnest(tenant_ids) AS t WHERE lower(t) = ")
+                    .push_bind(tid_lc)
+                    .push(")");
             }
         }
         if let Some(cuid) = filter.class_uid {
@@ -8577,15 +8619,19 @@ impl SegmentCatalog for PgSegmentCatalog {
     async fn list_pending_gdpr_deletes(&self, tenant_id: &str) -> Result<Vec<PendingGdprDelete>> {
         let norm_tenant = {
             let t = tenant_id.trim();
-            if t.is_empty() { "default" } else { t }
+            if t.is_empty() {
+                "default".to_string()
+            } else {
+                t.to_ascii_lowercase()
+            }
         };
         let rows = match sqlx::query(
             "SELECT job_id, tenant_id, object_key, bucket_tier, created_at_ms \
              FROM nanostore_gdpr_pending_deletes \
-             WHERE tenant_id = $1 \
+             WHERE lower(btrim(tenant_id)) = $1 \
              ORDER BY created_at_ms ASC, object_key ASC",
         )
-        .bind(norm_tenant)
+        .bind(&norm_tenant)
         .fetch_all(&self.pool)
         .await
         {
@@ -8619,13 +8665,17 @@ impl SegmentCatalog for PgSegmentCatalog {
     ) -> Result<bool> {
         let norm_tenant = {
             let t = tenant_id.trim();
-            if t.is_empty() { "default" } else { t }
+            if t.is_empty() {
+                "default".to_string()
+            } else {
+                t.to_ascii_lowercase()
+            }
         };
         let res = sqlx::query(
             "DELETE FROM nanostore_gdpr_pending_deletes \
-             WHERE tenant_id = $1 AND object_key = $2 AND bucket_tier = $3",
+             WHERE lower(btrim(tenant_id)) = $1 AND object_key = $2 AND bucket_tier = $3",
         )
-        .bind(norm_tenant)
+        .bind(&norm_tenant)
         .bind(object_key)
         .bind(bucket_tier.as_str())
         .execute(&self.pool)
@@ -8645,7 +8695,7 @@ impl SegmentCatalog for PgSegmentCatalog {
             let t = tenant_id.trim();
             if t.is_empty() { "default" } else { t }
         };
-        let rows = if norm_tenant == "default" {
+        let rows = if norm_tenant.eq_ignore_ascii_case("default") {
             sqlx::query(
                 "SELECT segment_id, node_id, object_key, object_uri, format, sha256, \
                         class_uid, ocsf_version, min_event_time_ms, max_event_time_ms, \
@@ -8653,10 +8703,10 @@ impl SegmentCatalog for PgSegmentCatalog {
                         tier, compaction_level, created_at_ms, tombstoned_at_ms \
                  FROM nanostore_segments \
                  WHERE tombstoned_at_ms IS NOT NULL \
-                   AND ($1 = ANY(tenant_ids) OR cardinality(tenant_ids) = 0) \
+                   AND (EXISTS (SELECT 1 FROM unnest(tenant_ids) AS t WHERE lower(t) = $1) OR cardinality(tenant_ids) = 0) \
                  ORDER BY tombstoned_at_ms ASC, segment_id ASC",
             )
-            .bind(norm_tenant)
+            .bind(norm_tenant.to_ascii_lowercase())
             .fetch_all(&self.pool)
             .await
         } else {
@@ -8667,10 +8717,10 @@ impl SegmentCatalog for PgSegmentCatalog {
                         tier, compaction_level, created_at_ms, tombstoned_at_ms \
                  FROM nanostore_segments \
                  WHERE tombstoned_at_ms IS NOT NULL \
-                   AND $1 = ANY(tenant_ids) \
+                   AND EXISTS (SELECT 1 FROM unnest(tenant_ids) AS t WHERE lower(t) = $1) \
                  ORDER BY tombstoned_at_ms ASC, segment_id ASC",
             )
-            .bind(norm_tenant)
+            .bind(norm_tenant.to_ascii_lowercase())
             .fetch_all(&self.pool)
             .await
         }
@@ -8689,7 +8739,11 @@ impl SegmentCatalog for PgSegmentCatalog {
     ) -> Result<usize> {
         let norm_tenant = {
             let t = tenant_id.trim();
-            if t.is_empty() { "default" } else { t }
+            if t.is_empty() {
+                "default".to_string()
+            } else {
+                t.to_ascii_lowercase()
+            }
         };
         // P0-04: Atomically enroll EVERY existing tombstoned catalog row for `tenant_id` (both
         // pre-upgrade failed-delete tombstones AND recent compaction L1 inputs still inside GC
@@ -8707,7 +8761,7 @@ impl SegmentCatalog for PgSegmentCatalog {
                         COALESCE(s.tombstoned_at_ms, (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT) AS ts_ms \
                  FROM nanostore_segments s \
                  WHERE s.tombstoned_at_ms IS NOT NULL \
-                   AND ($2 = ANY(s.tenant_ids) OR cardinality(s.tenant_ids) = 0) \
+                   AND (EXISTS (SELECT 1 FROM unnest(s.tenant_ids) AS t WHERE lower(t) = $2) OR cardinality(s.tenant_ids) = 0) \
                    AND NOT EXISTS ( \
                        SELECT 1 FROM nanostore_segments active_s \
                        WHERE active_s.tombstoned_at_ms IS NULL \
@@ -8736,7 +8790,7 @@ impl SegmentCatalog for PgSegmentCatalog {
                         COALESCE(s.tombstoned_at_ms, (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT) AS ts_ms \
                  FROM nanostore_segments s \
                  WHERE s.tombstoned_at_ms IS NOT NULL \
-                   AND $2 = ANY(s.tenant_ids) \
+                   AND EXISTS (SELECT 1 FROM unnest(s.tenant_ids) AS t WHERE lower(t) = $2) \
                    AND NOT EXISTS ( \
                        SELECT 1 FROM nanostore_segments active_s \
                        WHERE active_s.tombstoned_at_ms IS NULL \
@@ -8757,7 +8811,7 @@ impl SegmentCatalog for PgSegmentCatalog {
         };
         let res = sqlx::query(sql)
             .bind(job_id)
-            .bind(norm_tenant)
+            .bind(&norm_tenant)
             .execute(&self.pool)
             .await;
         match res {

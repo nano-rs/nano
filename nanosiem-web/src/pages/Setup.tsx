@@ -32,6 +32,7 @@ import {
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { PASSWORD_MAX_BYTES, PASSWORD_MIN_BYTES, unmetPasswordRequirements } from '@/lib/password';
+import { resolveEnclaveUrl } from '@/lib/enclave-isolation';
 import { cn } from '@/lib/utils';
 import { Term } from '@/components/ui/term';
 
@@ -142,7 +143,9 @@ export function Setup() {
     let cancelled = false;
     const checkStatus = async () => {
       try {
-        const response = await fetch(`${API_BASE_URL}/api/setup/status`);
+        const response = await fetch(
+          API_BASE_URL ? `${API_BASE_URL}/api/setup/status` : resolveEnclaveUrl('/api/setup/status'),
+        );
         if (cancelled) return;
         if (response.ok) {
           const status: SetupStatus = await response.json();
@@ -229,7 +232,9 @@ export function Setup() {
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (setupTokenRequired) headers.Authorization = `Bearer ${setupToken.trim()}`;
-      const response = await fetch(`${API_BASE_URL}/api/setup/initialize`, {
+      const response = await fetch(
+        API_BASE_URL ? `${API_BASE_URL}/api/setup/initialize` : resolveEnclaveUrl('/api/setup/initialize'),
+        {
         method: 'POST',
         headers,
         body: JSON.stringify({

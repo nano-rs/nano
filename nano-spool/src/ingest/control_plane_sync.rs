@@ -1623,11 +1623,22 @@ impl IngestControlPlaneSyncer {
             Err(err) => return Err(err).context("fallback read ingest_tokens"),
         };
 
-        let default_tenant = std::env::var("NANO_TENANT_ID")
+        let default_tenant = std::env::var("NANO_ENCLAVE_ID")
             .ok()
-            .or_else(|| std::env::var("NANO_DEFAULT_TENANT_ID").ok())
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("NANO_TENANT_ID")
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                std::env::var("NANO_DEFAULT_TENANT_ID")
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| "default".to_string());
         let mut tokens = Vec::with_capacity(rows.len());
         for row in rows {
@@ -1861,16 +1872,24 @@ impl IngestControlPlaneSyncer {
             let fps_joined = fingerprints.join(",");
             let fps_sha256 = sha256_hex(fps_joined.as_bytes());
             let combined_sig = format!("{yaml_sha256}:{fps_sha256}");
-            let key = (tenant_id.clone(), canonical_name.to_ascii_lowercase());
+            let key = canonical_forged_parser_key(&tenant_id, &canonical_name);
+            let norm_tenant = key.0.clone();
             if let Some(existing) = desired.get(&key) {
-                // Legacy ambiguous alias collision (e.g. both `acme.vpn_ocsf` and `acme_vpn_ocsf`):
-                // log visibly and deterministically keep the active / canonical-spelling / newer row.
+                // Legacy ambiguous alias or mixed-case tenant collision (e.g. both `acme.vpn_ocsf`
+                // and `acme_vpn_ocsf`, or `"Acme"` and `"acme"`): log visibly and deterministically
+                // keep the active / canonical-spelling / canonical-tenant / newer row.
+                let new_exact_name = name.eq_ignore_ascii_case(&canonical_name);
+                let old_exact_name = existing.name.eq_ignore_ascii_case(&existing.canonical_name);
+                let new_norm_tenant = tenant_id == norm_tenant;
+                let old_norm_tenant = existing.tenant_id == norm_tenant;
                 let prefer_new = (status.eq_ignore_ascii_case("active")
                     && !existing.status.eq_ignore_ascii_case("active"))
                     || (status.eq_ignore_ascii_case(&existing.status)
-                        && (name.eq_ignore_ascii_case(&canonical_name)
-                            && !existing.name.eq_ignore_ascii_case(&existing.canonical_name)
-                            || revision > existing.revision));
+                        && ((new_exact_name && !old_exact_name)
+                            || (new_exact_name == old_exact_name
+                                && ((new_norm_tenant && !old_norm_tenant)
+                                    || (new_norm_tenant == old_norm_tenant
+                                        && revision > existing.revision)))));
                 tracing::error!(
                     tenant_id = %tenant_id,
                     canonical_name = %canonical_name,
@@ -1926,26 +1945,9 @@ impl IngestControlPlaneSyncer {
         // separately from `self.pg_forged_parsers` (which also records initially-disabled and
         // terminally-rejected PG rows that were never promoted locally), using the exact same
         // canonical key representation as `desired` (`P1-09`).
-        let actually_local: HashSet<(String, String)> = self
-            .cfg
-            .forge
-            .list_tracked_parsers()
-            .into_iter()
-            .map(|p| {
-                let canonical = crate::ingest::forge_bridge::sanitized_parser_name(&p.parser_name)
-                    .unwrap_or_else(|| p.parser_name.to_ascii_lowercase());
-                (p.tenant_id, canonical.to_ascii_lowercase())
-            })
-            .collect();
-        let mut all_known: HashSet<(String, String)> =
-            self.pg_forged_parsers.keys().cloned().collect();
-        all_known.extend(actually_local.iter().cloned());
-        let mut to_remove: Vec<(String, String)> = all_known
-            .iter()
-            .filter(|k| !desired.contains_key(*k))
-            .cloned()
-            .collect();
-        to_remove.sort();
+        let actually_local = local_tracked_forged_parser_keys(&self.cfg.forge.list_tracked_parsers());
+        let to_remove =
+            compute_forged_parser_to_remove(&desired, &self.pg_forged_parsers, &actually_local);
 
         if to_apply.is_empty() && to_remove.is_empty() {
             self.forged_parsers_fp = Some(fp);
@@ -1972,7 +1974,7 @@ impl IngestControlPlaneSyncer {
             let ext_res = sqlx::query(
                 "SELECT revision, yaml_body, fingerprints \
                    FROM forged_parser_revisions \
-                  WHERE tenant_id = $1 \
+                  WHERE lower(tenant_id) = lower($1) \
                     AND (parser_name = $2 OR parser_name = $3) \
                     AND revision < $4 \
                   ORDER BY revision DESC \
@@ -1990,7 +1992,7 @@ impl IngestControlPlaneSyncer {
                     match sqlx::query(
                         "SELECT revision, yaml_body \
                            FROM forged_parser_revisions \
-                          WHERE tenant_id = $1 \
+                          WHERE lower(tenant_id) = lower($1) \
                             AND (parser_name = $2 OR parser_name = $3) \
                             AND revision < $4 \
                           ORDER BY revision DESC \
@@ -2401,7 +2403,8 @@ impl IngestControlPlaneSyncer {
                     let is_local_now = forge_lkg.list_tracked_parsers().into_iter().any(|p| {
                         let c = crate::ingest::forge_bridge::sanitized_parser_name(&p.parser_name)
                             .unwrap_or_else(|| p.parser_name.to_ascii_lowercase());
-                        p.tenant_id == tid_lkg && c.eq_ignore_ascii_case(&cname_lkg)
+                        p.tenant_id.eq_ignore_ascii_case(&tid_lkg)
+                            && c.eq_ignore_ascii_case(&cname_lkg)
                     });
                     if is_local_now {
                         let _ = forge_lkg.delete_parser(
@@ -3088,6 +3091,42 @@ impl IngestControlPlaneSyncer {
     }
 }
 
+fn canonical_forged_parser_key(tenant_id: &str, canonical_name: &str) -> (String, String) {
+    (
+        crate::ingest::forge_bridge::normalize_tenant_id(tenant_id),
+        canonical_name.to_ascii_lowercase(),
+    )
+}
+
+fn local_tracked_forged_parser_keys(
+    tracked: &[crate::ingest::forge_bridge::AutoForgedParserStatus],
+) -> HashSet<(String, String)> {
+    tracked
+        .iter()
+        .map(|p| {
+            let canonical = crate::ingest::forge_bridge::sanitized_parser_name(&p.parser_name)
+                .unwrap_or_else(|| p.parser_name.to_ascii_lowercase());
+            canonical_forged_parser_key(&p.tenant_id, &canonical)
+        })
+        .collect()
+}
+
+fn compute_forged_parser_to_remove<V, S>(
+    desired: &HashMap<(String, String), V>,
+    pg_known: &HashMap<(String, String), S>,
+    actually_local: &HashSet<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut all_known: HashSet<(String, String)> = pg_known.keys().cloned().collect();
+    all_known.extend(actually_local.iter().cloned());
+    let mut to_remove: Vec<(String, String)> = all_known
+        .iter()
+        .filter(|k| !desired.contains_key(*k))
+        .cloned()
+        .collect();
+    to_remove.sort();
+    to_remove
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3252,5 +3291,101 @@ mod tests {
             Some(page2_min_ts),
             "must paginate across MAX_TIER0_DRAIN_LIMIT to capture minimum event timestamp on page 2"
         );
+    }
+
+    #[test]
+    fn rc3_ws3_forged_parser_hydration_mixed_case_acme_survives_second_cycle_after_unrelated_bump() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auto_dir = tmp.path().join("auto_parsers");
+        let reg = ParserRegistry::new();
+        let forge = ForgeAutoSynthesizer::offline();
+
+        let samples = crate::ingest::forge_bridge::tests::unknown_http_samples();
+        let acme_yaml = crate::ingest::forge_bridge::tests::versioned_http_parser_yaml(
+            "acme_sync_ocsf",
+            "v1-acme",
+            &samples,
+        );
+        let fp = crate::ingest::fingerprint::structural_fingerprint(&samples[0]);
+
+        // Cycle 1: PG has a legacy mixed-case row `("Acme", "acme_sync_ocsf")` at rev 1 alongside
+        // an unrelated row `("beta", "beta_other_ocsf")` at rev 1.
+        let mut pg_forged_parsers: HashMap<(String, String), (i64, String, String)> = HashMap::new();
+        let acme_key = canonical_forged_parser_key("Acme", "acme_sync_ocsf");
+        let beta_key = canonical_forged_parser_key("beta", "beta_other_ocsf");
+        assert_eq!(acme_key, ("acme".to_string(), "acme_sync_ocsf".to_string()));
+
+        // Promote `"Acme"` through ForgeAutoSynthesizer (which normalizes tracked `tenant_id` to `"acme"`).
+        let res = forge
+            .promote_parser_yaml_with_replace_mode(
+                &reg,
+                &acme_yaml,
+                Some("Acme"),
+                Some(&fp),
+                std::slice::from_ref(&fp),
+                Some("acme_sync"),
+                &[],
+                Some("pg_control_plane_sync"),
+                Some(&auto_dir),
+                false,
+                false,
+                true,
+            )
+            .expect("promote mixed-case Acme parser");
+        assert!(res.promoted, "promote failed: {:?}", res.rejection_reason);
+        pg_forged_parsers.insert(acme_key.clone(), (1, "active".into(), "sig-acme-1".into()));
+        pg_forged_parsers.insert(beta_key.clone(), (1, "active".into(), "sig-beta-1".into()));
+
+        // Verify local tracked key is normalized to `"acme"`.
+        let local_after_cycle1 = local_tracked_forged_parser_keys(&forge.list_tracked_parsers());
+        assert!(local_after_cycle1.contains(&acme_key));
+
+        // Cycle 2: Unrelated `beta` parser bumps to rev 2 so fingerprint changes and full
+        // reconciliation runs again while `"Acme"` stays at rev 1.
+        let mut desired_cycle2: HashMap<(String, String), (i64, String, String)> = HashMap::new();
+        desired_cycle2.insert(
+            canonical_forged_parser_key("Acme", "acme_sync_ocsf"),
+            (1, "active".into(), "sig-acme-1".into()),
+        );
+        desired_cycle2.insert(
+            canonical_forged_parser_key("beta", "beta_other_ocsf"),
+            (2, "active".into(), "sig-beta-2".into()),
+        );
+
+        let to_apply_cycle2: Vec<_> = desired_cycle2
+            .iter()
+            .filter(|(k, sig)| pg_forged_parsers.get(*k) != Some(*sig))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let to_remove_cycle2 = compute_forged_parser_to_remove(
+            &desired_cycle2,
+            &pg_forged_parsers,
+            &local_after_cycle1,
+        );
+
+        assert_eq!(
+            to_apply_cycle2,
+            vec![beta_key.clone()],
+            "only unrelated bumped beta parser should re-apply; Acme must remain idempotent"
+        );
+        assert!(
+            to_remove_cycle2.is_empty(),
+            "mixed-case Acme parser MUST NOT be marked for removal on second hydration cycle: {to_remove_cycle2:?}"
+        );
+        assert!(
+            forge
+                .get_tracked_record_for_tenant("acme", "acme_sync_ocsf")
+                .is_some(),
+            "Acme parser must remain loaded locally"
+        );
+
+        // Cycle 3: When PG actually removes `"Acme"`, `to_remove` MUST include `("acme", "acme_sync_ocsf")`.
+        desired_cycle2.remove(&acme_key);
+        let to_remove_cycle3 = compute_forged_parser_to_remove(
+            &desired_cycle2,
+            &pg_forged_parsers,
+            &local_after_cycle1,
+        );
+        assert_eq!(to_remove_cycle3, vec![acme_key]);
     }
 }

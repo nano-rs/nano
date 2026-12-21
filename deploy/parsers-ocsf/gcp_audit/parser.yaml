@@ -109,7 +109,11 @@ parser_vrl: |
           cloud.project_uid = project_id
       }
       zone = to_string(labels.zone) ?? ""
-      if zone != "" { cloud.zone = zone; cloud.region = zone }
+      region = to_string(labels.region) ?? ""
+      if region == "" { region = to_string(labels.location) ?? "" }
+      if region == "" { region = zone }
+      if zone != "" { cloud.zone = zone }
+      if region != "" { cloud.region = region }
 
       # ---- principal ----
       auth_info = object(payload.authenticationInfo) ?? {}
@@ -248,9 +252,13 @@ parser_vrl: |
       if rtype2 != "" { unmapped.gcp_resource_type = rtype2 }
 
       # IAM policy deltas are the highest-signal part of an audit log; keep the
-      # full delta and mark the event as a permission change.
+      # full delta and mark the event as a permission change (v1 serviceData OR v2 metadata).
       service_data = object(payload.serviceData) ?? {}
       deltas = array(get(service_data, ["policyDelta", "bindingDeltas"]) ?? []) ?? []
+      if length(deltas) == 0 {
+          meta_data = object(payload.metadata) ?? {}
+          deltas = array(get(meta_data, ["policyDelta", "bindingDeltas"]) ?? []) ?? []
+      }
       if length(deltas) > 0 {
           unmapped.iam_binding_deltas = encode_json(deltas)
           unmapped.change_type = "permission_change"

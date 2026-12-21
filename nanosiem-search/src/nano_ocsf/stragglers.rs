@@ -426,6 +426,7 @@ impl NanoOcsfBackend {
             "unmapped",
             "unmapped._fingerprint",
             "unmapped._vrl_error",
+            FLAT_DIRECT_OCSF_COL,
             "enrichments",
             "enrichments.name",
             "enrichments.provider",
@@ -512,23 +513,31 @@ impl NanoOcsfBackend {
                 let is_unparsed_code = event_code
                     .as_deref()
                     .is_some_and(|c| c.eq_ignore_ascii_case("unparsed"));
-                let has_parse_error = row_has_parse_error_marker(row);
-                let has_unmapped = row_has_unmapped_payload(row);
+                let is_direct_ocsf = row_is_direct_ocsf(row);
+                let has_parse_error = if is_direct_ocsf {
+                    row_has_vrl_error_marker(row)
+                } else {
+                    row_has_parse_error_marker(row)
+                };
+                let has_unmapped = has_parse_error || row_has_unmapped_payload(row);
 
-                // Count both structured OCSF classes (class_uid > 0) AND intentional Base Event 0
-                // logs (explicit non-"unparsed" event_code or clean structured message without
-                // parse errors/unmapped passthrough) as classified.
+                // Count structured OCSF classes (class_uid > 0), trusted Direct OCSF Base Events
+                // (`unmapped._nano_direct_ocsf == true` without pipeline VRL errors), and
+                // intentional parser Base Event 0 logs as classified.
                 let is_classified = class_uid > 0
                     || (!is_unparsed_code
                         && !has_parse_error
-                        && (event_code.is_some() || (has_message && !has_unmapped)));
+                        && (is_direct_ocsf
+                            || event_code.is_some()
+                            || (has_message && !has_unmapped)));
                 if is_classified {
                     acc.classified += 1;
                 }
 
                 let is_unparsed_passthrough = is_unparsed_code
                     || has_parse_error
-                    || (class_uid == 0
+                    || (!is_direct_ocsf
+                        && class_uid == 0
                         && has_unmapped
                         && !has_any_entity
                         && event_code.is_none());
@@ -7050,8 +7059,8 @@ fn cold_ref_allows_tenant(cref: &ColdSegmentRef, tenant: Option<&str>) -> bool {
     match tenant {
         None => true,
         Some(req) => {
-            (cref.tenant_ids.is_empty() && req == "default")
-                || cref.tenant_ids.iter().any(|t| t == req)
+            (cref.tenant_ids.is_empty() && req.eq_ignore_ascii_case("default"))
+                || cref.tenant_ids.iter().any(|t| t.eq_ignore_ascii_case(req))
         }
     }
 }
@@ -7394,26 +7403,62 @@ fn is_public_ip(raw: &str) -> bool {
     }
 }
 
-fn row_has_parse_error_marker(row: &BTreeMap<String, Value>) -> bool {
-    if row_str(row, "unmapped._fingerprint").is_some()
-        || row_str(row, "unmapped._vrl_error").is_some()
-    {
+const FLAT_DIRECT_OCSF_COL: &str = "unmapped._nano_direct_ocsf";
+
+fn row_is_direct_ocsf(row: &BTreeMap<String, Value>) -> bool {
+    debug_assert_eq!(
+        FLAT_DIRECT_OCSF_COL,
+        format!(
+            "unmapped.{}",
+            nano_spool::types::INTERNAL_DIRECT_OCSF_UNMAPPED_KEY
+        )
+    );
+    if row.get(FLAT_DIRECT_OCSF_COL).is_some_and(|v| {
+        v.as_bool() == Some(true)
+            || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))
+    }) {
         return true;
     }
     row.get("unmapped")
         .and_then(Value::as_object)
-        .is_some_and(|obj| obj.contains_key("_fingerprint") || obj.contains_key("_vrl_error"))
+        .and_then(|obj| obj.get(nano_spool::types::INTERNAL_DIRECT_OCSF_UNMAPPED_KEY))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn row_has_vrl_error_marker(row: &BTreeMap<String, Value>) -> bool {
+    if row_str(row, "unmapped._vrl_error").is_some() {
+        return true;
+    }
+    row.get("unmapped")
+        .and_then(Value::as_object)
+        .is_some_and(|obj| obj.contains_key("_vrl_error"))
+}
+
+fn row_has_parse_error_marker(row: &BTreeMap<String, Value>) -> bool {
+    if row_str(row, "unmapped._fingerprint").is_some() || row_has_vrl_error_marker(row) {
+        return true;
+    }
+    row.get("unmapped")
+        .and_then(Value::as_object)
+        .is_some_and(|obj| obj.contains_key("_fingerprint"))
 }
 
 fn row_has_unmapped_payload(row: &BTreeMap<String, Value>) -> bool {
-    if row_has_parse_error_marker(row) {
-        return true;
-    }
     match row.get("unmapped") {
-        Some(Value::Object(obj)) => !obj.is_empty(),
+        Some(Value::Object(obj)) => obj.keys().any(|k| !k.starts_with("_nano_")),
         Some(Value::String(s)) => {
             let trimmed = s.trim();
-            !trimmed.is_empty() && trimmed != "{}"
+            if trimmed.is_empty() || trimmed == "{}" {
+                return false;
+            }
+            serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .and_then(|v| {
+                    v.as_object()
+                        .map(|obj| obj.keys().any(|k| !k.starts_with("_nano_")))
+                })
+                .unwrap_or(true)
         }
         _ => false,
     }
@@ -11902,5 +11947,194 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir2);
         let _ = std::fs::remove_dir_all(&dir3);
         let _ = std::fs::remove_dir_all(&dir4);
+    }
+
+    #[test]
+    fn direct_ocsf_base_event_marker_distinguishes_healthy_base_events_from_parse_errors() {
+        // Healthy direct OCSF Base Event carrying vendor unmapped fields + vendor `_fingerprint`
+        let mut healthy = BTreeMap::new();
+        healthy.insert("unmapped._nano_direct_ocsf".to_string(), json!(true));
+        healthy.insert("unmapped._fingerprint".to_string(), json!("vendor-fp"));
+        healthy.insert("unmapped.vendor_tag".to_string(), json!("tenzir"));
+        assert!(row_is_direct_ocsf(&healthy));
+        assert!(!row_has_vrl_error_marker(&healthy));
+
+        // Direct OCSF event with genuine pipeline failure (`_vrl_error`) is still flagged
+        let mut failed_pipe = healthy.clone();
+        failed_pipe.insert("unmapped._vrl_error".to_string(), json!("vrl_runtime_error"));
+        assert!(row_is_direct_ocsf(&failed_pipe));
+        assert!(row_has_vrl_error_marker(&failed_pipe));
+
+        // Internal `_nano_*` keys alone do not count as non-internal unmapped payload
+        let mut only_internal = BTreeMap::new();
+        only_internal.insert(
+            "unmapped".to_string(),
+            json!({ "_nano_direct_ocsf": true, "_nano_replay": true }),
+        );
+        assert!(row_is_direct_ocsf(&only_internal));
+        assert!(!row_has_unmapped_payload(&only_internal));
+
+        // Standard (non-direct) unparsed row with `_fingerprint` still flags parse error
+        let mut standard_unparsed = BTreeMap::new();
+        standard_unparsed.insert("unmapped._fingerprint".to_string(), json!("abc123"));
+        assert!(!row_is_direct_ocsf(&standard_unparsed));
+        assert!(row_has_parse_error_marker(&standard_unparsed));
+    }
+
+    #[tokio::test]
+    async fn direct_ocsf_base_events_parser_health_snapshot_from_stored_segments() {
+        let now = Utc::now();
+        let ts = (now - Duration::minutes(10)).timestamp_millis();
+        let mut recs = Vec::new();
+        let mut seq = 1u64;
+
+        // 1. Healthy direct OCSF Base Events carrying a vendor `_fingerprint` under `unmapped`:
+        //    MUST be 100% classified and NOT flagged in `high_ext_sources`.
+        for i in 0..120 {
+            recs.push(make_record(
+                ts + i,
+                0,
+                "direct_with_fp",
+                json!({
+                    "class_uid": 0,
+                    "category_uid": 0,
+                    "activity_id": 0,
+                    "type_uid": 0,
+                    "severity_id": 1,
+                    "metadata": { "version": "1.10.0", "log_source": "direct_with_fp" },
+                    "message": format!("direct base with vendor fp #{i}"),
+                    "unmapped": {
+                        "_fingerprint": "vendor-fp-123",
+                        "_nano_direct_ocsf": true
+                    }
+                }),
+                seq,
+            ));
+            seq += 1;
+        }
+
+        // 2. Healthy direct OCSF Base Events with NO `message` and NO `metadata.event_code`:
+        //    MUST still be 100% classified and NOT flagged in `high_ext_sources`.
+        for i in 0..120 {
+            recs.push(make_record(
+                ts + i,
+                0,
+                "direct_no_msg",
+                json!({
+                    "class_uid": 0,
+                    "category_uid": 0,
+                    "activity_id": 0,
+                    "type_uid": 0,
+                    "severity_id": 1,
+                    "metadata": { "version": "1.10.0", "log_source": "direct_no_msg" },
+                    "unmapped": {
+                        "custom_vendor_blob": format!("val-{i}"),
+                        "_nano_direct_ocsf": true
+                    }
+                }),
+                seq,
+            ));
+            seq += 1;
+        }
+
+        // 3. Direct OCSF Base Events that hit a real tenant pipeline VRL failure (`_vrl_error`):
+        //    MUST remain 0% classified and BE flagged in `high_ext_sources`.
+        for i in 0..120 {
+            recs.push(make_record(
+                ts + i,
+                0,
+                "direct_pipe_err",
+                json!({
+                    "class_uid": 0,
+                    "category_uid": 0,
+                    "activity_id": 0,
+                    "type_uid": 0,
+                    "severity_id": 1,
+                    "metadata": { "version": "1.10.0", "log_source": "direct_pipe_err" },
+                    "message": format!("pipeline failed #{i}"),
+                    "unmapped": {
+                        "_vrl_error": "vrl_runtime_error",
+                        "_pipeline": "broken_pipe",
+                        "_nano_direct_ocsf": true
+                    }
+                }),
+                seq,
+            ));
+            seq += 1;
+        }
+
+        // 4. Standard (non-direct) unparsed events carrying `_fingerprint`:
+        //    MUST remain 0% classified and BE flagged in `high_ext_sources`.
+        for i in 0..120 {
+            recs.push(make_record(
+                ts + i,
+                0,
+                "std_unparsed_src",
+                json!({
+                    "class_uid": 0,
+                    "metadata": { "log_source": "std_unparsed_src" },
+                    "message": format!("raw unparsed #{i}"),
+                    "unmapped": { "_fingerprint": "fp-std-999" }
+                }),
+                seq,
+            ));
+            seq += 1;
+        }
+
+        let store = seed_store("direct_ocsf_health", vec![("seg_direct_health", recs)]);
+        let snap = store
+            .nano
+            .siem_health_nano_snapshot(&ScopeSet::unrestricted(), now)
+            .await
+            .unwrap();
+
+        let cov_for = |src: &str| {
+            snap.field_coverage
+                .iter()
+                .find(|c| c.source_type == src)
+                .unwrap_or_else(|| panic!("missing field_coverage for {src}: {:?}", snap.field_coverage))
+        };
+        assert!(
+            (cov_for("direct_with_fp").event_type_filled_pct - 100.0).abs() < 0.01,
+            "direct_with_fp should be 100% classified: {:?}",
+            cov_for("direct_with_fp")
+        );
+        assert!(
+            (cov_for("direct_no_msg").event_type_filled_pct - 100.0).abs() < 0.01,
+            "direct_no_msg should be 100% classified: {:?}",
+            cov_for("direct_no_msg")
+        );
+        assert!(
+            (cov_for("direct_pipe_err").event_type_filled_pct - 0.0).abs() < 0.01,
+            "direct_pipe_err should be 0% classified: {:?}",
+            cov_for("direct_pipe_err")
+        );
+        assert!(
+            (cov_for("std_unparsed_src").event_type_filled_pct - 0.0).abs() < 0.01,
+            "std_unparsed_src should be 0% classified: {:?}",
+            cov_for("std_unparsed_src")
+        );
+
+        let flagged: Vec<&str> = snap
+            .high_ext_sources
+            .iter()
+            .map(|s| s.source_type.as_str())
+            .collect();
+        assert!(
+            !flagged.contains(&"direct_with_fp"),
+            "healthy direct Base Event with vendor _fingerprint must not be flagged: {flagged:?}"
+        );
+        assert!(
+            !flagged.contains(&"direct_no_msg"),
+            "healthy direct Base Event without message must not be flagged: {flagged:?}"
+        );
+        assert!(
+            flagged.contains(&"direct_pipe_err"),
+            "direct Base Event with genuine _vrl_error must be flagged: {flagged:?}"
+        );
+        assert!(
+            flagged.contains(&"std_unparsed_src"),
+            "standard unparsed Base Event must be flagged: {flagged:?}"
+        );
     }
 }

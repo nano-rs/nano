@@ -313,4 +313,130 @@ describe('selectable field-value keyboard menu', () => {
     await user.click(await screen.findByText('Check prevalence'));
     expect(onSetQuery).toHaveBeenCalledWith(`sha256="${hash}" | prevalence enrich=true window=24h`);
   });
+
+  it('offers every distinct element of a multi-element primitive array and never emits JSON.stringify for plain objects (RC3 P0-2)', async () => {
+    const onAddToQuery = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(['schema-fields'], { schema: 'ocsf', fields: [] });
+    const eventTs = new Date('2026-12-20T10:05:00.000Z');
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <FieldValueMenu
+            fieldName="http_request.url.categories"
+            value={['malware', 'c2', 'phishing', 'c2']}
+            displayValue="malware, c2, phishing, c2"
+            onAddToQuery={onAddToQuery}
+            query="*"
+            eventTimestamp={eventTs}
+          />
+          <FieldValueMenu
+            fieldName="unmapped.nested_blob"
+            value={{ a: 1, b: 'two' }}
+            displayValue='{"a":1,"b":"two"}'
+            onAddToQuery={onAddToQuery}
+            query="*"
+            eventTimestamp={eventTs}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const user = userEvent.setup();
+
+    // Multi-element array: click 2nd and 3rd distinct values, not just index 0.
+    await user.click(screen.getByRole('button', { name: 'malware, c2, phishing, c2' }));
+    expect(await screen.findByText('Add malware to filter')).toBeTruthy();
+    expect(screen.getByText('Add c2 to filter')).toBeTruthy();
+    expect(screen.getByText('Add phishing to filter')).toBeTruthy();
+    await user.click(screen.getByText('Add phishing to filter'));
+    expect(onAddToQuery).toHaveBeenLastCalledWith('http_request.url.categories', 'phishing', false, eventTs);
+
+    await user.click(screen.getByRole('button', { name: 'malware, c2, phishing, c2' }));
+    await user.click(await screen.findByText('Exclude c2'));
+    expect(onAddToQuery).toHaveBeenLastCalledWith('http_request.url.categories', 'c2', true, eventTs);
+
+    // Unflattened plain object: must NOT emit broken JSON.stringify exact-equals.
+    const callsBefore = onAddToQuery.mock.calls.length;
+    await user.click(screen.getByRole('button', { name: '{"a":1,"b":"two"}' }));
+    expect(await screen.findByText('Expand nested fields to filter')).toBeTruthy();
+    expect(screen.queryByText('Add to filter')).toBeNull();
+    expect(screen.queryByText('Exclude')).toBeNull();
+    expect(onAddToQuery.mock.calls.length).toBe(callsBefore);
+  });
+
+  it('does not pass fabricated eventTimestamp when clicking a field on a timeless `| fields` row (RC3 P1-1)', async () => {
+    const onAddToQuery = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(['schema-fields'], { schema: 'ocsf', fields: [] });
+    const fieldsOnlyRow = [
+      {
+        id: 'fields-row-0',
+        // Simulates parseUTCTimestamp(undefined) returning "now" on a `| fields user.name` row
+        timestamp: new Date('2026-12-20T15:18:00.000Z'),
+        hasEventTimestamp: false,
+        source: 'ocsf',
+        fields: { 'user.name': 'alice' },
+      },
+    ];
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <SearchResults
+            results={fieldsOnlyRow}
+            totalCount={1}
+            isSearching={false}
+            hasSearched
+            isAggregateQuery={false}
+            displayType="events"
+            query="* | fields user.name"
+            onAddToQuery={onAddToQuery}
+            onLoadMore={() => {}}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const user = userEvent.setup();
+    // Expand the inline row so both the summary strip and expanded field table render `user.name`
+    await user.click(screen.getByRole('button', { name: 'Expand event' }));
+    const valueBtns = await screen.findAllByRole('button', { name: 'alice' });
+    expect(valueBtns.length).toBeGreaterThanOrEqual(2);
+    for (const btn of valueBtns) {
+      await user.click(btn);
+      await user.click(await screen.findByText('Add to filter'));
+    }
+
+    // Every click must be called with ONLY 3 args (no fabricated "now" eventTimestamp 4th arg)
+    expect(onAddToQuery).toHaveBeenCalledTimes(valueBtns.length);
+    for (const call of onAddToQuery.mock.calls) {
+      expect(call).toEqual(['user.name', 'alice', false]);
+    }
+  });
+
+  it('disables Exclude in FieldValueMenu when a >1024-byte multiline/mixed-quote value cannot be safely negated (RC3 P2-2)', async () => {
+    const onAddToQuery = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(['schema-fields'], { schema: 'ocsf', fields: [] });
+    const longScript = `line1 "a" 'b'\n${'x'.repeat(1100)}\nline3`;
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <FieldValueMenu
+            fieldName="process.cmd_line"
+            value={longScript}
+            displayValue="longScript"
+            onAddToQuery={onAddToQuery}
+            query="*"
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'longScript' }));
+    expect(await screen.findByText('Add to filter')).toBeTruthy();
+    const disabledExclude = screen.getByText('Exclude unavailable (>1024B)').closest('[role="menuitem"]');
+    expect(disabledExclude?.getAttribute('aria-disabled')).toBe('true');
+  });
 });

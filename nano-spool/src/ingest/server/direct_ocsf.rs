@@ -11,16 +11,78 @@
 use super::*;
 use axum::extract::{FromRequest, Request};
 use serde::de::IgnoredAny;
+use std::sync::atomic::AtomicI64;
 
 pub(super) const PATH: &str = "/v1/direct-ocsf";
 
 /// Source of an event whose token, request and `metadata.log_source` all name none.
 const FALLBACK_SOURCE_TYPE: &str = "direct_ocsf";
 const SOURCE_TYPE_HEADER: &str = "x-nano-source-type";
+/// Opt-in batch validation policy (`partial` default, or `strict` to reject the whole batch before
+/// writing when any event fails validation).
+const BATCH_POLICY_HEADER: &str = "x-nano-batch-policy";
+/// Response header emitted whenever one or more events in the batch were rejected, including on
+/// HTTP 200 partial-success responses and deduplicated retries of partial batches.
+const REJECTED_EVENTS_HEADER: &str = "x-nano-rejected-events";
 /// Longest source name taken from a header or an event. A longer one is ignored.
 const MAX_SOURCE_BYTES: usize = 128;
 /// Rejected events described in the response. `rejected` counts all of them.
 const MAX_REPORTED_ERRORS: usize = 20;
+
+/// Controls how a batch containing both valid and invalid events is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchPolicy {
+    /// Default: store valid events and report rejected events in the body and
+    /// `X-Nano-Rejected-Events` header (returns 200 when at least one event is valid).
+    Partial,
+    /// Atomic all-or-nothing validation: if any event fails structural validation, reject the entire
+    /// batch (400/413) before writing, running pipelines, charging quota, or committing idempotency.
+    Strict,
+}
+
+impl BatchPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Partial => "partial",
+            Self::Strict => "strict",
+        }
+    }
+}
+
+fn parse_batch_policy(headers: &HeaderMap) -> Result<BatchPolicy, &'static str> {
+    let mut values = headers.get_all(BATCH_POLICY_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(BatchPolicy::Partial);
+    };
+    if values.next().is_some() {
+        return Err("Duplicate X-Nano-Batch-Policy header");
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| "Invalid X-Nano-Batch-Policy header: expected 'partial' or 'strict'")?
+        .trim();
+    if raw.eq_ignore_ascii_case("partial") {
+        Ok(BatchPolicy::Partial)
+    } else if raw.eq_ignore_ascii_case("strict") {
+        Ok(BatchPolicy::Strict)
+    } else {
+        Err("Invalid X-Nano-Batch-Policy header: expected 'partial' or 'strict'")
+    }
+}
+
+fn build_direct_ocsf_response(
+    status: StatusCode,
+    body: DirectOcsfResponse,
+) -> axum::response::Response {
+    let rejected = body.rejected;
+    let mut resp = (status, Json(body)).into_response();
+    if rejected > 0 {
+        if let Ok(val) = axum::http::HeaderValue::from_str(&rejected.to_string()) {
+            resp.headers_mut().insert(REJECTED_EVENTS_HEADER, val);
+        }
+    }
+    resp
+}
 
 /// Top-level names nano sets itself. Search rows and detection signals keep a value the event
 /// already carries, so a sender's `tenant_id` or `source_type` would be shown as nano's own. They
@@ -37,14 +99,42 @@ const RESERVED_KEYS: [&str; 9] = [
     "_ocsf_json",
 ];
 
+/// Minimum interval between rejected-batch warning logs so a steadily broken sender cannot flood
+/// the ingest node's logs while still alerting immediately on the first rejection.
+const REJECT_WARN_INTERVAL_MS: i64 = 10_000;
+
 #[derive(Debug, Default)]
 pub(super) struct Metrics {
     requests: AtomicU64,
     accepted: AtomicU64,
     rejected: AtomicU64,
+    last_reject_warn_ms: AtomicI64,
+    suppressed_reject_warns: AtomicU64,
 }
 
 impl Metrics {
+    /// Rate-limits rejected-batch warning emission to at most once per [`REJECT_WARN_INTERVAL_MS`].
+    /// Returns `Some(suppressed_since_last_warn)` when the caller should log now, or `None` when
+    /// suppressed.
+    fn should_log_reject_warn(&self, now_ms: i64) -> Option<u64> {
+        let mut last = self.last_reject_warn_ms.load(Ordering::Relaxed);
+        loop {
+            if last != 0 && now_ms.saturating_sub(last) < REJECT_WARN_INTERVAL_MS {
+                self.suppressed_reject_warns.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            match self.last_reject_warn_ms.compare_exchange_weak(
+                last,
+                now_ms.max(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(self.suppressed_reject_warns.swap(0, Ordering::AcqRel)),
+                Err(cur) => last = cur,
+            }
+        }
+    }
+
     pub(super) fn render_prometheus(&self, out: &mut String) {
         let _ = writeln!(
             out,
@@ -197,7 +287,7 @@ fn deduplicated_direct_ocsf_response(
             errors,
             disposition: None,
         };
-        return (StatusCode::OK, Json(body)).into_response();
+        return build_direct_ocsf_response(StatusCode::OK, body);
     }
     let body = DirectOcsfResponse {
         base: IngestResponse {
@@ -215,7 +305,7 @@ fn deduplicated_direct_ocsf_response(
         errors: Vec::new(),
         disposition: Some("unknown_legacy_partial"),
     };
-    (StatusCode::OK, Json(body)).into_response()
+    build_direct_ocsf_response(StatusCode::OK, body)
 }
 
 fn plain_response(status: StatusCode, text: &str, code: u32) -> axum::response::Response {
@@ -253,6 +343,10 @@ pub(super) async fn handle(State(state): State<ServerState>, req: Request) -> ax
     let batch_dedup_prefix = match extract_batch_dedup_prefix_header(&headers) {
         Ok(p) => p,
         Err(msg) => return bad_idempotency_header_response(msg),
+    };
+    let batch_policy = match parse_batch_policy(&headers) {
+        Ok(p) => p,
+        Err(msg) => return plain_response(StatusCode::BAD_REQUEST, msg, 6),
     };
     let content_encoding = match parse_http_content_encoding(&headers) {
         Ok(enc) => enc,
@@ -325,6 +419,7 @@ pub(super) async fn handle(State(state): State<ServerState>, req: Request) -> ax
                 bound_source.as_deref(),
                 header_source.as_deref(),
                 policy,
+                batch_policy,
                 batch_dedup_prefix.as_deref(),
                 &body,
             )
@@ -352,13 +447,26 @@ pub(super) async fn handle(State(state): State<ServerState>, req: Request) -> ax
     };
     state.direct_ocsf_metrics.accepted.fetch_add(base.accepted as u64, Ordering::Relaxed);
     state.direct_ocsf_metrics.rejected.fetch_add(batch.rejected as u64, Ordering::Relaxed);
+    if batch.rejected > 0 {
+        if let Some(suppressed) = state.direct_ocsf_metrics.should_log_reject_warn(now_ms()) {
+            tracing::warn!(
+                tenant_id = %quota_tenant,
+                accepted = base.accepted,
+                rejected = batch.rejected,
+                batch_policy = batch_policy.as_str(),
+                first_error = batch.errors.first().map(|e| e.error.as_str()).unwrap_or("unknown"),
+                suppressed_since_last_warn = suppressed,
+                "direct-OCSF batch had rejected events"
+            );
+        }
+    }
     let body = DirectOcsfResponse {
         base,
         rejected: batch.rejected,
         errors: batch.errors,
         disposition: None,
     };
-    (status, Json(body)).into_response()
+    build_direct_ocsf_response(status, body)
 }
 
 struct BatchOutcome {
@@ -374,12 +482,14 @@ impl BatchOutcome {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_batch(
     state: &ServerState,
     tenant_id: &str,
     bound_source: Option<&str>,
     header_source: Option<&str>,
     policy: IngestTokenPolicy,
+    batch_policy: BatchPolicy,
     batch_dedup_prefix: Option<&str>,
     body: &[u8],
 ) -> BatchOutcome {
@@ -399,14 +509,28 @@ fn process_batch(
 
     let ingest_time_ms = now_ms();
     let max_event_bytes = registry.dirty_data_policy().max_event_bytes;
-    let mut records = Vec::with_capacity(events.len());
+
+    // Phase 1: structurally validate every event without mutating `total_events` /
+    // `direct_ocsf_events` or running tenant pipelines (`oversize_rejected_events` is still
+    // recorded for oversize items), so `BatchPolicy::Strict` and all-invalid batches fail cleanly
+    // before writing or invoking pipelines.
+    let mut parsed = Vec::with_capacity(events.len());
     let mut errors = Vec::new();
-    let (mut rejected, mut oversize, mut dropped, mut quarantined) = (0usize, 0usize, 0usize, 0usize);
+    let mut had_valid = false;
+    let (mut rejected, mut oversize) = (0usize, 0usize);
     for (index, raw) in events.into_iter().enumerate() {
-        let event = match parse_event(raw, max_event_bytes) {
-            Ok(event) => event,
+        match parse_event(raw, max_event_bytes) {
+            Ok(event) => {
+                had_valid = true;
+                if !(batch_policy == BatchPolicy::Strict && rejected > 0) {
+                    parsed.push(event);
+                }
+            }
             Err(error) => {
                 rejected += 1;
+                if batch_policy == BatchPolicy::Strict && !parsed.is_empty() {
+                    parsed.clear();
+                }
                 if error == Reject::TooLarge {
                     oversize += 1;
                     registry.record_oversize_rejected();
@@ -414,9 +538,40 @@ fn process_batch(
                 if errors.len() < MAX_REPORTED_ERRORS {
                     errors.push(EventError { index, error });
                 }
-                continue;
             }
+        }
+    }
+
+    if rejected > 0 && (batch_policy == BatchPolicy::Strict || !had_valid) {
+        let status = if oversize == rejected { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_REQUEST };
+        let text = if batch_policy == BatchPolicy::Strict && had_valid {
+            let noun = if rejected == 1 { "event" } else { "events" };
+            format!("Strict batch rejected ({rejected} {noun} rejected; nothing was stored)")
+        } else {
+            format!("No valid OCSF events ({rejected} rejected)")
         };
+        let resp = IngestResponse::standard(
+            text,
+            6,
+            0,
+            0,
+            rejected - oversize,
+            oversize,
+        );
+        // Keep admitted wire bytes charged against tenant byte quota (CPU/RAM were spent parsing
+        // the request body), while never consuming event quota or committing `Idempotency-Key`
+        // (`settle_direct_ocsf_outcome` skips non-200 responses).
+        return BatchOutcome {
+            outcome: BatchFinalOutcome::Response((status, Json(resp))),
+            rejected,
+            errors,
+        };
+    }
+
+    // Phase 2: materialize records and optionally apply tenant pipelines.
+    let mut records = Vec::with_capacity(parsed.len());
+    let (mut dropped, mut quarantined) = (0usize, 0usize);
+    for event in parsed {
         let source = resolve_source(bound_source, header_source, &event.payload);
         let mut rec = registry.accept_direct_ocsf(
             tenant_id,
@@ -432,6 +587,7 @@ fn process_batch(
             if let Some(bound) = bound_source {
                 pin_records_to_bound_source(std::slice::from_mut(&mut rec), registry, bound);
             }
+            let pre_pipeline_id = rec.id;
             rec = match registry.apply_tenant_pipeline_to_record(tenant_id, rec, state.shard_id) {
                 PipelineParseOutcome::Record(rec) => rec,
                 PipelineParseOutcome::Dropped => {
@@ -439,30 +595,15 @@ fn process_batch(
                     continue;
                 }
             };
-            quarantined += usize::from(is_quarantined_record(&rec));
+            if rec.id != pre_pipeline_id && is_pipeline_quarantined_record(&rec) {
+                quarantined += 1;
+            }
         }
         records.push(rec);
     }
 
-    if rejected > 0 && records.is_empty() && dropped == 0 {
-        let status = if oversize == rejected { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_REQUEST };
-        let resp = IngestResponse::standard(
-            format!("No valid OCSF events ({rejected} rejected)"),
-            6,
-            0,
-            0,
-            rejected - oversize,
-            oversize,
-        );
-        return BatchOutcome {
-            outcome: BatchFinalOutcome::Response((status, Json(resp))),
-            rejected,
-            errors,
-        };
-    }
-
     let enricher = if policy.skip_enrichment { None } else { state.enricher.as_deref() };
-    let mut outcome = finalize_batch(
+    let mut outcome = finalize_batch_direct_ocsf(
         registry,
         state.sink.as_ref(),
         state.fallible_sink.as_ref(),
@@ -475,8 +616,6 @@ fn process_batch(
         &state.tenant_quota,
         tenant_id,
         bound_source,
-        false,
-        false,
         true,
         batch_dedup_prefix,
         &[],
@@ -499,6 +638,88 @@ fn process_batch(
         // Nothing was stored and the sender retries the whole request, so report no per-event result.
         _ => BatchOutcome { outcome, rejected: 0, errors: Vec::new() },
     }
+}
+
+/// Parse and strictly validate a `/v1/direct-ocsf` payload arriving via
+/// `POST /internal/wal/ingest-batch`.
+///
+/// Reuses `split_events`, `parse_event`, `resolve_source`, `registry.accept_direct_ocsf`, and
+/// tenant pipeline evaluation without touching sinks so malformed poison batches fail cleanly with
+/// HTTP 400 (or 413 on oversize/too-many-events) before anything is written or flushed.
+pub(super) fn parse_wal_direct_ocsf_records(
+    registry: &ParserRegistry,
+    tenant_id: &str,
+    header_source: Option<&str>,
+    body: &[u8],
+    ingest_time_ms: i64,
+    shard_id: u16,
+    max_records_per_request: usize,
+) -> Result<Vec<OcsfRecord>, (StatusCode, String)> {
+    let safe_header_source = sanitize_untrusted_source_hint(
+        header_source
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_SOURCE_BYTES)
+            .map(str::to_owned),
+        false,
+    );
+    let events = match split_events(body, max_records_per_request) {
+        Ok(events) => events,
+        Err(SplitError::TooMany) => {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "direct-ocsf WAL batch exceeds max_records_per_request limit of {max_records_per_request}"
+                ),
+            ));
+        }
+        Err(SplitError::InvalidArray) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid direct-ocsf JSON array".to_string(),
+            ));
+        }
+    };
+    let max_event_bytes = registry.dirty_data_policy().max_event_bytes;
+    let mut parsed = Vec::with_capacity(events.len());
+    for (index, raw) in events.into_iter().enumerate() {
+        match parse_event(raw, max_event_bytes) {
+            Ok(ev) => parsed.push(ev),
+            Err(Reject::TooLarge) => {
+                registry.record_oversize_rejected();
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("direct-ocsf event at index {index} exceeds max_event_bytes"),
+                ));
+            }
+            Err(err) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "invalid direct-ocsf event at index {index}: {}",
+                        err.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+    let mut records = Vec::with_capacity(parsed.len());
+    for event in parsed {
+        let source = resolve_source(None, safe_header_source.as_deref(), &event.payload);
+        let rec = registry.accept_direct_ocsf(
+            tenant_id,
+            source,
+            event.class_uid,
+            event.payload,
+            event.raw,
+            ingest_time_ms,
+            shard_id,
+        );
+        match registry.apply_tenant_pipeline_to_record(tenant_id, rec, shard_id) {
+            PipelineParseOutcome::Record(rec) => records.push(rec),
+            PipelineParseOutcome::Dropped => {}
+        }
+    }
+    Ok(records)
 }
 
 /// Token binding, then request header, then the event's own `metadata.log_source`.
@@ -547,13 +768,37 @@ fn parse_event(raw: &[u8], max_event_bytes: usize) -> Result<DirectEvent<'_>, Re
     Ok(DirectEvent { class_uid, payload, raw })
 }
 
-/// Every OCSF class has a category (1 to 8) and a number within it (1 to 99), in the core schema or
-/// the Windows extension (`2xxxxx`, e.g. 201001 Registry Key Activity). Each class and day becomes
-/// its own segment, so an id outside the schema's shape would let one sender create them at will.
+/// True only when `apply_tenant_pipeline_to_record` genuinely failed and emitted a fail-closed
+/// pipeline-failure quarantine record, so legitimate OCSF Base Events (`class_uid == 0`) — even
+/// those carrying a vendor `unmapped._fingerprint` — are never falsely flagged as quarantined.
+fn is_pipeline_quarantined_record(rec: &OcsfRecord) -> bool {
+    is_quarantined_record(rec)
+        && rec
+            .payload
+            .pointer("/unmapped/_fingerprint")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|fp| fp.starts_with("pipefail:"))
+        && rec
+            .payload
+            .pointer("/unmapped/_vrl_error")
+            .and_then(JsonValue::as_str)
+            .is_some()
+        && rec
+            .payload
+            .pointer("/unmapped/_pipeline")
+            .and_then(JsonValue::as_str)
+            .is_some()
+}
+
+/// OCSF Base Event (`0`), core schema classes (`1001..=8099`), and Windows extension classes
+/// (`201001..=208099`, e.g. 201001 Registry Key Activity). Each class and day becomes its own
+/// segment, so an id outside the schema's shape would let one sender create them at will; Base
+/// Event (`0`) adds a single constant segment key with zero cardinality risk.
 fn is_ocsf_class(class_uid: u32) -> bool {
-    matches!(class_uid / 100_000, 0 | 2)
-        && (1..=8).contains(&(class_uid % 100_000 / 1_000))
-        && (1..=99).contains(&(class_uid % 1_000))
+    class_uid == 0
+        || (matches!(class_uid / 100_000, 0 | 2)
+            && (1..=8).contains(&(class_uid % 100_000 / 1_000))
+            && (1..=99).contains(&(class_uid % 1_000)))
 }
 
 /// Epoch seconds (2000 to 2100) or milliseconds (2000 to 2286), or RFC 3339 in the latter range.

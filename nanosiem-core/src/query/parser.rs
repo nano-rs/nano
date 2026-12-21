@@ -278,6 +278,73 @@ pub(crate) fn subsearch_time_modifier(input: &str) -> Option<String> {
     split_time_modifiers(input).2.into_iter().next()
 }
 
+/// Scan from an opening quote (`"` or `'`) at `bytes[open_idx]` and return the
+/// byte index of the closing quote, or `bytes.len()` if the string is unterminated.
+///
+/// Mirrors nPL's NAN-1157 rule while remaining compatible with SPL-style `\"`
+/// recovery (`rex field=message "\"name\":\"(?<v>[^\"]+)\"" | head 1`):
+/// - Inside `'...'`, backslash is always literal and the first `'` closes.
+/// - Inside `"..."`, a `"` preceded by an even run of backslashes always closes.
+///   A `"` preceded by an odd run of backslashes (`\"`) closes when no earlier
+///   interior `\"` has been seen in this literal AND the following byte is EOF,
+///   whitespace, `|`, `)`, `,`, `;`, or `]` (at zero inner bracket depth) — so
+///   Windows trailing-backslash paths like `"C:\Windows\System32\" earliest=-7d`
+///   and `"C:\Windows\System32\" | stats count` close cleanly without swallowing
+///   modifiers or pipes.
+pub fn scan_npl_quoted_end(bytes: &[u8], open_idx: usize) -> usize {
+    let Some(&q) = bytes.get(open_idx) else {
+        return bytes.len();
+    };
+    if q == b'\'' {
+        let mut i = open_idx + 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                return i;
+            }
+            i += 1;
+        }
+        return bytes.len();
+    }
+
+    let mut i = open_idx + 1;
+    let mut slash_run = 0usize;
+    let mut inner_brackets = 0usize;
+    let mut saw_interior_escaped_quote = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => slash_run += 1,
+            b'"' => {
+                if slash_run.is_multiple_of(2) {
+                    return i;
+                }
+                let after = bytes.get(i + 1).copied();
+                let at_delim = after.is_none()
+                    || matches!(
+                        after,
+                        Some(b' ' | b'\t' | b'\r' | b'\n' | b'|' | b')' | b',' | b';')
+                    )
+                    || (after == Some(b']') && inner_brackets == 0);
+                if after.is_none() || (!saw_interior_escaped_quote && at_delim) {
+                    return i;
+                }
+                saw_interior_escaped_quote = true;
+                slash_run = 0;
+            }
+            b'[' => {
+                inner_brackets += 1;
+                slash_run = 0;
+            }
+            b']' => {
+                inner_brackets = inner_brackets.saturating_sub(1);
+                slash_run = 0;
+            }
+            _ => slash_run = 0,
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
 /// Effective `[...]` nesting depth at every byte of `input`, quote-aware.
 /// A whole-query wrapper (`[search …]`, accepted by the parser as a standalone
 /// subsearch) is not a subsearch and does not count.
@@ -285,27 +352,27 @@ pub(crate) fn subsearch_depths(input: &str) -> Vec<u32> {
     let bytes = input.as_bytes();
     let mut depths = vec![0u32; bytes.len()];
     let mut depth = 0u32;
-    let mut quote: Option<u8> = None;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        // A backslash escapes the next byte, inside or outside quotes.
+        // Quote-aware scan honoring NAN-1157 trailing-backslash Windows paths.
+        if b == b'"' || b == b'\'' {
+            let close = scan_npl_quoted_end(bytes, i);
+            let end = if close < bytes.len() { close + 1 } else { bytes.len() };
+            for d in &mut depths[i..end] {
+                *d = depth;
+            }
+            i = end;
+            continue;
+        }
+        // Outside quotes, a backslash escapes the next byte (`\[`, `\"`).
         if b == b'\\' && i + 1 < bytes.len() {
             depths[i] = depth;
             depths[i + 1] = depth;
             i += 2;
             continue;
         }
-        if let Some(q) = quote {
-            depths[i] = depth;
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
         match b {
-            b'"' | b'\'' => quote = Some(b),
             b'[' => depth += 1,
             b']' => depth = depth.saturating_sub(1),
             _ => {}
@@ -357,25 +424,16 @@ pub(crate) fn split_time_modifiers(input: &str) -> (String, Vec<String>, Vec<Str
     let mut remaining = input;
 
     while !remaining.is_empty() {
-        // Check if we're inside a quoted string — don't strip there
+        // Check if we're inside a quoted string — don't strip there (NAN-1157 aware)
         if remaining.starts_with('"') || remaining.starts_with('\'') {
-            let quote = remaining.chars().next().unwrap();
-            result.push(quote);
-            remaining = &remaining[1..];
-            // Consume until matching close quote
-            while !remaining.is_empty() {
-                let c = remaining.chars().next().unwrap();
-                result.push(c);
-                remaining = &remaining[c.len_utf8()..];
-                if c == quote {
-                    break;
-                }
-                if c == '\\' && !remaining.is_empty() {
-                    let esc = remaining.chars().next().unwrap();
-                    result.push(esc);
-                    remaining = &remaining[esc.len_utf8()..];
-                }
-            }
+            let close = scan_npl_quoted_end(remaining.as_bytes(), 0);
+            let end = if close < remaining.len() {
+                close + 1
+            } else {
+                remaining.len()
+            };
+            result.push_str(&remaining[..end]);
+            remaining = &remaining[end..];
             continue;
         }
 

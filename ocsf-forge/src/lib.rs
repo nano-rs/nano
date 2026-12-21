@@ -19,8 +19,10 @@ pub mod egress_scrub;
 pub mod ir;
 pub mod ir_normalize;
 pub mod linter;
+pub mod ocsf_normalize;
 pub mod profiler;
 pub mod profiles;
+pub mod recipe_yaml;
 pub mod types;
 pub mod verifier;
 pub mod vrl_compiler;
@@ -30,10 +32,15 @@ pub use backend::{EscalatingBackend, SynthesisBackend, SynthesizerBackend};
 pub use cegis::{ForgeConfig, ForgeEngine};
 pub use contract::OcsfContract;
 pub use ir::{merge_delta_rules_into_prior_ir, merge_sharded_irs, OcsfParserIr};
+pub use ocsf_normalize::{
+    normalize_ocsf_event, normalize_ocsf_event_in_place, normalize_ocsf_event_in_place_with_hints,
+    normalize_ocsf_event_with_hints, OcsfNormalizeHints, OcsfNormalizeOptions, OcsfNormalizeReport,
+};
 pub use profiles::{
     global_profile_registry, reload_global_profiles, ForgeProfileBundle, ForgeProfileRegistry,
     ForgeProfileSource, ForgeProfileSpec, ForgeProfileSummary, ForgeProfilesSnapshot,
 };
+pub use recipe_yaml::{ir_to_recipe_yaml, recipe_yaml_to_ir};
 pub use types::{
     ClassCandidate, ClassGroundingCard, DetectedFormat, Diagnostic, DiagnosticSeverity,
     EnvelopeKind, FeedProfile, FieldShapeProfile, ForgeArtifact, OcsfValidationResult,

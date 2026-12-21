@@ -47,16 +47,30 @@ parser_vrl: |
 
       class_uid = 6003
 
-      # ---- activity_id: CRUD from changeType / readOnly ----
+      # ---- activity_id: CRUD from changeType / readOnly / eventName prefix ----
       change = downcase(string(nano.changeType) ?? "")
       read_only = if is_boolean(p.readOnly) { bool(p.readOnly) ?? false } else { false }
+      event_name = string(p.eventName) ?? ""
+      ev_l = downcase(event_name)
       activity_id = 99
       activity_name = "Other"
       if change == "create" { activity_id = 1; activity_name = "Create" }
       if change == "read"   { activity_id = 2; activity_name = "Read" }
       if change == "update" { activity_id = 3; activity_name = "Update" }
       if change == "delete" { activity_id = 4; activity_name = "Delete" }
-      if activity_id == 99 && read_only { activity_id = 2; activity_name = "Read" }
+      if activity_id == 99 {
+          if read_only {
+              activity_id = 2; activity_name = "Read"
+          } else if starts_with(ev_l, "create") || starts_with(ev_l, "run") || starts_with(ev_l, "add") || starts_with(ev_l, "register") || starts_with(ev_l, "allocate") || starts_with(ev_l, "import") {
+              activity_id = 1; activity_name = "Create"
+          } else if starts_with(ev_l, "delete") || starts_with(ev_l, "remove") || starts_with(ev_l, "terminate") || starts_with(ev_l, "deregister") || starts_with(ev_l, "destroy") || starts_with(ev_l, "purge") || starts_with(ev_l, "release") || starts_with(ev_l, "cancel") || starts_with(ev_l, "deactivate") {
+              activity_id = 4; activity_name = "Delete"
+          } else if starts_with(ev_l, "update") || starts_with(ev_l, "modify") || starts_with(ev_l, "put") || starts_with(ev_l, "set") || starts_with(ev_l, "change") || starts_with(ev_l, "patch") || starts_with(ev_l, "attach") || starts_with(ev_l, "detach") || starts_with(ev_l, "associate") || starts_with(ev_l, "disassociate") || starts_with(ev_l, "enable") || starts_with(ev_l, "disable") || starts_with(ev_l, "authorize") || starts_with(ev_l, "revoke") || starts_with(ev_l, "tag") || starts_with(ev_l, "untag") || starts_with(ev_l, "replace") || starts_with(ev_l, "reset") || starts_with(ev_l, "rotate") || starts_with(ev_l, "start") || starts_with(ev_l, "stop") {
+              activity_id = 3; activity_name = "Update"
+          } else if starts_with(ev_l, "get") || starts_with(ev_l, "list") || starts_with(ev_l, "describe") || starts_with(ev_l, "lookup") || starts_with(ev_l, "search") || starts_with(ev_l, "head") || starts_with(ev_l, "query") || starts_with(ev_l, "scan") || starts_with(ev_l, "batchget") || starts_with(ev_l, "check") || starts_with(ev_l, "view") {
+              activity_id = 2; activity_name = "Read"
+          }
+      }
 
       # ---- AWS service token out of eventSource ("ec2.amazonaws.com" -> "ec2") ----
       event_source = string(p.eventSource) ?? ""
@@ -96,11 +110,41 @@ parser_vrl: |
           { "type": string(r.type) ?? "", "uid": arn, "name": rname }
       }
 
-      # ---- caller identity ----
-      caller = string(nano.callerName) ?? string(ui.userName) ?? ""
+      # ---- caller identity (with fallbacks for raw AssumedRole/Root/FederatedUser) ----
+      ui_type = string(ui.type) ?? ""
+      caller = string(nano.callerName) ?? ""
+      if caller == "" { caller = string(ui.userName) ?? "" }
+      if caller == "" { caller = string(get(ui, ["sessionContext", "sessionIssuer", "userName"]) ?? null) ?? "" }
+      if caller == "" && downcase(ui_type) == "root" { caller = "root" }
+      if caller == "" {
+          pid = string(ui.principalId) ?? ""
+          if contains(pid, ":") {
+              pp = split(pid, ":", limit: 2)
+              if length(pp) == 2 { caller = string(pp[1]) ?? "" }
+          } else if pid != "" {
+              caller = pid
+          }
+      }
+      if caller == "" {
+          uarn = string(ui.arn) ?? ""
+          if uarn != "" {
+              am, amerr = parse_regex(uarn, r'(?P<n>[^:/]+)$')
+              if amerr == null { caller = string(am.n) ?? "" }
+          }
+      }
       caller_uid = string(ui.arn) ?? string(ui.principalId) ?? ""
 
-      mfa = if is_boolean(nano.mfaAuthenticated) { bool(nano.mfaAuthenticated) ?? false } else { false }
+      mfa = false
+      if is_boolean(nano.mfaAuthenticated) {
+          mfa = bool(nano.mfaAuthenticated) ?? false
+      } else {
+          raw_mfa = get(ui, ["sessionContext", "attributes", "mfaAuthenticated"]) ?? null
+          if is_boolean(raw_mfa) {
+              mfa = bool(raw_mfa) ?? false
+          } else {
+              mfa = downcase(to_string(raw_mfa) ?? "") == "true"
+          }
+      }
 
       ocsf = {
           "class_uid": class_uid,
@@ -164,7 +208,18 @@ parser_vrl: |
 
       # is_mfa is NOT an API Activity attribute (it's auth-specific) -> unmapped.
       unmapped = { "mfa_authenticated": mfa }
+      # Preserve AssumedRole / SSO session name alongside role name so individual humans remain searchable.
+      session_name = ""
+      pid_raw = string(ui.principalId) ?? ""
+      if contains(pid_raw, ":") {
+          spp = split(pid_raw, ":", limit: 2)
+          if length(spp) == 2 { session_name = string(spp[1]) ?? "" }
+      }
+      if session_name != "" && session_name != caller { unmapped.session_name = session_name }
       if error_code != "" {
+          ocsf.status_code = error_code
+          err_msg = string(p.errorMessage) ?? ""
+          if err_msg != "" { ocsf.status_detail = err_msg }
           unmapped.error_code = error_code
           unmapped.error_message = string(p.errorMessage) ?? null
       }
@@ -183,4 +238,4 @@ samples:
   - raw: '{"eventVersion": "1.08", "eventTime": "2026-08-18T20:10:00Z", "eventSource": "iam.amazonaws.com", "eventName": "CreateUser", "awsRegion": "us-east-1", "sourceIPAddress": "198.51.100.4", "userAgent": "aws-cli/2.13", "errorCode": "AccessDenied", "errorMessage": "User is not authorized to perform: iam:CreateUser", "recipientAccountId": "123456789012", "userIdentity": {"type": "AssumedRole", "arn": "arn:aws:sts::123456789012:assumed-role/dev/bob", "principalId": "AROA:bob"}, "requestID": "REQ-2", "eventID": "EVT-2", "readOnly": false, "resources": [{"type": "AWS::IAM::User", "ARN": "arn:aws:iam::123456789012:user/new"}]}'
     expect:
       class_uid: 6003
-      activity_id: 99
+      activity_id: 1

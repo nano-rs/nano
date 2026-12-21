@@ -16,7 +16,7 @@ use crate::query::RexMode;
 use crate::search::SearchError;
 
 use super::eval::{retained_json_value_bytes, EvalStringBudget, EVAL_ARRAY_ELEMENT_OVERHEAD};
-use super::helpers::get_nested_value;
+use super::helpers::resolve_nested_value;
 
 /// Maximum regex pattern byte length accepted by post-processing `rex`.
 const MAX_REX_PATTERN_LEN: usize = 4_096;
@@ -248,7 +248,10 @@ pub(super) fn apply_rex_post_processing_with_budget(
                     }
                     let stage_before = budget.checkpoint_stage();
                     let matches: Vec<serde_json::Value> =
-                        if let Some(text) = get_nested_value(row, source_field).and_then(|v| v.as_str()) {
+                        if let Some(text) = resolve_nested_value(row, source_field)
+                            .as_deref()
+                            .and_then(|v| v.as_str())
+                        {
                             let mut collected = Vec::new();
                             let mut running_val_bytes = 0usize;
                             for c in re.captures_iter(text).take(MAX_REX_UNNAMED_MATCHES) {
@@ -295,7 +298,8 @@ pub(super) fn apply_rex_post_processing_with_budget(
                 }
                 let stage_before = budget.checkpoint_stage();
                 let extracted: Option<Vec<(String, String)>> =
-                    get_nested_value(row, source_field)
+                    resolve_nested_value(row, source_field)
+                        .as_deref()
                         .and_then(|v| v.as_str())
                         .map(|source_value| {
                             // As the SQL `extractGroups(...)[i]`: '' when the
@@ -350,8 +354,13 @@ pub(super) fn apply_rex_post_processing_with_budget(
 
             for row in &mut results {
                 budget.begin_row();
-                if let serde_json::Value::Object(ref mut obj) = row {
-                    if let Some(source_value) = obj.get(source_field).and_then(|v| v.as_str()) {
+                let source_owned = resolve_nested_value(row, source_field)
+                    .and_then(|v| v.as_str().map(str::to_string));
+                if let (Some(source_value), serde_json::Value::Object(ref mut obj)) =
+                    (source_owned, row)
+                {
+                    let source_value = source_value.as_str();
+                    {
                         // Fast path: non-matching rows stay unmodified without allocating or
                         // consuming the stage memory budget on wide pass-through payloads.
                         if !re.is_match(source_value) {

@@ -14,6 +14,7 @@
  */
 
 import type { AddFeedSession, AddFeedStage } from '@/lib/api/add-feed-sessions';
+import { enclaveStorageKey } from '@/lib/enclave-isolation';
 
 export const SNAPSHOT_VERSION = 1;
 /** Samples kept in a save. Bigger pastes keep only the first part. */
@@ -211,9 +212,10 @@ const LOCAL_SAMPLES_PREFIX = 'add-feed-samples:';
 /** The snapshot as sent to the server (samples left out when they stay local). */
 export function snapshotForServer(snap: AddFeedSnapshot, sessionId: string, onServer = SAVE_SAMPLES_ON_SERVER): AddFeedSnapshot {
   if (onServer) return snap;
+  const scopedKey = enclaveStorageKey(LOCAL_SAMPLES_PREFIX + sessionId);
   try {
-    if (snap.sampleText) localStorage.setItem(LOCAL_SAMPLES_PREFIX + sessionId, snap.sampleText);
-    else localStorage.removeItem(LOCAL_SAMPLES_PREFIX + sessionId);
+    if (snap.sampleText) localStorage.setItem(scopedKey, snap.sampleText);
+    else localStorage.removeItem(scopedKey);
   } catch {
     /* storage blocked: samples are simply not kept */
   }
@@ -224,7 +226,7 @@ export function snapshotForServer(snap: AddFeedSnapshot, sessionId: string, onSe
 export function withLocalSamples(snap: AddFeedSnapshot, sessionId: string, onServer = SAVE_SAMPLES_ON_SERVER): AddFeedSnapshot {
   if (onServer) return snap;
   try {
-    return { ...snap, sampleText: localStorage.getItem(LOCAL_SAMPLES_PREFIX + sessionId) ?? '' };
+    return { ...snap, sampleText: localStorage.getItem(enclaveStorageKey(LOCAL_SAMPLES_PREFIX + sessionId)) ?? '' };
   } catch {
     return snap;
   }
@@ -233,7 +235,7 @@ export function withLocalSamples(snap: AddFeedSnapshot, sessionId: string, onSer
 /** Drop this browser's copy of a session's samples. */
 export function forgetLocalSamples(sessionId: string): void {
   try {
-    localStorage.removeItem(LOCAL_SAMPLES_PREFIX + sessionId);
+    localStorage.removeItem(enclaveStorageKey(LOCAL_SAMPLES_PREFIX + sessionId));
   } catch {
     /* nothing to drop */
   }

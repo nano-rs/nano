@@ -5,6 +5,8 @@
  * Handles service URL routing for microservices architecture
  */
 
+import { getEnclaveBasePath } from '../enclave-isolation';
+
 const API_BASE_URL = import.meta.env.VITE_API_URL ?? '';
 const INGEST_URL = import.meta.env.VITE_INGEST_URL || API_BASE_URL;
 const SEARCH_URL = import.meta.env.VITE_SEARCH_URL || API_BASE_URL;
@@ -85,10 +87,11 @@ export function resolveServiceUrl(path: string, urls: ServiceUrls): string {
  * Routes to different services based on the endpoint
  */
 export function getServiceUrl(path: string): string {
+  const enclaveBase = getEnclaveBasePath();
   return resolveServiceUrl(path, {
-    apiBaseUrl: API_BASE_URL,
-    ingestUrl: INGEST_URL,
-    searchUrl: SEARCH_URL,
+    apiBaseUrl: API_BASE_URL || enclaveBase,
+    ingestUrl: INGEST_URL || enclaveBase,
+    searchUrl: SEARCH_URL || enclaveBase,
   });
 }
 

@@ -733,7 +733,8 @@ nano_cutover_probe_clickhouse_history() {
             else
                 clickhouse-client --user "$user" --format TSVRaw --query "$query"
             fi
-        ' _ "$db" "$tbl" 2>/dev/null | head -n 1) || rc=$?
+        ' _ "$db" "$tbl" 2>/dev/null) || rc=$?
+        out=${out%%$'\n'*}
         [[ $rc -eq 0 && -n "$out" ]] || continue
         IFS=$'\t' read -r rows min_ts max_ts <<<"$out"
         if [[ "$rows" =~ ^[1-9][0-9]*$ \

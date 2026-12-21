@@ -464,6 +464,41 @@ impl TokenService {
         self.mint_access_token(user_id, roles, Some(session_id))
     }
 
+    /// Create a short-lived non-refreshable access token bound to `session_id` whose lifetime is
+    /// strictly capped to `max_ttl_secs` (up to an 8-hour shift ceiling; used by MSSP brokered
+    /// enclave sessions where every request validates against `mssp_enclave_sessions` + live
+    /// kill-switch revocation and the exact `jti` is invalidated immediately on revoke).
+    pub fn create_bounded_access_token_for_session(
+        &self,
+        user_id: Uuid,
+        roles: Vec<String>,
+        session_id: Uuid,
+        max_ttl_secs: i64,
+    ) -> Result<(String, Uuid, i64), TokenError> {
+        const MAX_BOUNDED_SESSION_TTL_SECS: i64 = 8 * 3600;
+        let now = Utc::now();
+        let effective_ttl = max_ttl_secs.clamp(1, MAX_BOUNDED_SESSION_TTL_SECS);
+        let exp = (now + Duration::seconds(effective_ttl)).timestamp();
+        let jti = Uuid::now_v7();
+
+        let claims = TokenClaims {
+            sid: Some(session_id),
+            iss: self.config.issuer.clone(),
+            aud: self.config.audience.clone(),
+            sub: user_id,
+            roles,
+            permissions: Vec::new(),
+            exp,
+            iat: now.timestamp(),
+            jti,
+            purpose: "access".to_string(),
+        };
+
+        let jwt = encode(&Header::new(Algorithm::HS256), &claims, &self.encoding_key)
+            .map_err(|e| TokenError::CreationFailed(e.to_string()))?;
+        Ok((jwt, jti, exp))
+    }
+
     fn mint_access_token(
         &self,
         user_id: Uuid,

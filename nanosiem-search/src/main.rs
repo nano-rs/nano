@@ -457,6 +457,9 @@ async fn build_auth_state(dual_pool: &DualPool, auth_enabled: bool) -> AuthState
     let agentlane_gate = std::sync::Arc::new(nanosiem_search::agentlane_gate::PgAgentLaneGate::new(
         dual_pool.postgres().clone(),
     ));
+    let mssp_session_verifier =
+        nanosiem_core::auth::PgMsspSessionVerifier::from_env(dual_pool.postgres().clone())
+            .map(|v| std::sync::Arc::new(v) as std::sync::Arc<dyn nanosiem_core::auth::MsspSessionVerifier>);
     AuthState::new(token_service, Some(api_key_service), true)
         .with_permission_resolver(permission_resolver)
         .with_source_scope_resolver(source_scope_resolver)
@@ -466,4 +469,6 @@ async fn build_auth_state(dual_pool: &DualPool, auth_enabled: bool) -> AuthState
         .with_owner_tenant_claims(std::sync::Arc::new(
             nanosiem_search::middleware::PgOwnerTenantClaims::new(dual_pool.postgres().clone()),
         ))
+        // Opt-in MSSP enclave session + kill-switch verifier (None when dormant).
+        .with_mssp_session_verifier(mssp_session_verifier)
 }

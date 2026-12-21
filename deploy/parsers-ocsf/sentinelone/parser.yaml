@@ -71,16 +71,21 @@ parser_vrl: |
   } else {
       p = object!(parsed)
 
-      # ---- shape detection (mirrors the UDM parser's precedence) --------
+      # ---- shape detection (mirrors the UDM parser's precedence; supports v2.1 threatInfo) --------
+      ti = object(p.threatInfo) ?? {}
+      ari = object(p.agentRealtimeInfo) ?? {}
+      adi = object(p.agentDetectionInfo) ?? {}
       is_deep_visibility = exists(p.EventType)
       is_activity = !is_deep_visibility && exists(p.activityType)
-      is_threat = !is_deep_visibility && !is_activity && (exists(p.threatId) || exists(p.threatName) || exists(p.classification))
+      is_threat = !is_deep_visibility && !is_activity && (exists(p.threatId) || exists(p.threatName) || exists(p.classification) || is_object(p.threatInfo))
 
       # ---- time --------------------------------------------------------
       # NOTE: to_string(<missing>) yields "" and does not error, so every
       # fallback below is an explicit empty check rather than `??` chaining.
       time_ms = 0
       ts_str = to_string(p.createdAt) ?? ""
+      if ts_str == "" { ts_str = to_string(ti.createdAt) ?? "" }
+      if ts_str == "" { ts_str = to_string(ti.identifiedAt) ?? "" }
       if ts_str == "" { ts_str = to_string(p.ProcessStartTime) ?? "" }
       if ts_str != "" {
           t, terr = parse_timestamp(ts_str, "%+")
@@ -90,17 +95,29 @@ parser_vrl: |
       # ---- device / host -----------------------------------------------
       device_hostname = downcase(to_string(p.agentComputerName) ?? "")
       if device_hostname == "" { device_hostname = downcase(to_string(p.agentName) ?? "") }
+      if device_hostname == "" { device_hostname = downcase(to_string(ari.agentComputerName) ?? "") }
+      if device_hostname == "" { device_hostname = downcase(to_string(adi.agentComputerName) ?? "") }
+      if device_hostname == "" { device_hostname = downcase(to_string(ari.agentName) ?? "") }
       if device_hostname == "" { device_hostname = downcase(to_string(p.data.computerName) ?? "") }
       device = { "hostname": device_hostname, "type_id": 0 }
       agent_ip = downcase(to_string(p.agentIp) ?? "")
+      if agent_ip == "" { agent_ip = downcase(to_string(ari.agentIpV4) ?? "") }
+      if agent_ip == "" { agent_ip = downcase(to_string(adi.agentIpV4) ?? "") }
+      if agent_ip == "" { agent_ip = downcase(to_string(ari.externalIp) ?? "") }
       if agent_ip != "" { device.ip = agent_ip }
       agent_id = to_string(p.agentId) ?? ""
+      if agent_id == "" { agent_id = to_string(ari.agentId) ?? "" }
+      if agent_id == "" { agent_id = to_string(adi.agentId) ?? "" }
       if agent_id != "" { device.uid = agent_id }
 
       user_name = downcase(to_string(p.User) ?? "")
       if user_name == "" { user_name = downcase(to_string(p.data.username) ?? "") }
+      if user_name == "" { user_name = downcase(to_string(adi.agentLastLoggedInUserName) ?? "") }
+      if user_name == "" { user_name = downcase(to_string(ari.agentLastLoggedInUserName) ?? "") }
       user_obj = { "name": user_name }
       agent_domain = downcase(to_string(p.agentDomain) ?? "")
+      if agent_domain == "" { agent_domain = downcase(to_string(ari.agentDomain) ?? "") }
+      if agent_domain == "" { agent_domain = downcase(to_string(adi.agentDomain) ?? "") }
       if agent_domain != "" { user_obj.domain = agent_domain }
 
       # ---- Deep Visibility process objects ------------------------------
@@ -168,6 +185,7 @@ parser_vrl: |
 
           # SentinelOne grades a threat by confidenceLevel, not a numeric score.
           confidence = downcase(to_string(p.confidenceLevel) ?? "")
+          if confidence == "" { confidence = downcase(to_string(ti.confidenceLevel) ?? "") }
           confidence_id = 0
           risk_level_id = 0
           risk_level = "Info"
@@ -184,10 +202,15 @@ parser_vrl: |
           ocsf.confidence_id = confidence_id
 
           threat_path = to_string(p.filePath) ?? ""
+          if threat_path == "" { threat_path = to_string(ti.filePath) ?? "" }
           threat_name = ""
           tm, tmerr = parse_regex(threat_path, r'(?P<b>[^\\/]+)$')
           if tmerr == null { threat_name = string(tm.b) ?? "" }
+          if threat_name == "" { threat_name = to_string(ti.threatName) ?? "" }
           threat_hash = downcase(to_string(p.fileContentHash) ?? "")
+          if threat_hash == "" { threat_hash = downcase(to_string(ti.sha256) ?? "") }
+          if threat_hash == "" { threat_hash = downcase(to_string(ti.sha1) ?? "") }
+          if threat_hash == "" { threat_hash = downcase(to_string(ti.md5) ?? "") }
           threat_file = { "name": threat_name, "path": threat_path, "type_id": 1 }
           if threat_hash != "" {
               # SentinelOne's fileContentHash is a SHA-1 in the classic threat
@@ -198,13 +221,17 @@ parser_vrl: |
               if strlen(threat_hash) == 32 { algorithm_id = 1 }
               threat_file.hashes = [{ "algorithm_id": algorithm_id, "value": threat_hash }]
           }
-          threat_size = to_int(p.fileSize) ?? 0
+          threat_size = 0
+          if p.fileSize != null { threat_size = to_int(p.fileSize) ?? 0 }
+          if threat_size == 0 && ti.fileSize != null { threat_size = to_int(ti.fileSize) ?? 0 }
           if threat_size > 0 { threat_file.size = threat_size }
 
           finding_uid = to_string(p.threatId) ?? ""
+          if finding_uid == "" { finding_uid = to_string(ti.threatId) ?? "" }
           if finding_uid == "" { finding_uid = to_string(p.id) ?? "" }
           if finding_uid == "" { finding_uid = uuid_v4() }
           title = to_string(p.threatName) ?? ""
+          if title == "" { title = to_string(ti.threatName) ?? "" }
           if title == "" { title = to_string(p.description) ?? "" }
           if title == "" { title = "SentinelOne threat" }
 
@@ -214,8 +241,10 @@ parser_vrl: |
               "data_sources": ["sentinelone"]
           }
           classification = to_string(p.classification) ?? ""
+          if classification == "" { classification = to_string(ti.classification) ?? "" }
           if classification != "" { finding_info.types = [classification] }
           classification_source = to_string(p.classificationSource) ?? ""
+          if classification_source == "" { classification_source = to_string(ti.classificationSource) ?? "" }
           if classification_source != "" || classification != "" {
               # SentinelOne convicts via its static-AI / behavioural-AI engines,
               # not a customer-authored rule.
@@ -256,6 +285,7 @@ parser_vrl: |
 
           # mitigationStatus -> security_control disposition/action
           mitigation = downcase(to_string(p.mitigationStatus) ?? "")
+          if mitigation == "" { mitigation = downcase(to_string(ti.mitigationStatus) ?? "") }
           disposition_id = 15
           disposition = "Detected"
           action_id = 3
@@ -276,6 +306,7 @@ parser_vrl: |
           ocsf.action_id = action_id
           ocsf.action = action
           mitigation_desc = to_string(p.mitigationStatusDescription) ?? ""
+          if mitigation_desc == "" { mitigation_desc = to_string(ti.mitigationStatusDescription) ?? "" }
           if mitigation_desc != "" { ocsf.status_detail = mitigation_desc }
 
           # 2004 status_id is the FINDING lifecycle, not Success/Failure. A
@@ -507,8 +538,11 @@ parser_vrl: |
               if contains(dv_type, "exit") || contains(dv_type, "termination") {
                   activity_id = 2; activity_name = "Terminate"
               }
-              # The DV process is the SUBJECT; its parent is the actor.
-              ocsf.process = dv_process
+              # The DV process is the SUBJECT (with process.parent_process on Launch);
+              # its parent is also actor.process.
+              proc_out = dv_process
+              if activity_id == 1 && has_parent { proc_out.parent_process = dv_parent }
+              ocsf.process = proc_out
               actor_process = dv_process
               if has_parent { actor_process = dv_parent }
               ocsf.actor = { "process": actor_process, "user": user_obj }

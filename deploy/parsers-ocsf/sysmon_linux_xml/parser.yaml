@@ -30,7 +30,13 @@ parser_vrl: |
   # emits only a subset of EventIDs (1,2,3,4,5,11,16,23,26) and writes "-" for
   # every value it could not determine.
   raw_log = string!(.message)
-  parsed, err = parse_xml(raw_log)
+  xml_src = raw_log
+  trimmed_raw = strip_whitespace(raw_log)
+  if !starts_with(trimmed_raw, "<Event") && !starts_with(trimmed_raw, "<?xml") && !starts_with(trimmed_raw, "<event") {
+      xm, xmerr = parse_regex(raw_log, r'(?s)(?P<xml><[Ee]vent\b.*)$')
+      if xmerr == null { xml_src = string(xm.xml) ?? raw_log }
+  }
+  parsed, err = parse_xml(xml_src)
 
   if err != null || !is_object(parsed) {
       . = {
@@ -133,16 +139,36 @@ parser_vrl: |
       parent_guid = to_string(get(kv, ["ParentProcessGuid"]) ?? null) ?? ""
       if parent_guid == "{00000000-0000-0000-0000-000000000000}" { parent_guid = "" }
 
-      # SHA-256 out of the "SHA256=..,MD5=.." Hashes string
-      sha = ""
+      # All hash algorithms out of the "MD5=..,SHA1=..,SHA256=..,SHA512=..,IMPHASH=.." Hashes string
+      hashes = []
       hs = to_string(get(kv, ["Hashes"]) ?? null) ?? ""
       if hs != "-" && hs != "" {
-          hm, hmerr = parse_regex(hs, r'SHA256=(?P<h>[0-9A-Fa-f]+)')
-          if hmerr == null { sha = downcase(string(hm.h) ?? "") }
+          for_each(split(hs, ",")) -> |_hi, htok| {
+              htrim = strip_whitespace(htok)
+              if contains(htrim, "=") {
+                  hp = split(htrim, "=", limit: 2)
+                  halg = upcase(strip_whitespace(string(hp[0]) ?? ""))
+                  hval = downcase(strip_whitespace(string(hp[1]) ?? ""))
+                  if hval != "" && hval != "-" {
+                      if halg == "MD5" {
+                          hashes = push(hashes, { "algorithm_id": 1, "algorithm": "MD5", "value": hval })
+                      } else if halg == "SHA1" || halg == "SHA-1" {
+                          hashes = push(hashes, { "algorithm_id": 2, "algorithm": "SHA-1", "value": hval })
+                      } else if halg == "SHA256" || halg == "SHA-256" {
+                          hashes = push(hashes, { "algorithm_id": 3, "algorithm": "SHA-256", "value": hval })
+                      } else if halg == "SHA512" || halg == "SHA-512" {
+                          hashes = push(hashes, { "algorithm_id": 4, "algorithm": "SHA-512", "value": hval })
+                      } else if halg == "IMPHASH" {
+                          hashes = push(hashes, { "algorithm_id": 99, "algorithm": "IMPHASH", "value": hval })
+                      }
+                  }
+              }
+          }
       }
 
       subject_file = { "name": proc_name, "path": img, "type_id": 1 }
-      if sha != "" { subject_file.hashes = [{ "algorithm_id": 3, "value": sha }] }
+      # Only attach `Hashes` to the acting process on EID 1 (ProcessCreate).
+      if eid == 1 && length(hashes) > 0 { subject_file.hashes = hashes }
       subject_process = {
           "name": proc_name,
           "cmd_line": to_string(get(kv, ["CommandLine"]) ?? null) ?? "",
@@ -172,7 +198,7 @@ parser_vrl: |
       fnm, fnmerr = parse_regex(tf, r'(?P<b>[^\\/]+)$')
       if fnmerr == null { file_name = string(fnm.b) ?? "" }
       target_file = { "name": file_name, "path": tf, "type_id": 1 }
-      if sha != "" { target_file.hashes = [{ "algorithm_id": 3, "value": sha }] }
+      if length(hashes) > 0 { target_file.hashes = hashes }
 
       # RuleName carries the config's MITRE annotation. Linux Sysmon emits the
       # PascalCase TechniqueID= form, Windows the snake_case technique_id=.
@@ -202,8 +228,11 @@ parser_vrl: |
           } else {
               activity_id = 2; activity_name = "Terminate"
           }
-          # The NEW process is `process`; its launcher is `actor.process`.
-          ocsf.process = subject_process
+          # The NEW process is `process` (with `process.parent_process` on EID 1);
+          # its launcher is `actor.process`.
+          proc_out = subject_process
+          if eid == 1 && has_parent { proc_out.parent_process = parent_process }
+          ocsf.process = proc_out
           if eid == 1 && has_parent {
               ocsf.actor = { "process": parent_process, "user": { "name": actor_user } }
           } else {

@@ -196,13 +196,13 @@ fn default_tenant_id() -> String {
     DEFAULT_OTEL_TENANT_ID.to_string()
 }
 
-/// Normalize a tenant identifier for OTel storage & filtering (empty -> `"default"`).
+/// Normalize a tenant identifier for OTel storage & filtering (trimmed ASCII lowercase; empty -> `"default"`).
 pub fn normalize_otel_tenant(tenant_id: &str) -> String {
     let trimmed = tenant_id.trim();
     if trimmed.is_empty() {
         DEFAULT_OTEL_TENANT_ID.to_string()
     } else {
-        trimmed.to_string()
+        trimmed.to_ascii_lowercase()
     }
 }
 
@@ -5114,14 +5114,20 @@ impl OtelStore {
             if seg.max_time_ns < min_t || seg.min_time_ns > max_t {
                 continue;
             }
-            if !seg.tenants.is_empty() && !seg.tenants.iter().any(|t| cand_tenants.contains(t)) {
+            if !seg.tenants.is_empty()
+                && !seg
+                    .tenants
+                    .iter()
+                    .any(|t| cand_tenants.contains(&normalize_otel_tenant(t)))
+            {
                 continue;
             }
             let seg_path = self.spans_dir.join(&seg.file_name);
             if !seg_path.is_file() {
                 continue;
             }
-            if let Ok(rows) = read_span_segment_rows_for_compaction(&seg_path, seg) {
+            if let Ok(mut rows) = read_span_segment_rows_for_compaction(&seg_path, seg) {
+                normalize_spans(&mut rows);
                 for row in rows {
                     if row.start_time_ns > max_t || row.end_time_ns.max(row.start_time_ns) < min_t {
                         continue;
@@ -5188,14 +5194,20 @@ impl OtelStore {
             if seg.max_time_ms < min_t || seg.min_time_ms > max_t {
                 continue;
             }
-            if !seg.tenants.is_empty() && !seg.tenants.iter().any(|t| cand_tenants.contains(t)) {
+            if !seg.tenants.is_empty()
+                && !seg
+                    .tenants
+                    .iter()
+                    .any(|t| cand_tenants.contains(&normalize_otel_tenant(t)))
+            {
                 continue;
             }
             let seg_path = self.metrics_dir.join(&seg.file_name);
             if !seg_path.is_file() {
                 continue;
             }
-            if let Ok(rows) = read_metric_segment_rows_for_compaction(&seg_path, seg) {
+            if let Ok(mut rows) = read_metric_segment_rows_for_compaction(&seg_path, seg) {
+                normalize_metrics(&mut rows);
                 for row in rows {
                     if row.timestamp_ms < min_t || row.timestamp_ms > max_t {
                         continue;
@@ -14873,7 +14885,7 @@ fn merge_metric_segments(
 fn tenants_allow(tenants: &[String], tenant_filter: Option<&str>) -> bool {
     match tenant_filter {
         None => true,
-        Some(t) => tenants.is_empty() || tenants.iter().any(|x| x == t),
+        Some(t) => tenants.is_empty() || tenants.iter().any(|x| x.eq_ignore_ascii_case(t)),
     }
 }
 
@@ -14881,7 +14893,7 @@ fn tenants_allow(tenants: &[String], tenant_filter: Option<&str>) -> bool {
 fn record_matches_tenant(record_tenant: &str, tenant_filter: Option<&str>) -> bool {
     match tenant_filter {
         None => true,
-        Some(t) => record_tenant == t,
+        Some(t) => record_tenant.eq_ignore_ascii_case(t),
     }
 }
 

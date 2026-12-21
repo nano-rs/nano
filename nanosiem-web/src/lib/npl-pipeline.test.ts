@@ -13,10 +13,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  appendBaseSearchFilter,
   buildGroupByQuery,
+  endsWithLineComment,
   getBaseSearch,
   getPipeCommands,
   findFirstPipePosition,
+  hasTopLevelOr,
   nplFieldRef,
   nplFilterFieldRef,
   GROUP_BY_ROW_LIMIT,
@@ -160,5 +163,89 @@ test('nplFilterFieldRef quotes non-identifier unmapped keys as a single glued LH
   assert.equal(
     nplFilterFieldRef('ext.foo="x" OR class_uid'),
     '"ext.foo=x OR class_uid"'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// RC3 P1-3: unified quote/regex/comment/NAN-1157 pipe scanner + top-level OR
+// ---------------------------------------------------------------------------
+
+test('does not split inside single-quoted string literals containing pipes or double quotes', () => {
+  const q = `process.cmd_line='cmd.exe /c "dir | findstr foo"' | stats count by device.hostname`;
+  assert.equal(getBaseSearch(q), `process.cmd_line='cmd.exe /c "dir | findstr foo"'`);
+  assert.equal(getPipeCommands(q), '| stats count by device.hostname');
+});
+
+test('NAN-1157: trailing backslash in Windows path does not swallow closing quote or pipe', () => {
+  const q = 'file.path="C:\\Windows\\System32\\" | stats count by process.name';
+  assert.equal(getBaseSearch(q), 'file.path="C:\\Windows\\System32\\"');
+  assert.equal(getPipeCommands(q), '| stats count by process.name');
+});
+
+test('handles glued unmapped."..." key segments with escaped quotes and pipes', () => {
+  const q = 'unmapped."foo\\" | bar"="baz" | head 5';
+  assert.equal(getBaseSearch(q), 'unmapped."foo\\" | bar"="baz"');
+  assert.equal(getPipeCommands(q), '| head 5');
+});
+
+test('does not mistake || logical OR or comments for a pipeline separator', () => {
+  assert.equal(getBaseSearch('a=1 || b=2 | stats count'), 'a=1 || b=2');
+  assert.equal(getPipeCommands('a=1 || b=2 | stats count'), '| stats count');
+  assert.equal(getBaseSearch('a=1 // comment | ignored\n| head 5'), 'a=1 // comment | ignored');
+  assert.equal(getPipeCommands('a=1 /* block | ignored */ | head 5'), '| head 5');
+});
+
+test('unquoted Unix paths after = do not swallow a subsequent pipe', () => {
+  assert.equal(getBaseSearch('uri_path=/admin | stats count'), 'uri_path=/admin');
+  assert.equal(getPipeCommands('uri_path=/admin | stats count'), '| stats count');
+  assert.equal(getBaseSearch('file.path=/var/log/auth.log | head 10'), 'file.path=/var/log/auth.log');
+  assert.equal(getPipeCommands('file.path=/var/log/auth.log | head 10'), '| head 10');
+});
+
+test('hasTopLevelOr and appendBaseSearchFilter wrap top-level OR without double-wrapping', () => {
+  assert.equal(hasTopLevelOr('actor.user.name="alice" OR user.name="alice"'), true);
+  assert.equal(hasTopLevelOr('a=1 || b=2'), true);
+  assert.equal(hasTopLevelOr('(actor.user.name="alice" OR user.name="alice")'), false);
+  assert.equal(hasTopLevelOr('message="foo OR bar"'), false);
+  assert.equal(hasTopLevelOr("message='foo OR bar'"), false);
+  assert.equal(hasTopLevelOr('message=/foo OR bar/'), false);
+
+  assert.equal(
+    appendBaseSearchFilter('actor.user.name="alice" OR user.name="alice"', 'class_uid="3002"'),
+    '(actor.user.name="alice" OR user.name="alice") class_uid="3002"',
+  );
+  assert.equal(
+    appendBaseSearchFilter('(actor.user.name="alice" OR user.name="alice")', 'class_uid="3002"'),
+    '(actor.user.name="alice" OR user.name="alice") class_uid="3002"',
+  );
+  assert.equal(
+    appendBaseSearchFilter('class_uid=3002', 'status_id="2"'),
+    'class_uid=3002 status_id="2"',
+  );
+});
+
+test('trailing // line comments never swallow appended filters, closing parens, or pipes', () => {
+  assert.equal(endsWithLineComment('a=1 // note'), true);
+  assert.equal(endsWithLineComment('a=1 // note\nb=2'), false);
+  assert.equal(endsWithLineComment('url="https://example.com"'), false);
+  assert.equal(endsWithLineComment('a=1 /* block // inside */'), false);
+
+  // Without OR: newline terminates the trailing comment before the clicked filter
+  const qNoOr = 'a=1 // note\n| stats count';
+  const baseNoOr = getBaseSearch(qNoOr);
+  const pipeNoOr = getPipeCommands(qNoOr);
+  const combinedNoOr = `${appendBaseSearchFilter(baseNoOr, 'user.name="x"')} ${pipeNoOr}`;
+  assert.equal(combinedNoOr, 'a=1 // note\nuser.name="x" | stats count');
+
+  // With OR: newline terminates the comment BEFORE the closing paren so `)` is not commented out
+  assert.equal(
+    appendBaseSearchFilter('a=1 OR b=2 // note', 'user.name="x"'),
+    '(a=1 OR b=2 // note\n) user.name="x"',
+  );
+
+  // buildGroupByQuery also separates a trailing // comment from `| stats`
+  assert.equal(
+    buildGroupByQuery('a=1 // note', 'user.name'),
+    `a=1 // note\n| stats count by user.name | sort -count | head ${GROUP_BY_ROW_LIMIT}`,
   );
 });

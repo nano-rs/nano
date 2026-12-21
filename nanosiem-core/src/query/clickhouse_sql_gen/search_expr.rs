@@ -116,7 +116,7 @@ pub(crate) fn hostname_equality_expands(
     field: &str,
     literal: &str,
 ) -> bool {
-    if literal.contains('.') {
+    if literal.is_empty() || literal.contains('.') {
         return false;
     }
     let canonical = profile.canonicalize(field);
@@ -750,6 +750,46 @@ impl ClickHouseSqlGenerator {
     /// Int32 `src_endpoint.port`; reading that as a String column emitted
     /// `lower(<int col>)` / `match(<int col>)` (CH Code 43). UDM resolves a
     /// column to itself, so it is byte-identical there.
+    /// Whether `field` is a schema boolean column (OCSF `Bool` such as `is_mfa`, unpromoted
+    /// OCSF `boolean_t` attributes like `device.is_managed`, or UDM `UInt8` such as `mfa_used` /
+    /// `ioc_matched`).
+    fn field_is_boolean(&self, field: &str) -> bool {
+        if self.profile.field_type(field) == Some(crate::schema::FieldType::Boolean) {
+            return true;
+        }
+        if let crate::schema::FieldResolution::ExplicitColumn(col) = self.profile.resolve(field) {
+            if self.profile.field_type(&col) == Some(crate::schema::FieldType::Boolean) {
+                return true;
+            }
+        }
+        is_boolean_field(field)
+    }
+
+    /// Whether `field` resolves to a physical promoted `ExplicitColumn` boolean (`Bool` / `UInt8`)
+    /// that accepts numeric `= 1` / `= 0` / `IN (1, 0)` comparisons in ClickHouse.
+    ///
+    /// Unpromoted OCSF `boolean_t` attributes (`device.is_managed`, `file.is_encrypted`, etc.)
+    /// resolve to `FieldResolution::JsonPath` and extract as `String` (`'true'`/`'false'`), so
+    /// comparing them to `1`/`0` throws ClickHouse Code 386 (`NO_COMMON_TYPE`).
+    fn field_is_explicit_boolean(&self, field: &str) -> bool {
+        match self.profile.resolve(field) {
+            crate::schema::FieldResolution::ExplicitColumn(col) => {
+                self.profile.field_type(field) == Some(crate::schema::FieldType::Boolean)
+                    || self.profile.field_type(&col) == Some(crate::schema::FieldType::Boolean)
+                    || is_boolean_field(field)
+                    || is_boolean_field(&col)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_unmapped_json_path(&self, field: &str) -> bool {
+        matches!(
+            self.profile.resolve(field),
+            crate::schema::FieldResolution::JsonPath { ref col, .. } if col == "unmapped"
+        )
+    }
+
     fn is_plain_string_search_column(&self, field: &str) -> bool {
         match self.profile.resolve(field) {
             crate::schema::FieldResolution::ExplicitColumn(col) => {
@@ -757,6 +797,8 @@ impl ClickHouseSqlGenerator {
                     && !self.profile.is_uuid_field(field)
                     && !self.profile.is_numeric_field(&col)
                     && !self.profile.is_uuid_field(&col)
+                    && self.profile.field_type(field) != Some(crate::schema::FieldType::Boolean)
+                    && self.profile.field_type(&col) != Some(crate::schema::FieldType::Boolean)
             }
             _ => false,
         }
@@ -788,17 +830,10 @@ impl ClickHouseSqlGenerator {
     }
 
     /// NAN-4943: the lowered literal of a case-insensitive EQUALITY on `field`.
-    /// Compared through ClickHouse `lower()` (ASCII-only) it must be lowered
-    /// the same way ([`ch_lower`]) — Rust's Unicode `to_lowercase` turned
-    /// `user="Äbc"` into `lower(user) = 'äbc'`, which a stored `Äbc` can never
-    /// equal. A column lowercased AT INGEST (Vector `downcase`, Unicode) keeps
-    /// Unicode lowering so its raw `=` form and its `lower() !=` form agree.
-    fn eq_literal(&self, field: &str, s: &str) -> String {
-        if self.is_resolved_lowercased_at_ingest(field) {
-            s.to_lowercase()
-        } else {
-            ch_lower(s)
-        }
+    /// Always uses ASCII-only [`ch_lower`] matching ClickHouse's `lower()`, including on
+    /// `lowered_at_ingest` columns so `=` and `lower(col) !=` agree on non-ASCII characters.
+    fn eq_literal(&self, _field: &str, s: &str) -> String {
+        ch_lower(s)
     }
 
     /// Lowercased, index-matchable expression for case-insensitive substring /
@@ -1035,7 +1070,8 @@ impl ClickHouseSqlGenerator {
                 // matched WRONG rows. Dispatch like `FieldFilter`: known /
                 // class-split / Map-tail fields resolve to their physical
                 // access; unknown fields keep the metadata-JSON fallback.
-                let field = self.canonicalize_field(field);
+                let field_cow = self.canonicalize_field(field);
+        let field = field_cow.as_ref();
                 let func_sql = eval_expression_to_sql(self, function)?;
                 let sql_op = comparator_to_sql(op);
                 let is_resolvable = self.profile.is_known_field(field)
@@ -1572,6 +1608,73 @@ impl ClickHouseSqlGenerator {
                     .collect();
                 let values_list = values_sql.join(", ");
                 Ok(format!("{} {} ({})", field_expr, op, values_list))
+            } else if self.field_is_explicit_boolean(field) {
+                // P1-12 & 3.7: Promoted ExplicitColumn booleans (`Bool` on OCSF like `is_mfa`,
+                // `UInt8` on UDM like `ioc_matched`/`mfa_used`) must NEVER be wrapped in
+                // `lower(col)` (Code 43).
+                let mut bool_lits: Vec<&'static str> = Vec::with_capacity(values.len());
+                let mut all_bool_compatible = true;
+                for v in values {
+                    match v {
+                        Value::Bool(true) => bool_lits.push("1"),
+                        Value::Bool(false) => bool_lits.push("0"),
+                        Value::Number(n) if *n == 1.0 => bool_lits.push("1"),
+                        Value::Number(n) if *n == 0.0 => bool_lits.push("0"),
+                        Value::String(s) if s.trim().eq_ignore_ascii_case("true") || s.trim() == "1" => {
+                            bool_lits.push("1")
+                        }
+                        Value::String(s) if s.trim().eq_ignore_ascii_case("false") || s.trim() == "0" => {
+                            bool_lits.push("0")
+                        }
+                        _ => {
+                            all_bool_compatible = false;
+                            break;
+                        }
+                    }
+                }
+                if all_bool_compatible {
+                    Ok(format!("{} {} ({})", field_expr, op, bool_lits.join(", ")))
+                } else {
+                    let values_sql: Vec<String> = values
+                        .iter()
+                        .map(|v| match v {
+                            Value::String(s) => format!("'{}'", escape_string(&ch_lower(s))),
+                            Value::Bool(b) => format!("'{}'", if *b { "true" } else { "false" }),
+                            _ => format!("'{}'", escape_string(&v.to_string().to_lowercase())),
+                        })
+                        .collect();
+                    Ok(format!(
+                        "lower(toString({})) {} ({})",
+                        field_expr,
+                        op,
+                        values_sql.join(", ")
+                    ))
+                }
+            } else if self.field_is_boolean(field) {
+                // Unpromoted OCSF `boolean_t` JsonPath fields extract as `'true'`/`'false'` Strings.
+                let values_sql: Vec<String> = values
+                    .iter()
+                    .map(|v| match v {
+                        Value::Bool(true) => "'true'".to_string(),
+                        Value::Bool(false) => "'false'".to_string(),
+                        Value::Number(n) if *n == 1.0 => "'true'".to_string(),
+                        Value::Number(n) if *n == 0.0 => "'false'".to_string(),
+                        Value::String(s) if s.trim().eq_ignore_ascii_case("true") || s.trim() == "1" => {
+                            "'true'".to_string()
+                        }
+                        Value::String(s) if s.trim().eq_ignore_ascii_case("false") || s.trim() == "0" => {
+                            "'false'".to_string()
+                        }
+                        Value::String(s) => format!("'{}'", escape_string(&ch_lower(s))),
+                        _ => format!("'{}'", escape_string(&v.to_string().to_lowercase())),
+                    })
+                    .collect();
+                Ok(format!(
+                    "lower(toString({})) {} ({})",
+                    field_expr,
+                    op,
+                    values_sql.join(", ")
+                ))
             } else if all_strings {
                 // Case-insensitive membership. NAN-1634: mirror the Eq arm's
                 // form selection — the literals are lowercased at emission, so
@@ -1641,16 +1744,47 @@ impl ClickHouseSqlGenerator {
                     prefix_legs.join(joiner)
                 ))
             } else {
-                let values_sql: Vec<String> = values
+                let any_bool_or_str = values
                     .iter()
-                    .map(|v| value_to_sql_for_field(field, v, self.profile.as_ref()))
-                    .collect();
-                let values_list = values_sql.join(", ");
-                Ok(format!("{} {} ({})", field_expr, op, values_list))
+                    .any(|v| matches!(v, Value::Bool(_) | Value::String(_)));
+                if any_bool_or_str && is_text_column(field, self.profile.as_ref()) {
+                    let values_sql: Vec<String> = values
+                        .iter()
+                        .map(|v| match v {
+                            Value::String(s) => {
+                                format!("'{}'", escape_string(&self.eq_literal(field, s)))
+                            }
+                            Value::Bool(b) => format!("'{}'", if *b { "true" } else { "false" }),
+                            Value::Number(n) => {
+                                if n.fract() == 0.0 {
+                                    format!("'{}'", *n as i64)
+                                } else {
+                                    format!("'{}'", n)
+                                }
+                            }
+                            _ => value_to_sql_for_field(field, v, self.profile.as_ref()),
+                        })
+                        .collect();
+                    let lhs = if !negated {
+                        self.string_filter_lhs(field, &field_expr)
+                    } else {
+                        format!("lower({})", field_expr)
+                    };
+                    Ok(format!("{} {} ({})", lhs, op, values_sql.join(", ")))
+                } else {
+                    let values_sql: Vec<String> = values
+                        .iter()
+                        .map(|v| value_to_sql_for_field(field, v, self.profile.as_ref()))
+                        .collect();
+                    let values_list = values_sql.join(", ");
+                    Ok(format!("{} {} ({})", field_expr, op, values_list))
+                }
             }
         } else {
-            // For metadata fields, use JSONExtractString
+            // For metadata / OCSF JSON-tail fields, extract as String.
             let json_extract = self.generate_json_extract(field, "String");
+            let is_unmapped = self.is_unmapped_json_path(field);
+            let elem_str = json_extract_scalar_string_sql("x", "");
 
             if all_strings {
                 // Case-insensitive
@@ -1662,7 +1796,53 @@ impl ClickHouseSqlGenerator {
                     })
                     .collect();
                 let values_list = values_sql.join(", ");
-                Ok(format!("lower({}) {} ({})", json_extract, op, values_list))
+                let scalar_pred = format!("lower({}) {} ({})", json_extract, op, values_list);
+                if is_unmapped {
+                    let raw_str = format!("toString({json_extract})");
+                    let elem_pred = format!("lower({elem_str}) IN ({values_list})");
+                    Ok(wrap_unmapped_json_array_predicate(
+                        &raw_str,
+                        scalar_pred,
+                        &elem_pred,
+                        negated,
+                    ))
+                } else {
+                    Ok(scalar_pred)
+                }
+            } else if is_unmapped || values.iter().any(|v| matches!(v, Value::Bool(_) | Value::String(_))) {
+                // Stringify mixed / bool / numeric IN-list literals against a String-extracted
+                // JSON expression to prevent ClickHouse `NO_COMMON_TYPE` errors, and support
+                // primitive JSON-array unwrapping for `unmapped.*`.
+                let values_sql: Vec<String> = values
+                    .iter()
+                    .map(|v| match v {
+                        Value::String(s) => format!("'{}'", escape_string(&ch_lower(s))),
+                        Value::Bool(b) => format!("'{}'", if *b { "true" } else { "false" }),
+                        Value::Number(n) => {
+                            if n.fract() == 0.0 {
+                                format!("'{}'", *n as i64)
+                            } else {
+                                format!("'{}'", n)
+                            }
+                        }
+                        _ => format!("'{}'", escape_string(&v.to_string().to_lowercase())),
+                    })
+                    .collect();
+                let values_list = values_sql.join(", ");
+                let scalar_pred =
+                    format!("lower(toString({})) {} ({})", json_extract, op, values_list);
+                if is_unmapped {
+                    let raw_str = format!("toString({json_extract})");
+                    let elem_pred = format!("lower({elem_str}) IN ({values_list})");
+                    Ok(wrap_unmapped_json_array_predicate(
+                        &raw_str,
+                        scalar_pred,
+                        &elem_pred,
+                        negated,
+                    ))
+                } else {
+                    Ok(scalar_pred)
+                }
             } else {
                 let values_sql: Vec<String> = values.iter().map(value_to_sql).collect();
                 let values_list = values_sql.join(", ");
@@ -1705,7 +1885,8 @@ impl ClickHouseSqlGenerator {
         // Normalize field name (apply aliases like sourcetype -> source_type).
         // NAN-1555: profile-aware so spans keep `service_name` (not the UDM
         // `cloud_service` alias); logs byte-identical via the free alias map.
-        let field = self.canonicalize_field(field);
+        let field_cow = self.canonicalize_field(field);
+        let field = field_cow.as_ref();
 
         // NAN-5271 E: a UDM value that names a concept OCSF stores on another
         // column (`action=blocked` → `disposition_id`) translates to the
@@ -1731,6 +1912,7 @@ impl ClickHouseSqlGenerator {
             && matches!(
                 self.profile.resolve(field),
                 crate::schema::FieldResolution::ExplicitColumn(_)
+                    | crate::schema::FieldResolution::JsonPath { .. }
             )
         {
             return self.generate_array_field_filter(field, op, value);
@@ -2204,10 +2386,12 @@ impl ClickHouseSqlGenerator {
                         Value::String(s) => {
                             // Convert string to number for comparison (handles drilldown from UI)
                             // Use toInt64OrZero for safe conversion of potentially non-numeric strings
-                            if s.parse::<i64>().is_ok() {
-                                Ok(format!("{} {} {}", field_expr, sql_op, s))
-                            } else if s.parse::<f64>().is_ok() {
-                                Ok(format!("{} {} {}", field_expr, sql_op, s))
+                            if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() {
+                                if *op == Comparator::Ne && self.resolves_to_json_path(field) {
+                                    Ok(format!("coalesce(({} {} {}), 1)", field_expr, sql_op, s))
+                                } else {
+                                    Ok(format!("{} {} {}", field_expr, sql_op, s))
+                                }
                             } else if let Some(mapping) = self.profile.enum_int_mapping(field) {
                                 // NAN-1382 (G6): a verb on a NATIVE enum-int column
                                 // (`status_id="failure"`, `severity_id="high"`) translates
@@ -2245,7 +2429,74 @@ impl ClickHouseSqlGenerator {
                                 ))
                             }
                         }
+                        _ => {
+                            if *op == Comparator::Ne && self.resolves_to_json_path(field) {
+                                Ok(format!(
+                                    "coalesce(({} {} {}), 1)",
+                                    field_expr, sql_op, value_sql
+                                ))
+                            } else {
+                                Ok(format!("{} {} {}", field_expr, sql_op, value_sql))
+                            }
+                        }
+                    }
+                } else if self.field_is_explicit_boolean(field) {
+                    // P1-12 & 3.7: Promoted ExplicitColumn booleans (OCSF `Bool` like `is_mfa`,
+                    // UDM `UInt8` like `mfa_used`/`ioc_matched`) must NEVER be wrapped in
+                    // `lower(col)` (Code 43). Match `true`/`"true"`/`1` and `false`/`"false"`/`0`.
+                    match value {
+                        Value::Bool(b) => {
+                            Ok(format!("{} {} {}", field_expr, sql_op, if *b { 1 } else { 0 }))
+                        }
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+                                Ok(format!("{} {} 1", field_expr, sql_op))
+                            } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+                                Ok(format!("{} {} 0", field_expr, sql_op))
+                            } else {
+                                Ok(format!(
+                                    "lower(toString({})) {} '{}'",
+                                    field_expr,
+                                    sql_op,
+                                    escape_string(&ch_lower(s))
+                                ))
+                            }
+                        }
                         _ => Ok(format!("{} {} {}", field_expr, sql_op, value_sql)),
+                    }
+                } else if self.field_is_boolean(field) {
+                    // Unpromoted OCSF `boolean_t` JsonPath fields extract as `'true'`/`'false'` Strings.
+                    match value {
+                        Value::Bool(b) => Ok(format!(
+                            "lower(toString({})) {} '{}'",
+                            field_expr,
+                            sql_op,
+                            if *b { "true" } else { "false" }
+                        )),
+                        Value::Number(n) if *n == 1.0 => {
+                            Ok(format!("lower(toString({})) {} 'true'", field_expr, sql_op))
+                        }
+                        Value::Number(n) if *n == 0.0 => {
+                            Ok(format!("lower(toString({})) {} 'false'", field_expr, sql_op))
+                        }
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            let lit = if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+                                "true".to_string()
+                            } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+                                "false".to_string()
+                            } else {
+                                escape_string(&ch_lower(s))
+                            };
+                            Ok(format!("lower(toString({})) {} '{}'", field_expr, sql_op, lit))
+                        }
+                        _ => Ok(format!(
+                            "lower(toString({})) {} '{}'",
+                            field_expr,
+                            sql_op,
+                            escape_string(&value.to_string().to_lowercase())
+                        )),
                     }
                 } else if self.profile.is_uuid_field(field) {
                     // UUID fields: compare via toString() — lower() doesn't work on UUID type
@@ -2307,6 +2558,16 @@ impl ClickHouseSqlGenerator {
                                 ))
                             }
                         }
+                        Value::Bool(b) => {
+                            let bool_str = if *b { "true" } else { "false" };
+                            if *op == Comparator::Eq
+                                && self.is_resolved_lowercased_at_ingest(field)
+                            {
+                                Ok(format!("{} {} '{}'", field_expr, sql_op, bool_str))
+                            } else {
+                                Ok(format!("lower({}) {} '{}'", field_expr, sql_op, bool_str))
+                            }
+                        }
                         _ => Ok(format!("{} {} {}", field_expr, sql_op, value_sql)),
                     }
                 }
@@ -2348,10 +2609,20 @@ impl ClickHouseSqlGenerator {
         op: &Comparator,
         value: &Value,
     ) -> Result<String, SqlGenError> {
-        // Check for explicit metadata column targeting via prefix
-        let (use_metadata, field_path) = if let Some(stripped) = field.strip_prefix("metadata_") {
-            (true, stripped.to_string())
-        } else if let Some(stripped) = field.strip_prefix("metadata.") {
+        // Check for explicit metadata column targeting via prefix.
+        // 3.5: Under OCSF, `metadata.*` is an OCSF schema object (`metadata.log_provider`,
+        // `metadata.product.name`, `metadata.uid`, ...) — NEVER strip `"metadata."` before
+        // calling `self.profile.resolve`.
+        let is_ocsf = self.profile.id() == crate::schema::SchemaId::Ocsf;
+        let (use_metadata, field_path) = if !is_ocsf {
+            if let Some(stripped) = field.strip_prefix("metadata_") {
+                (true, stripped.to_string())
+            } else if let Some(stripped) = field.strip_prefix("metadata.") {
+                (true, stripped.to_string())
+            } else {
+                (false, field.to_string())
+            }
+        } else if let Some(stripped) = field.strip_prefix("metadata_") {
             (true, stripped.to_string())
         } else {
             (false, field.to_string())
@@ -2364,13 +2635,16 @@ impl ClickHouseSqlGenerator {
         // UNKNOWN_FUNCTION on every numeric comparison routed through JSON
         // extraction: metadata.* under both profiles, unmapped `event` tail
         // fields under OCSF).
+        // P1-12: For `Value::Bool(_)`, extract as `"String"` so `lower(toString(x)) = 'true'`
+        // matches BOTH JSON booleans (`true`) and JSON strings (`"true"`/`"TRUE"`) symmetrically
+        // across ClickHouse, post-processing, and nano-spool.
         let json_type = match value {
             // NAN-4918: an OCSF JSON attribute (`event.risk_score`) compares
             // nullable so an absent / malformed value never matches; the
             // metadata JSONExtract and UDM `ext` forms keep `Float`.
             Value::Number(_) if !use_metadata && self.resolves_to_json_path(&field_path) => "NullableFloat",
             Value::Number(_) => "Float",
-            Value::Bool(_) => "Bool",
+            Value::Bool(_) => "String",
             _ => "String",
         };
         let field_expr = if use_metadata {
@@ -2386,6 +2660,8 @@ impl ClickHouseSqlGenerator {
             // value-pick `if(...)` so `src_host="ws-01"` matches device.hostname too.
             self.filter_field_expr(&field_path, json_type)
         };
+        let is_unmapped_json = !use_metadata && self.is_unmapped_json_path(&field_path);
+        let elem_str = json_extract_scalar_string_sql("x", "");
 
         // String/pattern comparisons compare against toString(field) so a missing ext key
         // (JSON null) becomes '' rather than NULL. Otherwise a negated match (`NOT iLike`,
@@ -2462,7 +2738,18 @@ impl ClickHouseSqlGenerator {
                     });
                 }
                 let pattern = wildcard_to_like_pattern(&ch_lower(&s));
-                return Ok(ci_like(&pattern_expr, &pattern, *op != Comparator::Eq));
+                let negate = *op != Comparator::Eq;
+                let scalar_pred = ci_like(&pattern_expr, &pattern, negate);
+                if is_unmapped_json {
+                    let elem_pred = ci_like(&elem_str, &pattern, false);
+                    return Ok(wrap_unmapped_json_array_predicate(
+                        &field_str,
+                        scalar_pred,
+                        &elem_pred,
+                        negate,
+                    ));
+                }
+                return Ok(scalar_pred);
             }
         }
 
@@ -2474,38 +2761,60 @@ impl ClickHouseSqlGenerator {
             Comparator::Regex => {
                 // For simple patterns (no regex metacharacters), use substring iLike.
                 if let Value::Regex(pattern) = value {
-                    if let Some(token) = extract_simple_regex_token(pattern) {
+                    let scalar_pred = if let Some(token) = extract_simple_regex_token(pattern) {
                         // NAN-1160: substring iLike, not hasTokenCaseInsensitive. hasToken
                         // matches whole tokens only (`dc` never matches `dc01`) and ext is
                         // native JSON with no token index (idx_ext_text dropped, migration 118),
                         // so hasToken under-matched AND bought no acceleration.
                         let like = escape_like_pattern(&escape_string(&ch_lower(&token)));
-                        return Ok(ci_like(&pattern_expr, &format!("%{like}%"), false));
+                        ci_like(&pattern_expr, &format!("%{like}%"), false)
+                    } else {
+                        // Complex regex — try bloom filter pre-filtering and pattern rewrites
+                        build_optimized_regex_sql(
+                            &field_expr,
+                            pattern,
+                            plain_string_target,
+                            false,
+                        )
+                    };
+                    if is_unmapped_json {
+                        let elem_pred = regex_predicate_sql(&elem_str, pattern, false)?;
+                        return Ok(wrap_unmapped_json_array_predicate(
+                            &field_str,
+                            scalar_pred,
+                            &elem_pred,
+                            false,
+                        ));
                     }
-                    // Complex regex — try bloom filter pre-filtering and pattern rewrites
-                    return Ok(build_optimized_regex_sql(
-                        &field_expr,
-                        pattern,
-                        plain_string_target,
-                        false,
-                    ));
+                    return Ok(scalar_pred);
                 }
                 Ok(format!("match({}, {})", field_str, value_to_sql(value)))
             }
             Comparator::NotRegex => {
                 // For simple patterns, use substring NOT iLike (see Regex above, NAN-1160).
                 if let Value::Regex(pattern) = value {
-                    if let Some(token) = extract_simple_regex_token(pattern) {
+                    let scalar_pred = if let Some(token) = extract_simple_regex_token(pattern) {
                         let like = escape_like_pattern(&escape_string(&ch_lower(&token)));
-                        return Ok(ci_like(&pattern_expr, &format!("%{like}%"), true));
+                        ci_like(&pattern_expr, &format!("%{like}%"), true)
+                    } else {
+                        // Complex regex — try pattern rewrites
+                        build_optimized_regex_sql(
+                            &field_expr,
+                            pattern,
+                            plain_string_target,
+                            true,
+                        )
+                    };
+                    if is_unmapped_json {
+                        let elem_pred = regex_predicate_sql(&elem_str, pattern, false)?;
+                        return Ok(wrap_unmapped_json_array_predicate(
+                            &field_str,
+                            scalar_pred,
+                            &elem_pred,
+                            true,
+                        ));
                     }
-                    // Complex regex — try pattern rewrites
-                    return Ok(build_optimized_regex_sql(
-                        &field_expr,
-                        pattern,
-                        plain_string_target,
-                        true,
-                    ));
+                    return Ok(scalar_pred);
                 }
                 Ok(format!(
                     "match({}, {}) = 0",
@@ -2515,17 +2824,31 @@ impl ClickHouseSqlGenerator {
             }
             Comparator::Like | Comparator::NotLike => {
                 let negate = *op == Comparator::NotLike;
-                Ok(match value {
+                match value {
                     // Literal: `ci_like` wraps a non-lowered `pattern_expr`
                     // (`toString(ext.x)`) in lower() itself.
-                    Value::String(s) => ci_like(&pattern_expr, &escape_string(&ch_lower(&s)), negate),
-                    _ => format!(
+                    Value::String(s) => {
+                        let escaped = escape_string(&ch_lower(&s));
+                        let scalar_pred = ci_like(&pattern_expr, &escaped, negate);
+                        if is_unmapped_json {
+                            let elem_pred = ci_like(&elem_str, &escaped, false);
+                            Ok(wrap_unmapped_json_array_predicate(
+                                &field_str,
+                                scalar_pred,
+                                &elem_pred,
+                                negate,
+                            ))
+                        } else {
+                            Ok(scalar_pred)
+                        }
+                    }
+                    _ => Ok(format!(
                         "{} {}iLike {}",
                         pattern_expr,
                         if negate { "NOT " } else { "" },
                         value_to_sql(value)
-                    ),
-                })
+                    )),
+                }
             }
             Comparator::Contains => {
                 if let Value::String(s) = value {
@@ -2534,7 +2857,19 @@ impl ClickHouseSqlGenerator {
                     // JSON with no token index (idx_ext_text dropped, migration 118) — wrong AND
                     // no faster. Mirrors the UDM Contains path.
                     let escaped = escape_like_pattern(&escape_string(&ch_lower(&s)));
-                    Ok(ci_like(&pattern_expr, &format!("%{escaped}%"), false))
+                    let pat = format!("%{escaped}%");
+                    let scalar_pred = ci_like(&pattern_expr, &pat, false);
+                    if is_unmapped_json {
+                        let elem_pred = ci_like(&elem_str, &pat, false);
+                        Ok(wrap_unmapped_json_array_predicate(
+                            &field_str,
+                            scalar_pred,
+                            &elem_pred,
+                            false,
+                        ))
+                    } else {
+                        Ok(scalar_pred)
+                    }
                 } else {
                     Ok(format!(
                         "{} iLike concat('%', {}, '%')",
@@ -2549,7 +2884,19 @@ impl ClickHouseSqlGenerator {
                     // leaked sub-token matches through the exclusion (e.g. `NOT CONTAINS "medi"`
                     // failed to exclude `Medium`).
                     let escaped = escape_like_pattern(&escape_string(&ch_lower(&s)));
-                    Ok(ci_like(&pattern_expr, &format!("%{escaped}%"), true))
+                    let pat = format!("%{escaped}%");
+                    let scalar_pred = ci_like(&pattern_expr, &pat, true);
+                    if is_unmapped_json {
+                        let elem_pred = ci_like(&elem_str, &pat, false);
+                        Ok(wrap_unmapped_json_array_predicate(
+                            &field_str,
+                            scalar_pred,
+                            &elem_pred,
+                            true,
+                        ))
+                    } else {
+                        Ok(scalar_pred)
+                    }
                 } else {
                     Ok(format!(
                         "{} NOT iLike concat('%', {}, '%')",
@@ -2561,46 +2908,90 @@ impl ClickHouseSqlGenerator {
             Comparator::StartsWith => {
                 // NAN-1160: escape_like_pattern so a literal `_`/`%` in the value is
                 // matched literally, not as a LIKE wildcard (mirrors Contains:480).
-                Ok(match value {
+                match value {
                     Value::String(s) => {
                         let body = format!("{}%", escape_like_pattern(&escape_string(&ch_lower(&s))));
-                        ci_like(&pattern_expr, &body, false)
+                        let scalar_pred = ci_like(&pattern_expr, &body, false);
+                        if is_unmapped_json {
+                            let elem_pred = ci_like(&elem_str, &body, false);
+                            Ok(wrap_unmapped_json_array_predicate(
+                                &field_str,
+                                scalar_pred,
+                                &elem_pred,
+                                false,
+                            ))
+                        } else {
+                            Ok(scalar_pred)
+                        }
                     }
-                    _ => format!("{} iLike concat(lower({}), '%')", pattern_expr, value_to_sql(value)),
-                })
+                    _ => Ok(format!("{} iLike concat(lower({}), '%')", pattern_expr, value_to_sql(value))),
+                }
             }
             Comparator::NotStartsWith => {
                 // NAN-1160: escape_like_pattern so a literal `_`/`%` in the value is
                 // matched literally, not as a LIKE wildcard (mirrors Contains:480).
-                Ok(match value {
+                match value {
                     Value::String(s) => {
                         let body = format!("{}%", escape_like_pattern(&escape_string(&ch_lower(&s))));
-                        ci_like(&pattern_expr, &body, true)
+                        let scalar_pred = ci_like(&pattern_expr, &body, true);
+                        if is_unmapped_json {
+                            let elem_pred = ci_like(&elem_str, &body, false);
+                            Ok(wrap_unmapped_json_array_predicate(
+                                &field_str,
+                                scalar_pred,
+                                &elem_pred,
+                                true,
+                            ))
+                        } else {
+                            Ok(scalar_pred)
+                        }
                     }
-                    _ => format!("{} NOT iLike concat(lower({}), '%')", pattern_expr, value_to_sql(value)),
-                })
+                    _ => Ok(format!("{} NOT iLike concat(lower({}), '%')", pattern_expr, value_to_sql(value))),
+                }
             }
             Comparator::EndsWith => {
                 // NAN-1160: escape_like_pattern so a literal `_`/`%` in the value is
                 // matched literally, not as a LIKE wildcard (mirrors Contains:480).
-                Ok(match value {
+                match value {
                     Value::String(s) => {
                         let body = format!("%{}", escape_like_pattern(&escape_string(&ch_lower(&s))));
-                        ci_like(&pattern_expr, &body, false)
+                        let scalar_pred = ci_like(&pattern_expr, &body, false);
+                        if is_unmapped_json {
+                            let elem_pred = ci_like(&elem_str, &body, false);
+                            Ok(wrap_unmapped_json_array_predicate(
+                                &field_str,
+                                scalar_pred,
+                                &elem_pred,
+                                false,
+                            ))
+                        } else {
+                            Ok(scalar_pred)
+                        }
                     }
-                    _ => format!("{} iLike concat('%', lower({}))", pattern_expr, value_to_sql(value)),
-                })
+                    _ => Ok(format!("{} iLike concat('%', lower({}))", pattern_expr, value_to_sql(value))),
+                }
             }
             Comparator::NotEndsWith => {
                 // NAN-1160: escape_like_pattern so a literal `_`/`%` in the value is
                 // matched literally, not as a LIKE wildcard (mirrors Contains:480).
-                Ok(match value {
+                match value {
                     Value::String(s) => {
                         let body = format!("%{}", escape_like_pattern(&escape_string(&ch_lower(&s))));
-                        ci_like(&pattern_expr, &body, true)
+                        let scalar_pred = ci_like(&pattern_expr, &body, true);
+                        if is_unmapped_json {
+                            let elem_pred = ci_like(&elem_str, &body, false);
+                            Ok(wrap_unmapped_json_array_predicate(
+                                &field_str,
+                                scalar_pred,
+                                &elem_pred,
+                                true,
+                            ))
+                        } else {
+                            Ok(scalar_pred)
+                        }
                     }
-                    _ => format!("{} NOT iLike concat('%', lower({}))", pattern_expr, value_to_sql(value)),
-                })
+                    _ => Ok(format!("{} NOT iLike concat('%', lower({}))", pattern_expr, value_to_sql(value))),
+                }
             }
             Comparator::Eq | Comparator::Ne => {
                 // Case-insensitive string comparison. NAN-1161: lower(toString(field)) so a
@@ -2692,12 +3083,84 @@ impl ClickHouseSqlGenerator {
                         sql_op,
                         escape_string(&self.eq_literal(&field_path, s))
                     )),
-                    Value::String(s) => Ok(format!(
-                        "lower({}) {} '{}'",
-                        field_str,
-                        sql_op,
-                        escape_string(&ch_lower(s))
-                    )),
+                    Value::String(s)
+                        if !use_metadata && self.field_is_explicit_boolean(&field_path) =>
+                    {
+                        let trimmed = s.trim();
+                        if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+                            Ok(format!("{} {} 1", field_expr, sql_op))
+                        } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+                            Ok(format!("{} {} 0", field_expr, sql_op))
+                        } else {
+                            Ok(format!(
+                                "lower(toString({})) {} '{}'",
+                                field_expr,
+                                sql_op,
+                                escape_string(&ch_lower(s))
+                            ))
+                        }
+                    }
+                    Value::String(s) => {
+                        let lit = escape_string(&ch_lower(s));
+                        let scalar_pred = format!("lower({}) {} '{}'", field_str, sql_op, lit);
+                        if is_unmapped_json {
+                            let elem_pred = format!("lower({elem_str}) = '{lit}'");
+                            Ok(wrap_unmapped_json_array_predicate(
+                                &field_str,
+                                scalar_pred,
+                                &elem_pred,
+                                *op == Comparator::Ne,
+                            ))
+                        } else {
+                            Ok(scalar_pred)
+                        }
+                    }
+                    Value::Bool(b) => {
+                        if !use_metadata && self.field_is_explicit_boolean(&field_path) {
+                            Ok(format!("{} {} {}", field_expr, sql_op, if *b { 1 } else { 0 }))
+                        } else {
+                            let lit = if *b { "true" } else { "false" };
+                            let scalar_pred = format!("lower({}) {} '{}'", field_str, sql_op, lit);
+                            if is_unmapped_json {
+                                let elem_pred = format!("lower({elem_str}) = '{lit}'");
+                                Ok(wrap_unmapped_json_array_predicate(
+                                    &field_str,
+                                    scalar_pred,
+                                    &elem_pred,
+                                    *op == Comparator::Ne,
+                                ))
+                            } else {
+                                Ok(scalar_pred)
+                            }
+                        }
+                    }
+                    Value::Number(_) if is_unmapped_json => {
+                        let val_sql = value_to_sql(value);
+                        let scalar_pred = format!("({} {} {})", field_expr, sql_op, val_sql);
+                        let raw_str = format!("toString({})", self.filter_field_expr(&field_path, "String"));
+                        let elem_pred =
+                            format!("accurateCastOrNull({elem_str}, 'Float64') = {val_sql}");
+                        if *op == Comparator::Ne {
+                            Ok(format!(
+                                "if(startsWith({raw_str}, '[') AND JSONType({raw_str}) = 'Array', NOT arrayExists(x -> {elem_pred}, JSONExtractArrayRaw({raw_str})), coalesce({scalar_pred}, 1))"
+                            ))
+                        } else {
+                            Ok(wrap_unmapped_json_array_predicate(
+                                &raw_str,
+                                format!("coalesce({scalar_pred}, 0)"),
+                                &elem_pred,
+                                false,
+                            ))
+                        }
+                    }
+                    Value::Number(_) if *op == Comparator::Ne && json_type == "NullableFloat" => {
+                        Ok(format!(
+                            "coalesce(({} {} {}), 1)",
+                            field_expr,
+                            sql_op,
+                            value_to_sql(value)
+                        ))
+                    }
                     _ => Ok(format!("{} {} {}", field_expr, sql_op, value_to_sql(value))),
                 }
             }
@@ -2723,6 +3186,20 @@ impl ClickHouseSqlGenerator {
                     return Ok(format!(
                         "toFloat64OrNull({}) {} {}",
                         field_expr, sql_op, rhs
+                    ));
+                }
+                let scalar_pred = format!("({} {} {})", field_expr, sql_op, value_to_sql(value));
+                if is_unmapped_json && matches!(value, Value::Number(_)) {
+                    let val_sql = value_to_sql(value);
+                    let raw_str =
+                        format!("toString({})", self.filter_field_expr(&field_path, "String"));
+                    let elem_pred =
+                        format!("accurateCastOrNull({elem_str}, 'Float64') {sql_op} {val_sql}");
+                    return Ok(wrap_unmapped_json_array_predicate(
+                        &raw_str,
+                        format!("coalesce({scalar_pred}, 0)"),
+                        &elem_pred,
+                        false,
                     ));
                 }
                 Ok(format!("{} {} {}", field_expr, sql_op, value_to_sql(value)))
@@ -2769,12 +3246,15 @@ impl ClickHouseSqlGenerator {
             .iter()
             .map(|p| format!("'{}'", escape_string(p)))
             .collect();
+        let joined_args = path_args.join(", ");
 
-        format!(
-            "JSONExtract{}(metadata, {})",
-            json_type,
-            path_args.join(", ")
-        )
+        // 3.4: For UDM `metadata.*` string extraction, inspect `JSONType` so JSON booleans and
+        // numbers preserve `'true'`/`'42'` instead of returning `''` from raw `JSONExtractString`.
+        if json_type == "String" {
+            json_extract_scalar_string_sql("metadata", &joined_args)
+        } else {
+            format!("JSONExtract{}(metadata, {})", json_type, joined_args)
+        }
     }
 
     /// Generate ClickHouse time bucket expression
@@ -2888,7 +3368,8 @@ impl ClickHouseSqlGenerator {
                 let raw_field = field.as_str();
                 // Normalize field name (apply aliases like command_line -> process).
                 // NAN-1555: profile-aware (spans keep `service_name`); logs identical.
-                let field = self.canonicalize_field(field);
+                let field_cow = self.canonicalize_field(field);
+        let field = field_cow.as_ref();
                 // NAN-5271 E: concept translation (see `generate_field_filter`),
                 // only while the stage still carries the raw event columns.
                 if !self.is_computed_field(field)
@@ -3057,12 +3538,17 @@ impl ClickHouseSqlGenerator {
                             return self.generate_field_filter(raw_field, op, value);
                         }
                         if self.is_upstream_json_text(raw_field) {
-                            return Ok(format!(
+                            let cmp = format!(
                                 "accurateCastOrNull(toString({}), 'Float64') {} {}",
                                 escape_identifier(raw_field),
                                 comparator_to_sql(op),
                                 value_to_sql(value)
-                            ));
+                            );
+                            return Ok(if *op == Comparator::Ne {
+                                format!("coalesce(({cmp}), 1)")
+                            } else {
+                                cmp
+                            });
                         }
                     }
                 }
@@ -3125,125 +3611,216 @@ impl ClickHouseSqlGenerator {
                     Value::Regex(pattern) => format!("'{}'", escape_regex_pattern(pattern)),
                     _ => value_to_sql(value),
                 };
+                let is_unmapped_where =
+                    self.reads_event_json_path(raw_field) && self.is_unmapped_json_path(raw_field);
+                let raw_where_str = format!("toString({})", column_ref);
+                let elem_where_str = json_extract_scalar_string_sql("x", "");
 
                 match op {
-                    Comparator::Regex => {
-                        // For simple patterns, use substring iLike (NAN-1160).
-                        if let Value::Regex(pattern) = value {
-                            // NAN-1160 / NAN-4943: a literal regex is the lowercase
-                            // substring match, anything else RE2 (`regex_predicate_sql`).
-                            // NAN-1640: no anchored text-index guard — where-pipe
-                            // targets are toString-wrapped CTE intermediates.
-                            return regex_predicate_sql(&format!("toString({})", column_ref), pattern, false);
+                    Comparator::Regex | Comparator::NotRegex => {
+                        let negate = *op == Comparator::NotRegex;
+                        let scalar_pred = if let Value::Regex(pattern) = value {
+                            regex_predicate_sql(&raw_where_str, pattern, negate)?
+                        } else if negate {
+                            format!("match({}, {}) = 0", raw_where_str, value_sql)
+                        } else {
+                            format!("match({}, {})", raw_where_str, value_sql)
+                        };
+                        if is_unmapped_where {
+                            let elem_pos = if let Value::Regex(pattern) = value {
+                                regex_predicate_sql(&elem_where_str, pattern, false)?
+                            } else {
+                                format!("match({}, {})", elem_where_str, value_sql)
+                            };
+                            return Ok(wrap_unmapped_json_array_predicate(
+                                &raw_where_str,
+                                scalar_pred,
+                                &elem_pos,
+                                negate,
+                            ));
                         }
-                        Ok(format!("match(toString({}), {})", column_ref, value_sql))
-                    }
-                    Comparator::NotRegex => {
-                        // For simple patterns, use substring NOT iLike (NAN-1160).
-                        if let Value::Regex(pattern) = value {
-                            return regex_predicate_sql(&format!("toString({})", column_ref), pattern, true);
-                        }
-                        Ok(format!(
-                            "match(toString({}), {}) = 0",
-                            column_ref, value_sql
-                        ))
+                        Ok(scalar_pred)
                     }
                     Comparator::Like | Comparator::NotLike => {
                         let negate = *op == Comparator::NotLike;
-                        Ok(match value {
-                            // Literal: the user's `%`/`_` are the wildcards.
+                        let scalar_pred = match value {
                             Value::String(s) => ci_like(
-                                &format!("toString({})", column_ref),
+                                &raw_where_str,
                                 &escape_string(&ch_lower(s)),
                                 negate,
                             ),
-                            // Expression value: case known only at run time.
                             _ => format!(
-                                "toString({}) {}iLike {}",
-                                column_ref,
+                                "{} {}iLike {}",
+                                raw_where_str,
                                 if negate { "NOT " } else { "" },
                                 value_sql
                             ),
-                        })
-                    }
-                    Comparator::Contains => {
-                        if let Value::String(s) = value {
-                            // NAN-1160: always substring iLike, never hasTokenCaseInsensitive —
-                            // post-stats columns are unindexed CTE intermediates, so hasToken
-                            // matched whole tokens only (`medi` ≠ `Medium`) for zero index gain.
-                            let escaped = escape_like_pattern(&escape_string(&ch_lower(&s)));
-                            Ok(ci_like(&format!("toString({})", column_ref), &format!("%{escaped}%"), false))
-                        } else {
-                            Ok(format!(
-                                "toString({}) iLike concat('%', {}, '%')",
-                                column_ref, value_sql
-                            ))
+                        };
+                        if is_unmapped_where {
+                            let elem_pos = match value {
+                                Value::String(s) => ci_like(
+                                    &elem_where_str,
+                                    &escape_string(&ch_lower(s)),
+                                    false,
+                                ),
+                                _ => format!("{} iLike {}", elem_where_str, value_sql),
+                            };
+                            return Ok(wrap_unmapped_json_array_predicate(
+                                &raw_where_str,
+                                scalar_pred,
+                                &elem_pos,
+                                negate,
+                            ));
                         }
+                        Ok(scalar_pred)
                     }
-                    Comparator::NotContains => {
-                        if let Value::String(s) = value {
-                            // NAN-1160: NOT iLike, never NOT hasTokenCaseInsensitive — the token
-                            // form leaked sub-token matches through the exclusion filter.
-                            let escaped = escape_like_pattern(&escape_string(&ch_lower(&s)));
-                            Ok(ci_like(&format!("toString({})", column_ref), &format!("%{escaped}%"), true))
+                    Comparator::Contains | Comparator::NotContains => {
+                        let negate = *op == Comparator::NotContains;
+                        let scalar_pred = if let Value::String(s) = value {
+                            let escaped = escape_like_pattern(&escape_string(&ch_lower(s)));
+                            ci_like(&raw_where_str, &format!("%{escaped}%"), negate)
                         } else {
-                            Ok(format!(
-                                "toString({}) NOT iLike concat('%', {}, '%')",
-                                column_ref, value_sql
-                            ))
+                            format!(
+                                "{} {}iLike concat('%', {}, '%')",
+                                raw_where_str,
+                                if negate { "NOT " } else { "" },
+                                value_sql
+                            )
+                        };
+                        if is_unmapped_where {
+                            let elem_pos = if let Value::String(s) = value {
+                                let escaped = escape_like_pattern(&escape_string(&ch_lower(s)));
+                                ci_like(&elem_where_str, &format!("%{escaped}%"), false)
+                            } else {
+                                format!("{} iLike concat('%', {}, '%')", elem_where_str, value_sql)
+                            };
+                            return Ok(wrap_unmapped_json_array_predicate(
+                                &raw_where_str,
+                                scalar_pred,
+                                &elem_pos,
+                                negate,
+                            ));
                         }
+                        Ok(scalar_pred)
                     }
-                    Comparator::StartsWith => Ok(match value {
-                        // NAN-1160: escape_like_pattern so a literal `_`/`%` in the
-                        // value is matched literally, not as a LIKE wildcard.
-                        Value::String(s) => ci_like(
-                            &format!("toString({})", column_ref),
-                            &format!("{}%", escape_like_pattern(&escape_string(&ch_lower(s)))),
-                            false,
-                        ),
-                        _ => format!("toString({}) iLike concat(lower({}), '%')", column_ref, value_sql),
-                    }),
-                    Comparator::NotStartsWith => Ok(match value {
-                        // NAN-1160: escape_like_pattern so a literal `_`/`%` in the
-                        // value is matched literally, not as a LIKE wildcard.
-                        Value::String(s) => ci_like(
-                            &format!("toString({})", column_ref),
-                            &format!("{}%", escape_like_pattern(&escape_string(&ch_lower(s)))),
-                            true,
-                        ),
-                        _ => format!("toString({}) NOT iLike concat(lower({}), '%')", column_ref, value_sql),
-                    }),
-                    Comparator::EndsWith => Ok(match value {
-                        // NAN-1160: escape_like_pattern so a literal `_`/`%` in the
-                        // value is matched literally, not as a LIKE wildcard.
-                        Value::String(s) => ci_like(
-                            &format!("toString({})", column_ref),
-                            &format!("%{}", escape_like_pattern(&escape_string(&ch_lower(s)))),
-                            false,
-                        ),
-                        _ => format!("toString({}) iLike concat('%', lower({}))", column_ref, value_sql),
-                    }),
-                    Comparator::NotEndsWith => Ok(match value {
-                        // NAN-1160: escape_like_pattern so a literal `_`/`%` in the
-                        // value is matched literally, not as a LIKE wildcard.
-                        Value::String(s) => ci_like(
-                            &format!("toString({})", column_ref),
-                            &format!("%{}", escape_like_pattern(&escape_string(&ch_lower(s)))),
-                            true,
-                        ),
-                        _ => format!("toString({}) NOT iLike concat('%', lower({}))", column_ref, value_sql),
-                    }),
+                    Comparator::StartsWith | Comparator::NotStartsWith => {
+                        let negate = *op == Comparator::NotStartsWith;
+                        let scalar_pred = match value {
+                            Value::String(s) => ci_like(
+                                &raw_where_str,
+                                &format!("{}%", escape_like_pattern(&escape_string(&ch_lower(s)))),
+                                negate,
+                            ),
+                            _ => format!(
+                                "{} {}iLike concat(lower({}), '%')",
+                                raw_where_str,
+                                if negate { "NOT " } else { "" },
+                                value_sql
+                            ),
+                        };
+                        if is_unmapped_where {
+                            let elem_pos = match value {
+                                Value::String(s) => ci_like(
+                                    &elem_where_str,
+                                    &format!("{}%", escape_like_pattern(&escape_string(&ch_lower(s)))),
+                                    false,
+                                ),
+                                _ => format!(
+                                    "{} iLike concat(lower({}), '%')",
+                                    elem_where_str, value_sql
+                                ),
+                            };
+                            return Ok(wrap_unmapped_json_array_predicate(
+                                &raw_where_str,
+                                scalar_pred,
+                                &elem_pos,
+                                negate,
+                            ));
+                        }
+                        Ok(scalar_pred)
+                    }
+                    Comparator::EndsWith | Comparator::NotEndsWith => {
+                        let negate = *op == Comparator::NotEndsWith;
+                        let scalar_pred = match value {
+                            Value::String(s) => ci_like(
+                                &raw_where_str,
+                                &format!("%{}", escape_like_pattern(&escape_string(&ch_lower(s)))),
+                                negate,
+                            ),
+                            _ => format!(
+                                "{} {}iLike concat('%', lower({}))",
+                                raw_where_str,
+                                if negate { "NOT " } else { "" },
+                                value_sql
+                            ),
+                        };
+                        if is_unmapped_where {
+                            let elem_pos = match value {
+                                Value::String(s) => ci_like(
+                                    &elem_where_str,
+                                    &format!("%{}", escape_like_pattern(&escape_string(&ch_lower(s)))),
+                                    false,
+                                ),
+                                _ => format!(
+                                    "{} iLike concat('%', lower({}))",
+                                    elem_where_str, value_sql
+                                ),
+                            };
+                            return Ok(wrap_unmapped_json_array_predicate(
+                                &raw_where_str,
+                                scalar_pred,
+                                &elem_pos,
+                                negate,
+                            ));
+                        }
+                        Ok(scalar_pred)
+                    }
                     Comparator::Eq | Comparator::Ne => {
                         // Case-insensitive string comparison
                         let sql_op = comparator_to_sql(op);
+                        let is_schema_bool = !self.is_computed_field(field)
+                            && !self.is_upstream_computed_field(field)
+                            && self.field_is_explicit_boolean(field);
                         match value {
                             Value::String(s) => {
-                                // Boolean coercion: "true"/"false" → 1/0 for boolean fields (is_*, has_*, *_enabled, *_supported)
+                                // Boolean coercion: "true"/"false" → 1/0 for ExplicitColumn schema booleans
+                                // (OCSF `Bool` like `is_mfa`, UDM `UInt8` like `ioc_matched`).
                                 let lower = self.eq_literal(field, s);
-                                if (lower == "true" || lower == "false") && is_boolean_field(field)
+                                if is_schema_bool {
+                                    let trimmed = lower.trim();
+                                    if trimmed == "true" || trimmed == "1" {
+                                        return Ok(format!("{} {} 1", column_ref, sql_op));
+                                    }
+                                    if trimmed == "false" || trimmed == "0" {
+                                        return Ok(format!("{} {} 0", column_ref, sql_op));
+                                    }
+                                    return Ok(format!(
+                                        "lower(toString({})) {} '{}'",
+                                        column_ref,
+                                        sql_op,
+                                        escape_string(&lower)
+                                    ));
+                                }
+                                let escaped_lower = escape_string(&lower);
+                                if !self.is_computed_field(field)
+                                    && !self.is_upstream_computed_field(field)
+                                    && hostname_equality_expands(self.profile.as_ref(), field, s)
                                 {
-                                    let bool_val = if lower == "true" { 1 } else { 0 };
-                                    return Ok(format!("{} {} {}", column_ref, sql_op, bool_val));
+                                    let lhs_lower = if self.where_scope_physical_string_column(field)
+                                    {
+                                        format!("lower({})", column_ref)
+                                    } else {
+                                        format!("lower(toString({}))", column_ref)
+                                    };
+                                    return Ok(if *op == Comparator::Eq {
+                                        format!(
+                                            "({lhs_lower} = '{escaped_lower}' OR startsWith({lhs_lower}, '{escaped_lower}.'))"
+                                        )
+                                    } else {
+                                        format!(
+                                            "({lhs_lower} != '{escaped_lower}' AND NOT startsWith({lhs_lower}, '{escaped_lower}.'))"
+                                        )
+                                    });
                                 }
                                 // NAN-1634: a base-scan String column still
                                 // carrying ingest values takes the index-form
@@ -3265,15 +3842,58 @@ impl ClickHouseSqlGenerator {
                                         "{} {} '{}'",
                                         self.string_filter_lhs(field, &column_ref),
                                         sql_op,
-                                        escape_string(&lower)
+                                        escaped_lower
                                     ));
                                 }
-                                Ok(format!(
+                                let scalar_pred = format!(
                                     "lower(toString({})) {} '{}'",
                                     column_ref,
                                     sql_op,
-                                    escape_string(&lower)
-                                ))
+                                    escaped_lower
+                                );
+                                if is_unmapped_where {
+                                    let elem_pred = format!(
+                                        "lower({elem_where_str}) = '{escaped_lower}'"
+                                    );
+                                    return Ok(wrap_unmapped_json_array_predicate(
+                                        &raw_where_str,
+                                        scalar_pred,
+                                        &elem_pred,
+                                        *op == Comparator::Ne,
+                                    ));
+                                }
+                                Ok(scalar_pred)
+                            }
+                            Value::Bool(b) => {
+                                if is_schema_bool {
+                                    Ok(format!(
+                                        "{} {} {}",
+                                        column_ref,
+                                        sql_op,
+                                        if *b { 1 } else { 0 }
+                                    ))
+                                } else {
+                                    let bool_str = if *b { "true" } else { "false" };
+                                    let scalar_pred = format!(
+                                        "lower(toString({})) {} '{}'",
+                                        column_ref, sql_op, bool_str
+                                    );
+                                    if self.reads_event_json_path(raw_field)
+                                        && self.is_unmapped_json_path(raw_field)
+                                    {
+                                        let raw_str = format!("toString({column_ref})");
+                                        let elem_str = json_extract_scalar_string_sql("x", "");
+                                        let elem_pred =
+                                            format!("lower({elem_str}) = '{bool_str}'");
+                                        return Ok(wrap_unmapped_json_array_predicate(
+                                            &raw_str,
+                                            scalar_pred,
+                                            &elem_pred,
+                                            *op == Comparator::Ne,
+                                        ));
+                                    }
+                                    Ok(scalar_pred)
+                                }
                             }
                             _ => Ok(format!("{} {} {}", column_ref, sql_op, value_sql)),
                         }
@@ -3375,6 +3995,84 @@ impl ClickHouseSqlGenerator {
                 }
 
                 let op = if *negated { "NOT IN" } else { "IN" };
+                let is_schema_bool = !self.is_computed_field(field)
+                    && !self.is_upstream_computed_field(field)
+                    && self.field_is_explicit_boolean(field);
+                if is_schema_bool {
+                    let mut bool_lits: Vec<&'static str> = Vec::with_capacity(values.len());
+                    let mut all_bool_compatible = true;
+                    for v in values {
+                        match v {
+                            Value::Bool(true) => bool_lits.push("1"),
+                            Value::Bool(false) => bool_lits.push("0"),
+                            Value::Number(n) if *n == 1.0 => bool_lits.push("1"),
+                            Value::Number(n) if *n == 0.0 => bool_lits.push("0"),
+                            Value::String(s)
+                                if s.trim().eq_ignore_ascii_case("true") || s.trim() == "1" =>
+                            {
+                                bool_lits.push("1")
+                            }
+                            Value::String(s)
+                                if s.trim().eq_ignore_ascii_case("false") || s.trim() == "0" =>
+                            {
+                                bool_lits.push("0")
+                            }
+                            _ => {
+                                all_bool_compatible = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_bool_compatible {
+                        return Ok(format!("{} {} ({})", column_ref, op, bool_lits.join(", ")));
+                    }
+                    let values_sql: Vec<String> = values
+                        .iter()
+                        .map(|v| match v {
+                            Value::String(s) => format!("'{}'", escape_string(&ch_lower(s))),
+                            Value::Bool(b) => format!("'{}'", if *b { "true" } else { "false" }),
+                            _ => format!("'{}'", escape_string(&v.to_string().to_lowercase())),
+                        })
+                        .collect();
+                    return Ok(format!(
+                        "lower(toString({})) {} ({})",
+                        column_ref,
+                        op,
+                        values_sql.join(", ")
+                    ));
+                }
+                if !self.is_computed_field(field)
+                    && !self.is_upstream_computed_field(field)
+                    && self.field_is_boolean(field)
+                {
+                    let values_sql: Vec<String> = values
+                        .iter()
+                        .map(|v| match v {
+                            Value::Bool(true) => "'true'".to_string(),
+                            Value::Bool(false) => "'false'".to_string(),
+                            Value::Number(n) if *n == 1.0 => "'true'".to_string(),
+                            Value::Number(n) if *n == 0.0 => "'false'".to_string(),
+                            Value::String(s)
+                                if s.trim().eq_ignore_ascii_case("true") || s.trim() == "1" =>
+                            {
+                                "'true'".to_string()
+                            }
+                            Value::String(s)
+                                if s.trim().eq_ignore_ascii_case("false") || s.trim() == "0" =>
+                            {
+                                "'false'".to_string()
+                            }
+                            Value::String(s) => format!("'{}'", escape_string(&ch_lower(s))),
+                            _ => format!("'{}'", escape_string(&v.to_string().to_lowercase())),
+                        })
+                        .collect();
+                    return Ok(format!(
+                        "lower(toString({})) {} ({})",
+                        column_ref,
+                        op,
+                        values_sql.join(", ")
+                    ));
+                }
                 // Case-insensitive for string values
                 let all_strings = values.iter().all(|v| matches!(v, Value::String(_)));
                 if all_strings {
@@ -3397,7 +4095,81 @@ impl ClickHouseSqlGenerator {
                     } else {
                         format!("lower({})", column_ref)
                     };
-                    Ok(format!("{} {} ({})", lhs, op, values_list))
+                    let mut scalar_pred = format!("{} {} ({})", lhs, op, values_list);
+                    if !self.is_computed_field(field) && !self.is_upstream_computed_field(field) {
+                        let host_prefixes: Vec<String> = values
+                            .iter()
+                            .filter_map(|v| match v {
+                                Value::String(s)
+                                    if hostname_equality_expands(self.profile.as_ref(), field, s) =>
+                                {
+                                    Some(format!(
+                                        "startsWith(lower({}), '{}.')",
+                                        column_ref,
+                                        escape_string(&self.eq_literal(field, s))
+                                    ))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if !host_prefixes.is_empty() {
+                            if *negated {
+                                let not_prefixes: Vec<String> = host_prefixes
+                                    .into_iter()
+                                    .map(|p| format!("NOT {p}"))
+                                    .collect();
+                                scalar_pred =
+                                    format!("({scalar_pred} AND {})", not_prefixes.join(" AND "));
+                            } else {
+                                scalar_pred =
+                                    format!("({scalar_pred} OR {})", host_prefixes.join(" OR "));
+                            }
+                        }
+                    }
+                    if self.reads_event_json_path(field) && self.is_unmapped_json_path(field) {
+                        let raw_str = format!("toString({column_ref})");
+                        let elem_str = json_extract_scalar_string_sql("x", "");
+                        let elem_pred = format!("lower({elem_str}) IN ({values_list})");
+                        return Ok(wrap_unmapped_json_array_predicate(
+                            &raw_str,
+                            scalar_pred,
+                            &elem_pred,
+                            *negated,
+                        ));
+                    }
+                    Ok(scalar_pred)
+                } else if self.reads_event_json_path(field)
+                    && self.is_unmapped_json_path(field)
+                    && values
+                        .iter()
+                        .any(|v| matches!(v, Value::Bool(_) | Value::String(_) | Value::Number(_)))
+                {
+                    let values_sql: Vec<String> = values
+                        .iter()
+                        .map(|v| match v {
+                            Value::String(s) => format!("'{}'", escape_string(&ch_lower(s))),
+                            Value::Bool(b) => format!("'{}'", if *b { "true" } else { "false" }),
+                            Value::Number(n) => {
+                                if n.fract() == 0.0 {
+                                    format!("'{}'", *n as i64)
+                                } else {
+                                    format!("'{}'", n)
+                                }
+                            }
+                            _ => format!("'{}'", escape_string(&v.to_string().to_lowercase())),
+                        })
+                        .collect();
+                    let values_list = values_sql.join(", ");
+                    let raw_str = format!("toString({column_ref})");
+                    let scalar_pred = format!("lower({raw_str}) {op} ({values_list})");
+                    let elem_str = json_extract_scalar_string_sql("x", "");
+                    let elem_pred = format!("lower({elem_str}) IN ({values_list})");
+                    Ok(wrap_unmapped_json_array_predicate(
+                        &raw_str,
+                        scalar_pred,
+                        &elem_pred,
+                        *negated,
+                    ))
                 } else {
                     let values_sql: Vec<String> = values.iter().map(value_to_sql).collect();
                     let values_list = values_sql.join(", ");
@@ -3447,6 +4219,20 @@ impl ClickHouseSqlGenerator {
                     } else {
                         escape_identifier(field)
                     }
+                } else if !self.is_computed_field(field)
+                    && !self.is_upstream_computed_field(field)
+                    && self.needs_resolved_stage_access(field)
+                {
+                    let json_type = if matches!(
+                        op,
+                        Comparator::Gt | Comparator::Gte | Comparator::Lt | Comparator::Lte
+                    ) && self.is_numeric_field(field)
+                    {
+                        "NullableFloat"
+                    } else {
+                        "String"
+                    };
+                    self.filter_field_expr(field, json_type)
                 } else {
                     escape_identifier(field)
                 };
@@ -3456,7 +4242,7 @@ impl ClickHouseSqlGenerator {
                 // Case-insensitive for Eq/Ne
                 match op {
                     Comparator::Eq | Comparator::Ne => Ok(format!(
-                        "lower({}) {} lower({})",
+                        "lower(toString({})) {} lower(toString({}))",
                         column_ref, sql_op, func_sql
                     )),
                     _ => Ok(format!("{} {} {}", column_ref, sql_op, func_sql)),

@@ -61,7 +61,9 @@ pub struct RestrictedSourceType {
 pub struct SourceTypeGrant {
     /// The restricted `source_type` this grant unlocks.
     pub source_type: String,
-    /// The group that may see it.
+    /// The group that may see it (`group_…` TypeID; raw UUID accepted on deserialize).
+    #[serde(with = "crate::typeid::group")]
+    #[schema(value_type = String)]
     pub group_id: Uuid,
     /// Display name of `group_id`. `None` only if the group row is gone (races a
     /// cascade delete); populated for every live grant.

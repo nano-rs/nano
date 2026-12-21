@@ -138,6 +138,18 @@ const DEFAULT_H2_GOAWAY_DRAIN_GRACE: Duration = Duration::from_secs(5);
 pub const VECTOR_NATIVE_SOURCE_TYPE: &str = "vector_native";
 /// Primary env var selecting the tenant ID stamped onto Vector v2 native records.
 pub const VECTOR_NATIVE_TENANT_ID_ENV: &str = "NANO_VECTOR_NATIVE_TENANT_ID";
+/// Optional env var pinning the expected SPIFFE trust domain for mTLS client cert tenant SANs.
+pub const VECTOR_NATIVE_SPIFFE_TRUST_DOMAIN_ENV: &str = "NANO_VECTOR_NATIVE_SPIFFE_TRUST_DOMAIN";
+/// Env var enabling strict SPIFFE tenant SAN require-mode (fail closed on SAN-less certs,
+/// mandatory trust domain, allowed tenant UUID list, and excludes UI-managed overlay CAs).
+pub const VECTOR_NATIVE_SPIFFE_REQUIRE_TENANT_SAN_ENV: &str =
+    "NANO_VECTOR_NATIVE_SPIFFE_REQUIRE_TENANT_SAN";
+/// Optional comma-separated UUID allowlist of tenants permitted to authenticate via SPIFFE SANs
+/// (falls back to `NANO_ENCLAVE_ID` when unset).
+pub const VECTOR_NATIVE_SPIFFE_ALLOWED_TENANTS_ENV: &str =
+    "NANO_VECTOR_NATIVE_SPIFFE_ALLOWED_TENANTS";
+/// Enclave ID fallback for single-tenant MSSP enclave SPIFFE allowlist.
+const ENCLAVE_ID_ENV: &str = "NANO_ENCLAVE_ID";
 /// Fallback env var when `NANO_VECTOR_NATIVE_TENANT_ID` is unset.
 const FALLBACK_TENANT_ID_ENV: &str = "NANO_TENANT_ID";
 
@@ -147,7 +159,7 @@ const GRPC_MESSAGE_HEADER: HeaderName = HeaderName::from_static("grpc-message");
 const GRPC_ACCEPT_ENCODING_HEADER: HeaderName = HeaderName::from_static("grpc-accept-encoding");
 
 /// Resolve the Vector v2 tenant ID from `NANO_VECTOR_NATIVE_TENANT_ID`, falling back to
-/// `NANO_TENANT_ID` and finally `"default"`.
+/// `NANO_ENCLAVE_ID`, then `NANO_TENANT_ID`, and finally `"default"`.
 pub fn resolve_vector_native_tenant_id() -> String {
     resolve_vector_native_tenant_id_from_lookup(|k| std::env::var(k).ok())
 }
@@ -158,14 +170,202 @@ where
     F: Fn(&str) -> Option<String>,
 {
     lookup(VECTOR_NATIVE_TENANT_ID_ENV)
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .or_else(|| {
+            lookup(ENCLAVE_ID_ENV)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
             lookup(FALLBACK_TENANT_ID_ENV)
-                .map(|s| s.trim().to_string())
+                .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
+}
+
+/// Errors returned when extracting a SPIFFE tenant identity from an mTLS client X.509 certificate.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SpiffeSanError {
+    #[error("failed parsing X.509 DER certificate: {0}")]
+    InvalidCertificate(String),
+    #[error("failed parsing X.509 Subject Alternative Name extension: {0}")]
+    InvalidSanExtension(String),
+    #[error("SPIFFE trust domain mismatch: expected '{expected}', got '{actual}'")]
+    TrustDomainMismatch { expected: String, actual: String },
+    #[error("malformed SPIFFE URI: {0}")]
+    MalformedSpiffeUri(String),
+    #[error("invalid tenant UUID in SPIFFE SAN URI: {0}")]
+    InvalidTenantUuid(String),
+    #[error("client certificate carries multiple conflicting SPIFFE tenant SAN URIs")]
+    ConflictingTenantSans,
+    #[error("client certificate is missing a required SPIFFE /tenant/<uuid> SAN URI")]
+    MissingRequiredTenantSan,
+    #[error("SPIFFE tenant SAN require-mode enabled without NANO_VECTOR_NATIVE_SPIFFE_TRUST_DOMAIN")]
+    MissingRequiredTrustDomain,
+    #[error("SPIFFE tenant UUID '{0}' is not in the configured allowed tenant set")]
+    TenantNotAllowed(uuid::Uuid),
+    #[error("mTLS peer presented no client certificate")]
+    MissingPeerCertificate,
+}
+
+/// Resolves the allowed SPIFFE tenant UUID set from `NANO_VECTOR_NATIVE_SPIFFE_ALLOWED_TENANTS`
+/// (comma-separated UUIDs) or falls back to `NANO_ENCLAVE_ID` when valid.
+pub fn resolve_spiffe_allowed_tenants_from_lookup<F>(
+    lookup: F,
+) -> Option<std::collections::HashSet<uuid::Uuid>>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = lookup(VECTOR_NATIVE_SPIFFE_ALLOWED_TENANTS_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let mut set = std::collections::HashSet::new();
+            for part in trimmed.split(',') {
+                let s = part.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                match uuid::Uuid::parse_str(s) {
+                    Ok(u) => {
+                        set.insert(u);
+                    }
+                    Err(_) => {
+                        // Fail closed: any malformed entry invalidates the allowlist.
+                        return Some(std::collections::HashSet::new());
+                    }
+                }
+            }
+            return Some(set);
+        }
+    }
+    if let Some(enclave_raw) = lookup(ENCLAVE_ID_ENV) {
+        let trimmed = enclave_raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(u) = uuid::Uuid::parse_str(trimmed) {
+                let mut set = std::collections::HashSet::new();
+                set.insert(u);
+                return Some(set);
+            }
+            // Malformed NANO_ENCLAVE_ID fails closed with empty set.
+            return Some(std::collections::HashSet::new());
+        }
+    }
+    None
+}
+
+/// Enforces SPIFFE tenant SAN extraction & require-mode allowlist policy against a peer leaf cert.
+///
+/// Security invariant (P1-B): SPIFFE SAN tenant binding is ONLY active in explicit require-SAN mode
+/// (`NANO_VECTOR_NATIVE_SPIFFE_REQUIRE_TENANT_SAN=true`), where trust domain, allowed tenant set,
+/// and UI overlay CA exclusion are all enforced. Default single-tenant mode
+/// (`require_tenant_san == false`) ALWAYS returns `Ok(None)` so an unguarded peer cert SAN can
+/// NEVER override the listener's authoritative `tenant_id`.
+pub fn enforce_spiffe_tenant_san_policy(
+    peer_cert_der: Option<&[u8]>,
+    require_tenant_san: bool,
+    expected_trust_domain: Option<&str>,
+    allowed_tenants: Option<&std::collections::HashSet<uuid::Uuid>>,
+) -> std::result::Result<Option<uuid::Uuid>, SpiffeSanError> {
+    if !require_tenant_san {
+        return Ok(None);
+    }
+
+    let domain = expected_trust_domain
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(SpiffeSanError::MissingRequiredTrustDomain)?;
+    let cert_der = peer_cert_der.ok_or(SpiffeSanError::MissingPeerCertificate)?;
+    let tenant_uuid = extract_spiffe_tenant_id_from_der_cert(cert_der, Some(domain))?
+        .ok_or(SpiffeSanError::MissingRequiredTenantSan)?;
+    let allowed = allowed_tenants.is_some_and(|set| set.contains(&tenant_uuid));
+    if !allowed {
+        return Err(SpiffeSanError::TenantNotAllowed(tenant_uuid));
+    }
+    Ok(Some(tenant_uuid))
+}
+
+/// Extracts a tenant UUID from an X.509 DER client certificate's Subject Alternative Name URI
+/// extensions matching `spiffe://<trust_domain>/tenant/<uuid>`.
+///
+/// Fail-closed invariants:
+/// - Returns `Ok(None)` if the certificate has no SAN extension or no `spiffe://` tenant URI.
+/// - Returns `Err(SpiffeSanError::TrustDomainMismatch)` if `expected_trust_domain` is `Some` and a
+///   `spiffe://.../tenant/...` URI specifies a different trust domain.
+/// - Returns `Err(SpiffeSanError::InvalidTenantUuid)` if a `spiffe://.../tenant/<seg>` segment is
+///   not a valid UUID.
+/// - Returns `Err(SpiffeSanError::ConflictingTenantSans)` if a certificate asserts multiple
+///   different tenant UUIDs.
+pub fn extract_spiffe_tenant_id_from_der_cert(
+    cert_der: &[u8],
+    expected_trust_domain: Option<&str>,
+) -> std::result::Result<Option<uuid::Uuid>, SpiffeSanError> {
+    use x509_parser::extensions::GeneralName;
+    use x509_parser::prelude::FromDer;
+
+    let (rem, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der)
+        .map_err(|e| SpiffeSanError::InvalidCertificate(e.to_string()))?;
+    if !rem.is_empty() {
+        return Err(SpiffeSanError::InvalidCertificate(
+            "trailing bytes after X.509 certificate DER".to_string(),
+        ));
+    }
+
+    let san_ext = cert
+        .subject_alternative_name()
+        .map_err(|e| SpiffeSanError::InvalidSanExtension(e.to_string()))?;
+    let Some(san) = san_ext else {
+        return Ok(None);
+    };
+
+    let mut resolved_tenant: Option<uuid::Uuid> = None;
+    for name in &san.value.general_names {
+        let GeneralName::URI(uri) = name else {
+            continue;
+        };
+        let Some(rest) = uri.strip_prefix("spiffe://") else {
+            continue;
+        };
+        let Some((trust_domain, path)) = rest.split_once('/') else {
+            return Err(SpiffeSanError::MalformedSpiffeUri(uri.to_string()));
+        };
+        if trust_domain.is_empty()
+            || trust_domain.len() > 255
+            || !trust_domain.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+            })
+        {
+            return Err(SpiffeSanError::MalformedSpiffeUri(uri.to_string()));
+        }
+
+        let Some(tenant_seg) = path.strip_prefix("tenant/") else {
+            continue;
+        };
+        if let Some(expected) = expected_trust_domain {
+            if trust_domain != expected {
+                return Err(SpiffeSanError::TrustDomainMismatch {
+                    expected: expected.to_string(),
+                    actual: trust_domain.to_string(),
+                });
+            }
+        }
+        if tenant_seg.is_empty() || tenant_seg.contains('/') {
+            return Err(SpiffeSanError::InvalidTenantUuid(tenant_seg.to_string()));
+        }
+        let tenant_uuid = uuid::Uuid::parse_str(tenant_seg)
+            .map_err(|_| SpiffeSanError::InvalidTenantUuid(tenant_seg.to_string()))?;
+
+        match resolved_tenant {
+            Some(prev) if prev != tenant_uuid => {
+                return Err(SpiffeSanError::ConflictingTenantSans);
+            }
+            None => resolved_tenant = Some(tenant_uuid),
+            Some(_) => {}
+        }
+    }
+
+    Ok(resolved_tenant)
 }
 
 // ============================================================================
@@ -672,6 +872,16 @@ pub struct VectorV2Config {
     pub trust_source_type: bool,
     /// Tenant scope stamped onto records (env: `NANO_VECTOR_NATIVE_TENANT_ID` -> `NANO_TENANT_ID` -> `"default"`).
     pub tenant_id: String,
+    /// Optional expected SPIFFE trust domain (`NANO_VECTOR_NATIVE_SPIFFE_TRUST_DOMAIN`) enforced
+    /// when extracting `spiffe://<trust_domain>/tenant/<uuid>` SAN URIs from mTLS client certs.
+    pub spiffe_trust_domain: Option<String>,
+    /// When `true` (`NANO_VECTOR_NATIVE_SPIFFE_REQUIRE_TENANT_SAN=true`), EVERY Vector v2 mTLS
+    /// peer MUST present a valid SPIFFE `/tenant/<uuid>` SAN matching `spiffe_trust_domain` and
+    /// `spiffe_allowed_tenants`, AND UI-managed client CA overlays are excluded from trust.
+    pub require_spiffe_tenant_san: bool,
+    /// Optional allowlist of tenant UUIDs permitted via SPIFFE SAN (`NANO_VECTOR_NATIVE_SPIFFE_ALLOWED_TENANTS`
+    /// or fallback `NANO_ENCLAVE_ID`). Mandatory and non-empty when `require_spiffe_tenant_san == true`.
+    pub spiffe_allowed_tenants: Option<std::collections::HashSet<uuid::Uuid>>,
     /// Shard ID stamped into minted RFC 9562 UUIDv8 IDs.
     pub shard_id: u16,
     /// Maximum concurrent mTLS connections (default `512`).
@@ -733,6 +943,19 @@ impl VectorV2Config {
             ui_ca_overlay_file: None,
             trust_source_type: false,
             tenant_id: resolve_vector_native_tenant_id(),
+            spiffe_trust_domain: std::env::var(VECTOR_NATIVE_SPIFFE_TRUST_DOMAIN_ENV)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            require_spiffe_tenant_san: std::env::var(VECTOR_NATIVE_SPIFFE_REQUIRE_TENANT_SAN_ENV)
+                .ok()
+                .is_some_and(|v| {
+                    let t = v.trim();
+                    t.eq_ignore_ascii_case("true") || t == "1"
+                }),
+            spiffe_allowed_tenants: resolve_spiffe_allowed_tenants_from_lookup(|k| {
+                std::env::var(k).ok()
+            }),
             shard_id: 0,
             max_connections: configured_max_vector_native_conns(),
             handshake_timeout: DEFAULT_VECTOR_NATIVE_HANDSHAKE_TIMEOUT,
@@ -1375,6 +1598,9 @@ pub struct VectorNativeLiveHandle {
     key_file: PathBuf,
     ca_file: PathBuf,
     ui_ca_overlay_file: Option<PathBuf>,
+    /// When `true`, UI-managed client CA overlays are disabled so only bootstrap/system CAs can
+    /// authenticate SPIFFE tenant identities.
+    require_spiffe_tenant_san: bool,
     acceptor: Arc<ArcSwap<TlsAcceptor>>,
     tls_epoch: watch::Sender<u64>,
     locked_anchor: OnceLock<CertificateDer<'static>>,
@@ -1451,6 +1677,12 @@ impl VectorNativeLiveHandle {
         client_ca_bundle_pem: &str,
         generation: Option<u64>,
     ) -> std::result::Result<VectorNativeClientCaUpdateResult, VectorNativeCaUpdateError> {
+        if self.require_spiffe_tenant_san {
+            return Err(VectorNativeCaUpdateError::InvalidBundle(
+                "UI client CA overlays are disabled when NANO_VECTOR_NATIVE_SPIFFE_REQUIRE_TENANT_SAN=true"
+                    .to_string(),
+            ));
+        }
         // Fast-fail validation before acquiring lock or touching disk.
         let validated_certs = parse_strict_ca_bundle_pem(client_ca_bundle_pem)
             .map_err(VectorNativeCaUpdateError::InvalidBundle)?;
@@ -2804,6 +3036,9 @@ struct VectorV2State {
     tenant_quota: Option<Arc<TenantQuotaLimiter>>,
     trust_source_type: bool,
     tenant_id: String,
+    spiffe_trust_domain: Option<String>,
+    require_spiffe_tenant_san: bool,
+    spiffe_allowed_tenants: Option<Arc<std::collections::HashSet<uuid::Uuid>>>,
     shard_id: u16,
     max_frame_bytes: usize,
     max_decompressed_bytes: usize,
@@ -3315,13 +3550,44 @@ pub async fn start_vector_v2_listener(
     registry: Arc<ParserRegistry>,
     config: VectorV2Config,
 ) -> Result<VectorV2ListenerHandle> {
+    // Fail closed BEFORE binding TCP: in SPIFFE tenant SAN require-mode, both a non-empty trust
+    // domain and a non-empty tenant UUID allowlist are mandatory, and UI overlay CAs are excluded
+    // so only bootstrap/system mounted `client-ca.crt` anchors can attest tenant identity.
+    if config.require_spiffe_tenant_san {
+        if config
+            .spiffe_trust_domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            anyhow::bail!(
+                "NANO_VECTOR_NATIVE_SPIFFE_REQUIRE_TENANT_SAN=true requires a non-empty NANO_VECTOR_NATIVE_SPIFFE_TRUST_DOMAIN"
+            );
+        }
+        if config
+            .spiffe_allowed_tenants
+            .as_ref()
+            .is_none_or(|set| set.is_empty())
+        {
+            anyhow::bail!(
+                "NANO_VECTOR_NATIVE_SPIFFE_REQUIRE_TENANT_SAN=true requires a non-empty tenant UUID allowlist (NANO_VECTOR_NATIVE_SPIFFE_ALLOWED_TENANTS or NANO_ENCLAVE_ID)"
+            );
+        }
+    }
+
     // Fail closed BEFORE binding TCP: if server.crt, server.key, or client-ca.crt (when no UI
     // overlay anchors exist) is missing, unreadable, empty, or contains 0 valid certs, return Err
     // immediately and never bind.
     let crt_init = config.crt_file.clone();
     let key_init = config.key_file.clone();
     let ca_init = config.ca_file.clone();
-    let overlay_init = config.ui_ca_overlay_file.clone();
+    let overlay_init = if config.require_spiffe_tenant_san {
+        // Exclude UI-managed overlay CAs from attesting SPIFFE tenant identities.
+        None
+    } else {
+        config.ui_ca_overlay_file.clone()
+    };
     let (
         built_init,
         initial_overlay_pem,
@@ -3425,6 +3691,9 @@ pub async fn start_vector_v2_listener(
         tenant_quota: config.tenant_quota,
         trust_source_type: config.trust_source_type,
         tenant_id: config.tenant_id,
+        spiffe_trust_domain: config.spiffe_trust_domain,
+        require_spiffe_tenant_san: config.require_spiffe_tenant_san,
+        spiffe_allowed_tenants: config.spiffe_allowed_tenants.map(Arc::new),
         shard_id: config.shard_id,
         max_frame_bytes,
         max_decompressed_bytes,
@@ -3460,7 +3729,12 @@ pub async fn start_vector_v2_listener(
         crt_file: config.crt_file.clone(),
         key_file: config.key_file.clone(),
         ca_file: config.ca_file.clone(),
-        ui_ca_overlay_file: config.ui_ca_overlay_file.clone(),
+        ui_ca_overlay_file: if config.require_spiffe_tenant_san {
+            None
+        } else {
+            config.ui_ca_overlay_file.clone()
+        },
+        require_spiffe_tenant_san: config.require_spiffe_tenant_san,
         acceptor: Arc::clone(&acceptor),
         tls_epoch: tls_epoch_tx.clone(),
         locked_anchor,
@@ -3849,8 +4123,44 @@ async fn serve_mtls_connection(
         }
     };
 
+    let mut svc_state = state.clone();
+    let leaf_cert_der = tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|c| c.as_ref());
+    match enforce_spiffe_tenant_san_policy(
+        leaf_cert_der,
+        state.require_spiffe_tenant_san,
+        state.spiffe_trust_domain.as_deref(),
+        state.spiffe_allowed_tenants.as_deref(),
+    ) {
+        Ok(Some(spiffe_tenant_id)) => {
+            svc_state.tenant_id = spiffe_tenant_id.to_string();
+            tracing::debug!(
+                %peer,
+                tenant_id = %svc_state.tenant_id,
+                "Vector v2 mTLS peer bound to SPIFFE SAN tenant_id"
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            state
+                .metrics
+                .tls_handshake_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            state.metrics.rejected_total.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                %peer,
+                error = %err,
+                "Vector v2 mTLS client certificate SPIFFE tenant SAN rejected (fail closed)"
+            );
+            return;
+        }
+    }
+
     let io = TokioIo::new(tls_stream);
-    let svc_state = state.clone();
     let service = service_fn(move |req: Request<Incoming>| {
         let st = svc_state.clone();
         handle_grpc_request(st, req)
@@ -6707,5 +7017,398 @@ mod mythos_f011_push_events_prescan_tests {
         // Malformed wire is rejected as InvalidArgument, never panics.
         let (code, _) = prescan_push_events(&[0x0a, 0x7f, 0x00]).unwrap_err();
         assert_eq!(code, GrpcStatusCode::InvalidArgument);
+    }
+
+    fn generate_client_cert_der_with_sans(sans: Vec<rcgen::SanType>) -> Vec<u8> {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("generate ECDSA keypair");
+        let mut params = rcgen::CertificateParams::default();
+        params.subject_alt_names = sans;
+        params
+            .self_signed(&key)
+            .expect("self-sign test client cert")
+            .der()
+            .to_vec()
+    }
+
+    #[test]
+    fn spiffe_san_extraction_valid_wrong_domain_missing_and_conflicting() {
+        use rcgen::SanType;
+
+        let tenant_a = uuid::Uuid::now_v7();
+        let tenant_b = uuid::Uuid::now_v7();
+
+        // 1. Valid SPIFFE SAN with matching trust domain and with wildcard/None trust domain
+        let valid_uri = format!("spiffe://mssp.local/tenant/{tenant_a}");
+        let valid_der = generate_client_cert_der_with_sans(vec![SanType::URI(
+            valid_uri.try_into().unwrap(),
+        )]);
+        assert_eq!(
+            extract_spiffe_tenant_id_from_der_cert(&valid_der, Some("mssp.local")).unwrap(),
+            Some(tenant_a)
+        );
+        assert_eq!(
+            extract_spiffe_tenant_id_from_der_cert(&valid_der, None).unwrap(),
+            Some(tenant_a)
+        );
+
+        // 2. Wrong trust domain -> fail closed with TrustDomainMismatch
+        let wrong_domain_err =
+            extract_spiffe_tenant_id_from_der_cert(&valid_der, Some("corp.prod")).unwrap_err();
+        assert_eq!(
+            wrong_domain_err,
+            SpiffeSanError::TrustDomainMismatch {
+                expected: "corp.prod".to_string(),
+                actual: "mssp.local".to_string(),
+            }
+        );
+
+        // 3. Missing SAN extension and non-SPIFFE DNS SAN -> Ok(None)
+        let no_san_der = generate_client_cert_der_with_sans(Vec::new());
+        assert_eq!(
+            extract_spiffe_tenant_id_from_der_cert(&no_san_der, Some("mssp.local")).unwrap(),
+            None
+        );
+        let dns_san_der = generate_client_cert_der_with_sans(vec![SanType::DnsName(
+            "collector.example.com".to_string().try_into().unwrap(),
+        )]);
+        assert_eq!(
+            extract_spiffe_tenant_id_from_der_cert(&dns_san_der, Some("mssp.local")).unwrap(),
+            None
+        );
+
+        // 4. Conflicting dual-tenant SANs -> fail closed with ConflictingTenantSans
+        let dual_der = generate_client_cert_der_with_sans(vec![
+            SanType::URI(format!("spiffe://mssp.local/tenant/{tenant_a}").try_into().unwrap()),
+            SanType::URI(format!("spiffe://mssp.local/tenant/{tenant_b}").try_into().unwrap()),
+        ]);
+        assert_eq!(
+            extract_spiffe_tenant_id_from_der_cert(&dual_der, Some("mssp.local")).unwrap_err(),
+            SpiffeSanError::ConflictingTenantSans
+        );
+
+        // 5. Malformed tenant UUID -> fail closed with InvalidTenantUuid
+        let bad_uuid_der = generate_client_cert_der_with_sans(vec![SanType::URI(
+            "spiffe://mssp.local/tenant/not-a-valid-uuid"
+                .to_string()
+                .try_into()
+                .unwrap(),
+        )]);
+        assert!(matches!(
+            extract_spiffe_tenant_id_from_der_cert(&bad_uuid_der, Some("mssp.local")),
+            Err(SpiffeSanError::InvalidTenantUuid(_))
+        ));
+
+        // 6. Corrupt DER bytes -> fail closed with InvalidCertificate
+        assert!(matches!(
+            extract_spiffe_tenant_id_from_der_cert(b"not-der-bytes", None),
+            Err(SpiffeSanError::InvalidCertificate(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn spiffe_san_require_mode_enforces_domain_allowlist_and_excludes_ui_overlay_cas() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, SanType};
+        use std::collections::HashSet;
+        use tokio_rustls::rustls;
+
+        let tenant_a = uuid::Uuid::now_v7();
+        let tenant_b = uuid::Uuid::now_v7();
+        let allowed = HashSet::from([tenant_a]);
+
+        // Pure policy checks: missing trust domain, SAN-less cert, disallowed tenant all fail closed.
+        let valid_a_der = generate_client_cert_der_with_sans(vec![SanType::URI(
+            format!("spiffe://mssp.local/tenant/{tenant_a}")
+                .try_into()
+                .unwrap(),
+        )]);
+        let valid_b_der = generate_client_cert_der_with_sans(vec![SanType::URI(
+            format!("spiffe://mssp.local/tenant/{tenant_b}")
+                .try_into()
+                .unwrap(),
+        )]);
+        let sanless_der = generate_client_cert_der_with_sans(Vec::new());
+
+        assert_eq!(
+            enforce_spiffe_tenant_san_policy(Some(&valid_a_der), true, None, Some(&allowed))
+                .unwrap_err(),
+            SpiffeSanError::MissingRequiredTrustDomain
+        );
+        assert_eq!(
+            enforce_spiffe_tenant_san_policy(
+                Some(&sanless_der),
+                true,
+                Some("mssp.local"),
+                Some(&allowed)
+            )
+            .unwrap_err(),
+            SpiffeSanError::MissingRequiredTenantSan
+        );
+        assert_eq!(
+            enforce_spiffe_tenant_san_policy(
+                Some(&valid_b_der),
+                true,
+                Some("mssp.local"),
+                Some(&allowed)
+            )
+            .unwrap_err(),
+            SpiffeSanError::TenantNotAllowed(tenant_b)
+        );
+        assert_eq!(
+            enforce_spiffe_tenant_san_policy(
+                Some(&valid_a_der),
+                true,
+                Some("mssp.local"),
+                Some(&allowed)
+            )
+            .unwrap(),
+            Some(tenant_a)
+        );
+
+        // P1-B: In default single-tenant mode (`require_tenant_san = false`), a peer cert carrying
+        // ANY SPIFFE SAN (including `spiffe://evil/tenant/<other>` or `spiffe://mssp.local/tenant/<other>`)
+        // MUST yield `Ok(None)` and NEVER override the listener's authoritative `tenant_id`!
+        let evil_der = generate_client_cert_der_with_sans(vec![SanType::URI(
+            format!("spiffe://evil/tenant/{tenant_b}")
+                .try_into()
+                .unwrap(),
+        )]);
+        assert_eq!(
+            enforce_spiffe_tenant_san_policy(Some(&evil_der), false, None, None).unwrap(),
+            None,
+            "non-require mode must ignore spiffe://evil/tenant/<other> and never override tenant_id"
+        );
+        assert_eq!(
+            enforce_spiffe_tenant_san_policy(
+                Some(&valid_b_der),
+                false,
+                Some("mssp.local"),
+                Some(&allowed)
+            )
+            .unwrap(),
+            None,
+            "non-require mode must never bind tenant_id from peer cert SAN"
+        );
+
+        // Live mTLS listener test: verify startup fail-closed + UI overlay CA exclusion + live handshake!
+        let dir = tempfile::tempdir().unwrap();
+        let mk_ca = |cn: &str| {
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = CertificateParams::default();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.distinguished_name.push(DnType::CommonName, cn);
+            let cert = params.self_signed(&key).unwrap();
+            (cert, params, key)
+        };
+        let (server_ca, server_ca_params, server_ca_key) = mk_ca("Test Server CA");
+        let (bootstrap_ca, bootstrap_ca_params, bootstrap_ca_key) = mk_ca("Bootstrap Client CA");
+        let (overlay_ca, overlay_ca_params, overlay_ca_key) = mk_ca("Attacker UI Overlay CA");
+
+        let sign_leaf = |cn: &str,
+                         sans: Vec<SanType>,
+                         issuer_params: &CertificateParams,
+                         issuer_key: &KeyPair| {
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = CertificateParams::default();
+            params.distinguished_name.push(DnType::CommonName, cn);
+            params.subject_alt_names = sans;
+            let issuer = rcgen::Issuer::from_params(issuer_params, issuer_key);
+            let cert = params.signed_by(&key, &issuer).unwrap();
+            (cert.pem(), key.serialize_pem(), cert.der().to_vec(), key.serialize_der())
+        };
+
+        let (srv_pem, srv_key_pem, _, _) = sign_leaf(
+            "localhost",
+            vec![
+                SanType::DnsName("localhost".to_string().try_into().unwrap()),
+                SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            ],
+            &server_ca_params,
+            &server_ca_key,
+        );
+        let crt_path = dir.path().join("server.crt");
+        let key_path = dir.path().join("server.key");
+        let ca_path = dir.path().join("client-ca.crt");
+        let overlay_path = dir.path().join("ui-overlay.crt");
+        std::fs::write(&crt_path, &srv_pem).unwrap();
+        std::fs::write(&key_path, &srv_key_pem).unwrap();
+        std::fs::write(&ca_path, bootstrap_ca.pem()).unwrap();
+        // Pre-seed an overlay file containing the attacker CA: MUST be ignored in require-SAN mode!
+        std::fs::write(&overlay_path, overlay_ca.pem()).unwrap();
+
+        let registry = Arc::new(ParserRegistry::new());
+        // Missing trust domain in require mode -> fails closed at startup!
+        let mut bad_cfg = VectorV2Config::new("127.0.0.1:0".parse().unwrap());
+        bad_cfg.crt_file = crt_path.clone();
+        bad_cfg.key_file = key_path.clone();
+        bad_cfg.ca_file = ca_path.clone();
+        bad_cfg.require_spiffe_tenant_san = true;
+        bad_cfg.spiffe_trust_domain = None;
+        bad_cfg.spiffe_allowed_tenants = Some(allowed.clone());
+        assert!(start_vector_v2_listener(Arc::clone(&registry), bad_cfg)
+            .await
+            .is_err());
+
+        // Start live listener in require-SAN mode with pre-seeded overlay file present on disk.
+        let mut cfg = VectorV2Config::new("127.0.0.1:0".parse().unwrap());
+        cfg.crt_file = crt_path;
+        cfg.key_file = key_path;
+        cfg.ca_file = ca_path;
+        cfg.ui_ca_overlay_file = Some(overlay_path);
+        cfg.require_spiffe_tenant_san = true;
+        cfg.spiffe_trust_domain = Some("mssp.local".to_string());
+        cfg.spiffe_allowed_tenants = Some(allowed);
+        let handle = start_vector_v2_listener(registry, cfg).await.unwrap();
+
+        // UI overlay CA was excluded at boot AND live UI overlay updates are refused!
+        assert_eq!(handle.live.status().ui_client_ca_count, 0);
+        assert!(handle
+            .live
+            .update_ui_client_ca_bundle(&overlay_ca.pem())
+            .is_err());
+
+        // Helper to build a rustls client connector presenting a specific client cert/key DER.
+        let server_ca_der = server_ca.der().to_vec();
+        let connect_and_healthcheck = |client_der: Vec<u8>, client_key_der: Vec<u8>| {
+            let server_ca_der = server_ca_der.clone();
+            let addr = handle.addr;
+            async move {
+                let mut roots = rustls::RootCertStore::empty();
+                roots
+                    .add(rustls::pki_types::CertificateDer::from(server_ca_der))
+                    .unwrap();
+                let cli_certs = vec![rustls::pki_types::CertificateDer::from(client_der)];
+                let cli_key = rustls::pki_types::PrivateKeyDer::try_from(client_key_der).unwrap();
+                let mut tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_client_auth_cert(cli_certs, cli_key)
+                .unwrap();
+                tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+                let tcp = tokio::net::TcpStream::connect(addr).await.ok()?;
+                let server_name =
+                    rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+                let tls = connector.connect(server_name, tcp).await.ok()?;
+                let io = TokioIo::new(tls);
+                let (mut sender, conn) =
+                    hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+                        .await
+                        .ok()?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let req = hyper::Request::builder()
+                    .method("POST")
+                    .uri("https://localhost/vector.Vector/HealthCheck")
+                    .header("content-type", "application/grpc")
+                    .body(http_body_util::Full::new(Bytes::from_static(&[0, 0, 0, 0, 0])))
+                    .unwrap();
+                let resp = sender.send_request(req).await.ok()?;
+                Some(resp.status())
+            }
+        };
+
+        // 1. Cert signed by excluded overlay CA claiming allowed tenant_a -> REFUSED at TLS handshake!
+        let (_, _, overlay_cli_der, overlay_cli_key) = sign_leaf(
+            "overlay-attacker",
+            vec![SanType::URI(
+                format!("spiffe://mssp.local/tenant/{tenant_a}")
+                    .try_into()
+                    .unwrap(),
+            )],
+            &overlay_ca_params,
+            &overlay_ca_key,
+        );
+        assert!(
+            connect_and_healthcheck(overlay_cli_der, overlay_cli_key)
+                .await
+                .is_none(),
+            "overlay CA must not authenticate SPIFFE tenant identity"
+        );
+
+        // 2. Bootstrap-signed SAN-less cert -> REFUSED (connection dropped before h2 service)!
+        let (_, _, sanless_cli_der, sanless_cli_key) =
+            sign_leaf("sanless", vec![], &bootstrap_ca_params, &bootstrap_ca_key);
+        assert!(
+            connect_and_healthcheck(sanless_cli_der, sanless_cli_key)
+                .await
+                .is_none(),
+            "SAN-less cert must be refused in require-SAN mode"
+        );
+
+        // 3. Bootstrap-signed cert for disallowed tenant_b -> REFUSED!
+        let (_, _, other_cli_der, other_cli_key) = sign_leaf(
+            "other-tenant",
+            vec![SanType::URI(
+                format!("spiffe://mssp.local/tenant/{tenant_b}")
+                    .try_into()
+                    .unwrap(),
+            )],
+            &bootstrap_ca_params,
+            &bootstrap_ca_key,
+        );
+        assert!(
+            connect_and_healthcheck(other_cli_der, other_cli_key)
+                .await
+                .is_none(),
+            "disallowed tenant UUID must be refused"
+        );
+
+        // 4. Bootstrap-signed cert for allowed tenant_a -> SUCCEEDS (HTTP 200 gRPC HealthCheck)!
+        let (_, _, good_cli_der, good_cli_key) = sign_leaf(
+            "tenant-a-collector",
+            vec![SanType::URI(
+                format!("spiffe://mssp.local/tenant/{tenant_a}")
+                    .try_into()
+                    .unwrap(),
+            )],
+            &bootstrap_ca_params,
+            &bootstrap_ca_key,
+        );
+        assert_eq!(
+            connect_and_healthcheck(good_cli_der, good_cli_key).await,
+            Some(hyper::StatusCode::OK)
+        );
+
+        let _ = handle.cancel_tx.send(true);
+        let _ = handle.accept_task.await;
+    }
+
+    #[test]
+    fn rc3_ws3_vector_native_tenant_precedence_prefers_enclave_id_over_generic_tenant_id() {
+        let enclave = "11111111-2222-3333-4444-555555555555";
+        assert_eq!(
+            resolve_vector_native_tenant_id_from_lookup(|k| match k {
+                "NANO_VECTOR_NATIVE_TENANT_ID" => Some("vector-explicit".to_string()),
+                "NANO_ENCLAVE_ID" => Some(enclave.to_string()),
+                "NANO_TENANT_ID" => Some("default".to_string()),
+                _ => None,
+            }),
+            "vector-explicit"
+        );
+        assert_eq!(
+            resolve_vector_native_tenant_id_from_lookup(|k| match k {
+                "NANO_ENCLAVE_ID" => Some(format!("  {enclave}  ")),
+                "NANO_TENANT_ID" => Some("default".to_string()),
+                _ => None,
+            }),
+            enclave
+        );
+        assert_eq!(
+            resolve_vector_native_tenant_id_from_lookup(|k| match k {
+                "NANO_ENCLAVE_ID" => Some("   ".to_string()),
+                "NANO_TENANT_ID" => Some("acme".to_string()),
+                _ => None,
+            }),
+            "acme"
+        );
+        assert_eq!(
+            resolve_vector_native_tenant_id_from_lookup(|_| None),
+            DEFAULT_TENANT_ID
+        );
     }
 }

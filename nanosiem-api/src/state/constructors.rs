@@ -300,6 +300,51 @@ impl AppState {
         nano_ocsf: Option<Arc<nanosiem_search::NanoOcsfBackend>>,
         nano_data_dir: Option<std::path::PathBuf>,
     ) -> Self {
+        Self::new_with_dual_pool_and_nano_inner(
+            dual_pool,
+            config,
+            nano_ocsf,
+            nano_data_dir,
+            None,
+            #[cfg(feature = "enterprise")]
+            None,
+            false,
+        )
+        .await
+    }
+
+    #[cfg(all(test, feature = "enterprise"))]
+    pub(crate) async fn new_for_mssp_enclave_router_test(
+        dual_pool: DualPool,
+        config: ApiConfig,
+        nano_ocsf: Arc<nanosiem_search::NanoOcsfBackend>,
+        nano_data_dir: std::path::PathBuf,
+        jwt_secret: String,
+        jwt_audience: Option<String>,
+        mssp_enclave: Arc<nanosiem_enterprise::mssp_enclave::MsspEnclaveRuntime>,
+    ) -> Self {
+        Self::new_with_dual_pool_and_nano_inner(
+            dual_pool,
+            config,
+            Some(nano_ocsf),
+            Some(nano_data_dir),
+            Some((true, jwt_secret, jwt_audience)),
+            Some(mssp_enclave),
+            true,
+        )
+        .await
+    }
+
+    async fn new_with_dual_pool_and_nano_inner(
+        dual_pool: DualPool,
+        config: ApiConfig,
+        nano_ocsf: Option<Arc<nanosiem_search::NanoOcsfBackend>>,
+        nano_data_dir: Option<std::path::PathBuf>,
+        explicit_auth: Option<(bool, String, Option<String>)>,
+        #[cfg(feature = "enterprise")]
+        explicit_mssp_enclave: Option<Arc<nanosiem_enterprise::mssp_enclave::MsspEnclaveRuntime>>,
+        standalone_embedded_search: bool,
+    ) -> Self {
         let pg_pool = dual_pool.postgres().clone();
         nanosiem_core::system_health::install_global_health_pool(pg_pool.clone());
         #[cfg(feature = "enterprise")]
@@ -402,12 +447,20 @@ impl AppState {
         // persisted admin config at boot instead of the hardcoded defaults
         // (rarity_threshold=3, all tracking on). Otherwise detection `is_rare`
         // and search `prevalence_score` ignore the admin config until restart.
-        let prevalence_service = PrevalenceService::with_database_config(
-            dual_pool.clickhouse().clone(),
-            dual_pool.table_names(),
-            &pg_pool,
-        )
-        .await;
+        let prevalence_service = if standalone_embedded_search {
+            PrevalenceService::with_config(
+                dual_pool.clickhouse().clone(),
+                dual_pool.table_names(),
+                nanosiem_core::prevalence::PrevalenceConfig::default(),
+            )
+        } else {
+            PrevalenceService::with_database_config(
+                dual_pool.clickhouse().clone(),
+                dual_pool.table_names(),
+                &pg_pool,
+            )
+            .await
+        };
         // Keep a Clone-shared handle for AppState so the settings PUT handler can
         // hot-reload config in-process. Clone shares the Arc<RwLock<config>>, so
         // updating this handle updates the search + detection copies too.
@@ -424,7 +477,12 @@ impl AppState {
             group_repo,
             role_repo,
             auth_enabled,
-        ) = Self::init_auth_services(pg_pool.clone(), &config);
+        ) = Self::init_auth_services_with_override(
+            pg_pool.clone(),
+            &config,
+            explicit_auth,
+            standalone_embedded_search,
+        );
 
         // NAN-2181: read handle for the local-password toggle. AuthService holds
         // its own copy for enforcement; this one serves the public
@@ -493,7 +551,10 @@ impl AppState {
         // (this process serves the api and jobs roles; see
         // `nanosiem_core::inputlookup::allowlist` for precedence). An empty
         // effective list keeps the default (public hosts allowed).
-        nanosiem_core::inputlookup::allowlist::start_refresh(dual_pool.postgres().clone()).await;
+        if !standalone_embedded_search {
+            nanosiem_core::inputlookup::allowlist::start_refresh(dual_pool.postgres().clone())
+                .await;
+        }
         let inputlookup_service = InputLookupService::new(InputLookupConfig::from_env())
             .with_managed_allowlist(nanosiem_core::inputlookup::allowlist::DeploymentAllowlist::from_env())
             .with_lookup_service(Arc::new(lookup_service.clone()));
@@ -504,14 +565,14 @@ impl AppState {
             // in sync when another replica updates settings.
             let initial_prev_cfg = prevalence_service_for_state.get_config().await;
             nano_backend.set_rarity_threshold(initial_prev_cfg.rarity_threshold);
-            if let Ok(initial_limits) =
-                nanosiem_core::settings::SearchQueryLimitsSettings::new(pg_pool.clone())
-                    .get_config()
-                    .await
-            {
-                nano_backend.set_query_limits(&initial_limits);
-            }
-            {
+            if !standalone_embedded_search {
+                if let Ok(initial_limits) =
+                    nanosiem_core::settings::SearchQueryLimitsSettings::new(pg_pool.clone())
+                        .get_config()
+                        .await
+                {
+                    nano_backend.set_query_limits(&initial_limits);
+                }
                 let sync_pool = pg_pool.clone();
                 let sync_nano = Arc::clone(nano_backend);
                 let sync_prev = prevalence_service_for_state.clone();
@@ -923,6 +984,74 @@ impl AppState {
         let nanostore_obs_eval_permits = super::schedulers::resolve_nanostore_obs_concurrency(
             pg_pool.options().get_max_connections(),
         );
+        #[cfg(not(feature = "enterprise"))]
+        let _ = standalone_embedded_search;
+        #[cfg(feature = "enterprise")]
+        let mssp_enclave = match explicit_mssp_enclave {
+            Some(rt) => Some(rt),
+            None => match nanosiem_enterprise::mssp_enclave::MsspEnclaveRuntime::from_env(Some(
+                pg_pool.clone(),
+            )) {
+                Ok(Some(rt)) => {
+                    tracing::info!(
+                        enclave_id = %rt.config.enclave_id,
+                        enclave_slug = %rt.config.enclave_slug,
+                        "Opt-in MSSP Enclave Adapter enabled"
+                    );
+                    Some(Arc::new(rt))
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    // Fail closed: an enclave configured with MSSP env vars MUST NOT silently
+                    // boot with `mssp_enclave = None`, which would disable kill-switch, quota,
+                    // and revocation controls while leaving the container running.
+                    panic!(
+                        "CRITICAL: Invalid MSSP Enclave Adapter configuration ({err}); refusing to start enclave with disabled MSSP controls"
+                    );
+                }
+            },
+        };
+
+        #[cfg(feature = "enterprise")]
+        let embedded_search_state = if mssp_enclave.is_some() {
+            if let Some(ref nano_backend) = nano_ocsf {
+                let search_auth_state = nanosiem_search::AuthState {
+                    token_service: token_service.clone(),
+                    api_key_service: Some(api_key_service.clone()),
+                    auth_enabled,
+                    permission_resolver: Some(Arc::new(
+                        nanosiem_core::auth::PermissionResolver::new(pg_pool.clone()),
+                    )),
+                    source_scope_resolver: Some(Arc::new(source_scope_resolver.clone())),
+                    user_status_resolver: Some(Arc::new(
+                        nanosiem_core::auth::UserStatusResolver::new(pg_pool.clone()),
+                    )),
+                    agentlane_gate: None,
+                    owner_tenant_claims: Some(Arc::new(
+                        nanosiem_search::middleware::PgOwnerTenantClaims::new(pg_pool.clone()),
+                    )),
+                    mssp_session_verifier: None,
+                };
+                let mut search_state = nanosiem_search::SearchState::new_nano_ocsf(
+                    dual_pool.clone(),
+                    search_auth_state,
+                    Arc::clone(nano_backend),
+                    standalone_embedded_search,
+                )
+                .await;
+                if let Some(ref shared_sql) = shared_nano_sql_executor {
+                    search_state = search_state.with_agentlane_executor(Arc::clone(shared_sql));
+                }
+                tracing::info!(
+                    "Embedded interactive /api/search* routes initialized for MSSP customer enclave (shared NanoOcsfBackend)"
+                );
+                Some(search_state)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         Self {
             // Services using DualPool for ClickHouse log queries
@@ -1060,6 +1189,10 @@ impl AppState {
             )),
             #[cfg(feature = "enterprise")]
             tuning_cache: nanosiem_core::tuning::TuningCache::new(),
+            #[cfg(feature = "enterprise")]
+            mssp_enclave,
+            #[cfg(feature = "enterprise")]
+            embedded_search_state,
         }
     }
 

@@ -169,6 +169,23 @@ fn is_oidc_callback(path: &str) -> bool {
     )
 }
 
+fn is_mssp_enclave_session_revocation(method: &Method, path: &str) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    if path == "/api/mssp-enclave/session/end" {
+        return true;
+    }
+    if let Some(suffix) = path.strip_prefix("/api/mssp-enclave/sessions/") {
+        let mut segments = suffix.split('/');
+        return matches!(
+            (segments.next(), segments.next(), segments.next()),
+            (Some(grant_id), Some("revoke"), None) if !grant_id.is_empty()
+        );
+    }
+    false
+}
+
 fn is_authentication_lifecycle(method: &Method, path: &str) -> bool {
     matches!(
         (method, path),
@@ -181,6 +198,7 @@ fn is_authentication_lifecycle(method: &Method, path: &str) -> bool {
             | (&Method::POST, "/api/auth/mfa/backup-codes")
             | (&Method::DELETE, "/api/auth/mfa")
     ) || (*method == Method::POST && is_oidc_callback(path))
+        || is_mssp_enclave_session_revocation(method, path)
 }
 
 fn is_fence_exempt(method: &Method, path: &str) -> bool {

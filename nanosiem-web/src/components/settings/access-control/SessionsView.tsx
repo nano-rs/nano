@@ -25,6 +25,9 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
+import { useCapabilities } from '@/hooks/use-capabilities';
+import { getEnclaveSlug } from '@/lib/enclave-isolation';
+import { MsspEnclaveSessionsSection } from '@/enterprise/components/enclave/MsspEnclaveSessionsSection';
 import { api, type SessionInfo, type UserDetail } from '@/lib/api';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
@@ -60,6 +63,7 @@ interface SessionRowMeta {
 export function SessionsView() {
   const { toast } = useToast();
   const { hasPermission } = useAuth();
+  const { edition } = useCapabilities();
   const canRevoke = hasPermission('users:edit');
   const canViewUsers = hasPermission('users:view');
 
@@ -276,6 +280,9 @@ export function SessionsView() {
             {rows.filter(r => !r.session.is_current).length} others
           </span>
         </div>
+        {edition === 'enterprise' && getEnclaveSlug() !== null && (
+          <MsspEnclaveSessionsSection canTerminate={canRevoke} />
+        )}
       </div>
 
       <ConfirmDialog

@@ -1956,37 +1956,7 @@ impl ReportService {
 /// names, failing closed to [`crate::auth::INVALID_TENANT_SENTINEL`] when any
 /// `tenant:` role is malformed or multiple distinct tenants conflict.
 pub(crate) fn resolve_single_tenant_from_roles(roles: &[String]) -> Option<String> {
-    let mut tenants = BTreeSet::new();
-    let mut saw_any = false;
-    for role in roles {
-        let trimmed = role.trim();
-        if !trimmed
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("tenant:"))
-        {
-            continue;
-        }
-        saw_any = true;
-        let raw = trimmed[7..].trim();
-        if raw.is_empty()
-            || raw == "."
-            || raw == ".."
-            || raw.len() > 64
-            || !raw
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return Some(crate::auth::INVALID_TENANT_SENTINEL.to_string());
-        }
-        tenants.insert(raw.to_string());
-    }
-    if !saw_any {
-        None
-    } else if tenants.len() == 1 {
-        tenants.into_iter().next()
-    } else {
-        Some(crate::auth::INVALID_TENANT_SENTINEL.to_string())
-    }
+    crate::auth::explicit_tenant_from_roles(roles)
 }
 
 /// Fail-closed authorization of a report's execution tenant against the owner's current
@@ -2014,13 +1984,13 @@ pub(crate) fn resolve_authorized_report_tenant(
         crate::search::external_executor::normalize_gdpr_tenant_id(default_tenant)
     });
     if let Some(captured) = captured_tenant.map(str::trim).filter(|s| !s.is_empty()) {
-        if captured != current_tenant {
+        if !captured.eq_ignore_ascii_case(&current_tenant) {
             return Err(ReportError::AuthorizationDenied(
                 "report owner's current tenant no longer matches the report's tenant boundary; run skipped"
                     .to_string(),
             ));
         }
-        return Ok(captured.to_string());
+        return Ok(current_tenant);
     }
     Ok(current_tenant)
 }

@@ -61,9 +61,31 @@ parser_vrl: |
 
       action = string(p.action) ?? ""
 
-      # ---- time: epoch millis in @timestamp, else created_at ----
-      time_ms = to_int(p."@timestamp") ?? 0
-      if time_ms == 0 { time_ms = to_int(p.created_at) ?? 0 }
+      # ---- time: epoch millis/secs (int or float) or RFC3339 in @timestamp, else created_at ----
+      time_ms = 0
+      ts_candidates = [p."@timestamp", p.created_at]
+      for_each(ts_candidates) -> |_ti, raw_gh_ts| {
+          if time_ms == 0 && raw_gh_ts != null {
+              if is_integer(raw_gh_ts) {
+                  n = int!(raw_gh_ts)
+                  if n > 0 && n < 100000000000 { time_ms = n * 1000 } else if n > 0 { time_ms = n }
+              } else if is_float(raw_gh_ts) {
+                  f = float!(raw_gh_ts)
+                  if f > 0.0 && f < 100000000000.0 { time_ms = to_int(round(f * 1000.0)) } else if f > 0.0 { time_ms = to_int(round(f)) }
+              } else if is_string(raw_gh_ts) {
+                  ts_s = string!(raw_gh_ts)
+                  t, terr = parse_timestamp(ts_s, "%+")
+                  if terr == null {
+                      time_ms = to_unix_timestamp(t, unit: "milliseconds")
+                  } else {
+                      f2, ferr2 = parse_float(ts_s)
+                      if ferr2 == null && f2 > 0.0 {
+                          if f2 < 100000000000.0 { time_ms = to_int(round(f2 * 1000.0)) } else { time_ms = to_int(round(f2)) }
+                      }
+                  }
+              }
+          }
+      }
 
       # ---- identities ----
       actor_login = string(p.actor) ?? ""
@@ -83,13 +105,14 @@ parser_vrl: |
       status_str = "Success"
       severity_id = 1
       severity = "Informational"
-      if action == "user.failed_login" || action == "org.oauth_app_access_denied" {
+      if action == "user.failed_login" || action == "org.oauth_app_access_denied" || ends_with(action, "_denied") || ends_with(action, "_failed") {
           status_id = 2; status_str = "Failure"; severity_id = 2; severity = "Low"
       }
 
       # ---- class routing ----
-      is_auth = action == "user.login" || action == "user.failed_login" || action == "user.logout"
+      is_auth = action == "user.login" || action == "user.failed_login" || action == "user.logout" || action == "org.sso_response"
       is_usermgmt = starts_with(action, "two_factor_authentication.") ||
+                    starts_with(action, "personal_access_token.") ||
                     starts_with(action, "org.add_member") || starts_with(action, "org.remove_member") ||
                     starts_with(action, "org.invite_member") || starts_with(action, "org.update_member") ||
                     starts_with(action, "org.cancel_invitation") ||
@@ -132,7 +155,17 @@ parser_vrl: |
           if action == "two_factor_authentication.disabled" { activity_id = 13; activity_name = "Disable MFA Factors" }
           if action == "user.add_email" || action == "user.remove_email" { activity_id = 2; activity_name = "Update" }
           if action == "org.update_member" { activity_id = 2; activity_name = "Update" }
-          if starts_with(action, "personal_access_token.") { activity_id = 18; activity_name = "Add Programmatic Credentials" }
+          if starts_with(action, "personal_access_token.") {
+              if action == "personal_access_token.access_revoked" || action == "personal_access_token.destroy" || action == "personal_access_token.destroyed" || action == "personal_access_token.credential_revoked" || action == "personal_access_token.revoked" || action == "personal_access_token.expired" {
+                  activity_id = 19; activity_name = "Remove Programmatic Credentials"
+              } else if action == "personal_access_token.access_granted" || action == "personal_access_token.create" || action == "personal_access_token.created" || action == "personal_access_token.credential_regenerated" || action == "personal_access_token.request_approved" {
+                  activity_id = 18; activity_name = "Add Programmatic Credentials"
+              } else if action == "personal_access_token.request_created" || action == "personal_access_token.request_denied" || action == "personal_access_token.request_cancelled" || action == "personal_access_token.request_canceled" {
+                  activity_id = 99; activity_name = "Other"
+              } else {
+                  activity_id = 2; activity_name = "Update"
+              }
+          }
 
           ocsf.class_uid = 3007
           ocsf.class_name = "User Management"

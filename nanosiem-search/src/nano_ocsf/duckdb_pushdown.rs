@@ -39,9 +39,14 @@ use nano_spool::arrow::array::{
 use nano_spool::arrow::datatypes::{DataType, Field, Schema};
 use nano_spool::arrow::record_batch::RecordBatch;
 use nano_spool::query::compat::{
-    json_get_path, json_value_to_canonical_string, CompatAdapter, ResolvedField, ValueTransform,
+    extract_array_elems_owned, extract_json_leaf_strings, extract_json_values_owned,
+    find_json_string_parent_col, json_get_path, json_value_to_canonical_string,
+    try_parse_json_container_str, try_parse_json_primitive_array_str, CompatAdapter, ResolvedField,
+    ValueTransform,
 };
-use nano_spool::query::filter_eval::{parse_numeric_lit, CompiledOp, NumericLit, StripeColumnView};
+use nano_spool::query::filter_eval::{
+    keyword_glob_regex_pattern, parse_numeric_lit, CompiledOp, NumericLit, StripeColumnView,
+};
 use nano_spool::query::gear1::{
     estimate_stripe_decompressed_bytes, query_cpu_pool_par_map, LiveSegmentOpenFailures,
     QueryCancelContext, QueryTelemetry, DEFAULT_LIVE_SEGMENT_BATCH_SIZE,
@@ -49,9 +54,9 @@ use nano_spool::query::gear1::{
 use nano_spool::query::gear2_duckdb::{
     build_arrow_batch, cold_parquet_duckdb_pool, duckdb_cap_list_cell_sql, duckdb_entropy_sql,
     duckdb_extract_domain_sql, duckdb_extract_tld_sql, duckdb_ip_cidr_sql, duckdb_ip_version_sql,
-    duckdb_is_rfc1918_sql, duckdb_text_compare_sql, duckdb_text_in_list_sql,
-    duckdb_text_order_two_sql, duckdb_ts_utc_sql, duckdb_urldecode_sql, duckdb_urlencode_sql,
-    ensure_cold_parquet_cached_pinned_gated,
+    duckdb_is_public_ip_sql, duckdb_is_rfc1918_sql, duckdb_text_compare_sql,
+    duckdb_text_in_list_sql, duckdb_text_order_two_sql, duckdb_ts_utc_sql, duckdb_urldecode_sql,
+    duckdb_urlencode_sql, ensure_cold_parquet_cached_pinned_gated, escape_duckdb_like_pattern,
     execute_cold_parquet_plan_with_cache_cancel_and_byte_cap,
     global_duckdb_concurrency_gate, heavy_duckdb_concurrency_gate, heavy_duckdb_pool,
     interactive_duckdb_pool, prune_cold_segments, shared_cold_lru_cache,
@@ -671,10 +676,7 @@ pub(super) fn collect_cmd_input_cols(
     ) {
         match e {
             EvalExpression::Field(f) => {
-                let t = f.trim();
-                if !t.is_empty() && t != "*" && !derived.contains(t) {
-                    cols.insert(map_udm_to_ocsf_field_for_class(t, class_uid_hint).into_owned());
-                }
+                add_ref(f, class_uid_hint, derived, cols);
             }
             EvalExpression::Literal(_) => {}
             EvalExpression::BinaryOp { left, right, .. } => {
@@ -1017,6 +1019,11 @@ where
             }
         }
     }
+    let col_flat = if col.contains("[]") {
+        Some(col.replace("[]", ""))
+    } else {
+        None
+    };
     let mut best: Option<(usize, String, Option<String>)> = None;
     for &arr_path in &keys {
         if let Some(child) = col
@@ -1028,6 +1035,34 @@ where
                     let score = arr_path.len();
                     if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
                         best = Some((score, arr_path.to_string(), Some(child.to_string())));
+                    }
+                }
+            }
+        } else if arr_path.contains("[]") {
+            let flat = arr_path.replace("[]", "");
+            let target_col = col_flat.as_deref().unwrap_or(col);
+            if target_col == flat {
+                if let Some(children) = children_of(arr_path) {
+                    let leaf = if children.contains(&PRIMITIVE_ARRAY_ELEM_LEAF) {
+                        Some(PRIMITIVE_ARRAY_ELEM_LEAF.to_string())
+                    } else {
+                        None
+                    };
+                    let score = arr_path.len();
+                    if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+                        best = Some((score, arr_path.to_string(), leaf));
+                    }
+                }
+            } else if let Some(child) = target_col
+                .strip_prefix(&flat)
+                .and_then(|rest| rest.strip_prefix('.'))
+            {
+                if let Some(children) = children_of(arr_path) {
+                    if children.contains(&child) {
+                        let score = arr_path.len();
+                        if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+                            best = Some((score, arr_path.to_string(), Some(child.to_string())));
+                        }
                     }
                 }
             }
@@ -1168,6 +1203,29 @@ pub(super) fn infer_column_specs(
                         }
                     }
                 }
+                if find_json_string_parent_col(col, |prefix| {
+                    stripe.columns.contains_key(prefix)
+                        || stripe.arrays.get(prefix).is_some_and(|d| {
+                            d.columns
+                                .contains_key(nano_spool::storage::dremel::PRIMITIVE_ELEM_LEAF)
+                        })
+                })
+                .is_some()
+                    || resolved.physical_paths().iter().any(|p| {
+                        find_json_string_parent_col(p, |prefix| {
+                            stripe.columns.contains_key(prefix)
+                                || stripe.arrays.get(prefix).is_some_and(|d| {
+                                    d.columns.contains_key(
+                                        nano_spool::storage::dremel::PRIMITIVE_ELEM_LEAF,
+                                    )
+                                })
+                        })
+                        .is_some()
+                    })
+                {
+                    saw_array_leaf = true;
+                    mixed = true;
+                }
                 if !matched_scalar
                     && (resolve_array_leaf_in_stripe(col, stripe).is_some()
                         || resolved
@@ -1256,6 +1314,8 @@ pub(super) struct PushdownStripeView<'a> {
     batch: &'a StripeBatch,
     arrays: &'a HashMap<String, ArrayStructStripe>,
     array_leaf_map: HashMap<String, (String, Option<String>)>,
+    json_string_parent_map: HashMap<String, (String, String)>,
+    array_json_string_leaf_map: HashMap<String, (String, String)>,
     /// Pre-resolved `CompatAdapter::resolve_field` entries for single-source / source-agnostic
     /// stripes so per-row evaluation and `CiStripePreparedEval` avoid repeated compat resolution
     /// and unlock zero-alloc `DictLut` / typed numeric column scans (`CP-5`).
@@ -1277,10 +1337,17 @@ impl<'a> PushdownStripeView<'a> {
         logical_fields: impl IntoIterator<Item = &'a str>,
     ) -> Self {
         let mut array_leaf_map = HashMap::new();
+        let mut json_string_parent_map = HashMap::new();
+        let mut array_json_string_leaf_map = HashMap::new();
         let mut resolved_cache = HashMap::new();
         let uniform_source = single_source_type.is_some() || row_source_types.is_none();
         for f in logical_fields {
             let rf = CompatAdapter::resolve_field(f, ocsf_version, class_uid, single_source_type);
+            let direct_phys = batch.columns.contains_key(f)
+                || rf
+                    .candidates
+                    .iter()
+                    .any(|c| batch.columns.contains_key(&c.physical_path));
             if !arrays.is_empty() && !batch.columns.contains_key(f) {
                 if let Some(target) = resolve_array_leaf_in_loaded(f, arrays).or_else(|| {
                     rf.candidates
@@ -1288,6 +1355,30 @@ impl<'a> PushdownStripeView<'a> {
                         .find_map(|c| resolve_array_leaf_in_loaded(&c.physical_path, arrays))
                 }) {
                     array_leaf_map.insert(f.to_string(), target);
+                } else if !direct_phys {
+                    if let Some(arr_json) = std::iter::once(f)
+                        .chain(rf.candidates.iter().map(|c| c.physical_path.as_str()))
+                        .find_map(|cand| {
+                            find_json_string_parent_col(cand, |p| {
+                                arrays.get(p).is_some_and(|a| {
+                                    a.columns.contains_key(
+                                        nano_spool::storage::dremel::PRIMITIVE_ELEM_LEAF,
+                                    )
+                                })
+                            })
+                        })
+                    {
+                        array_json_string_leaf_map.insert(f.to_string(), arr_json);
+                    }
+                }
+            }
+            if !array_leaf_map.contains_key(f)
+                && !array_json_string_leaf_map.contains_key(f)
+            {
+                if let Some(parent_target) = rf.candidates.iter().find_map(|c| {
+                    find_json_string_parent_col(&c.physical_path, |p| batch.columns.contains_key(p))
+                }) {
+                    json_string_parent_map.insert(f.to_string(), parent_target);
                 }
             }
             if uniform_source && !resolved_cache.contains_key(f) {
@@ -1298,6 +1389,8 @@ impl<'a> PushdownStripeView<'a> {
             batch,
             arrays,
             array_leaf_map,
+            json_string_parent_map,
+            array_json_string_leaf_map,
             resolved_cache,
             ocsf_version,
             class_uid,
@@ -1308,7 +1401,10 @@ impl<'a> PushdownStripeView<'a> {
 
     #[inline]
     fn resolve_direct_nonpoly_column(&self, field: &str) -> Option<&ColumnData> {
-        if self.array_leaf_map.contains_key(field) {
+        if self.array_leaf_map.contains_key(field)
+            || self.json_string_parent_map.contains_key(field)
+            || self.array_json_string_leaf_map.contains_key(field)
+        {
             return None;
         }
         let sys_phys = match field {
@@ -1373,7 +1469,10 @@ impl<'a> PushdownStripeView<'a> {
 
     #[inline]
     fn resolve_constant_scalar(&self, field: &str) -> Option<&str> {
-        if self.array_leaf_map.contains_key(field) {
+        if self.array_leaf_map.contains_key(field)
+            || self.json_string_parent_map.contains_key(field)
+            || self.array_json_string_leaf_map.contains_key(field)
+        {
             return None;
         }
         if field == "source_type" || field == "_source_type" {
@@ -1480,6 +1579,143 @@ impl<'a> PushdownStripeView<'a> {
             .filter(|s| !s.is_empty())
     }
 
+    fn resolve_json_or_unmapped_multi_values(
+        &self,
+        field: &str,
+        row_idx: usize,
+    ) -> Option<(Vec<String>, Option<String>)> {
+        let rf_owned;
+        let rf = if let Some(cached) = self.resolved_cache.get(field) {
+            cached
+        } else {
+            rf_owned = CompatAdapter::resolve_field(
+                field,
+                self.ocsf_version,
+                self.class_uid,
+                self.row_source_type(row_idx),
+            );
+            &rf_owned
+        };
+        let mut any_direct_present = false;
+        for cand in &rf.candidates {
+            if let Some(col) = self.batch.column(&cand.physical_path) {
+                if col.is_present(row_idx) {
+                    if let Some(s) = col.as_str(row_idx) {
+                        if s.is_empty() {
+                            continue;
+                        }
+                        any_direct_present = true;
+                        let is_unmapped = cand.may_be_in_unmapped_tail
+                            || cand.physical_path == "unmapped"
+                            || cand.physical_path.starts_with("unmapped.")
+                            || cand.physical_path == "ext"
+                            || cand.physical_path.starts_with("ext.");
+                        if is_unmapped && s.starts_with('[') && s.ends_with(']') {
+                            if let Some(elems) = try_parse_json_primitive_array_str(s) {
+                                let transformed: Vec<String> = elems
+                                    .into_iter()
+                                    .map(|e| cand.transform.apply(&e))
+                                    .filter(|e| !e.is_empty())
+                                    .collect();
+                                if !transformed.is_empty() {
+                                    return Some((transformed, Some(s.to_string())));
+                                }
+                            }
+                        }
+                        break;
+                    } else {
+                        any_direct_present = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if any_direct_present {
+            return None;
+        }
+        if let Some((parent_col, sub_path)) = self.json_string_parent_map.get(field) {
+            let vals = self
+                .batch
+                .column(parent_col)
+                .and_then(|c| c.as_str(row_idx))
+                .and_then(try_parse_json_container_str)
+                .map(|doc| {
+                    let expand = parent_col == "unmapped"
+                        || parent_col.starts_with("unmapped.")
+                        || parent_col == "ext"
+                        || parent_col.starts_with("ext.");
+                    extract_json_leaf_strings(&doc, sub_path, expand)
+                })
+                .unwrap_or_default();
+            if !vals.is_empty() || self.batch.column(UNMAPPED_TAIL_COLUMN).is_none() {
+                return Some((vals, None));
+            }
+        }
+        if let Some((arr_path, sub_path)) = self.array_json_string_leaf_map.get(field) {
+            if let Some(arr) = self.arrays.get(arr_path) {
+                let range = arr.row_leaf_range(row_idx);
+                let mut vals = Vec::new();
+                for abs in range {
+                    if arr.is_present(nano_spool::storage::dremel::PRIMITIVE_ELEM_LEAF, abs) {
+                        let raw = arr.get_value_as_string(
+                            nano_spool::storage::dremel::PRIMITIVE_ELEM_LEAF,
+                            abs,
+                        );
+                        if let Some(parsed) = try_parse_json_container_str(&raw) {
+                            vals.extend(extract_json_leaf_strings(&parsed, sub_path, false));
+                        }
+                    }
+                }
+                if !vals.is_empty() || self.batch.column(UNMAPPED_TAIL_COLUMN).is_none() {
+                    return Some((vals, None));
+                }
+            }
+        }
+        if let Some(tail_str) = self
+            .batch
+            .column(UNMAPPED_TAIL_COLUMN)
+            .and_then(|c| c.as_str(row_idx))
+        {
+            if tail_str.starts_with('{') {
+                if let Ok(tail_json) = serde_json::from_str::<Value>(tail_str) {
+                    for cand in &rf.candidates {
+                        let expand = cand.may_be_in_unmapped_tail
+                            || cand.physical_path == "unmapped"
+                            || cand.physical_path.starts_with("unmapped.")
+                            || cand.physical_path == "ext"
+                            || cand.physical_path.starts_with("ext.");
+                        let vals = if let Some(bare) = cand.physical_path.strip_prefix("unmapped.") {
+                            let mut v = extract_json_leaf_strings(&tail_json, bare, expand);
+                            if v.is_empty() {
+                                v = extract_json_leaf_strings(
+                                    &tail_json,
+                                    &cand.physical_path,
+                                    expand,
+                                );
+                            }
+                            v
+                        } else if let Some(sr) = tail_json.get("__spilled_root__") {
+                            extract_json_leaf_strings(sr, &cand.physical_path, expand)
+                        } else {
+                            Vec::new()
+                        };
+                        if !vals.is_empty() {
+                            let transformed: Vec<String> = vals
+                                .into_iter()
+                                .map(|e| cand.transform.apply(&e))
+                                .filter(|e| !e.is_empty())
+                                .collect();
+                            if !transformed.is_empty() {
+                                return Some((transformed, None));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn resolve_scalar(&self, logical_path: &str, row_idx: usize) -> String {
         if logical_path == "class_uid" || logical_path == "_class_uid" {
             return self.class_uid.to_string();
@@ -1534,29 +1770,32 @@ impl<'a> PushdownStripeView<'a> {
         if !raw.is_empty() {
             return raw;
         }
-        // Fallback into `unmapped_tail` for unshredded `unmapped.*` (including bare vendor
-        // fields whose compat candidates include `unmapped.<logical_path>`) and spilled `#513+`
-        // root cols.
-        if let Some(tail_str) = self.batch.column(UNMAPPED_TAIL_COLUMN).and_then(|c| c.as_str(row_idx)) {
-            if tail_str.starts_with('{') {
-                if let Ok(tail_json) = serde_json::from_str::<Value>(tail_str) {
-                    if let Some(v) = logical_path
-                        .strip_prefix("unmapped.")
-                        .and_then(|bare| json_get_path(&tail_json, bare))
-                        .or_else(|| {
-                            resolved.candidates.iter().find_map(|c| {
-                                c.physical_path
-                                    .strip_prefix("unmapped.")
-                                    .and_then(|bare| json_get_path(&tail_json, bare))
-                            })
-                        })
-                        .or_else(|| {
-                            tail_json
-                                .get("__spilled_root__")
-                                .and_then(|sr| json_get_path(sr, logical_path))
-                        })
-                    {
-                        return json_value_to_canonical_string(v);
+        if let Some((vals, _)) = self.resolve_json_or_unmapped_multi_values(logical_path, row_idx) {
+            return match vals.len() {
+                0 => String::new(),
+                1 => vals.into_iter().next().unwrap(),
+                _ => serde_json::to_string(&vals).unwrap_or_default(),
+            };
+        }
+        // Dynamic parent JSON-string fallback (even when `logical_path` wasn't pre-registered in `new`)
+        for cand in &resolved.candidates {
+            if let Some((parent, sub)) =
+                find_json_string_parent_col(&cand.physical_path, |p| self.batch.column(p).is_some())
+            {
+                if let Some(raw_parent) = self.batch.column(&parent).and_then(|c| c.as_str(row_idx))
+                {
+                    if let Some(parsed) = try_parse_json_container_str(raw_parent) {
+                        let expand = parent == "unmapped"
+                            || parent.starts_with("unmapped.")
+                            || parent == "ext"
+                            || parent.starts_with("ext.");
+                        let vals = extract_json_leaf_strings(&parsed, &sub, expand);
+                        if !vals.is_empty() {
+                            return match vals.len() {
+                                1 => vals.into_iter().next().unwrap(),
+                                _ => serde_json::to_string(&vals).unwrap_or_default(),
+                            };
+                        }
                     }
                 }
             }
@@ -1732,10 +1971,36 @@ impl StripeColumnView for PushdownStripeView<'_> {
 
     fn array_len(&self, array_path: &str, row_idx: usize) -> usize {
         let norm = normalize_array_path(array_path);
-        self.arrays
-            .get(norm)
-            .map(|a| a.row_leaf_range(row_idx).len())
-            .unwrap_or(0)
+        if let Some(a) = self.arrays.get(norm) {
+            return a.row_leaf_range(row_idx).len();
+        }
+        if CompatAdapter::is_bare_unmapped_fallback_eligible(norm) {
+            let u = format!("unmapped.{norm}");
+            if let Some(a) = self.arrays.get(&u) {
+                return a.row_leaf_range(row_idx).len();
+            }
+            if let Some(raw) = self.batch.column(&u).and_then(|c| c.as_str(row_idx)) {
+                if let Some(Value::Array(items)) = try_parse_json_container_str(raw) {
+                    return items.len();
+                }
+            }
+        }
+        if let Some(raw) = self.batch.column(norm).and_then(|c| c.as_str(row_idx)) {
+            if let Some(Value::Array(items)) = try_parse_json_container_str(raw) {
+                return items.len();
+            }
+        }
+        if let Some(tail_str) = self
+            .batch
+            .column(UNMAPPED_TAIL_COLUMN)
+            .and_then(|c| c.as_str(row_idx))
+        {
+            if let Some(tail_doc) = try_parse_json_container_str(tail_str) {
+                let target = norm.strip_prefix("unmapped.").unwrap_or(norm);
+                return extract_array_elems_owned(&tail_doc, target, None).len();
+            }
+        }
+        0
     }
 
     fn array_elem_value(
@@ -1746,20 +2011,81 @@ impl StripeColumnView for PushdownStripeView<'_> {
         sub_field: &str,
     ) -> String {
         let norm = normalize_array_path(array_path);
-        let Some(arr) = self.arrays.get(norm) else {
-            return String::new();
-        };
-        let range = arr.row_leaf_range(row_idx);
-        let abs_idx = range.start + elem_idx;
-        if abs_idx >= range.end {
-            return String::new();
+        let arr_opt = self.arrays.get(norm).or_else(|| {
+            CompatAdapter::is_bare_unmapped_fallback_eligible(norm)
+                .then(|| format!("unmapped.{norm}"))
+                .and_then(|u| self.arrays.get(&u))
+        });
+        if let Some(arr) = arr_opt {
+            let range = arr.row_leaf_range(row_idx);
+            let abs_idx = range.start + elem_idx;
+            if abs_idx >= range.end {
+                return String::new();
+            }
+            if !sub_field.is_empty()
+                && !arr.columns.contains_key(sub_field)
+                && arr
+                    .columns
+                    .contains_key(nano_spool::storage::dremel::PRIMITIVE_ELEM_LEAF)
+            {
+                let raw = arr.get_value_as_string(
+                    nano_spool::storage::dremel::PRIMITIVE_ELEM_LEAF,
+                    abs_idx,
+                );
+                if let Some(parsed) = try_parse_json_container_str(&raw) {
+                    let vals = extract_json_leaf_strings(&parsed, sub_field, false);
+                    return match vals.len() {
+                        0 => String::new(),
+                        1 => vals.into_iter().next().unwrap(),
+                        _ => serde_json::to_string(&vals).unwrap_or_default(),
+                    };
+                }
+                return String::new();
+            }
+            let leaf = if sub_field.is_empty() {
+                nano_spool::storage::dremel::PRIMITIVE_ELEM_LEAF
+            } else {
+                sub_field
+            };
+            return arr.get_value_as_string(leaf, abs_idx);
         }
-        let leaf = if sub_field.is_empty() {
-            nano_spool::storage::dremel::PRIMITIVE_ELEM_LEAF
-        } else {
-            sub_field
+        let extract_elem = |elem: &Value| -> String {
+            if sub_field.is_empty() {
+                json_value_to_canonical_string(elem)
+            } else {
+                let vals = extract_json_leaf_strings(elem, sub_field, false);
+                match vals.len() {
+                    0 => String::new(),
+                    1 => vals.into_iter().next().unwrap(),
+                    _ => serde_json::to_string(&vals).unwrap_or_default(),
+                }
+            }
         };
-        arr.get_value_as_string(leaf, abs_idx)
+        if CompatAdapter::is_bare_unmapped_fallback_eligible(norm) {
+            let u = format!("unmapped.{norm}");
+            if let Some(raw) = self.batch.column(&u).and_then(|c| c.as_str(row_idx)) {
+                if let Some(Value::Array(items)) = try_parse_json_container_str(raw) {
+                    return items.get(elem_idx).map(extract_elem).unwrap_or_default();
+                }
+            }
+        }
+        if let Some(raw) = self.batch.column(norm).and_then(|c| c.as_str(row_idx)) {
+            if let Some(Value::Array(items)) = try_parse_json_container_str(raw) {
+                return items.get(elem_idx).map(extract_elem).unwrap_or_default();
+            }
+        }
+        if let Some(tail_str) = self
+            .batch
+            .column(UNMAPPED_TAIL_COLUMN)
+            .and_then(|c| c.as_str(row_idx))
+        {
+            if let Some(tail_doc) = try_parse_json_container_str(tail_str) {
+                let target = norm.strip_prefix("unmapped.").unwrap_or(norm);
+                let elems = extract_array_elems_owned(&tail_doc, target, None);
+                return elems.get(elem_idx).map(extract_elem).unwrap_or_default();
+            }
+        }
+        String::new()
     }
 
     fn row_matches_keyword(&self, row_idx: usize, predicate: &dyn Fn(&str) -> bool) -> bool {
@@ -1816,29 +2142,50 @@ impl StripeColumnView for PushdownStripeView<'_> {
         row_idx: usize,
         op: &CompiledOp,
     ) -> Option<bool> {
-        let (arr_path, child_opt) = self.array_leaf_map.get(field)?;
-        let child = child_opt.as_deref()?;
-        let arr = self.arrays.get(arr_path)?;
-        let range = arr.row_leaf_range(row_idx);
-        if range.is_empty() {
+        if let Some((arr_path, child_opt)) = self.array_leaf_map.get(field) {
+            let child = child_opt.as_deref()?;
+            let arr = self.arrays.get(arr_path)?;
+            let range = arr.row_leaf_range(row_idx);
+            if range.is_empty() {
+                return Some(eval_compiled_op_ci_cidr(field, op, ""));
+            }
+            if matches!(op, CompiledOp::Neq(_)) {
+                for abs in range {
+                    let v = arr.get_value_as_string(child, abs);
+                    if !eval_compiled_op_ci_cidr(field, op, &v) {
+                        return Some(false);
+                    }
+                }
+                return Some(true);
+            }
+            for abs in range {
+                let v = arr.get_value_as_string(child, abs);
+                if eval_compiled_op_ci_cidr(field, op, &v) {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        let (vals, raw_opt) = self.resolve_json_or_unmapped_multi_values(field, row_idx)?;
+        if vals.is_empty() {
             return Some(eval_compiled_op_ci_cidr(field, op, ""));
         }
         if matches!(op, CompiledOp::Neq(_)) {
-            for abs in range {
-                let v = arr.get_value_as_string(child, abs);
-                if !eval_compiled_op_ci_cidr(field, op, &v) {
-                    return Some(false);
-                }
-            }
-            return Some(true);
+            let all_ok = vals
+                .iter()
+                .all(|v| eval_compiled_op_ci_cidr(field, op, v))
+                && raw_opt
+                    .as_deref()
+                    .is_none_or(|raw| eval_compiled_op_ci_cidr(field, op, raw));
+            return Some(all_ok);
         }
-        for abs in range {
-            let v = arr.get_value_as_string(child, abs);
-            if eval_compiled_op_ci_cidr(field, op, &v) {
-                return Some(true);
-            }
-        }
-        Some(false)
+        let any_ok = vals
+            .iter()
+            .any(|v| eval_compiled_op_ci_cidr(field, op, v))
+            || raw_opt
+                .as_deref()
+                .is_some_and(|raw| eval_compiled_op_ci_cidr(field, op, raw));
+        Some(any_ok)
     }
 }
 
@@ -1849,29 +2196,42 @@ impl CiStripeColumnView for PushdownStripeView<'_> {
         row_idx: usize,
         op: &CiOp,
     ) -> Option<bool> {
-        let (arr_path, child_opt) = self.array_leaf_map.get(field)?;
-        let child = child_opt.as_deref()?;
-        let arr = self.arrays.get(arr_path)?;
-        let range = arr.row_leaf_range(row_idx);
-        if range.is_empty() {
+        if let Some((arr_path, child_opt)) = self.array_leaf_map.get(field) {
+            let child = child_opt.as_deref()?;
+            let arr = self.arrays.get(arr_path)?;
+            let range = arr.row_leaf_range(row_idx);
+            if range.is_empty() {
+                return Some(op.eval_str(""));
+            }
+            if op.is_negated_neq() {
+                for abs in range {
+                    let v = arr.get_value_as_string(child, abs);
+                    if !op.eval_str(&v) {
+                        return Some(false);
+                    }
+                }
+                return Some(true);
+            }
+            for abs in range {
+                let v = arr.get_value_as_string(child, abs);
+                if op.eval_str(&v) {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        let (vals, raw_opt) = self.resolve_json_or_unmapped_multi_values(field, row_idx)?;
+        if vals.is_empty() {
             return Some(op.eval_str(""));
         }
         if op.is_negated_neq() {
-            for abs in range {
-                let v = arr.get_value_as_string(child, abs);
-                if !op.eval_str(&v) {
-                    return Some(false);
-                }
-            }
-            return Some(true);
+            let all_ok = vals.iter().all(|v| op.eval_str(v))
+                && raw_opt.as_deref().is_none_or(|raw| op.eval_str(raw));
+            return Some(all_ok);
         }
-        for abs in range {
-            let v = arr.get_value_as_string(child, abs);
-            if op.eval_str(&v) {
-                return Some(true);
-            }
-        }
-        Some(false)
+        let any_ok = vals.iter().any(|v| op.eval_str(v))
+            || raw_opt.as_deref().is_some_and(|raw| op.eval_str(raw));
+        Some(any_ok)
     }
 }
 
@@ -1992,8 +2352,18 @@ pub(super) fn push_physical_cols_for_logical(
     let res = CompatAdapter::resolve_field(logical, seg.ocsf_version(), seg.class_uid(), None);
     for p in res.physical_paths() {
         maybe_add(p);
+        if let Some((parent, _)) =
+            find_json_string_parent_col(p, |prefix| s_dir.columns.contains_key(prefix))
+        {
+            maybe_add(&parent);
+        }
     }
     maybe_add(logical);
+    if let Some((parent, _)) =
+        find_json_string_parent_col(logical, |prefix| s_dir.columns.contains_key(prefix))
+    {
+        maybe_add(&parent);
+    }
 }
 
 pub(super) fn push_array_paths_for_logical(
@@ -2005,10 +2375,28 @@ pub(super) fn push_array_paths_for_logical(
         out.insert(arr_path);
         return;
     }
+    if let Some((parent_arr, _)) = find_json_string_parent_col(logical, |prefix| {
+        s_dir
+            .arrays
+            .get(prefix)
+            .is_some_and(|d| d.columns.contains_key(nano_spool::storage::dremel::PRIMITIVE_ELEM_LEAF))
+    }) {
+        out.insert(parent_arr);
+        return;
+    }
     if CompatAdapter::is_bare_unmapped_fallback_eligible(logical) {
         let unmapped = format!("unmapped.{logical}");
         if let Some((arr_path, _)) = resolve_array_leaf_in_stripe(&unmapped, s_dir) {
             out.insert(arr_path);
+            return;
+        }
+        if let Some((parent_arr, _)) = find_json_string_parent_col(&unmapped, |prefix| {
+            s_dir.arrays.get(prefix).is_some_and(|d| {
+                d.columns
+                    .contains_key(nano_spool::storage::dremel::PRIMITIVE_ELEM_LEAF)
+            })
+        }) {
+            out.insert(parent_arr);
         }
     }
 }
@@ -2038,11 +2426,35 @@ pub(super) fn needs_unmapped_tail_for_logical(
     ) {
         return false;
     }
-    if s_dir.columns.contains_key(logical) || resolve_array_leaf_in_stripe(logical, s_dir).is_some()
+    if logical == "unmapped" {
+        return true;
+    }
+    let seg_may_spill = seg.may_have_spilled_root_columns();
+    if s_dir
+        .columns
+        .get(logical)
+        .is_some_and(|m| m.null_count == Some(0))
     {
         return false;
     }
+    if !seg_may_spill && resolve_array_leaf_in_stripe(logical, s_dir).is_some() {
+        return false;
+    }
     let res = CompatAdapter::resolve_field(logical, seg.ocsf_version(), seg.class_uid(), None);
+    let any_cand_all_non_null = res
+        .physical_paths()
+        .iter()
+        .any(|p| s_dir.columns.get(*p).is_some_and(|m| m.null_count == Some(0)));
+    if any_cand_all_non_null {
+        return false;
+    }
+    if seg_may_spill
+        || res.needs_unmapped_tail
+        || logical.starts_with("unmapped.")
+        || CompatAdapter::is_bare_unmapped_fallback_eligible(logical)
+    {
+        return true;
+    }
     !res.physical_paths()
         .iter()
         .any(|p| s_dir.columns.contains_key(*p))
@@ -2455,10 +2867,17 @@ pub(super) fn stream_cold_parquet_into_channel(
     let cold_cache = shared_cold_lru_cache(cold_cache_dir)
         .map_err(|e| format!("cold Parquet LRU cache open failed: {e}"))?;
 
-    let base_stages = if !select_all_fields && !needs_all_text {
+    let base_stages = if !select_all_fields {
         let mut proj: Vec<String> = needed_cols.iter().cloned().collect();
         if proj.is_empty() {
             proj.push("event_time_ms".to_string());
+        }
+        if needs_all_text
+            && !proj
+                .iter()
+                .any(|c| c == nano_spool::query::gear2_duckdb::ALL_TEXT_LEAVES_COL)
+        {
+            proj.push(nano_spool::query::gear2_duckdb::ALL_TEXT_LEAVES_COL.to_string());
         }
         vec![PipeStage::Table(proj)]
     } else {
@@ -2484,6 +2903,11 @@ pub(super) fn stream_cold_parquet_into_channel(
                 search: slice_filter,
                 stages: base_stages.clone(),
             });
+            if needs_all_text {
+                cold_plan
+                    .required_columns
+                    .insert(nano_spool::query::gear2_duckdb::ALL_TEXT_LEAVES_COL.to_string());
+            }
             cold_plan.time_range_hint = (
                 slice_lo.or(cold_plan.time_range_hint.0),
                 slice_hi.or(cold_plan.time_range_hint.1),
@@ -3207,29 +3631,46 @@ fn align_arrow_batch_to_schema(
     }
 
     if needs_all_text {
-        let mut leaves = Vec::with_capacity(n);
-        let text_cols: Vec<usize> = schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| {
-                !matches!(
-                    f.name().as_str(),
-                    "_id" | "event_time_ms" | "ingest_time_ms" | "_event_time_ms" | "_ingest_time_ms"
-                )
-            })
-            .map(|(i, _)| i)
-            .collect();
-        for r in 0..n {
-            let mut row_parts = Vec::new();
-            for &ci in &text_cols {
-                let s = arrow_cell_as_string(batch.column(ci).as_ref(), r);
-                if !s.is_empty() {
-                    row_parts.push(s);
-                }
+        let leaves = if let Ok(idx) =
+            schema.index_of(nano_spool::query::gear2_duckdb::ALL_TEXT_LEAVES_COL)
+        {
+            let src = batch.column(idx).as_ref();
+            let mut out = Vec::with_capacity(n);
+            for r in 0..n {
+                let s = arrow_cell_as_string(src, r);
+                out.push(if s.is_empty() { "[]".to_string() } else { s });
             }
-            leaves.push(row_parts.join(" "));
-        }
+            out
+        } else {
+            let mut out = Vec::with_capacity(n);
+            let text_cols: Vec<usize> = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    !matches!(
+                        f.name().as_str(),
+                        "_id"
+                            | "event_time_ms"
+                            | "ingest_time_ms"
+                            | "_event_time_ms"
+                            | "_ingest_time_ms"
+                    )
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for r in 0..n {
+                let mut row_parts = Vec::new();
+                for &ci in &text_cols {
+                    let s = arrow_cell_as_string(batch.column(ci).as_ref(), r);
+                    if !s.is_empty() {
+                        row_parts.push(s);
+                    }
+                }
+                out.push(serde_json::to_string(&row_parts).unwrap_or_else(|_| "[]".to_string()));
+            }
+            out
+        };
         bufs.push(("_all_text_leaves".to_string(), ColumnBuffer::Utf8(leaves)));
     }
 
@@ -4566,7 +5007,12 @@ fn hydrate_winning_rows_from_segments(
                         class_uid = val_to_i64(&val);
                     }
                     if is_non_empty_json(&val) {
-                        obj.insert(col_name.clone(), val);
+                        if col_name.contains("[]") {
+                            let norm = col_name.replace("[].", ".").replace("[]", "");
+                            obj.entry(norm).or_insert(val);
+                        } else {
+                            obj.insert(col_name.clone(), val);
+                        }
                     }
                 }
 
@@ -7979,9 +8425,9 @@ fn build_stripe_record_batch_with_row_addr(
     if needs_all_text {
         let mut builder =
             StringBuilder::with_capacity(hits.len(), hits.len().saturating_mul(64));
-        let mut row_buf = String::new();
+        let mut row_leaves: Vec<String> = Vec::new();
         for &r in hits {
-            row_buf.clear();
+            row_leaves.clear();
             let ri = r as usize;
             for (name, cdata) in &view.batch.columns {
                 if name == "_id" || name == "event_time_ms" || name == "ingest_time_ms" {
@@ -7990,31 +8436,45 @@ fn build_stripe_record_batch_with_row_addr(
                 if !cdata.is_present(ri) {
                     continue;
                 }
+                if name == UNMAPPED_TAIL_COLUMN || name == "_json_meta" {
+                    if let Some(raw) = cdata.as_str(ri) {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                            collect_json_leaf_values(&parsed, &mut row_leaves);
+                        } else if !raw.is_empty() {
+                            row_leaves.push(raw.to_string());
+                        }
+                    }
+                    continue;
+                }
                 if let Some(s) = cdata.as_str(ri) {
                     if !s.is_empty() {
-                        if !row_buf.is_empty() {
-                            row_buf.push(' ');
-                        }
-                        row_buf.push_str(s);
+                        row_leaves.push(s.to_string());
                     }
                 } else if let Some(ips) = cdata.as_ipv4() {
                     if let Some(&ip) = ips.get(ri) {
-                        if !row_buf.is_empty() {
-                            row_buf.push(' ');
-                        }
-                        row_buf.push_str(format_ipv4_buf(ip, &mut ip_buf));
+                        row_leaves.push(format_ipv4_buf(ip, &mut ip_buf).to_string());
                     }
                 } else {
                     let s = cdata.value_as_string(ri);
                     if !s.is_empty() {
-                        if !row_buf.is_empty() {
-                            row_buf.push(' ');
-                        }
-                        row_buf.push_str(&s);
+                        row_leaves.push(s);
                     }
                 }
             }
-            builder.append_value(&row_buf);
+            for arr in view.arrays.values() {
+                let range = arr.row_leaf_range(ri);
+                for leaf_idx in range {
+                    for leaf_col in arr.columns.keys() {
+                        let s = arr.get_value_as_string(leaf_col, leaf_idx);
+                        if !s.is_empty() {
+                            row_leaves.push(s);
+                        }
+                    }
+                }
+            }
+            let json_arr =
+                serde_json::to_string(&row_leaves).unwrap_or_else(|_| "[]".to_string());
+            builder.append_value(&json_arr);
         }
         fields.push(Field::new("_all_text_leaves".to_string(), DataType::Utf8, false));
         arrays.push(Arc::new(builder.finish()));
@@ -8025,50 +8485,13 @@ fn build_stripe_record_batch_with_row_addr(
         .map_err(|e| format!("failed building Arrow stripe batch: {e}"))
 }
 
-fn collect_json_path_array_leaves(val: &Value, parts: &[&str], out: &mut Vec<String>) {
-    if parts.is_empty() {
-        match val {
-            Value::Null => {}
-            Value::Array(items) => {
-                for it in items {
-                    let s = json_value_to_canonical_string(it);
-                    if !s.is_empty() {
-                        out.push(s);
-                    }
-                }
-            }
-            other => {
-                let s = json_value_to_canonical_string(other);
-                if !s.is_empty() {
-                    out.push(s);
-                }
-            }
-        }
-        return;
-    }
-    match val {
-        Value::Object(map) => {
-            if let Some(child) = map.get(parts[0]) {
-                collect_json_path_array_leaves(child, &parts[1..], out);
-            }
-        }
-        Value::Array(items) => {
-            for it in items {
-                collect_json_path_array_leaves(it, parts, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn extract_json_array_leaf_canonical(doc: &Value, path: &str) -> Option<String> {
     let clean = path.replace("[]", "");
-    let parts: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
+    if clean.is_empty() {
         return None;
     }
-    let mut vals = Vec::new();
-    collect_json_path_array_leaves(doc, &parts, &mut vals);
+    let vals =
+        CompatAdapter::extract_values_from_json(doc, &clean, OcsfVersion::V1_9, 0, None);
     match vals.len() {
         0 => None,
         1 => Some(vals.into_iter().next().unwrap()),
@@ -8085,9 +8508,26 @@ pub(super) fn build_cold_json_record_batch(
         Vec::with_capacity(col_specs.len() + usize::from(needs_all_text));
 
     for spec in col_specs {
-        let extract_val = |idx: usize| -> Option<&Value> {
+        let extract_val = |idx: usize| -> Option<Cow<'_, Value>> {
             let (doc, _, _, _, _) = &rows[idx];
-            doc.get(&spec.name).or_else(|| json_get_path(doc, &spec.name))
+            if let Some(v) = doc.get(&spec.name).or_else(|| json_get_path(doc, &spec.name)) {
+                if !v.is_null() && v.as_str() != Some("") {
+                    return Some(Cow::Borrowed(v));
+                }
+            }
+            let mut owned = extract_json_values_owned(doc, &spec.name);
+            if owned.is_empty() && CompatAdapter::is_bare_unmapped_fallback_eligible(&spec.name) {
+                owned = extract_json_values_owned(doc, &format!("unmapped.{}", spec.name));
+            }
+            let non_null: Vec<Value> = owned.into_iter().filter(|v| !v.is_null()).collect();
+            match non_null.len() {
+                0 => doc
+                    .get(&spec.name)
+                    .or_else(|| json_get_path(doc, &spec.name))
+                    .map(Cow::Borrowed),
+                1 => Some(Cow::Owned(non_null.into_iter().next().unwrap())),
+                _ => Some(Cow::Owned(Value::Array(non_null))),
+            }
         };
         let buf = match (&spec.dtype, spec.nullable) {
             (DataType::Int64, false) => {
@@ -8098,7 +8538,7 @@ pub(super) fn build_cold_json_record_batch(
                     } else if spec.name == "class_uid" {
                         *cls as i64
                     } else {
-                        extract_val(i).and_then(val_to_i64).unwrap_or(0)
+                        extract_val(i).as_deref().and_then(val_to_i64).unwrap_or(0)
                     };
                     v.push(n);
                 }
@@ -8107,28 +8547,28 @@ pub(super) fn build_cold_json_record_batch(
             (DataType::Int64, true) => {
                 let mut v = Vec::with_capacity(rows.len());
                 for i in 0..rows.len() {
-                    v.push(extract_val(i).and_then(val_to_i64));
+                    v.push(extract_val(i).as_deref().and_then(val_to_i64));
                 }
                 ColumnBuffer::OptInt64(v)
             }
             (DataType::UInt64, _) => {
                 let mut v = Vec::with_capacity(rows.len());
                 for i in 0..rows.len() {
-                    v.push(extract_val(i).and_then(val_to_u64));
+                    v.push(extract_val(i).as_deref().and_then(val_to_u64));
                 }
                 ColumnBuffer::OptUInt64(v)
             }
             (DataType::Float64, _) => {
                 let mut v = Vec::with_capacity(rows.len());
                 for i in 0..rows.len() {
-                    v.push(extract_val(i).and_then(val_to_f64));
+                    v.push(extract_val(i).as_deref().and_then(val_to_f64));
                 }
                 ColumnBuffer::OptFloat64(v)
             }
             (DataType::Boolean, _) => {
                 let mut v = Vec::with_capacity(rows.len());
                 for i in 0..rows.len() {
-                    v.push(extract_val(i).and_then(Value::as_bool));
+                    v.push(extract_val(i).as_deref().and_then(Value::as_bool));
                 }
                 ColumnBuffer::OptBool(v)
             }
@@ -8140,7 +8580,7 @@ pub(super) fn build_cold_json_record_batch(
                     } else if spec.name == "source_type" {
                         st.clone()
                     } else if let Some(val) = extract_val(i) {
-                        json_value_to_canonical_string(val)
+                        json_value_to_canonical_string(val.as_ref())
                     } else {
                         extract_json_array_leaf_canonical(doc, &spec.name).unwrap_or_default()
                     };
@@ -8154,13 +8594,45 @@ pub(super) fn build_cold_json_record_batch(
 
     if needs_all_text {
         let mut leaves = Vec::with_capacity(rows.len());
-        for (doc, _, _, _, _) in rows {
-            leaves.push(doc.to_string());
+        let mut row_leaves: Vec<String> = Vec::new();
+        for (doc, _, _, _, st) in rows {
+            row_leaves.clear();
+            collect_json_leaf_values(doc, &mut row_leaves);
+            if !st.is_empty() {
+                row_leaves.push(st.clone());
+            }
+            leaves.push(serde_json::to_string(&row_leaves).unwrap_or_else(|_| "[]".to_string()));
         }
         bufs.push(("_all_text_leaves".to_string(), ColumnBuffer::Utf8(leaves)));
     }
 
     build_arrow_batch(bufs).map_err(|e| format!("failed building cold Arrow batch: {e}"))
+}
+
+/// Extract scalar leaf values from a JSON document (strings, numbers, booleans) WITHOUT exposing
+/// JSON object keys, so `_all_text_leaves` matches per-leaf identically to Gear-1 and never
+/// produces cross-field glob matches or key-name false positives.
+fn collect_json_leaf_values(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::Null => {}
+        Value::String(s) => {
+            if !s.is_empty() {
+                out.push(s.clone());
+            }
+        }
+        Value::Bool(b) => out.push(if *b { "true".to_string() } else { "false".to_string() }),
+        Value::Number(n) => out.push(n.to_string()),
+        Value::Array(arr) => {
+            for item in arr {
+                collect_json_leaf_values(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_json_leaf_values(v, out);
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -8254,15 +8726,40 @@ impl SqlCompileState {
         self.cur_cols.iter().any(|c| c == col)
     }
 
-    pub(super) fn col_ref_sql(&self, col: &str) -> String {
+    pub(super) fn should_coalesce_action_with_activity_name(&self, col: &str) -> bool {
+        col == "action" && !self.derived_fields.contains("action") && self.has_col("activity_name")
+    }
+
+    pub(super) fn col_ref_sql_qualified(&self, col: &str, qualifier: Option<&str>) -> String {
+        let q_col = |name: &str| match qualifier {
+            Some(alias) => format!("{alias}.{}", quote_ident(name)),
+            None => quote_ident(name),
+        };
+        if self.should_coalesce_action_with_activity_name(col) {
+            let act_v = format!("COALESCE(CAST({} AS VARCHAR), '')", q_col("activity_name"));
+            if self.has_col("action") {
+                return format!(
+                    "COALESCE(NULLIF(CAST({} AS VARCHAR), ''), {act_v})",
+                    q_col("action")
+                );
+            }
+            return act_v;
+        }
         if self.has_col(col) {
-            quote_ident(col)
+            q_col(col)
         } else {
             "''".to_string()
         }
     }
 
+    pub(super) fn col_ref_sql(&self, col: &str) -> String {
+        self.col_ref_sql_qualified(col, None)
+    }
+
     pub(super) fn col_as_varchar_sql(&self, col: &str) -> String {
+        if self.should_coalesce_action_with_activity_name(col) {
+            return self.col_ref_sql(col);
+        }
         if !self.has_col(col) {
             return "''".to_string();
         }
@@ -8286,6 +8783,9 @@ impl SqlCompileState {
     }
 
     pub(super) fn col_non_empty_sql(&self, col: &str) -> String {
+        if self.should_coalesce_action_with_activity_name(col) {
+            return format!("NULLIF({}, '')", self.col_ref_sql(col));
+        }
         if !self.has_col(col) {
             return "CAST(NULL AS VARCHAR)".to_string();
         }
@@ -8358,6 +8858,18 @@ fn compile_duckdb_pipeline_paged(
         .iter()
         .map(|(k, dt)| (k.clone(), dtype_to_sql_val_type(dt)))
         .collect();
+    let mut array_leaf_cols = input_array_leaf_cols.clone();
+    for col in input_cols {
+        if cur_types.get(col).copied() == Some(SqlValType::Str)
+            && (col == "unmapped"
+                || col.starts_with("unmapped.")
+                || col == "ext"
+                || col.starts_with("ext.")
+                || CompatAdapter::is_bare_unmapped_fallback_eligible(col))
+        {
+            array_leaf_cols.insert(col.clone());
+        }
+    }
     let mut st = SqlCompileState {
         now_ms,
         start_ms,
@@ -8365,7 +8877,7 @@ fn compile_duckdb_pipeline_paged(
         class_uid_hint,
         cur_cols: input_cols.to_vec(),
         cur_types,
-        array_leaf_cols: input_array_leaf_cols.clone(),
+        array_leaf_cols,
         derived_fields: BTreeSet::new(),
         agg_alias_by_call: HashMap::new(),
         time_bucket_aliases: HashSet::new(),
@@ -8678,6 +9190,18 @@ where
                             st.cur_cols.push(a.field.clone());
                         }
                         st.cur_types.insert(a.field.clone(), out_ty);
+                        let is_alias_of_array_leaf = match &a.expression {
+                            EvalExpression::Field(src_f) => {
+                                let src_col = st.resolve_col(src_f);
+                                st.array_leaf_cols.contains(&src_col)
+                            }
+                            _ => false,
+                        };
+                        if is_alias_of_array_leaf {
+                            st.array_leaf_cols.insert(a.field.clone());
+                        } else {
+                            st.array_leaf_cols.remove(&a.field);
+                        }
                         st.derived_fields.insert(a.field.clone());
                         st.epoch_ms_cols.remove(&a.field);
                         let cols_sql: Vec<String> = proj.into_iter().map(|(_, s)| s).collect();
@@ -8895,7 +9419,7 @@ where
                 let mut next_epoch = HashSet::new();
                 for c in &st.cur_cols {
                     if let Some(new_name) = rename_map.get(c) {
-                        let expr = format!("{} AS {}", quote_ident(c), quote_ident(new_name));
+                        let expr = format!("{} AS {}", st.col_ref_sql(c), quote_ident(new_name));
                         if let Some(slot) = entries.iter_mut().find(|(n, _)| n == new_name) {
                             slot.1 = expr;
                         } else {
@@ -8926,6 +9450,18 @@ where
                         }
                     }
                 }
+                if let Some(new_name) = rename_map.get("action") {
+                    if !st.has_col("action") && st.should_coalesce_action_with_activity_name("action") {
+                        let expr = format!("{} AS {}", st.col_ref_sql("action"), quote_ident(new_name));
+                        if let Some(slot) = entries.iter_mut().find(|(n, _)| n == new_name) {
+                            slot.1 = expr;
+                        } else {
+                            entries.push((new_name.clone(), expr));
+                        }
+                        next_types.insert(new_name.clone(), SqlValType::Str);
+                        st.derived_fields.insert(new_name.clone());
+                    }
+                }
                 st.cur_cols = entries.iter().map(|(n, _)| n.clone()).collect();
                 st.cur_types = next_types;
                 st.array_leaf_cols = next_array_leaves;
@@ -8949,7 +9485,10 @@ where
                     }
                     let src = st.resolve_col(&tf.name);
                     let out_name = tf.alias.clone().unwrap_or_else(|| src.clone());
-                    let expr = if out_name != src || !st.has_col(&src) {
+                    let expr = if out_name != src
+                        || !st.has_col(&src)
+                        || st.should_coalesce_action_with_activity_name(&src)
+                    {
                         format!("{} AS {}", st.col_ref_sql(&src), quote_ident(&out_name))
                     } else {
                         quote_ident(&src)
@@ -9002,7 +9541,9 @@ where
                 let proj: Vec<String> = next_cols
                     .iter()
                     .map(|c| {
-                        if st.has_col(c) {
+                        if st.should_coalesce_action_with_activity_name(c) {
+                            format!("{} AS {}", st.col_ref_sql(c), quote_ident(c))
+                        } else if st.has_col(c) {
                             quote_ident(c)
                         } else {
                             format!("'' AS {}", quote_ident(c))
@@ -9824,8 +10365,13 @@ fn compile_stats_cte(
     aggregations: &[Aggregation],
     group_by: Option<&[String]>,
 ) -> Result<String, String> {
+    let resolved_gb: Vec<String> = group_by
+        .into_iter()
+        .flatten()
+        .map(|g| st.resolve_col(g))
+        .collect();
     let mut disambig = aggregations.to_vec();
-    Aggregation::disambiguate_default_aliases(&mut disambig);
+    Aggregation::disambiguate_default_aliases_against(&mut disambig, &resolved_gb);
 
     let mut group_specs: Vec<(String, String)> = Vec::new();
     let mut seen_gb: HashSet<String> = HashSet::new();
@@ -9844,7 +10390,13 @@ fn compile_stats_cte(
             }
             let out_name = resolved.clone();
             let q = quote_ident(&out_name);
-            if st.has_col(&resolved) {
+            if st.should_coalesce_action_with_activity_name(&resolved) {
+                let expr = st.col_ref_sql(&resolved);
+                proj.push(format!("{expr} AS {q}"));
+                group_exprs.push(expr.clone());
+                order_by.push(format!("{q} ASC NULLS LAST"));
+                group_specs.push((out_name.clone(), expr));
+            } else if st.has_col(&resolved) {
                 proj.push(q.clone());
                 group_exprs.push(q.clone());
                 order_by.push(format!("{q} ASC NULLS LAST"));
@@ -9978,7 +10530,13 @@ fn compile_timechart_cte(
             continue;
         }
         let q = quote_ident(&resolved);
-        if st.has_col(&resolved) {
+        if st.should_coalesce_action_with_activity_name(&resolved) {
+            let expr = st.col_ref_sql(&resolved);
+            proj.push(format!("{expr} AS {q}"));
+            group_by.push(expr.clone());
+            order_by.push(format!("{q} ASC NULLS LAST"));
+            group_specs.push((resolved.clone(), expr));
+        } else if st.has_col(&resolved) {
             proj.push(q.clone());
             group_by.push(q.clone());
             order_by.push(format!("{q} ASC NULLS LAST"));
@@ -10192,8 +10750,8 @@ fn compile_eventstats_cte(
     if eventstats_is_windowable(&disambig) {
         let partition_exprs: Vec<String> = resolved_gb
             .iter()
-            .filter(|g| st.has_col(g))
-            .map(|g| quote_ident(g))
+            .filter(|g| st.has_col(g) || st.should_coalesce_action_with_activity_name(g))
+            .map(|g| st.col_ref_sql(g))
             .collect();
         let over_clause = if partition_exprs.is_empty() {
             " OVER ()".to_string()
@@ -10235,7 +10793,9 @@ fn compile_eventstats_cte(
     let mut existing_gb: Vec<String> = Vec::new();
     let mut seen_gb: HashSet<String> = HashSet::new();
     for g in &resolved_gb {
-        if st.has_col(g) && seen_gb.insert(g.clone()) {
+        if (st.has_col(g) || st.should_coalesce_action_with_activity_name(g))
+            && seen_gb.insert(g.clone())
+        {
             existing_gb.push(g.clone());
         }
     }
@@ -10245,9 +10805,16 @@ fn compile_eventstats_cte(
     let mut gb_idents = Vec::with_capacity(existing_gb.len());
     for g in &existing_gb {
         let q = quote_ident(g);
-        agg_proj.push(q.clone());
-        gb_idents.push(q.clone());
-        group_specs.push((g.clone(), q));
+        if st.should_coalesce_action_with_activity_name(g) {
+            let expr = st.col_ref_sql(g);
+            agg_proj.push(format!("{expr} AS {q}"));
+            gb_idents.push(expr.clone());
+            group_specs.push((g.clone(), expr));
+        } else {
+            agg_proj.push(q.clone());
+            gb_idents.push(q.clone());
+            group_specs.push((g.clone(), q));
+        }
     }
 
     let target_aliases: Vec<String> = disambig.iter().map(|a| a.output_alias()).collect();
@@ -10338,7 +10905,8 @@ fn compile_eventstats_cte(
             .iter()
             .map(|g| {
                 let q = quote_ident(g);
-                format!("l.{q} IS NOT DISTINCT FROM r.{q}")
+                let l_expr = st.col_ref_sql_qualified(g, Some("l"));
+                format!("{l_expr} IS NOT DISTINCT FROM r.{q}")
             })
             .collect();
         Ok(format!(
@@ -10365,6 +10933,18 @@ fn compile_top_rare_cte(
     }
     let f_idents: Vec<String> = fields.iter().map(|f| quote_ident(f)).collect();
     let f_list = f_idents.join(", ");
+    let inner_proj: Vec<String> = fields
+        .iter()
+        .map(|f| {
+            let q = quote_ident(f);
+            if st.should_coalesce_action_with_activity_name(f) || !st.has_col(f) {
+                format!("{} AS {q}", st.col_ref_sql(f))
+            } else {
+                q
+            }
+        })
+        .collect();
+    let inner_gb: Vec<String> = fields.iter().map(|f| st.col_ref_sql(f)).collect();
     let dir = if is_rare { "ASC" } else { "DESC" };
     let mut order_by = vec![format!("\"count\" {dir}")];
     for fi in &f_idents {
@@ -10396,8 +10976,10 @@ fn compile_top_rare_cte(
 
     format!(
         "SELECT {outer_proj} FROM \
-         (SELECT {f_list}, CAST(COUNT(*) AS BIGINT) AS \"__tr_cnt\" FROM {prev_rel} GROUP BY {f_list}) AS \"_tr_agg\" \
+         (SELECT {}, CAST(COUNT(*) AS BIGINT) AS \"__tr_cnt\" FROM {prev_rel} GROUP BY {}) AS \"_tr_agg\" \
          ORDER BY {} LIMIT {limit}",
+        inner_proj.join(", "),
+        inner_gb.join(", "),
         order_by.join(", ")
     )
 }
@@ -10673,6 +11255,21 @@ fn concept_to_duckdb_sql(
             &CoreValue::String(String::new()),
         ),
     );
+    let unset_act_id = format!(
+        "({} OR {})",
+        compile_col_cmp_sql(
+            st,
+            "action_id",
+            Comparator::Eq,
+            &CoreValue::String("0".to_string()),
+        ),
+        compile_col_cmp_sql(
+            st,
+            "action_id",
+            Comparator::Eq,
+            &CoreValue::String(String::new()),
+        ),
+    );
     match concept {
         Concept::Blocked => {
             let disp_vals: Vec<String> = ["2", "3", "4", "6", "25", "26"]
@@ -10686,7 +11283,25 @@ fn concept_to_duckdb_sql(
                 Comparator::Eq,
                 &CoreValue::String("2".to_string()),
             );
-            Some(format!("({disp_in} OR ({unset_disp} AND {act_eq}))"))
+            let label_vals: Vec<String> = [
+                "deny",
+                "denied",
+                "block",
+                "blocked",
+                "drop",
+                "dropped",
+                "reject",
+                "rejected",
+                "prevented",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+            let act_text = compile_col_in_list_sql(st, "action", &label_vals);
+            let act_name = compile_col_in_list_sql(st, "activity_name", &label_vals);
+            Some(format!(
+                "({disp_in} OR ({unset_disp} AND {act_eq}) OR ({unset_disp} AND {unset_act_id} AND ({act_text} OR {act_name})))"
+            ))
         }
         Concept::Allowed => {
             let disp_vals: Vec<String> = ["1", "8"].into_iter().map(str::to_string).collect();
@@ -10697,7 +11312,22 @@ fn concept_to_duckdb_sql(
                 Comparator::Eq,
                 &CoreValue::String("1".to_string()),
             );
-            Some(format!("({disp_in} OR ({unset_disp} AND {act_eq}))"))
+            let label_vals: Vec<String> = [
+                "allow",
+                "allowed",
+                "permit",
+                "permitted",
+                "accept",
+                "accepted",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+            let act_text = compile_col_in_list_sql(st, "action", &label_vals);
+            let act_name = compile_col_in_list_sql(st, "activity_name", &label_vals);
+            Some(format!(
+                "({disp_in} OR ({unset_disp} AND {act_eq}) OR ({unset_disp} AND {unset_act_id} AND ({act_text} OR {act_name})))"
+            ))
         }
         _ => None,
     }
@@ -10732,11 +11362,42 @@ where
             let t = kw.trim().trim_matches('*');
             if t.is_empty() {
                 Ok("TRUE".to_string())
+            } else if t.contains(['*', '?']) {
+                let pat_lit = sql_string_lit(&keyword_glob_regex_pattern(t));
+                if st.has_col("_all_text_leaves") {
+                    Ok(format!(
+                        "COALESCE(list_bool_or(list_transform(CAST(from_json(\"_all_text_leaves\", '[\"VARCHAR\"]') AS VARCHAR[]), lambda s: nano_regex(s, {pat_lit}, true))), FALSE)"
+                    ))
+                } else {
+                    let checks: Vec<String> = st
+                        .cur_types
+                        .keys()
+                        .filter(|c| !c.starts_with("__nano_"))
+                        .map(|c| {
+                            format!(
+                                "nano_regex(COALESCE(CAST({} AS VARCHAR), ''), {pat_lit}, true)",
+                                quote_ident(c)
+                            )
+                        })
+                        .collect();
+                    if checks.is_empty() {
+                        Ok("FALSE".to_string())
+                    } else {
+                        Ok(format!("({})", checks.join(" OR ")))
+                    }
+                }
             } else if st.has_col("_all_text_leaves") {
-                Ok(format!(
-                    "contains(lower(\"_all_text_leaves\"), lower({}))",
-                    sql_string_lit(t)
-                ))
+                let lit = sql_string_lit(t);
+                let text_hit = format!(
+                    "COALESCE(list_bool_or(list_transform(CAST(from_json(\"_all_text_leaves\", '[\"VARCHAR\"]') AS VARCHAR[]), lambda s: contains(lower(s), lower({lit})))), FALSE)"
+                );
+                if uuid::Uuid::parse_str(t).is_ok() && st.has_col("_id") {
+                    Ok(format!(
+                        "(lower(COALESCE(CAST(\"_id\" AS VARCHAR), '')) = lower({lit}) OR {text_hit})"
+                    ))
+                } else {
+                    Ok(text_hit)
+                }
             } else {
                 // Carbon-13 P0-5: NEVER fail open to `TRUE` when `_all_text_leaves` has been
                 // projected away (e.g. after `| stats ... | where ...` or `| table ... | search`).
@@ -10973,23 +11634,80 @@ where
     }
 }
 
+fn is_epoch_ms_col(col: &str) -> bool {
+    matches!(
+        col,
+        "event_time_ms"
+            | "_event_time_ms"
+            | "ingest_time_ms"
+            | "_ingest_time_ms"
+            | "timestamp"
+            | "_time"
+            | "time"
+    )
+}
+
+fn parse_iso8601_epoch_ms(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t) {
+        return Some(dt.timestamp_millis());
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f") {
+        return Some(ndt.and_utc().timestamp_millis());
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(ndt.and_utc().timestamp_millis());
+    }
+    None
+}
+
 /// R3-a4-11: `IN (...)` uses the shared `=` rule (`duckdb_text_in_list_sql`), so `x IN (7, 8)`
 /// matches `"007"` and `7.0` as in every other engine (it was a text-only `lower(x) IN`).
 fn compile_col_in_list_sql(st: &SqlCompileState, col: &str, values: &[String]) -> String {
+    let normalized_owned: Option<Vec<String>> =
+        if is_epoch_ms_col(col) && st.col_type(col) == SqlValType::Int {
+            Some(
+                values
+                    .iter()
+                    .map(|v| {
+                        parse_iso8601_epoch_ms(v)
+                            .map(|ms| ms.to_string())
+                            .unwrap_or_else(|| v.clone())
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+    let eff_values: &[String] = normalized_owned.as_deref().unwrap_or(values);
     let lhs_v = format!("COALESCE({}, '')", st.col_as_varchar_sql(col));
-    if st.array_leaf_cols.contains(col) && st.has_col(col) {
-        let elem_pred = duckdb_text_in_list_sql("COALESCE(elem, '')", values);
-        let scalar_pred = duckdb_text_in_list_sql(&lhs_v, values);
+    let mut base = if st.array_leaf_cols.contains(col) && st.has_col(col) {
+        let elem_pred = duckdb_text_in_list_sql("COALESCE(elem, '')", eff_values);
+        let scalar_pred = duckdb_text_in_list_sql(&lhs_v, eff_values);
         format!(
             "(CASE \
                WHEN starts_with({lhs_v}, '[') AND suffix({lhs_v}, ']') AND TRY(json_type({lhs_v})) = 'ARRAY' \
-               THEN COALESCE(list_bool_or(list_transform(CAST(from_json({lhs_v}, '[\"VARCHAR\"]') AS VARCHAR[]), lambda elem: ({elem_pred}))), FALSE) \
+               THEN (COALESCE(list_bool_or(list_transform(COALESCE(TRY(CAST(from_json({lhs_v}, '[\"VARCHAR\"]') AS VARCHAR[])), CAST([] AS VARCHAR[])), lambda elem: ({elem_pred}))), FALSE) OR ({scalar_pred})) \
                ELSE ({scalar_pred}) \
              END)"
         )
     } else {
-        duckdb_text_in_list_sql(&lhs_v, values)
+        duckdb_text_in_list_sql(&lhs_v, eff_values)
+    };
+    let host_prefixes: Vec<String> = eff_values
+        .iter()
+        .filter(|v| super::adapter::short_hostname_equality_expands(col, v))
+        .map(|v| {
+            format!(
+                "starts_with(lower({lhs_v}), lower({}))",
+                sql_string_lit(&format!("{v}."))
+            )
+        })
+        .collect();
+    if !host_prefixes.is_empty() {
+        base = format!("({base} OR {})", host_prefixes.join(" OR "));
     }
+    base
 }
 
 fn compile_col_cmp_sql(
@@ -11001,6 +11719,18 @@ fn compile_col_cmp_sql(
     let lhs_sql = st.col_ref_sql(col);
     let lhs_ty = st.col_type(col);
     let ip_col = is_ip_field(col);
+    // Empirical RC-5b: when comparing an epoch-ms integer column (`event_time_ms`/`timestamp`)
+    // against an ISO-8601 string literal, parse the literal to epoch ms for exact `HUGEINT` cmp.
+    let epoch_val_owned: Option<CoreValue> = if is_epoch_ms_col(col) && lhs_ty == SqlValType::Int {
+        if let CoreValue::String(s) = value {
+            parse_iso8601_epoch_ms(s).map(|ms| CoreValue::String(ms.to_string()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let eff_value = epoch_val_owned.as_ref().unwrap_or(value);
     if st.array_leaf_cols.contains(col) && st.has_col(col) {
         let (pos_op, negated) = match op {
             Comparator::Ne => (Comparator::Eq, true),
@@ -11012,12 +11742,14 @@ fn compile_col_cmp_sql(
             other => (other, false),
         };
         let lhs_v = st.col_as_varchar_sql(col);
-        let elem_pred = compile_expr_cmp_value_sql_opt_ip("elem", SqlValType::Str, pos_op, value, ip_col);
-        let scalar_pred = compile_expr_cmp_value_sql_opt_ip(&lhs_sql, lhs_ty, pos_op, value, ip_col);
+        let elem_pred =
+            compile_expr_cmp_value_sql_opt_ip("elem", SqlValType::Str, pos_op, eff_value, ip_col);
+        let scalar_pred =
+            compile_expr_cmp_value_sql_opt_ip(&lhs_sql, lhs_ty, pos_op, eff_value, ip_col);
         let pos_sql = format!(
             "(CASE \
                WHEN starts_with({lhs_v}, '[') AND suffix({lhs_v}, ']') AND TRY(json_type({lhs_v})) = 'ARRAY' \
-               THEN COALESCE(list_bool_or(list_transform(CAST(from_json({lhs_v}, '[\"VARCHAR\"]') AS VARCHAR[]), lambda elem: ({elem_pred}))), FALSE) \
+               THEN (COALESCE(list_bool_or(list_transform(COALESCE(TRY(CAST(from_json({lhs_v}, '[\"VARCHAR\"]') AS VARCHAR[])), CAST([] AS VARCHAR[])), lambda elem: ({elem_pred}))), FALSE) OR ({scalar_pred})) \
                ELSE ({scalar_pred}) \
              END)"
         );
@@ -11027,7 +11759,31 @@ fn compile_col_cmp_sql(
             pos_sql
         };
     }
-    compile_expr_cmp_value_sql_opt_ip(&lhs_sql, lhs_ty, op, value, ip_col)
+    if matches!(op, Comparator::Eq | Comparator::Ne) {
+        if let CoreValue::String(s) = eff_value {
+            if super::adapter::short_hostname_equality_expands(col, s) {
+                let exact = compile_expr_cmp_value_sql_opt_ip(
+                    &lhs_sql,
+                    lhs_ty,
+                    Comparator::Eq,
+                    eff_value,
+                    ip_col,
+                );
+                let lhs_v = st.col_as_varchar_sql(col);
+                let fqdn = format!(
+                    "starts_with(lower({lhs_v}), lower({}))",
+                    sql_string_lit(&format!("{s}."))
+                );
+                let pos = format!("({exact} OR {fqdn})");
+                return if op == Comparator::Ne {
+                    format!("(NOT {pos})")
+                } else {
+                    pos
+                };
+            }
+        }
+    }
+    compile_expr_cmp_value_sql_opt_ip(&lhs_sql, lhs_ty, op, eff_value, ip_col)
 }
 
 fn compile_expr_cmp_value_sql(
@@ -11161,8 +11917,14 @@ fn compile_expr_cmp_value_sql_opt_ip(
             "(NOT {})",
             duckdb_text_compare_sql(&lhs_str, &CmpOp::RegexIgnoreCase, &format!("{}$", escape_regex_literal_text(&raw)))
         ),
-        Comparator::Like => format!("(({lhs_str}) ILIKE {})", sql_string_lit(&raw)),
-        Comparator::NotLike => format!("(NOT (({lhs_str}) ILIKE {}))", sql_string_lit(&raw)),
+        Comparator::Like => format!(
+            "(({lhs_str}) ILIKE {} ESCAPE '\\')",
+            sql_string_lit(&escape_duckdb_like_pattern(&raw))
+        ),
+        Comparator::NotLike => format!(
+            "(NOT (({lhs_str}) ILIKE {} ESCAPE '\\'))",
+            sql_string_lit(&escape_duckdb_like_pattern(&raw))
+        ),
     }
 }
 
@@ -11177,7 +11939,25 @@ fn compile_two_exprs_cmp_sql(
     let rhs_str = format!("COALESCE(CAST(({rhs_sql}) AS VARCHAR), '')");
     match op {
         Comparator::Eq | Comparator::Ne => {
-            let eq = if matches!(lhs_ty, SqlValType::Int | SqlValType::Float)
+            let eq = if lhs_ty == SqlValType::Int && rhs_ty == SqlValType::Int {
+                format!(
+                    "COALESCE((CAST(({lhs_sql}) AS HUGEINT) = CAST(({rhs_sql}) AS HUGEINT)), FALSE)"
+                )
+            } else if lhs_ty == SqlValType::Int && rhs_ty == SqlValType::Str {
+                format!(
+                    "(CASE WHEN ({lhs_sql}) IS NULL THEN FALSE \
+                      WHEN regexp_full_match(trim({rhs_str}), '[+-]?[0-9]+') AND TRY_CAST(trim({rhs_str}) AS HUGEINT) IS NOT NULL \
+                        THEN CAST(({lhs_sql}) AS HUGEINT) = TRY_CAST(trim({rhs_str}) AS HUGEINT) \
+                      ELSE COALESCE((CAST(({lhs_sql}) AS DOUBLE) = TRY_CAST(({rhs_sql}) AS DOUBLE)), FALSE) END)"
+                )
+            } else if lhs_ty == SqlValType::Str && rhs_ty == SqlValType::Int {
+                format!(
+                    "(CASE WHEN ({rhs_sql}) IS NULL THEN FALSE \
+                      WHEN regexp_full_match(trim({lhs_str}), '[+-]?[0-9]+') AND TRY_CAST(trim({lhs_str}) AS HUGEINT) IS NOT NULL \
+                        THEN TRY_CAST(trim({lhs_str}) AS HUGEINT) = CAST(({rhs_sql}) AS HUGEINT) \
+                      ELSE COALESCE((TRY_CAST(({lhs_sql}) AS DOUBLE) = CAST(({rhs_sql}) AS DOUBLE)), FALSE) END)"
+                )
+            } else if matches!(lhs_ty, SqlValType::Int | SqlValType::Float)
                 || matches!(rhs_ty, SqlValType::Int | SqlValType::Float)
             {
                 format!(
@@ -11206,6 +11986,20 @@ fn compile_two_exprs_cmp_sql(
                 format!(
                     "COALESCE((CAST(({lhs_sql}) AS HUGEINT) {sym} CAST(({rhs_sql}) AS HUGEINT)), FALSE)"
                 )
+            } else if lhs_ty == SqlValType::Int && rhs_ty == SqlValType::Str {
+                format!(
+                    "(CASE WHEN ({lhs_sql}) IS NULL THEN FALSE \
+                      WHEN regexp_full_match(trim({rhs_str}), '[+-]?[0-9]+') AND TRY_CAST(trim({rhs_str}) AS HUGEINT) IS NOT NULL \
+                        THEN CAST(({lhs_sql}) AS HUGEINT) {sym} TRY_CAST(trim({rhs_str}) AS HUGEINT) \
+                      ELSE COALESCE((CAST(({lhs_sql}) AS DOUBLE) {sym} TRY_CAST(({rhs_sql}) AS DOUBLE)), FALSE) END)"
+                )
+            } else if lhs_ty == SqlValType::Str && rhs_ty == SqlValType::Int {
+                format!(
+                    "(CASE WHEN ({rhs_sql}) IS NULL THEN FALSE \
+                      WHEN regexp_full_match(trim({lhs_str}), '[+-]?[0-9]+') AND TRY_CAST(trim({lhs_str}) AS HUGEINT) IS NOT NULL \
+                        THEN TRY_CAST(trim({lhs_str}) AS HUGEINT) {sym} CAST(({rhs_sql}) AS HUGEINT) \
+                      ELSE COALESCE((TRY_CAST(({lhs_sql}) AS DOUBLE) {sym} CAST(({rhs_sql}) AS DOUBLE)), FALSE) END)"
+                )
             } else if matches!(lhs_ty, SqlValType::Int | SqlValType::Float)
                 && matches!(rhs_ty, SqlValType::Int | SqlValType::Float)
             {
@@ -11219,10 +12013,10 @@ fn compile_two_exprs_cmp_sql(
         }
         Comparator::Contains => format!("contains(lower({lhs_str}), lower({rhs_str}))"),
         Comparator::NotContains => format!("(NOT contains(lower({lhs_str}), lower({rhs_str})))"),
-        Comparator::Like => format!("(({lhs_str}) ILIKE ({rhs_str}))"),
-        Comparator::NotLike => format!("(NOT (({lhs_str}) ILIKE ({rhs_str})))"),
-        Comparator::Regex => format!("regexp_matches(({lhs_str}), ({rhs_str}), 'is')"),
-        Comparator::NotRegex => format!("(NOT regexp_matches(({lhs_str}), ({rhs_str}), 'is'))"),
+        Comparator::Like => format!("nano_like(({lhs_str}), ({rhs_str}))"),
+        Comparator::NotLike => format!("(NOT nano_like(({lhs_str}), ({rhs_str})))"),
+        Comparator::Regex => format!("nano_regex(({lhs_str}), ({rhs_str}), true)"),
+        Comparator::NotRegex => format!("(NOT nano_regex(({lhs_str}), ({rhs_str}), true))"),
         Comparator::StartsWith => format!("starts_with(lower({lhs_str}), lower({rhs_str}))"),
         Comparator::NotStartsWith => {
             format!("(NOT starts_with(lower({lhs_str}), lower({rhs_str})))")
@@ -11380,6 +12174,26 @@ pub(super) fn eval_expr_to_duckdb_sql(
     Ok((sql, ty))
 }
 
+/// Coerce an expression into a DuckDB `VARCHAR[]` list for `mvindex`/`mvcount`/`mvjoin`/`mvfind`:
+/// native DuckDB `List` expressions pass through directly, while JSON-array `VARCHAR` columns
+/// (such as shredded `unmapped.*` primitive JSON arrays or multi-valued array leaves) decode
+/// dynamically via `from_json(col, '["VARCHAR"]')` when `starts_with(col, '[') AND TRY(json_type(col)) = 'ARRAY'`.
+fn mv_expr_as_varchar_list_sql(arr_sql: &str, ty: SqlValType) -> String {
+    if ty == SqlValType::List {
+        arr_sql.to_string()
+    } else {
+        let s = format!("COALESCE(CAST(({arr_sql}) AS VARCHAR), '')");
+        format!(
+            "(CASE \
+               WHEN {s} = '' THEN CAST([] AS VARCHAR[]) \
+               WHEN starts_with({s}, '[') AND TRY(json_type({s})) = 'ARRAY' \
+                 THEN COALESCE(TRY(CAST(from_json({s}, '[\"VARCHAR\"]') AS VARCHAR[])), [{s}]) \
+               ELSE [{s}] \
+             END)"
+        )
+    }
+}
+
 fn eval_expr_to_duckdb_sql_unbounded(
     st: &SqlCompileState,
     expr: &EvalExpression,
@@ -11406,7 +12220,23 @@ fn eval_expr_to_duckdb_sql_unbounded(
             CoreValue::Regex(p) => (sql_string_lit(p), SqlValType::Str),
             CoreValue::Interval(d, _) => (format!("{:?}", d.as_secs_f64()), SqlValType::Float),
         }),
-        EvalExpression::BinaryOp { left, op, right } => match op {
+        EvalExpression::BinaryOp { left, op, right } => {
+            compile_eval_binary_op_sql(st, left, op, right)
+        }
+        EvalExpression::FunctionCall { name, args } => {
+            compile_eval_funccall_sql(st, name, args)
+        }
+    }
+}
+
+#[inline(never)]
+fn compile_eval_binary_op_sql(
+    st: &SqlCompileState,
+    left: &EvalExpression,
+    op: &BinaryOperator,
+    right: &EvalExpression,
+) -> Result<(String, SqlValType), String> {
+    match op {
             BinaryOperator::Add => Ok((
                 format!(
                     "({} + {})",
@@ -11471,22 +12301,53 @@ fn eval_expr_to_duckdb_sql_unbounded(
                 ),
                 SqlValType::Bool,
             )),
-            BinaryOperator::Contains => Ok((
-                format!(
-                    "contains(lower({}), lower({}))",
-                    eval_expr_as_varchar_sql(st, left)?,
-                    eval_expr_as_varchar_sql(st, right)?
-                ),
-                SqlValType::Bool,
-            )),
-            BinaryOperator::Like => Ok((
-                format!(
-                    "(({}) ILIKE ({}))",
-                    eval_expr_as_varchar_sql(st, left)?,
-                    eval_expr_as_varchar_sql(st, right)?
-                ),
-                SqlValType::Bool,
-            )),
+            BinaryOperator::Contains => {
+                if let (EvalExpression::Field(f), EvalExpression::Literal(lit)) = (left, right) {
+                    let col = st.resolve_col(f);
+                    if st.array_leaf_cols.contains(&col) && st.has_col(&col) {
+                        return Ok((
+                            compile_col_cmp_sql(st, &col, Comparator::Contains, lit),
+                            SqlValType::Bool,
+                        ));
+                    }
+                }
+                Ok((
+                    format!(
+                        "contains(lower({}), lower({}))",
+                        eval_expr_as_varchar_sql(st, left)?,
+                        eval_expr_as_varchar_sql(st, right)?
+                    ),
+                    SqlValType::Bool,
+                ))
+            }
+            BinaryOperator::Like => {
+                if let (EvalExpression::Field(f), EvalExpression::Literal(lit)) = (left, right) {
+                    let col = st.resolve_col(f);
+                    if st.array_leaf_cols.contains(&col) && st.has_col(&col) {
+                        return Ok((
+                            compile_col_cmp_sql(st, &col, Comparator::Like, lit),
+                            SqlValType::Bool,
+                        ));
+                    }
+                }
+                let lhs_sql = eval_expr_as_varchar_sql(st, left)?;
+                match right {
+                    EvalExpression::Literal(CoreValue::String(s)) => {
+                        let pat_sql = sql_string_lit(&escape_duckdb_like_pattern(s));
+                        Ok((
+                            format!("(({lhs_sql}) ILIKE ({pat_sql}) ESCAPE '\\')"),
+                            SqlValType::Bool,
+                        ))
+                    }
+                    other => {
+                        let pat_sql = eval_expr_as_varchar_sql(st, other)?;
+                        Ok((
+                            format!("nano_like(({lhs_sql}), ({pat_sql}))"),
+                            SqlValType::Bool,
+                        ))
+                    }
+                }
+            }
             BinaryOperator::Eq
             | BinaryOperator::Ne
             | BinaryOperator::Lt
@@ -11502,14 +12363,182 @@ fn eval_expr_to_duckdb_sql_unbounded(
                     BinaryOperator::Gte => Comparator::Gte,
                     _ => unreachable!(),
                 };
+                if let (EvalExpression::Field(f), EvalExpression::Literal(lit)) = (left, right) {
+                    let col = st.resolve_col(f);
+                    if (st.array_leaf_cols.contains(&col) && st.has_col(&col))
+                        || (is_epoch_ms_col(&col)
+                            && st.col_type(&col) == SqlValType::Int
+                            && matches!(lit, CoreValue::String(s) if parse_iso8601_epoch_ms(s).is_some()))
+                    {
+                        return Ok((compile_col_cmp_sql(st, &col, cmp, lit), SqlValType::Bool));
+                    }
+                } else if let (EvalExpression::Literal(lit), EvalExpression::Field(f)) =
+                    (left, right)
+                {
+                    let col = st.resolve_col(f);
+                    if (st.array_leaf_cols.contains(&col) && st.has_col(&col))
+                        || (is_epoch_ms_col(&col)
+                            && st.col_type(&col) == SqlValType::Int
+                            && matches!(lit, CoreValue::String(s) if parse_iso8601_epoch_ms(s).is_some()))
+                    {
+                        let flipped = match cmp {
+                            Comparator::Lt => Comparator::Gt,
+                            Comparator::Lte => Comparator::Gte,
+                            Comparator::Gt => Comparator::Lt,
+                            Comparator::Gte => Comparator::Lte,
+                            other => other,
+                        };
+                        return Ok((compile_col_cmp_sql(st, &col, flipped, lit), SqlValType::Bool));
+                    }
+                }
                 let (ls, lt) = eval_expr_to_duckdb_sql(st, left)?;
                 let (rs, rt) = eval_expr_to_duckdb_sql(st, right)?;
                 Ok((compile_two_exprs_cmp_sql(&ls, lt, cmp, &rs, rt), SqlValType::Bool))
             }
+        }
+}
+
+#[inline(never)]
+fn compile_eval_funccall_sql(
+    st: &SqlCompileState,
+    name: &str,
+    args: &[EvalExpression],
+) -> Result<(String, SqlValType), String> {
+    let lname = name.to_ascii_lowercase();
+    if let Some(res) = compile_eval_math_and_cast_funccall_sql(st, &lname, args)? {
+        return Ok(res);
+    }
+    compile_eval_string_and_misc_funccall_sql(st, &lname, args)
+}
+
+#[inline(never)]
+fn compile_eval_math_and_cast_funccall_sql(
+    st: &SqlCompileState,
+    lname: &str,
+    args: &[EvalExpression],
+) -> Result<Option<(String, SqlValType)>, String> {
+    match lname {
+        "min" | "least" => {
+            if args.is_empty() {
+                return Err("min() requires at least 1 argument".to_string());
+            }
+            let items: Result<Vec<String>, String> = args
+                .iter()
+                .map(|a| eval_expr_as_double_sql(st, a))
+                .collect();
+            Ok(Some((format!("least({})", items?.join(", ")), SqlValType::Float)))
+        }
+        "max" | "greatest" => {
+            if args.is_empty() {
+                return Err("max() requires at least 1 argument".to_string());
+            }
+            let items: Result<Vec<String>, String> = args
+                .iter()
+                .map(|a| eval_expr_as_double_sql(st, a))
+                .collect();
+            Ok(Some((format!("greatest({})", items?.join(", ")), SqlValType::Float)))
+        }
+        "round" => match args.len() {
+            1 => Ok(Some((
+                format!("round({})", eval_expr_as_double_sql(st, &args[0])?),
+                SqlValType::Float,
+            ))),
+            2 => Ok(Some((
+                format!(
+                    "round({}, CAST({} AS INTEGER))",
+                    eval_expr_as_double_sql(st, &args[0])?,
+                    eval_expr_as_double_sql(st, &args[1])?
+                ),
+                SqlValType::Float,
+            ))),
+            _ => Err("round() requires 1 or 2 arguments".to_string()),
         },
-        EvalExpression::FunctionCall { name, args } => {
-            let lname = name.to_ascii_lowercase();
-            match lname.as_str() {
+        "abs" => {
+            let a = args.first().ok_or("abs() requires 1 argument")?;
+            Ok(Some((format!("abs({})", eval_expr_as_double_sql(st, a)?), SqlValType::Float)))
+        }
+        "floor" => {
+            let a = args.first().ok_or("floor() requires 1 argument")?;
+            Ok(Some((format!("floor({})", eval_expr_as_double_sql(st, a)?), SqlValType::Float)))
+        }
+        "ceil" | "ceiling" => {
+            let a = args.first().ok_or("ceil() requires 1 argument")?;
+            Ok(Some((format!("ceil({})", eval_expr_as_double_sql(st, a)?), SqlValType::Float)))
+        }
+        "sqrt" => {
+            let a = args.first().ok_or("sqrt() requires 1 argument")?;
+            let x = eval_expr_as_double_sql(st, a)?;
+            Ok(Some((
+                format!("(CASE WHEN ({x}) >= 0.0 THEN sqrt({x}) ELSE NULL END)"),
+                SqlValType::Float,
+            )))
+        }
+        "pow" | "power" => {
+            if args.len() != 2 {
+                return Err("pow() requires 2 arguments".to_string());
+            }
+            Ok(Some((
+                format!(
+                    "TRY(pow({}, {}))",
+                    eval_expr_as_double_sql(st, &args[0])?,
+                    eval_expr_as_double_sql(st, &args[1])?
+                ),
+                SqlValType::Float,
+            )))
+        }
+        "log" | "ln" => {
+            let a = args.first().ok_or("log() requires 1 argument")?;
+            let x = eval_expr_as_double_sql(st, a)?;
+            Ok(Some((
+                format!("(CASE WHEN ({x}) > 0.0 THEN ln({x}) ELSE NULL END)"),
+                SqlValType::Float,
+            )))
+        }
+        "log10" => {
+            let a = args.first().ok_or("log10() requires 1 argument")?;
+            let x = eval_expr_as_double_sql(st, a)?;
+            Ok(Some((
+                format!("(CASE WHEN ({x}) > 0.0 THEN log10({x}) ELSE NULL END)"),
+                SqlValType::Float,
+            )))
+        }
+        "tostring" | "to_string" => {
+            let a = args.first().ok_or("tostring() requires 1 argument")?;
+            Ok(Some((eval_expr_as_varchar_sql(st, a)?, SqlValType::Str)))
+        }
+        "tonumber" | "to_number" => {
+            let a = args.first().ok_or("tonumber() requires 1 argument")?;
+            Ok(Some((eval_expr_as_double_sql(st, a)?, SqlValType::Float)))
+        }
+        "tolong" | "toint" | "to_int" => {
+            let a = args.first().ok_or("tolong() requires 1 argument")?;
+            Ok(Some((
+                format!(
+                    "TRY_CAST(trunc(TRY_CAST(({}) AS DOUBLE)) AS BIGINT)",
+                    eval_expr_as_varchar_sql(st, a)?
+                ),
+                SqlValType::Int,
+            )))
+        }
+        "typeof" | "type" => {
+            let a = args.first().ok_or("typeof() requires 1 argument")?;
+            let (s, _) = eval_expr_to_duckdb_sql(st, a)?;
+            Ok(Some((format!("typeof({s})"), SqlValType::Str)))
+        }
+        "true" => Ok(Some(("TRUE".to_string(), SqlValType::Bool))),
+        "false" => Ok(Some(("FALSE".to_string(), SqlValType::Bool))),
+        "null" => Ok(Some(("NULL".to_string(), SqlValType::Str))),
+        _ => Ok(None),
+    }
+}
+
+#[inline(never)]
+fn compile_eval_string_and_misc_funccall_sql(
+    st: &SqlCompileState,
+    lname: &str,
+    args: &[EvalExpression],
+) -> Result<(String, SqlValType), String> {
+    match lname {
                 "lower" | "tolower" => {
                     let a = args.first().ok_or("lower() requires 1 argument")?;
                     Ok((format!("lower({})", eval_expr_as_varchar_sql(st, a)?), SqlValType::Str))
@@ -11629,12 +12658,13 @@ fn eval_expr_to_duckdb_sql_unbounded(
                     if args.len() < 2 {
                         return Err("mvindex() requires at least 2 arguments".to_string());
                     }
-                    let (arr_sql, _) = eval_expr_to_duckdb_sql(st, &args[0])?;
+                    let (arr_sql, ty) = eval_expr_to_duckdb_sql(st, &args[0])?;
+                    let list_sql = mv_expr_as_varchar_list_sql(&arr_sql, ty);
                     let idx_sql = format!("CAST({} AS BIGINT)", eval_expr_as_double_sql(st, &args[1])?);
                     // SPL mvindex is 0-based (negative counts from end); DuckDB list_extract is 1-based.
                     Ok((
                         format!(
-                            "COALESCE(list_extract(({arr_sql}), CASE WHEN ({idx_sql}) >= 0 THEN ({idx_sql}) + 1 ELSE len({arr_sql}) + ({idx_sql}) + 1 END), '')"
+                            "COALESCE(list_extract(({list_sql}), CASE WHEN ({idx_sql}) >= 0 THEN ({idx_sql}) + 1 ELSE len({list_sql}) + ({idx_sql}) + 1 END), '')"
                         ),
                         SqlValType::Str,
                     ))
@@ -11642,56 +12672,34 @@ fn eval_expr_to_duckdb_sql_unbounded(
                 "mvcount" => {
                     let a = args.first().ok_or("mvcount() requires 1 argument")?;
                     let (arr_sql, ty) = eval_expr_to_duckdb_sql(st, a)?;
-                    if ty == SqlValType::List {
-                        Ok((format!("CAST(len({arr_sql}) AS BIGINT)"), SqlValType::Int))
-                    } else {
-                        Ok((
-                            format!(
-                                "(CASE WHEN COALESCE(CAST(({arr_sql}) AS VARCHAR), '') = '' THEN 0 ELSE 1 END)"
-                            ),
-                            SqlValType::Int,
-                        ))
-                    }
+                    let list_sql = mv_expr_as_varchar_list_sql(&arr_sql, ty);
+                    Ok((format!("CAST(len({list_sql}) AS BIGINT)"), SqlValType::Int))
                 }
                 "mvjoin" => {
                     if args.len() != 2 {
                         return Err("mvjoin() requires 2 arguments".to_string());
                     }
                     let (arr_sql, ty) = eval_expr_to_duckdb_sql(st, &args[0])?;
+                    let list_sql = mv_expr_as_varchar_list_sql(&arr_sql, ty);
                     let sep = eval_expr_as_varchar_sql(st, &args[1])?;
-                    if ty == SqlValType::List {
-                        Ok((
-                            format!("COALESCE(array_to_string(({arr_sql}), {sep}), '')"),
-                            SqlValType::Str,
-                        ))
-                    } else {
-                        Ok((
-                            format!("COALESCE(CAST(({arr_sql}) AS VARCHAR), '')"),
-                            SqlValType::Str,
-                        ))
-                    }
+                    Ok((
+                        format!("COALESCE(array_to_string(({list_sql}), {sep}), '')"),
+                        SqlValType::Str,
+                    ))
                 }
                 "mvfind" => {
                     if args.len() != 2 {
                         return Err("mvfind() requires 2 arguments".to_string());
                     }
                     let (arr_sql, ty) = eval_expr_to_duckdb_sql(st, &args[0])?;
+                    let list_sql = mv_expr_as_varchar_list_sql(&arr_sql, ty);
                     let pat = eval_expr_as_varchar_sql(st, &args[1])?;
-                    if ty == SqlValType::List {
-                        Ok((
-                            format!(
-                                "(CAST(list_position(list_transform(({arr_sql}), lambda __mv_el: regexp_matches(COALESCE(CAST(__mv_el AS VARCHAR), ''), {pat})), TRUE) AS BIGINT) - 1)"
-                            ),
-                            SqlValType::Int,
-                        ))
-                    } else {
-                        Ok((
-                            format!(
-                                "(CASE WHEN regexp_matches(COALESCE(CAST(({arr_sql}) AS VARCHAR), ''), {pat}) THEN CAST(0 AS BIGINT) ELSE CAST(NULL AS BIGINT) END)"
-                            ),
-                            SqlValType::Int,
-                        ))
-                    }
+                    Ok((
+                        format!(
+                            "(CAST(list_position(list_transform(({list_sql}), lambda __mv_el: regexp_matches(COALESCE(CAST(__mv_el AS VARCHAR), ''), {pat})), TRUE) AS BIGINT) - 1)"
+                        ),
+                        SqlValType::Int,
+                    ))
                 }
                 "coalesce" | "nvl" => {
                     if args.is_empty() {
@@ -11851,15 +12859,23 @@ fn eval_expr_to_duckdb_sql_unbounded(
                     }
                     let s = eval_expr_as_varchar_sql(st, &args[0])?;
                     let pat = eval_expr_as_varchar_sql(st, &args[1])?;
-                    Ok((format!("regexp_matches({s}, {pat})"), SqlValType::Bool))
+                    Ok((format!("nano_regex({s}, {pat}, false)"), SqlValType::Bool))
                 }
                 "like" => {
                     if args.len() != 2 {
                         return Err("like() requires 2 arguments".to_string());
                     }
                     let s = eval_expr_as_varchar_sql(st, &args[0])?;
-                    let pat = eval_expr_as_varchar_sql(st, &args[1])?;
-                    Ok((format!("(({s}) ILIKE ({pat}))"), SqlValType::Bool))
+                    match &args[1] {
+                        EvalExpression::Literal(CoreValue::String(raw)) => {
+                            let pat = sql_string_lit(&escape_duckdb_like_pattern(raw));
+                            Ok((format!("(({s}) ILIKE ({pat}) ESCAPE '\\')"), SqlValType::Bool))
+                        }
+                        other => {
+                            let pat = eval_expr_as_varchar_sql(st, other)?;
+                            Ok((format!("nano_like(({s}), ({pat}))"), SqlValType::Bool))
+                        }
+                    }
                 }
                 "is_private_ip" | "isprivateip" | "is_rfc1918" => {
                     let a = args.first().ok_or("is_rfc1918() requires 1 argument")?;
@@ -11869,14 +12885,7 @@ fn eval_expr_to_duckdb_sql_unbounded(
                 "is_public_ip" | "ispublicip" => {
                     let a = args.first().ok_or("is_public_ip() requires 1 argument")?;
                     let ip = eval_expr_as_varchar_sql(st, a)?;
-                    Ok((
-                        format!(
-                            "(({} = 4) AND NOT {} AND NOT regexp_matches(trim({ip}), '^(169\\.254\\.|0\\.)'))",
-                            duckdb_ip_version_sql(&ip),
-                            duckdb_is_rfc1918_sql(&ip)
-                        ),
-                        SqlValType::Bool,
-                    ))
+                    Ok((duckdb_is_public_ip_sql(&ip), SqlValType::Bool))
                 }
                 "is_loopback" => {
                     let a = args.first().ok_or("is_loopback() requires 1 argument")?;
@@ -12018,113 +13027,6 @@ fn eval_expr_to_duckdb_sql_unbounded(
                     let s = eval_expr_as_varchar_sql(st, a)?;
                     Ok((duckdb_urldecode_sql(&s), SqlValType::Str))
                 }
-                "min" | "least" => {
-                    if args.is_empty() {
-                        return Err("min() requires at least 1 argument".to_string());
-                    }
-                    let items: Result<Vec<String>, String> = args
-                        .iter()
-                        .map(|a| eval_expr_as_double_sql(st, a))
-                        .collect();
-                    Ok((format!("least({})", items?.join(", ")), SqlValType::Float))
-                }
-                "max" | "greatest" => {
-                    if args.is_empty() {
-                        return Err("max() requires at least 1 argument".to_string());
-                    }
-                    let items: Result<Vec<String>, String> = args
-                        .iter()
-                        .map(|a| eval_expr_as_double_sql(st, a))
-                        .collect();
-                    Ok((format!("greatest({})", items?.join(", ")), SqlValType::Float))
-                }
-                "round" => match args.len() {
-                    1 => Ok((
-                        format!("round({})", eval_expr_as_double_sql(st, &args[0])?),
-                        SqlValType::Float,
-                    )),
-                    2 => Ok((
-                        format!(
-                            "round({}, CAST({} AS INTEGER))",
-                            eval_expr_as_double_sql(st, &args[0])?,
-                            eval_expr_as_double_sql(st, &args[1])?
-                        ),
-                        SqlValType::Float,
-                    )),
-                    _ => Err("round() requires 1 or 2 arguments".to_string()),
-                },
-                "abs" => {
-                    let a = args.first().ok_or("abs() requires 1 argument")?;
-                    Ok((format!("abs({})", eval_expr_as_double_sql(st, a)?), SqlValType::Float))
-                }
-                "floor" => {
-                    let a = args.first().ok_or("floor() requires 1 argument")?;
-                    Ok((format!("floor({})", eval_expr_as_double_sql(st, a)?), SqlValType::Float))
-                }
-                "ceil" | "ceiling" => {
-                    let a = args.first().ok_or("ceil() requires 1 argument")?;
-                    Ok((format!("ceil({})", eval_expr_as_double_sql(st, a)?), SqlValType::Float))
-                }
-                "sqrt" => {
-                    let a = args.first().ok_or("sqrt() requires 1 argument")?;
-                    let x = eval_expr_as_double_sql(st, a)?;
-                    Ok((
-                        format!("(CASE WHEN ({x}) >= 0.0 THEN sqrt({x}) ELSE NULL END)"),
-                        SqlValType::Float,
-                    ))
-                }
-                "pow" | "power" => {
-                    if args.len() != 2 {
-                        return Err("pow() requires 2 arguments".to_string());
-                    }
-                    Ok((
-                        format!(
-                            "TRY(pow({}, {}))",
-                            eval_expr_as_double_sql(st, &args[0])?,
-                            eval_expr_as_double_sql(st, &args[1])?
-                        ),
-                        SqlValType::Float,
-                    ))
-                }
-                "log" | "ln" => {
-                    let a = args.first().ok_or("log() requires 1 argument")?;
-                    let x = eval_expr_as_double_sql(st, a)?;
-                    Ok((
-                        format!("(CASE WHEN ({x}) > 0.0 THEN ln({x}) ELSE NULL END)"),
-                        SqlValType::Float,
-                    ))
-                }
-                "log10" => {
-                    let a = args.first().ok_or("log10() requires 1 argument")?;
-                    let x = eval_expr_as_double_sql(st, a)?;
-                    Ok((
-                        format!("(CASE WHEN ({x}) > 0.0 THEN log10({x}) ELSE NULL END)"),
-                        SqlValType::Float,
-                    ))
-                }
-                "tostring" | "to_string" => {
-                    let a = args.first().ok_or("tostring() requires 1 argument")?;
-                    Ok((eval_expr_as_varchar_sql(st, a)?, SqlValType::Str))
-                }
-                "tonumber" | "to_number" => {
-                    let a = args.first().ok_or("tonumber() requires 1 argument")?;
-                    Ok((eval_expr_as_double_sql(st, a)?, SqlValType::Float))
-                }
-                "tolong" | "toint" | "to_int" => {
-                    let a = args.first().ok_or("tolong() requires 1 argument")?;
-                    Ok((
-                        format!(
-                            "TRY_CAST(trunc(TRY_CAST(({}) AS DOUBLE)) AS BIGINT)",
-                            eval_expr_as_varchar_sql(st, a)?
-                        ),
-                        SqlValType::Int,
-                    ))
-                }
-                "typeof" | "type" => {
-                    let a = args.first().ok_or("typeof() requires 1 argument")?;
-                    let (s, _) = eval_expr_to_duckdb_sql(st, a)?;
-                    Ok((format!("typeof({s})"), SqlValType::Str))
-                }
                 "now" => Ok((format!("{:?}", (st.now_ms as f64) / 1000.0), SqlValType::Float)),
                 "date_trunc" | "datetrunc" => {
                     if args.len() != 2 {
@@ -12196,13 +13098,8 @@ fn eval_expr_to_duckdb_sql_unbounded(
                     let fmt = eval_expr_as_varchar_sql(st, &args[1])?;
                     Ok((format!("epoch(TRY(strptime({s}, {fmt})))"), SqlValType::Float))
                 }
-                "true" => Ok(("TRUE".to_string(), SqlValType::Bool)),
-                "false" => Ok(("FALSE".to_string(), SqlValType::Bool)),
-                "null" => Ok(("NULL".to_string(), SqlValType::Str)),
                 other => Err(format!("Function `{other}()` not supported in DuckDB pushdown")),
             }
-        }
-    }
 }
 
 // ============================================================================
@@ -12422,7 +13319,12 @@ fn arrow_batches_to_json_rows_with_array_leaves_and_drops(
                         class_uid = val_to_i64(&val);
                     }
                     if is_non_empty_json(&val) {
-                        obj.insert(name.clone(), val);
+                        if name.contains("[]") {
+                            let norm = name.replace("[].", ".").replace("[]", "");
+                            obj.entry(norm).or_insert(val);
+                        } else {
+                            obj.insert(name.clone(), val);
+                        }
                     }
                 }
                 if let Some(ref tail_str) = unmapped_tail_raw {
@@ -12492,7 +13394,21 @@ fn arrow_batches_to_json_rows_with_array_leaves_and_drops(
 /// Result column list for aggregated (non-raw) rows: the internal `_time_bucket_ms` bucket key
 /// is replaced by the RFC3339 `_time` column the rows carry instead (NAN-6140).
 pub(super) fn result_column_names(col_names: Vec<String>, is_raw_events: bool) -> Vec<String> {
-    if is_raw_events || !col_names.iter().any(|c| c == "_time_bucket_ms") {
+    if is_raw_events {
+        let mut out = Vec::with_capacity(col_names.len());
+        for c in col_names {
+            let mapped = if c.contains("[]") {
+                c.replace("[].", ".").replace("[]", "")
+            } else {
+                c
+            };
+            if !out.contains(&mapped) {
+                out.push(mapped);
+            }
+        }
+        return out;
+    }
+    if !col_names.iter().any(|c| c == "_time_bucket_ms") {
         return col_names;
     }
     let has_time = col_names.iter().any(|c| c == "_time");
@@ -12657,7 +13573,9 @@ fn core_value_to_str(v: &CoreValue) -> String {
     match v {
         CoreValue::String(s) => s.clone(),
         CoreValue::Number(n) => {
-            if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
+            if let Some(exact) = super::adapter::exact_int_literal(*n) {
+                exact
+            } else if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
                 (*n as i64).to_string()
             } else {
                 n.to_string()
@@ -12671,8 +13589,8 @@ fn core_value_to_str(v: &CoreValue) -> String {
 }
 
 fn glob_to_regex(glob: &str) -> String {
-    let mut re = String::with_capacity(glob.len() + 8);
-    re.push('^');
+    let mut re = String::with_capacity(glob.len() + 12);
+    re.push_str("(?s)^");
     for ch in glob.chars() {
         match ch {
             '*' => re.push_str(".*"),
@@ -19006,5 +19924,667 @@ mod tests {
             "downstream table stage must project derived custom_renamed: {}",
             compiled.sql
         );
+    }
+
+    #[test]
+    fn regression_duckdb_pushdown_unmapped_prim_array_eval_alias_mv_and_cold_json_batch() {
+        fn extract_cmds(q: &nanosiem_core::query::Query) -> Vec<Command> {
+            match q {
+                nanosiem_core::query::Query::Search(_) => Vec::new(),
+                nanosiem_core::query::Query::Piped { source, command } => {
+                    let mut cmds = extract_cmds(source);
+                    cmds.push(command.clone());
+                    cmds
+                }
+            }
+        }
+        let initial_cols = vec![
+            "event_time_ms".to_string(),
+            "unmapped.user_groups".to_string(),
+            "unmapped".to_string(),
+        ];
+        let mut initial_types = HashMap::new();
+        initial_types.insert("event_time_ms".to_string(), DataType::Int64);
+        initial_types.insert("unmapped.user_groups".to_string(), DataType::Utf8);
+        initial_types.insert("unmapped".to_string(), DataType::Utf8);
+
+        // 1. `| eval x=1 | where unmapped.user_groups="system:masters"` and `| eval g=unmapped.user_groups | where g="system:masters"`
+        //    AND `mvcount(unmapped.user_groups)` / `mvindex` / `mvjoin` / `mvfind` MUST decode JSON-array VARCHAR!
+        for npl in [
+            r#"* | eval x=1 | where unmapped.user_groups="system:masters""#,
+            r#"* | eval g=unmapped.user_groups | where g="system:masters""#,
+            r#"* | eval ok = if(unmapped.user_groups = "system:masters", 1, 0), cnt = mvcount(unmapped.user_groups), first = mvindex(unmapped.user_groups, 0), joined = mvjoin(unmapped.user_groups, "|"), idx = mvfind(unmapped.user_groups, "masters") | where ok = 1"#,
+        ] {
+            let q = nanosiem_core::query::parse_query(npl).unwrap();
+            let cmds = extract_cmds(&q);
+            let compiled = compile_duckdb_pipeline_with_opts(
+                "base_rel",
+                &initial_cols,
+                &initial_types,
+                &HashSet::new(),
+                &cmds,
+                1_765_000_000_000,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap_or_else(|e| panic!("failed to compile `{npl}`: {e}"));
+            assert!(
+                compiled.sql.contains("from_json(") && compiled.sql.contains("json_type("),
+                "DuckDB SQL for `{npl}` must dynamically decode JSON-array VARCHAR columns, got:\n{}",
+                compiled.sql
+            );
+        }
+
+        // 2. `build_cold_json_record_batch` falls back to `extract_json_values_owned` when
+        //    `json_get_path` returns None (e.g. JSON-encoded string inside `unmapped.authorization_info`).
+        let specs = vec![
+            ScanColSpec {
+                name: "authorization_info.permission".to_string(),
+                dtype: DataType::Utf8,
+                nullable: true,
+                is_array_leaf: false,
+            },
+            ScanColSpec {
+                name: "unmapped.req.user".to_string(),
+                dtype: DataType::Utf8,
+                nullable: true,
+                is_array_leaf: false,
+            },
+        ];
+        let rows = vec![(
+            serde_json::json!({
+                "unmapped": {
+                    "authorization_info": "[{\"granted\":true,\"permission\":\"compute.firewalls.delete\"}]",
+                    "req": "{\"user\":\"bob\"}"
+                }
+            }),
+            "id-1".to_string(),
+            1_765_000_000_000i64,
+            6003u32,
+            "gcp_audit".to_string(),
+        )];
+        let batch = build_cold_json_record_batch(&rows, &specs, false).unwrap();
+        let perm_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let user_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(perm_col.value(0), "compute.firewalls.delete");
+        assert_eq!(user_col.value(0), "bob");
+    }
+
+    #[tokio::test]
+    async fn rc3_ws2_e2e_rc1_rc4_rc5_rc6_rc10_and_duckdb_pushdown_parity() {
+        use crate::nano_ocsf::NanoOcsfBackend;
+        use chrono::{DateTime, Duration, Utc};
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::search::{SearchRequest, TimeRangeInput};
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_rc3_ws2_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let now = Utc::now();
+        let base_ms = (now - Duration::minutes(10)).timestamp_millis();
+        let ts_iso = DateTime::<Utc>::from_timestamp_millis(base_ms)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+        let id_cloud = mint_uuidv8(base_ms, 6003, 1, 1);
+        let id_cloud_str = uuid::Uuid::from_bytes(id_cloud).to_string();
+        let id_fw = mint_uuidv8(base_ms + 1_000, 4001, 2, 2);
+        let id_edr = mint_uuidv8(base_ms + 2_000, 2004, 3, 3);
+        let id_proc = mint_uuidv8(base_ms + 3_000, 1007, 4, 4);
+
+        let recs_6003 = vec![OcsfRecord {
+            id: id_cloud,
+            event_time_ms: base_ms,
+            ingest_time_ms: base_ms,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "aws_cloudtrail".into(),
+            wire_bytes: 1024,
+            payload: json!({
+                "class_uid": 6003,
+                "metadata": { "uid": "ct-vendor-evt-98765" },
+                "device": { "hostname": "ws-fin-011.corp.local" },
+                "src_endpoint": { "ip": "10.1.2.3", "hostname": "ws-fin-011.corp.local" },
+                "unmapped": {
+                    "big_id": 9_007_199_254_740_993i64,
+                    "count": 42,
+                    "MixedCaseKey": "ExactCaseVal"
+                },
+                "message": "line1\nsecret_multiline_token\nline3"
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+
+        let recs_4001 = vec![OcsfRecord {
+            id: id_fw,
+            event_time_ms: base_ms + 1_000,
+            ingest_time_ms: base_ms + 1_000,
+            class_uid: 4001,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 2,
+            source_type: "palo_alto".into(),
+            wire_bytes: 1024,
+            payload: json!({
+                "class_uid": 4001,
+                "action": "Denied",
+                "activity_name": "Traffic",
+                "src_endpoint": { "ip": "10.2.3.4" },
+                "url": { "url_string": "https://evil.example/dropper" },
+                "unmapped": {
+                    "big_id": 9_007_199_254_740_992i64,
+                    "count": 42
+                },
+                "process": { "cmd_line": "*" }
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+
+        let recs_2004 = vec![OcsfRecord {
+            id: id_edr,
+            event_time_ms: base_ms + 2_000,
+            ingest_time_ms: base_ms + 2_000,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 3,
+            source_type: "crowdstrike_fdr".into(),
+            wire_bytes: 1024,
+            payload: json!({
+                "class_uid": 2004,
+                "evidences": [
+                    {
+                        "file": {
+                            "hashes": [
+                                { "algorithm_id": 3, "value": "rc6_nested_sha256_deadbeef" }
+                            ]
+                        }
+                    }
+                ],
+                "actor": {
+                    "process": {
+                        "name": "winword.exe",
+                        "cmd_line": r"C:\Windows\System32\svc_worker.exe",
+                        "pid": 4242
+                    }
+                }
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+
+        let recs_1007 = vec![OcsfRecord {
+            id: id_proc,
+            event_time_ms: base_ms + 3_000,
+            ingest_time_ms: base_ms + 3_000,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 4,
+            source_type: "windows_sysmon".into(),
+            wire_bytes: 1024,
+            payload: json!({
+                "class_uid": 1007,
+                "activity_name": "process_create",
+                "process": {
+                    "name": "PowerShell_ISE.exe",
+                    "cmd_line": r"C:\Windows\System32\svcxworker.exe",
+                    "parent_process": { "name": "explorer.exe" }
+                }
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+
+        for (seg_name, recs) in [
+            ("seg_6003", recs_6003),
+            ("seg_4001", recs_4001),
+            ("seg_2004", recs_2004),
+            ("seg_1007", recs_1007),
+        ] {
+            let fname = format!("{seg_name}.seg");
+            let (meta, _) = write_segment_atomic_with_sidecar(
+                dir.join(&fname),
+                recs,
+                WriterConfig {
+                    segment_id: seg_name.into(),
+                    tenant_id: "default".into(),
+                    ..WriterConfig::default()
+                },
+            )
+            .unwrap();
+            coord
+                .commit_segment(ManifestSegmentEntry::from_meta(&meta, fname, "l0"), None)
+                .unwrap();
+        }
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(now - Duration::hours(1), now + Duration::minutes(5));
+        let scope = ScopeSet::unrestricted();
+        let run = |q: String| {
+            let backend = Arc::clone(&backend);
+            let tr = tr.clone();
+            let scope = scope.clone();
+            async move {
+                backend
+                    .execute_search(
+                        &SearchRequest {
+                            query: q.clone(),
+                            time_range: tr,
+                            limit: Some(50),
+                            offset: Some(0),
+                            include_sql: Some(true),
+                            skip_histogram: true,
+                            skip_field_stats: true,
+                            use_cache: false,
+                            table_view: true,
+                            request_id: None,
+                            async_mode: false,
+                            priority: None,
+                            dataset: None,
+                        },
+                        &scope,
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("query `{q}` failed: {e}"))
+            }
+        };
+
+        // 1. Empirical RC-1: `id` matches BOTH displayed UUIDv8 `_id` AND vendor `metadata.uid`,
+        //    plus bare UUID keyword matches `_id`!
+        assert_eq!(run(format!(r#"id="{id_cloud_str}""#)).await.results.len(), 1);
+        assert_eq!(run(r#"id="ct-vendor-evt-98765""#.into()).await.results.len(), 1);
+        assert_eq!(run(format!(r#""{id_cloud_str}""#)).await.results.len(), 1);
+
+        // 2. Empirical RC-4: native OCSF `action="Denied"` & `action="Den*"` & `stats by action`
+        //    work alongside legacy `activity_name="process_create"`.
+        assert_eq!(run(r#"action="Denied""#.into()).await.results.len(), 1);
+        assert_eq!(run(r#"action="Den*""#.into()).await.results.len(), 1);
+        assert_eq!(run(r#"action="process_create""#.into()).await.results.len(), 1);
+        let r_act_stats = run(r#"action="Denied" OR action="process_create" | stats count by action"#.into()).await;
+        assert_eq!(r_act_stats.results.len(), 2, "stats by action must preserve both native action and legacy activity_name: {:?}", r_act_stats.results);
+
+        // 3. Empirical RC-5a: exact 64-bit `HUGEINT` comparison distinguishes 2^53+1 vs 2^53 in Gear-2 DuckDB!
+        let r_big = run(
+            r#"* | eval tag="g2" | where unmapped.big_id == 9007199254740993 AND typeof(tag) == "VARCHAR""#
+                .into(),
+        )
+        .await;
+        assert_eq!(
+            r_big.results.len(),
+            1,
+            "Gear-2 DuckDB HUGEINT must distinguish 9007199254740993 from 9007199254740992 (sql={:?})",
+            r_big.generated_sql
+        );
+
+        // 4. Empirical RC-5b: ISO-8601 string comparison against `timestamp` in Gear-2 DuckDB `| where`!
+        let r_ts = run(format!(
+            r#"* | eval tag="g2" | where timestamp == "{ts_iso}" AND typeof(tag) == "VARCHAR""#
+        ))
+        .await;
+        assert_eq!(
+            r_ts.results.len(),
+            1,
+            "Gear-2 DuckDB `| where timestamp == <ISO-8601>` must match exact row (sql={:?})",
+            r_ts.generated_sql
+        );
+
+        // 5. Empirical RC-6 & RC-5c: `*` UI row has ZERO `[]` keys, and `evidences.file.hashes.value`
+        //    matches in Gear-1, Gear-2 DuckDB `| where`, and Gear-2 DuckDB `| stats by`!
+        let r_all_2004 = run("class_uid=2004".into()).await;
+        assert_eq!(r_all_2004.results.len(), 1);
+        assert!(
+            !r_all_2004.results[0]
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|k| k.contains("[]")),
+            "UI row must not leak literal [] keys: {:?}",
+            r_all_2004.results[0]
+        );
+        assert_eq!(
+            run(r#"evidences.file.hashes.value="rc6_nested_sha256_deadbeef""#.into())
+                .await
+                .results
+                .len(),
+            1
+        );
+        let r_rc5c_where = run(
+            r#"class_uid=2004 | eval tag="g2" | where evidences.file.hashes.value == "rc6_nested_sha256_deadbeef" AND typeof(tag) == "VARCHAR""#
+                .into(),
+        )
+        .await;
+        assert_eq!(
+            r_rc5c_where.results.len(),
+            1,
+            "Gear-2 DuckDB `| where evidences.file.hashes.value` must match (sql={:?})",
+            r_rc5c_where.generated_sql
+        );
+        let r_rc5c_stats = run(
+            r#"class_uid=2004 | eval tag="g2" | where typeof(tag) == "VARCHAR" | stats count by evidences.file.hashes.value"#
+                .into(),
+        )
+        .await;
+        assert_eq!(
+            r_rc5c_stats.results.len(),
+            1,
+            "Gear-2 DuckDB `| stats by evidences.file.hashes.value` must group cleanly"
+        );
+
+        // 6. Empirical RC-10: `stats count by unmapped.count` & `stats count by count` (Gear-1 & Gear-2).
+        let r_cnt_by_cnt = run(
+            r#"unmapped.count=42 | eval count = unmapped.count | stats count by count"#.into(),
+        )
+        .await;
+        assert_eq!(r_cnt_by_cnt.results.len(), 1);
+        assert_eq!(r_cnt_by_cnt.results[0]["count"], json!("42"));
+        assert_eq!(r_cnt_by_cnt.results[0]["count()"], json!(2));
+
+        // 7. Parent process / class-split aliases, case-insensitive OCSF, P0-4 IN exact literal,
+        //    P0-3 multiline glob, P0-6 DuckDB LIKE ESCAPE '\', short-hostname, bare interior wildcard,
+        //    and case-insensitive `match()` in Gear-2 DuckDB!
+        assert_eq!(run(r#"parent_process_name="winword.exe""#.into()).await.results.len(), 1);
+        assert_eq!(run(r#"process_name="winword.exe""#.into()).await.results.len(), 1);
+        assert_eq!(run(r#"url="https://evil.example/dropper""#.into()).await.results.len(), 1);
+        assert_eq!(run(r#"SRC_IP="10.1.2.3""#.into()).await.results.len(), 1);
+        assert_eq!(run(r#"unmapped.MixedCaseKey="ExactCaseVal""#.into()).await.results.len(), 1);
+        assert_eq!(run(r#"process.cmd_line IN ("*")"#.into()).await.results.len(), 1);
+        assert_eq!(run(r#"message="*secret_multiline_token*""#.into()).await.results.len(), 1);
+        assert_eq!(run(r#"device.hostname="ws-fin-011""#.into()).await.results.len(), 1);
+        assert_eq!(run(r#"powershell*.exe"#.into()).await.results.len(), 1);
+        let r_g2_like_match_ci = run(
+            r#"* | eval tag="g2" | where like(actor.process.cmd_line, "C:\Windows\System32\svc\_%") AND match(actor.process.name, "(?i)WINWORD\\.EXE") AND typeof(tag) == "VARCHAR""#
+                .into(),
+        )
+        .await;
+        assert_eq!(
+            r_g2_like_match_ci.results.len(),
+            1,
+            "Gear-2 DuckDB LIKE ESCAPE '\\' + match(?i) must match exactly 1 row (sql={:?})",
+            r_g2_like_match_ci.generated_sql
+        );
+        // `match()` without `(?i)` is case-sensitive (matching ClickHouse & docs).
+        let r_g2_match_cs = run(
+            r#"* | eval tag="g2" | where match(actor.process.name, "WINWORD\\.EXE") AND typeof(tag) == "VARCHAR""#
+                .into(),
+        )
+        .await;
+        assert_eq!(
+            r_g2_match_cs.results.len(),
+            0,
+            "Gear-2 DuckDB match() must be case-sensitive unless (?i) is specified"
+        );
+
+        // 8. Fable P1-1 regression: Gear-2 glob keyword MUST NOT match across unrelated fields
+        //    on the same row (`device.hostname="ws-fin-011.corp.local"` + `metadata.uid="ct-vendor-evt-98765"`),
+        //    and `NOT <cross-field glob>` must retain all 4 events (0% FN)!
+        let r_cross_glob = run(
+            r#"* | eval tag="g2" | where typeof(tag) == "VARCHAR" AND ws-fin-011*98765"#.into(),
+        )
+        .await;
+        assert_eq!(
+            r_cross_glob.results.len(),
+            0,
+            "Gear-2 DuckDB glob keyword must NOT span across unrelated fields (sql={:?})",
+            r_cross_glob.generated_sql
+        );
+        let r_not_cross_glob = run(
+            r#"* | eval tag="g2" | where typeof(tag) == "VARCHAR" AND NOT ws-fin-011*98765"#.into(),
+        )
+        .await;
+        assert_eq!(
+            r_not_cross_glob.results.len(),
+            4,
+            "Gear-2 DuckDB NOT <cross-field glob> must not drop real rows (sql={:?})",
+            r_not_cross_glob.generated_sql
+        );
+
+        // 9. Fable P1-2 regression: Gear-2 DuckDB coalesces `action` with `activity_name` in
+        //    `stats by action`, `table action`, `eval a=action`, and `where action=...` after `eval`,
+        //    while respecting explicit user `eval action=...` overrides!
+        let r_g2_act_stats = run(
+            r#"* | eval tag="g2" | where typeof(tag) == "VARCHAR" | stats count by action"#.into(),
+        )
+        .await;
+        let g2_act_buckets: Vec<String> = r_g2_act_stats
+            .results
+            .iter()
+            .filter_map(|r| r.get("action").and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        assert!(
+            g2_act_buckets.iter().any(|a| a == "Denied")
+                && g2_act_buckets.iter().any(|a| a == "process_create"),
+            "Gear-2 DuckDB `stats by action` must keep both native action and legacy activity_name: {:?}",
+            r_g2_act_stats.results
+        );
+        let r_g2_act_where = run(
+            r#"* | eval tag="g2" | where action == "process_create" AND typeof(tag) == "VARCHAR""#
+                .into(),
+        )
+        .await;
+        assert_eq!(
+            r_g2_act_where.results.len(),
+            1,
+            "Gear-2 DuckDB `where action == \"process_create\"` after eval must coalesce activity_name (sql={:?})",
+            r_g2_act_where.generated_sql
+        );
+        let r_g2_act_eval = run(
+            r#"* | eval a=action, tag="g2" | where a == "process_create" AND typeof(tag) == "VARCHAR" | table action, a"#
+                .into(),
+        )
+        .await;
+        assert_eq!(r_g2_act_eval.results.len(), 1);
+        assert_eq!(r_g2_act_eval.results[0]["action"], json!("process_create"));
+        assert_eq!(r_g2_act_eval.results[0]["a"], json!("process_create"));
+        let r_g2_act_override = run(
+            r#"* | eval action="user_override", tag="g2" | where typeof(tag) == "VARCHAR" | stats count by action"#
+                .into(),
+        )
+        .await;
+        assert_eq!(r_g2_act_override.results.len(), 1);
+        assert_eq!(r_g2_act_override.results[0]["action"], json!("user_override"));
+
+        // 10. Fable P2-1 regression: dynamic/computed `like()` pattern with Windows backslashes
+        //     and trailing backslash works via `nano_like` without runtime error!
+        let r_g2_dyn_like = run(
+            r#"* | eval p="C:\Windows\System32\svc\_%", tag="g2" | where like(actor.process.cmd_line, p) AND typeof(tag) == "VARCHAR""#
+                .into(),
+        )
+        .await;
+        assert_eq!(
+            r_g2_dyn_like.results.len(),
+            1,
+            "Gear-2 DuckDB computed like() pattern with Windows backslashes must match (sql={:?})",
+            r_g2_dyn_like.generated_sql
+        );
+        let r_g2_trailing_bs_like = run(
+            r#"* | eval p="C:\Windows\", tag="g2" | where like(actor.process.cmd_line, p) AND typeof(tag) == "VARCHAR""#
+                .into(),
+        )
+        .await;
+        assert_eq!(
+            r_g2_trailing_bs_like.results.len(),
+            0,
+            "Gear-2 DuckDB computed like() with trailing backslash must not crash"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rc3_ws2_cold_parquet_all_text_leaves_preserves_raw_json_strings_and_isolates_arrays() {
+        use crate::nano_ocsf::adapter::compile_core_query;
+        use nano_spool::query::gear2_duckdb::export_records_to_parquet_bytes;
+        use nano_spool::storage::object_store::{ColdTierProvider, InMemoryObjectStore, ObjectStore};
+        use sha2::{Digest, Sha256};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rc3_ws2_cold_leaves_{}",
+            uuid::Uuid::now_v7()
+        ));
+        let scratch = tmp_dir.join("scratch");
+        let cache_dir = tmp_dir.join("cold_cache");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let base_ms: i64 = 1_760_200_000_000;
+        let test_tenant = format!("rc3-cold-leaves-{}", uuid::Uuid::now_v7());
+        let recs = vec![nano_spool::types::OcsfRecord {
+            id: nano_spool::types::mint_uuidv8(base_ms, 2004, 7, 1),
+            event_time_ms: base_ms,
+            ingest_time_ms: base_ms,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_9,
+            source_type_id: 7,
+            source_type: "aws_cloudtrail".to_string(),
+            payload: serde_json::json!({
+                "class_uid": 2004,
+                "message": r#"{"eventName":"ConsoleLogin","who":"bob"}"#,
+                "evidences": [
+                    { "file": { "name": "notes.exe" } },
+                    { "file": { "name": "stub.dll" } }
+                ]
+            }),
+            wire_bytes: 256,
+            matched_rule_ids: Vec::new(),
+        }];
+        let pq = export_records_to_parquet_bytes(
+            &recs,
+            &test_tenant,
+            &["message".into()],
+            &scratch,
+        )
+        .unwrap();
+        let store = Arc::new(InMemoryObjectStore::new());
+        let store_dyn: Arc<dyn ObjectStore> = store.clone();
+        store.put("cold/leaves.parquet", &pq).unwrap();
+        let cold_ref = ColdSegmentRef {
+            segment_id: "c-leaves".into(),
+            object_key: "cold/leaves.parquet".into(),
+            object_uri: "s3://bucket/cold/leaves.parquet".into(),
+            provider: ColdTierProvider::S3,
+            class_uid: 2004,
+            ocsf_version: OcsfVersion::V1_9,
+            min_event_time_ms: base_ms,
+            max_event_time_ms: base_ms,
+            row_count: 1,
+            raw_wire_bytes: pq.len() as u64,
+            bytes: pq.len() as u64,
+            source_type_ids: vec![7],
+            source_type_names: BTreeMap::from([(7, "aws_cloudtrail".into())]),
+            source_type_counts: BTreeMap::from([(7, 1)]),
+            tenant_ids: vec![test_tenant.clone()],
+            sha256: Sha256::digest(&pq)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            tiered_at_ms: base_ms + 5_000,
+            trailer_sha256: None,
+        };
+
+        let now_ms = base_ms + 60_000;
+        let mut rbac = RbacScope::unrestricted();
+        rbac.tenant_id = Some(test_tenant);
+        let scope = ScopeSet::unrestricted();
+
+        fn extract_cmds(q: &nanosiem_core::query::Query) -> Vec<Command> {
+            match q {
+                nanosiem_core::query::Query::Search(_) => Vec::new(),
+                nanosiem_core::query::Query::Piped { source, command } => {
+                    let mut cmds = extract_cmds(source);
+                    cmds.push(command.clone());
+                    cmds
+                }
+            }
+        }
+
+        let run_cold = |q: &str| -> Vec<serde_json::Value> {
+            let comp = compile_core_query(q, None, now_ms).unwrap();
+            let stages = if !comp.duckdb_stages.is_empty() {
+                comp.duckdb_stages.clone()
+            } else {
+                extract_cmds(&nanosiem_core::query::parse_query(q).unwrap())
+            };
+            assert!(!stages.is_empty(), "expected DuckDB pushdown stages for {q}");
+            let out = execute_duckdb_pushdown_with_telemetry(
+                &comp.plan.scan_filter,
+                &stages,
+                &[],
+                std::slice::from_ref(&cold_ref),
+                Some(&store_dyn),
+                Some(cache_dir.as_path()),
+                &rbac,
+                &scope,
+                DuckDbConfig::default(),
+                now_ms,
+                None,
+                None,
+                comp.class_uid_hint,
+                false,
+                false,
+                100,
+                None,
+                SearchLane::Interactive,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("cold pushdown failed for {q}: {e}"));
+            out.rows
+        };
+
+        // 1. select_all_fields == true (`* | eval x=1 | search ...`):
+        // Raw JSON string in `message` MUST remain intact (keys + punctuation searchable!).
+        assert_eq!(run_cold(r#"* | eval x=1 | search ConsoleLogin"#).len(), 1);
+        assert_eq!(run_cold(r#"* | eval x=1 | search eventName"#).len(), 1);
+        assert_eq!(
+            run_cold(r#"* | eval x=1 | search '"eventName":"ConsoleLogin"'"#).len(),
+            1
+        );
+        assert_eq!(run_cold(r#"* | eval x=1 | search eventName*bob"#).len(), 1);
+        assert_eq!(run_cold(r#"* | eval x=1 | search NOT eventName"#).len(), 0);
+        assert_eq!(run_cold(r#"* | eval x=1 | search aws_cloudtrail"#).len(), 1);
+
+        // Real array-of-objects (`evidences`) MUST match per-leaf WITHOUT JSON key leakage or
+        // cross-element sibling bleed!
+        assert_eq!(run_cold(r#"* | eval x=1 | search notes.exe"#).len(), 1);
+        assert_eq!(run_cold(r#"* | eval x=1 | search notes*stub"#).len(), 0);
+        assert_eq!(run_cold(r#"* | eval x=1 | search evidences"#).len(), 0);
+
+        // 2. select_all_fields == false (`* | eval x=1 | search ... | stats count`):
+        // Narrow projection path MUST also preserve `_all_text_leaves` from original JSON payload!
+        let stats_hit = run_cold(r#"* | eval x=1 | search '"eventName":"ConsoleLogin"' | stats count"#);
+        assert_eq!(stats_hit.len(), 1);
+        assert_eq!(stats_hit[0]["count"], serde_json::json!(1));
+
+        let stats_bleed = run_cold(r#"* | eval x=1 | search notes*stub | stats count"#);
+        assert!(
+            stats_bleed.is_empty() || stats_bleed[0]["count"] == serde_json::json!(0),
+            "narrow cold projection must not bleed across array siblings: {stats_bleed:?}"
+        );
+
+        let stats_key = run_cold(r#"* | eval x=1 | search evidences | stats count"#);
+        assert!(
+            stats_key.is_empty() || stats_key[0]["count"] == serde_json::json!(0),
+            "narrow cold projection must not leak JSON object keys: {stats_key:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

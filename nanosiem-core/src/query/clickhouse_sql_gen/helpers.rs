@@ -20,14 +20,44 @@ use super::EXPLICIT_COLUMNS_SET;
 /// `optimize_aggregation_in_order` are disabled — GROUP BY scrambles the output
 /// order anyway, so maintaining order during scan/aggregation wastes I/O and CPU.
 /// Timechart keeps both enabled because temporal bucket ordering matters.
+/// Whether ClickHouse's query cache (`use_query_cache=1`) is safe to enable for
+/// this query window. ClickHouse caches empty (`0`-row) responses unconditionally,
+/// so enabling `use_query_cache=1` on a live/unsettled window (`end > now - 5m`)
+/// poisons subsequent searches with stale zero-hit answers while telemetry is
+/// still arriving. Restrict it to historical settled windows (`NAN-3809`).
+pub(crate) fn is_clickhouse_query_cache_eligible(
+    use_cache: bool,
+    window_end: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    use_cache && crate::search::settled_reuse::is_settled_end(window_end, now)
+}
+
 pub(crate) fn generate_settings(
     use_cache: bool,
+    window_end: chrono::DateTime<chrono::Utc>,
+    has_selective_indexed_eq: bool,
+    is_non_timechart_aggregation: bool,
+) -> String {
+    generate_settings_at(
+        use_cache,
+        window_end,
+        chrono::Utc::now(),
+        has_selective_indexed_eq,
+        is_non_timechart_aggregation,
+    )
+}
+
+pub(crate) fn generate_settings_at(
+    use_cache: bool,
+    window_end: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
     has_selective_indexed_eq: bool,
     is_non_timechart_aggregation: bool,
 ) -> String {
     let read_in_order = if has_selective_indexed_eq || is_non_timechart_aggregation { 0 } else { 1 };
     let agg_in_order = if is_non_timechart_aggregation { 0 } else { 1 };
-    if use_cache {
+    if is_clickhouse_query_cache_eligible(use_cache, window_end, now) {
         format!(
             "SETTINGS max_threads=16, max_execution_time=300, optimize_read_in_order={}, optimize_aggregation_in_order={}, use_query_cache=1, query_cache_ttl=300",
             read_in_order, agg_in_order
@@ -229,7 +259,8 @@ pub(crate) fn field_to_sql_expr(field: &str, gen: &ClickHouseSqlGenerator) -> (S
 
     // Normalize field name (apply aliases). NAN-1555: profile-aware so spans keep
     // `service_name` (not the UDM `cloud_service` alias); logs byte-identical.
-    let field = gen.canonicalize_field(field);
+    let field_cow = gen.canonicalize_field(field);
+    let field = field_cow.as_ref();
 
     // NAN-1555: spans/metrics — a non-promoted field is an attribute `Map` lookup
     // (`MapKey`), resolved by the profile via `field_access_expr` (the
@@ -388,7 +419,8 @@ pub(crate) fn by_field_sql(field: &str, gen: &ClickHouseSqlGenerator) -> String 
     }
     // NAN-1555: profile-aware canonicalization (spans keep `service_name`); logs
     // byte-identical via the free alias map.
-    let field = gen.canonicalize_field(field);
+    let field_cow = gen.canonicalize_field(field);
+    let field = field_cow.as_ref();
     // NAN-1555: spans attribute `Map` lookup → `field_access_expr` subscript.
     if gen.resolves_to_map_key(field) {
         return gen.field_access_expr(field, "String");
@@ -433,13 +465,13 @@ pub(crate) fn by_field_sql(field: &str, gen: &ClickHouseSqlGenerator) -> String 
 /// `by_field_sql` emit for it, so the alias must follow or downstream stages
 /// reference a column that no longer exists (NAN-1341). Everything else keeps
 /// the canonical `normalize_field_name` alias exactly as before.
-pub(crate) fn by_field_output_name<'a>(field: &'a str, gen: &ClickHouseSqlGenerator) -> &'a str {
+pub(crate) fn by_field_output_name<'a>(
+    field: &'a str,
+    gen: &ClickHouseSqlGenerator,
+) -> std::borrow::Cow<'a, str> {
     if gen.is_upstream_computed_field(field) {
-        field
+        std::borrow::Cow::Borrowed(field)
     } else {
-        // NAN-1555: profile-aware so the spans output alias matches the group/sort
-        // expression (`service_name`, not the UDM `cloud_service` alias). Logs keep
-        // the exact `normalize_field_name` alias (byte-identical).
         gen.canonicalize_field(field)
     }
 }
@@ -621,6 +653,7 @@ pub(crate) fn is_text_column(field: &str, profile: &dyn crate::schema::SchemaPro
         profile.resolve(field),
         crate::schema::FieldResolution::ExplicitColumn(_)
     ) && !profile.is_numeric_field(field)
+        && profile.field_type(field) != Some(crate::schema::FieldType::Boolean)
 }
 
 /// Translate a string literal against a field whose resolved physical column is
@@ -730,6 +763,172 @@ pub(crate) fn escape_regex_pattern(s: &str) -> String {
 /// Saturn note: tenants exceeding `max_dynamic_paths=1024` push overflow paths
 /// into shared data, which subcolumn reads must scan — less surgical, but never
 /// worse than the full-event decode this replaces.
+/// Maximum number of proper-prefix splits inspected for JSON-encoded strings inside `unmapped.*`
+/// paths so generated SQL remains strictly bounded on deep paths (P0-1).
+const MAX_UNMAPPED_JSON_PREFIX_SPLITS: usize = 4;
+
+/// Extract a scalar string from a JSON-text expression `json_str_expr` at `path_args` (pre-quoted
+/// key arguments like `'a', 'b'`, or empty for the root value).
+///
+/// Unlike raw `JSONExtractString(...)` (which returns `''` for booleans, numbers, and containers),
+/// this inspects `JSONType(...)` so JSON strings are unquoted, null/missing values yield `''`, and
+/// booleans/numbers/containers keep their JSON text (`'true'`, `'42'`, etc.).
+pub(crate) fn json_extract_scalar_string_sql(json_str_expr: &str, path_args: &str) -> String {
+    let args = if path_args.is_empty() {
+        json_str_expr.to_string()
+    } else {
+        format!("{json_str_expr}, {path_args}")
+    };
+    format!(
+        "if(JSONType({args}) = 'String', JSONExtractString({args}), if(JSONType({args}) IN ('Null', ''), '', JSONExtractRaw({args})))"
+    )
+}
+
+/// Wrap a scalar predicate on an `unmapped.*` string expression `raw_str` so primitive JSON-array
+/// strings (`'["system:masters","system:authenticated"]'`) and multi-element array-of-objects
+/// extractions match element-wise (`arrayExists` for positive ops, `NOT arrayExists` for negated
+/// ops) while preserving direct scalar equality (including raw-string equality).
+pub(crate) fn wrap_unmapped_json_array_predicate(
+    raw_str: &str,
+    scalar_pred: String,
+    elem_positive_pred_on_x: &str,
+    is_negated: bool,
+) -> String {
+    let arr_match = format!(
+        "(startsWith({raw_str}, '[') AND JSONType({raw_str}) = 'Array' AND arrayExists(x -> {elem_positive_pred_on_x}, JSONExtractArrayRaw({raw_str})))"
+    );
+    if is_negated {
+        format!("({scalar_pred} AND NOT {arr_match})")
+    } else {
+        format!("({scalar_pred} OR {arr_match})")
+    }
+}
+
+/// Format pre-escaped ClickHouse `JSONExtract*` key arguments for a slice of path segments.
+fn json_extract_path_args(segments: &[String]) -> String {
+    segments
+        .iter()
+        .map(|p| format!("'{}'", escape_string(p)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Convert a ClickHouse `JSON` Dynamic subcolumn to a string, normalizing native `Array(...)`
+/// values via `toJSONString(sub)` (`["a","b"]`) instead of ClickHouse `toString(sub)` (`['a','b']`)
+/// so `JSONType(...) = 'Array'` and `JSONExtractArrayRaw(...)` succeed on native JSON arrays.
+fn dynamic_to_json_or_string_sql(sub: &str) -> String {
+    format!("if(startsWith(dynamicType({sub}), 'Array('), toJSONString({sub}), toString({sub}))")
+}
+
+/// Emit `unmapped.*` proper-prefix JSON-encoded object/array fallback branches when `col == "unmapped"`
+/// and `path.len() >= 2` (P0-1). Longest proper prefix is checked first, bounded by
+/// [`MAX_UNMAPPED_JSON_PREFIX_SPLITS`].
+fn unmapped_json_string_prefix_fallback(
+    col: &str,
+    path: &[String],
+    segments: &[String],
+    sub: &str,
+    subtree: &str,
+    json_type: &str,
+) -> Option<String> {
+    if col != "unmapped" || path.len() < 2 {
+        return None;
+    }
+    let max_split = path.len() - 1;
+    let min_split = max_split.saturating_sub(MAX_UNMAPPED_JSON_PREFIX_SPLITS - 1).max(1);
+    match json_type {
+        "String" => {
+            let sub_str = dynamic_to_json_or_string_sql(sub);
+            let mut branches = vec![
+                format!("(isNotNull({sub}) AND toString({sub}) != '')"),
+                sub_str,
+                format!("{subtree} != '{{}}'"),
+                subtree.to_string(),
+            ];
+            for split_idx in (min_split..=max_split).rev() {
+                let prefix_sub = format!("{}.{}", col, segments[..split_idx].join("."));
+                let prefix_str = dynamic_to_json_or_string_sql(&prefix_sub);
+                let rest_args = json_extract_path_args(&path[split_idx..]);
+                let obj_scalar = json_extract_scalar_string_sql(&prefix_str, &rest_args);
+                branches.push(format!(
+                    "(isNotNull({prefix_sub}) AND startsWith({prefix_str}, '{{') AND JSONType({prefix_str}, {rest_args}) NOT IN ('Null', ''))"
+                ));
+                branches.push(obj_scalar);
+
+                let el_scalar = json_extract_scalar_string_sql("el", &rest_args);
+                let extracted_arr = format!(
+                    "arrayFilter(v -> v != '', arrayMap(el -> {el_scalar}, JSONExtractArrayRaw({prefix_str})))"
+                );
+                branches.push(format!(
+                    "(isNotNull({prefix_sub}) AND startsWith({prefix_str}, '[') AND JSONType({prefix_str}) = 'Array' AND arrayExists(el -> {el_scalar} != '', JSONExtractArrayRaw({prefix_str})))"
+                ));
+                branches.push(format!(
+                    "if(length({extracted_arr}) = 1, {extracted_arr}[1], toJSONString({extracted_arr}))"
+                ));
+            }
+            branches.push("''".to_string());
+            Some(format!("multiIf({})", branches.join(", ")))
+        }
+        "Presence" => {
+            let mut legs = vec![format!(
+                "(({sub} IS NOT NULL AND toJSONString({sub}) NOT IN ('\"\"', '[]')) OR {subtree} != '{{}}')"
+            )];
+            for split_idx in (min_split..=max_split).rev() {
+                let prefix_sub = format!("{}.{}", col, segments[..split_idx].join("."));
+                let prefix_str = dynamic_to_json_or_string_sql(&prefix_sub);
+                let rest_args = json_extract_path_args(&path[split_idx..]);
+                let obj_kind = format!("JSONType({prefix_str}, {rest_args})");
+                legs.push(format!(
+                    "(isNotNull({prefix_sub}) AND startsWith({prefix_str}, '{{') AND {obj_kind} NOT IN ('Null', '') AND ({obj_kind} != 'String' OR notEmpty(JSONExtractString({prefix_str}, {rest_args}))) AND ({obj_kind} != 'Array' OR JSONLength({prefix_str}, {rest_args}) > 0))"
+                ));
+                let el_kind = format!("JSONType(el, {rest_args})");
+                legs.push(format!(
+                    "(isNotNull({prefix_sub}) AND startsWith({prefix_str}, '[') AND JSONType({prefix_str}) = 'Array' AND arrayExists(el -> {el_kind} NOT IN ('Null', '') AND ({el_kind} != 'String' OR notEmpty(JSONExtractString(el, {rest_args}))), JSONExtractArrayRaw({prefix_str})))"
+                ));
+            }
+            Some(format!("({})", legs.join(" OR ")))
+        }
+        "NullableFloat" | "Float" => {
+            let mut branches = vec![
+                format!("isNotNull(accurateCastOrNull({sub}, 'Float64'))"),
+                format!("accurateCastOrNull({sub}, 'Float64')"),
+            ];
+            for split_idx in (min_split..=max_split).rev() {
+                let prefix_sub = format!("{}.{}", col, segments[..split_idx].join("."));
+                let prefix_str = dynamic_to_json_or_string_sql(&prefix_sub);
+                let rest_args = json_extract_path_args(&path[split_idx..]);
+                let obj_num = format!(
+                    "accurateCastOrNull({}, 'Float64')",
+                    json_extract_scalar_string_sql(&prefix_str, &rest_args)
+                );
+                branches.push(format!(
+                    "(isNotNull({prefix_sub}) AND startsWith({prefix_str}, '{{') AND isNotNull({obj_num}))"
+                ));
+                branches.push(obj_num);
+
+                let el_num = format!(
+                    "accurateCastOrNull({}, 'Float64')",
+                    json_extract_scalar_string_sql("el", &rest_args)
+                );
+                branches.push(format!(
+                    "(isNotNull({prefix_sub}) AND startsWith({prefix_str}, '[') AND JSONType({prefix_str}) = 'Array' AND arrayExists(el -> isNotNull({el_num}), JSONExtractArrayRaw({prefix_str})))"
+                ));
+                branches.push(format!(
+                    "arrayFirst(x -> isNotNull(x), arrayMap(el -> {el_num}, JSONExtractArrayRaw({prefix_str})))"
+                ));
+            }
+            branches.push("CAST(NULL, 'Nullable(Float64)')".to_string());
+            let nullable = format!("multiIf({})", branches.join(", "));
+            if json_type == "Float" {
+                Some(format!("coalesce({nullable}, 0.)"))
+            } else {
+                Some(nullable)
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn json_tail_access_sql(col: &str, path: &[String], json_type: &str) -> String {
     if path.iter().any(|p| p == JSON_ARRAY_SEGMENT) {
         return json_array_access_sql(col, path, json_type);
@@ -761,9 +960,14 @@ pub(crate) fn json_tail_access_sql(col: &str, path: &[String], json_type: &str) 
             format!("({typed} NOT IN ('', '[]'))")
         };
     }
+    let subtree = format!("toJSONString({}.^{})", col, segments.join("."));
+    if let Some(unmapped_fallback) =
+        unmapped_json_string_prefix_fallback(col, path, &segments, &sub, &subtree, json_type)
+    {
+        return unmapped_fallback;
+    }
     match json_type {
         "Presence" => {
-            let subtree = format!("toJSONString({}.^{})", col, segments.join("."));
             // Serialize the Dynamic value before checking emptiness: [] is
             // absent, but the string "[]", numeric zero and false are present.
             // Objects live in the subtree rather than the scalar subcolumn.
@@ -772,9 +976,13 @@ pub(crate) fn json_tail_access_sql(col: &str, path: &[String], json_type: &str) 
             )
         }
         "String" => {
-            let subtree = format!("toJSONString({}.^{})", col, segments.join("."));
+            let leaf_str = if col == "unmapped" {
+                dynamic_to_json_or_string_sql(&sub)
+            } else {
+                format!("toString({sub})")
+            };
             format!(
-                "multiIf(isNotNull({sub}), toString({sub}), {subtree} != '{{}}', {subtree}, '')"
+                "multiIf(isNotNull({sub}), {leaf_str}, {subtree} != '{{}}', {subtree}, '')"
             )
         }
         "Float" => format!("coalesce(accurateCastOrNull({sub}, 'Float64'), 0.)"),
@@ -840,10 +1048,43 @@ fn json_array_access_sql(col: &str, path: &[String], json_type: &str) -> String 
     } else {
         expr
     };
-    match json_type {
-        "Float" | "NullableFloat" => format!("arrayMap(x -> coalesce(accurateCastOrNull(x, 'Float64'), 0.), {elems})"),
+    let native = match json_type {
+        "Float" | "NullableFloat" => format!(
+            "arrayMap(x -> coalesce(accurateCastOrNull(x, 'Float64'), 0.), {elems})"
+        ),
         _ => format!("arrayMap(x -> ifNull(toString(x), ''), {elems})"),
+    };
+    // P0-1: for `unmapped.*` paths with explicit `[]` (`unmapped.authorization_info[].permission`
+    // or `unmapped.user_groups[]`), fall back to `JSONExtractArrayRaw` when the array container
+    // is stored as a JSON-encoded string instead of a native ClickHouse Array subcolumn.
+    if col == "unmapped" {
+        if let Some(arr_idx) = path.iter().position(|p| p == JSON_ARRAY_SEGMENT) {
+            if arr_idx > 0 {
+                let prefix_segs: Vec<String> = path[..arr_idx].iter().map(|p| quote(p)).collect();
+                let prefix_sub = format!("{}.{}", col, prefix_segs.join("."));
+                let prefix_str = format!("toString({prefix_sub})");
+                let tail_segs: Vec<String> = path[arr_idx + 1..]
+                    .iter()
+                    .filter(|p| p.as_str() != JSON_ARRAY_SEGMENT)
+                    .cloned()
+                    .collect();
+                let rest_args = json_extract_path_args(&tail_segs);
+                let el_scalar = json_extract_scalar_string_sql("el", &rest_args);
+                let fallback_arr = match json_type {
+                    "Float" | "NullableFloat" => format!(
+                        "arrayMap(el -> coalesce(accurateCastOrNull({el_scalar}, 'Float64'), 0.), JSONExtractArrayRaw({prefix_str}))"
+                    ),
+                    _ => format!(
+                        "arrayMap(el -> {el_scalar}, JSONExtractArrayRaw({prefix_str}))"
+                    ),
+                };
+                return format!(
+                    "if(isNotNull({prefix_sub}) AND dynamicType({prefix_sub}) = 'String' AND startsWith({prefix_str}, '[') AND JSONType({prefix_str}) = 'Array', {fallback_arr}, {native})"
+                );
+            }
+        }
     }
+    native
 }
 
 /// NAN-1555: access a ClickHouse `Map(String, String)` attribute tail by LITERAL
@@ -2347,5 +2588,37 @@ mod inline_tests {
         // No alphanumeric content → no guard.
         assert_eq!(anchored_guard_token("***"), None);
         assert_eq!(anchored_guard_token(""), None);
+    }
+
+    #[test]
+    fn generate_settings_skips_clickhouse_query_cache_for_live_unsettled_windows() {
+        use chrono::{Duration, TimeZone, Utc};
+        let now = Utc.with_ymd_and_hms(2026, 12, 20, 15, 0, 0).unwrap();
+
+        // Live / unsettled windows (end within LATE_ARRIVAL_GRACE_SECS = 300s of now)
+        // must never inject `use_query_cache=1`, even when use_cache=true.
+        for offset_secs in [-60, 0, 60, 299] {
+            let end = now - Duration::seconds(offset_secs);
+            let settings = generate_settings_at(true, end, now, false, false);
+            assert!(
+                !settings.contains("use_query_cache"),
+                "live/unsettled end (offset={offset_secs}s) must omit use_query_cache: {settings}"
+            );
+        }
+
+        // Settled historical windows (end <= now - 300s) allow use_query_cache=1 when requested.
+        for offset_secs in [300, 3600, 86400] {
+            let end = now - Duration::seconds(offset_secs);
+            let cached = generate_settings_at(true, end, now, false, false);
+            assert!(
+                cached.contains("use_query_cache=1, query_cache_ttl=300"),
+                "settled end (offset={offset_secs}s) should include use_query_cache=1: {cached}"
+            );
+            let uncached = generate_settings_at(false, end, now, false, false);
+            assert!(
+                !uncached.contains("use_query_cache"),
+                "use_cache=false must omit use_query_cache: {uncached}"
+            );
+        }
     }
 }

@@ -80,6 +80,7 @@ fn access_token_cookie(headers: &HeaderMap) -> Option<String> {
 /// caller can revoke it on a successful operation (single-use semantics).
 /// Voluntary Bearer-auth callers don't get a JTI — Bearer tokens have
 /// their own lifecycle.
+#[derive(Debug)]
 struct SetupActor {
     user_id: Uuid,
     challenge_jti: Option<(Uuid, i64)>,
@@ -98,9 +99,17 @@ async fn resolve_setup_actor(
     headers: &HeaderMap,
     challenge_token: Option<&str>,
 ) -> Result<SetupActor, (StatusCode, Json<MfaApiError>)> {
+    resolve_setup_actor_with_tokens(&state.token_service, headers, challenge_token).await
+}
+
+async fn resolve_setup_actor_with_tokens(
+    token_service: &nanosiem_core::auth::TokenService,
+    headers: &HeaderMap,
+    challenge_token: Option<&str>,
+) -> Result<SetupActor, (StatusCode, Json<MfaApiError>)> {
     // Prefer Bearer / cookie session — keeps the voluntary path identical.
     if let Some(token) = bearer_from_headers(headers).or_else(|| access_token_cookie(headers)) {
-        let validated = state.token_service.validate_access_token_async(&token).await;
+        let validated = token_service.validate_access_token_async(&token).await;
         // NAN-5214: in HA mode an unreadable denylist is 503, not 401.
         if matches!(validated, Err(nanosiem_core::auth::TokenError::RevocationUnavailable)) {
             return Err((
@@ -111,8 +120,7 @@ async fn resolve_setup_actor(
                 }),
             ));
         }
-        if let Ok(claims) = validated
-        {
+        if let Ok(claims) = validated {
             return Ok(SetupActor {
                 user_id: claims.sub,
                 challenge_jti: None,
@@ -120,13 +128,24 @@ async fn resolve_setup_actor(
         }
     }
     // Fall back to a challenge_token explicitly passed in the body.
+    // Use `validate_mfa_challenge_token_async` so distributed Valkey + PG
+    // single-use revocations are enforced across replicas.
     if let Some(token) = challenge_token.filter(|s| !s.is_empty()) {
-        match state.token_service.validate_mfa_challenge_token(token) {
+        match token_service.validate_mfa_challenge_token_async(token).await {
             Ok(claims) => {
                 return Ok(SetupActor {
                     user_id: claims.sub,
                     challenge_jti: Some((claims.jti, claims.exp)),
                 });
+            }
+            Err(nanosiem_core::auth::TokenError::RevocationUnavailable) => {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(MfaApiError {
+                        error: "revocation_status_unavailable".to_string(),
+                        message: "Session status is temporarily unavailable. Please retry shortly.".to_string(),
+                    }),
+                ));
             }
             Err(e) => {
                 tracing::debug!(error = %e, "MFA setup: challenge_token rejected");
@@ -268,14 +287,21 @@ pub async fn setup_mfa(
         .user_repo
         .store_pending_totp_secret(user.id, &ciphertext, &encrypted.nonce)
         .await
-        .map_err(|e| {
-            (
+        .map_err(|e| match e {
+            nanosiem_core::auth::UserRepositoryError::MfaAlreadyEnabled => (
+                StatusCode::CONFLICT,
+                Json(MfaApiError {
+                    error: "already_enabled".into(),
+                    message: "MFA is already enabled for this account".into(),
+                }),
+            ),
+            other => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(MfaApiError {
                     error: "db_error".into(),
-                    message: e.to_string(),
+                    message: other.to_string(),
                 }),
-            )
+            ),
         })?;
 
     state.emit_audit(
@@ -386,8 +412,8 @@ pub async fn verify_mfa_setup(
             )
         })?;
 
-    // Verify the code
-    let valid = mfa::verify_totp(&secret, &user.email, &request.code).map_err(|e| {
+    // Verify the code and capture the matched 30s time step for RFC 6238 replay prevention.
+    let matched_step = mfa::verify_totp_step(&secret, &user.email, &request.code).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(MfaApiError {
@@ -397,7 +423,7 @@ pub async fn verify_mfa_setup(
         )
     })?;
 
-    if !valid {
+    let Some(matched_step) = matched_step else {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(MfaApiError {
@@ -405,7 +431,7 @@ pub async fn verify_mfa_setup(
                 message: "Invalid TOTP code — check your authenticator app and try again".into(),
             }),
         ));
-    }
+    };
 
     // Generate backup codes
     let backup_codes = mfa::generate_backup_codes();
@@ -435,15 +461,17 @@ pub async fn verify_mfa_setup(
         )
     })?;
 
-    // Activate MFA
-    state
+    // Activate MFA atomically while recording `last_totp_step = matched_step` so
+    // the confirmation code cannot be replayed on subsequent login or concurrent setup.
+    let activated = state
         .user_repo
-        .enable_mfa(
+        .enable_mfa_with_step(
             user.id,
             totp_encrypted,
             totp_nonce,
             &backup_ciphertext,
             &encrypted_backups.nonce,
+            matched_step,
         )
         .await
         .map_err(|e| {
@@ -455,6 +483,15 @@ pub async fn verify_mfa_setup(
                 }),
             )
         })?;
+    if !activated {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(MfaApiError {
+                error: "invalid_code".into(),
+                message: "TOTP code already used or MFA setup is no longer pending".into(),
+            }),
+        ));
+    }
 
     // Single-use challenge_token: revoke the JTI so a leaked token can't
     // re-run setup → verify and overwrite this user's TOTP secret. Only
@@ -506,7 +543,8 @@ pub async fn verify_mfa_challenge(
     // validates. This only feeds the audit actor; the service re-validates.
     let challenge_actor = state
         .token_service
-        .validate_mfa_challenge_token(&request.challenge_token)
+        .validate_mfa_challenge_token_async(&request.challenge_token)
+        .await
         .ok()
         .map(|c| c.sub);
 
@@ -570,6 +608,16 @@ pub async fn verify_mfa_challenge(
                         }
                     }
                 }
+            }
+            if matches!(e, AuthError::RevocationUnavailable) {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(MfaApiError {
+                        error: "revocation_status_unavailable".into(),
+                        message: "Session status is temporarily unavailable. Please retry shortly."
+                            .into(),
+                    }),
+                ));
             }
             return Err((
                 StatusCode::UNAUTHORIZED,
@@ -1277,5 +1325,43 @@ mod tests {
             user_id: Some(Uuid::now_v7()),
         });
         assert!(!viewer.claims.has_permission(ADMIN_RESET_MFA_PERMISSION));
+    }
+
+    #[tokio::test]
+    async fn resolve_setup_actor_uses_async_distributed_revocation_check() {
+        use nanosiem_core::auth::{TokenConfig, TokenService};
+
+        let token_service = TokenService::new(TokenConfig::new(
+            "mfa-setup-async-revocation-test-secret-32b".to_string(),
+        ));
+        let user_id = Uuid::now_v7();
+        let challenge = token_service
+            .create_mfa_challenge_token(user_id)
+            .expect("mint mfa challenge token");
+        let headers = HeaderMap::new();
+
+        // 1. Unrevoked challenge token resolves the actor and captures its JTI.
+        let actor = resolve_setup_actor_with_tokens(&token_service, &headers, Some(&challenge))
+            .await
+            .expect("valid challenge token should succeed");
+        assert_eq!(actor.user_id, user_id);
+        let (jti, exp) = actor.challenge_jti.expect("challenge_jti must be captured");
+
+        // 2. In HA fail-closed mode without Valkey connected, `validate_mfa_challenge_token_async`
+        //    returns `RevocationUnavailable` -> 503 (the old sync check bypassed this!).
+        token_service.set_revocation_fail_closed(true);
+        let err = resolve_setup_actor_with_tokens(&token_service, &headers, Some(&challenge))
+            .await
+            .expect_err("HA fail-closed denylist unavailability must reject challenge token");
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.1.error, "revocation_status_unavailable");
+
+        // 3. Once revoked, the challenge token is rejected with 401.
+        token_service.set_revocation_fail_closed(false);
+        token_service.revoke_token(jti, exp).await;
+        let err = resolve_setup_actor_with_tokens(&token_service, &headers, Some(&challenge))
+            .await
+            .expect_err("revoked challenge token must be rejected");
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
     }
 }

@@ -91,20 +91,53 @@ parser_vrl: |
           msg_body = strip_whitespace(remainder)
       }
   } else {
-      m3, m3err = parse_regex(rest, r'^(?P<ts>[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+(?P<hostname>\S+)\s+(?P<app>[^\[:\s]+)(?:\[(?P<pid>\d+)\])?:?\s*(?P<msg>.*)')
-      if m3err == null {
-          rfc = "3164"
-          ts_str = to_string(m3.ts)
-          full_ts = ts_str + " " + format_timestamp!(now(), "%Y")
-          t, terr = parse_timestamp(full_ts, "%b %d %H:%M:%S %Y")
-          if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
-          hostname = to_string(m3.hostname)
-          app_name = to_string(m3.app)
-          # A non-participating named group is null, not "" — to_string, not string! (FRO-677).
-          pid_val = to_string(m3.pid)
-          msg_body = to_string(m3.msg)
+      mi_iso, mi_iso_err = parse_regex(rest, r'^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+(?P<hostname>\S+)\s+(?P<app>[^\[:\s]+)(?:\[(?P<pid>\d+)\])?:?\s*(?P<msg>.*)')
+      if mi_iso_err == null {
+          rfc = "5424"
+          ts_str = to_string(mi_iso.ts)
+          t, terr = parse_timestamp(ts_str, "%+")
+          if terr == null {
+              time_ms = to_unix_timestamp(t, unit: "milliseconds")
+          } else {
+              tn, tnerr = parse_timestamp(ts_str, "%Y-%m-%dT%H:%M:%S%.f")
+              if tnerr != null { tn, tnerr = parse_timestamp(ts_str, "%Y-%m-%dT%H:%M:%S") }
+              if tnerr == null { time_ms = to_unix_timestamp(tn, unit: "milliseconds") }
+          }
+          hostname = to_string(mi_iso.hostname)
+          app_name = to_string(mi_iso.app)
+          pid_val = to_string(mi_iso.pid)
+          msg_body = to_string(mi_iso.msg)
       } else {
-          msg_body = strip_whitespace(rest)
+          m3, m3err = parse_regex(rest, r'^(?P<ts>[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+(?P<hostname>\S+)\s+(?P<app>[^\[:\s]+)(?:\[(?P<pid>\d+)\])?:?\s*(?P<msg>.*)')
+          if m3err == null {
+              rfc = "3164"
+              ts_str = to_string(m3.ts)
+              now_ts = now()
+              now_ms = to_int(to_unix_timestamp(now_ts, unit: "milliseconds"))
+              cur_y = to_int(format_timestamp!(now_ts, "%Y")) ?? 2026
+              t, terr = parse_timestamp(ts_str + " " + to_string(cur_y), "%b %d %H:%M:%S %Y")
+              if terr != null {
+                  t, terr = parse_timestamp(ts_str + " " + to_string(cur_y - 1), "%b %d %H:%M:%S %Y")
+              }
+              if terr == null {
+                  cand_ms = to_int(to_unix_timestamp(t, unit: "milliseconds"))
+                  if cand_ms > now_ms + 2592000000 {
+                      tp, tperr = parse_timestamp(ts_str + " " + to_string(cur_y - 1), "%b %d %H:%M:%S %Y")
+                      if tperr == null { cand_ms = to_int(to_unix_timestamp(tp, unit: "milliseconds")) }
+                  } else if cand_ms < now_ms - 31104000000 {
+                      tn, tnerr = parse_timestamp(ts_str + " " + to_string(cur_y + 1), "%b %d %H:%M:%S %Y")
+                      if tnerr == null { cand_ms = to_int(to_unix_timestamp(tn, unit: "milliseconds")) }
+                  }
+                  time_ms = cand_ms
+              }
+              hostname = to_string(m3.hostname)
+              app_name = to_string(m3.app)
+              # A non-participating named group is null, not "" — to_string, not string! (FRO-677).
+              pid_val = to_string(m3.pid)
+              msg_body = to_string(m3.msg)
+          } else {
+              msg_body = strip_whitespace(rest)
+          }
       }
   }
 
@@ -141,13 +174,15 @@ parser_vrl: |
 
   routed = "base"
 
-  # ---- sshd -> Authentication (3002) ------------------------------------
+  # ---- sshd / sshd-session (OpenSSH 9.8+) -> Authentication (3002) --------
   ssh_user = ""
   ssh_ip = ""
   ssh_port = 0
   ssh_method = ""
   ssh_ok = false
-  if app_lower == "sshd" {
+  ssh_activity_id = 1
+  ssh_activity_name = "Logon"
+  if app_lower == "sshd" || app_lower == "sshd-session" {
       acc, accerr = parse_regex(msg_body, r'Accepted\s+(?P<method>\S+)\s+for\s+(?P<user>\S+)\s+from\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)')
       if accerr == null {
           routed = "auth_ssh"
@@ -165,6 +200,45 @@ parser_vrl: |
               ssh_user = to_string(fal.user)
               ssh_ip = to_string(fal.ip)
               ssh_port = to_int(to_string(fal.port)) ?? 0
+          } else {
+              inv, inverr = parse_regex(msg_body, r'Invalid\s+user\s+(?P<user>\S+)\s+from\s+(?P<ip>\S+)(?:\s+port\s+(?P<port>\d+))?')
+              if inverr == null {
+                  routed = "auth_ssh"
+                  ssh_ok = false
+                  ssh_method = "invalid_user"
+                  ssh_user = to_string(inv.user)
+                  ssh_ip = to_string(inv.ip)
+                  ssh_port = to_int(to_string(inv.port)) ?? 0
+              } else {
+                  pam_close, pcerr = parse_regex(msg_body, r'pam_unix\([^)]*\):\s+session\s+closed\s+for\s+user\s+(?P<user>[^\s(]+)')
+                  if pcerr == null {
+                      routed = "auth_ssh"
+                      ssh_ok = true
+                      ssh_activity_id = 2
+                      ssh_activity_name = "Logoff"
+                      ssh_user = to_string(pam_close.user)
+                  } else {
+                      disc, derr = parse_regex(msg_body, r'Disconnected\s+from\s+(?:(?P<qual>authenticating|invalid)\s+)?user\s+(?P<user>\S+)\s+(?P<ip>\S+)\s+port\s+(?P<port>\d+)')
+                      if derr == null {
+                          qual = to_string(disc.qual)
+                          is_preauth = contains(downcase(msg_body), "[preauth]")
+                          routed = "auth_ssh"
+                          ssh_user = to_string(disc.user)
+                          ssh_ip = to_string(disc.ip)
+                          ssh_port = to_int(to_string(disc.port)) ?? 0
+                          if qual != "" || is_preauth {
+                              ssh_ok = false
+                              ssh_activity_id = 1
+                              ssh_activity_name = "Logon"
+                              ssh_method = "preauth_disconnect"
+                          } else {
+                              ssh_ok = true
+                              ssh_activity_id = 2
+                              ssh_activity_name = "Logoff"
+                          }
+                      }
+                  }
+              }
           }
       }
   }
@@ -175,28 +249,61 @@ parser_vrl: |
   sudo_cmd = ""
   sudo_tty = ""
   sudo_pwd = ""
+  sudo_ok = true
+  sudo_reason = ""
   if app_lower == "sudo" {
       sm, smerr = parse_regex(msg_body, r'(?P<user>\S+)\s+:\s+TTY=(?P<tty>\S+)\s*;\s*PWD=(?P<pwd>\S+)\s*;\s*USER=(?P<target_user>\S+)\s*;\s*COMMAND=(?P<command>.*)')
       if smerr == null {
           routed = "auth_sudo"
+          sudo_ok = true
           sudo_user = to_string(sm.user)
           sudo_target = to_string(sm.target_user)
           sudo_cmd = to_string(sm.command)
           sudo_tty = to_string(sm.tty)
           sudo_pwd = to_string(sm.pwd)
+      } else {
+          sf, sferr = parse_regex(msg_body, r'(?P<user>\S+)\s+:\s+(?P<reason>[^;]+?)\s*;\s*TTY=(?P<tty>\S+)\s*;\s*PWD=(?P<pwd>\S+)\s*;\s*USER=(?P<target_user>\S+)(?:\s*;\s*COMMAND=(?P<command>.*))?')
+          if sferr == null {
+              routed = "auth_sudo"
+              sudo_ok = false
+              sudo_user = to_string(sf.user)
+              sudo_reason = strip_whitespace(to_string(sf.reason))
+              sudo_target = to_string(sf.target_user)
+              sudo_cmd = to_string(sf.command)
+              sudo_tty = to_string(sf.tty)
+              sudo_pwd = to_string(sf.pwd)
+          }
       }
   }
 
-  # ---- kernel netfilter -> Network Activity (4001) -----------------------
+  # ---- kernel netfilter / UFW / Firewalld -> Network Activity (4001) -----
   fw = {}
   if app_lower == "kernel" {
+      fw_body = ""
       im, imerr = parse_regex(msg_body, r'(?:iptables|nftables|netfilter)[^:]*:\s*(?P<body>.*)')
       if imerr == null {
-          kv, kverr = parse_key_value(to_string(im.body), key_value_delimiter: "=", field_delimiter: " ")
-          if kverr == null {
-              routed = "firewall"
-              fw = object!(kv)
+          fw_body = to_string(im.body)
+      } else if contains(msg_body, "SRC=") && contains(msg_body, "DST=") && contains(msg_body, "PROTO=") {
+          nf, nferr = parse_regex(msg_body, r'(?P<body>\b(?:IN|OUT|SRC)=.*)$')
+          if nferr == null { fw_body = to_string(nf.body) }
+      }
+      if fw_body != "" {
+          # Split space-delimited tokens directly rather than parse_key_value so empty
+          # netfilter values (`OUT= SRC=...`, `IN= OUT=eth0`) and bare TCP flags (`DF`, `SYN`)
+          # never swallow the following `SRC=`/`DST=` token. Allow leading bracketed prefixes
+          # (`[DROP]`, `[12345.678]`, `[INPUT-DROP]:`), and stop only when an embedded ICMP
+          # error inner packet (`[SRC=... DST=...]` or `[` after outer `SRC=` is captured) starts.
+          in_embedded = false
+          for_each(split(fw_body, " ")) -> |_fi, tok| {
+              if starts_with(tok, "[SRC=") || (starts_with(tok, "[") && exists(fw.SRC)) { in_embedded = true }
+              if !in_embedded && !starts_with(tok, "[") && contains(tok, "=") {
+                  fp = split(tok, "=", limit: 2)
+                  fk = strip_whitespace(string(fp[0]) ?? "")
+                  fv = strip_whitespace(string(fp[1]) ?? "")
+                  if fk != "" && fv != "" { fw = set!(fw, [fk], fv) }
+              }
           }
+          if length(fw) > 0 { routed = "firewall" }
       }
   }
 
@@ -213,9 +320,9 @@ parser_vrl: |
           "class_name": "Authentication",
           "category_uid": 3,
           "category_name": "Identity & Access Management",
-          "activity_id": 1,
-          "activity_name": "Logon",
-          "type_uid": 300201,
+          "activity_id": ssh_activity_id,
+          "activity_name": ssh_activity_name,
+          "type_uid": 300200 + ssh_activity_id,
           "severity_id": sev_id,
           "severity": sev,
           "status_id": status_id,
@@ -241,6 +348,15 @@ parser_vrl: |
       # sudo is an account switch: the invoking user authenticates AS the
       # target user. OCSF models that as Authentication with the target in
       # `user` and the invoker in `actor.user`.
+      sudo_status_id = 1
+      sudo_status_str = "Success"
+      sudo_sev_id = severity_id
+      sudo_sev = severity
+      if !sudo_ok {
+          sudo_status_id = 2
+          sudo_status_str = "Failure"
+          if sudo_sev_id < 3 { sudo_sev_id = 3; sudo_sev = "Medium" }
+      }
       . = {
           "class_uid": 3002,
           "class_name": "Authentication",
@@ -249,10 +365,11 @@ parser_vrl: |
           "activity_id": 1,
           "activity_name": "Logon",
           "type_uid": 300201,
-          "severity_id": severity_id,
-          "severity": severity,
-          "status_id": 1,
-          "status": "Success",
+          "severity_id": sudo_sev_id,
+          "severity": sudo_sev,
+          "status_id": sudo_status_id,
+          "status": sudo_status_str,
+          "is_alert": !sudo_ok,
           "time": time_ms,
           "raw_data": raw_log,
           "metadata": metadata,
@@ -263,6 +380,7 @@ parser_vrl: |
           "device": device,
           "account_switch_type": "sudo"
       }
+      if sudo_reason != "" { .status_detail = sudo_reason }
       if sudo_tty != "" { .session = { "terminal": sudo_tty } }
       # actor.process carries the sudo'd command line, but the OCSF `process`
       # object requires one of pid/uid/cpid and a sudo syslog line carries a
@@ -293,7 +411,7 @@ parser_vrl: |
       disposition_name = "Unknown"
       activity_id = 6
       activity_name = "Traffic"
-      if contains(verdict, "DROP") {
+      if contains(verdict, "DROP") || contains(verdict, "BLOCK") {
           action_id = 2; action_name = "Denied"
           disposition_id = 2; disposition_name = "Blocked"
           activity_id = 4; activity_name = "Fail"
@@ -301,7 +419,7 @@ parser_vrl: |
           action_id = 2; action_name = "Denied"
           disposition_id = 2; disposition_name = "Blocked"
           activity_id = 5; activity_name = "Refuse"
-      } else if contains(verdict, "ACCEPT") {
+      } else if contains(verdict, "ACCEPT") || contains(verdict, "ALLOW") {
           action_id = 1; action_name = "Allowed"
           disposition_id = 1; disposition_name = "Allowed"
       }

@@ -5560,7 +5560,7 @@ impl PrevalenceBuilder {
         let tenant = if sidecar.tenant_id.trim().is_empty() {
             DEFAULT_TENANT_ID.to_string()
         } else {
-            sidecar.tenant_id.trim().to_string()
+            sidecar.tenant_id.trim().to_ascii_lowercase()
         };
 
         for obs in &sidecar.observations {
@@ -6152,7 +6152,7 @@ impl PrevalenceBuilder {
                 ent.tenant_id = if tenant.is_empty() {
                     DEFAULT_TENANT_ID.to_string()
                 } else {
-                    tenant.to_string()
+                    tenant.to_ascii_lowercase()
                 };
                 ent.value = value;
                 ent.days.retain(|d| {

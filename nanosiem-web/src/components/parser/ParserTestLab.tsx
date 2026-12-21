@@ -246,6 +246,7 @@ export function ParserTestLab({ vrlCode, sourceType, currentDeployedVrl, extensi
   // Paste test state — each non-blank line is tested as a separate event.
   const [pasteInput, setPasteInput] = useState('');
   const [pasteResults, setPasteResults] = useState<PasteResult[] | null>(null);
+  const [autoNormalize, setAutoNormalize] = useState(false);
 
   // Live events state
   const [liveResults, setLiveResults] = useState<LiveTestResult[] | null>(null);
@@ -276,7 +277,13 @@ export function ParserTestLab({ vrlCode, sourceType, currentDeployedVrl, extensi
       // Bounded concurrency with 429 retry: the server admits a bounded number
       // of concurrent parser tests per user and answers 429 + Retry-After.
       const results: PasteResult[] = await runParserTests(capped, async (line) => {
-        const r = await testVrl({ vrlCode, sampleLog: line, extensionVrl, logSourceId });
+        const r = await testVrl({
+          vrlCode,
+          sampleLog: line,
+          extensionVrl,
+          logSourceId,
+          ocsfAutoNormalize: autoNormalize,
+        });
         return {
           input: line,
           success: r.success,
@@ -492,21 +499,40 @@ export function ParserTestLab({ vrlCode, sourceType, currentDeployedVrl, extensi
 
       {/* Paste input — pinned at bottom, always editable */}
       <div className="shrink-0 border-t border-border p-3">
-        <div className="flex items-center gap-2 mb-2">
-          <Clipboard className="w-3 h-3 text-muted-foreground" />
-          <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-            Paste raw logs (one per line)
-          </span>
-          {pasteResults && pasteResults.length > 0 && (
-            <span className="font-mono text-[10px] text-muted-foreground/80" data-testid="parser-test-summary" data-passed={pastePassed} data-total={pasteResults.length}>
-              <span className="text-green-700 dark:text-green-400">{pastePassed}</span>
-              <span className="text-muted-foreground/60"> / </span>
-              <span>{pasteResults.length}</span>
-              {pasteFailed > 0 && (
-                <span className="text-red-600 dark:text-red-400"> · {pasteFailed} failed</span>
-              )}
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <div className="flex items-center gap-2">
+            <Clipboard className="w-3 h-3 text-muted-foreground" />
+            <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
+              Paste raw logs (one per line)
             </span>
-          )}
+            {pasteResults && pasteResults.length > 0 && (
+              <span className="font-mono text-[10px] text-muted-foreground/80" data-testid="parser-test-summary" data-passed={pastePassed} data-total={pasteResults.length}>
+                <span className="text-green-700 dark:text-green-400">{pastePassed}</span>
+                <span className="text-muted-foreground/60"> / </span>
+                <span>{pasteResults.length}</span>
+                {pasteFailed > 0 && (
+                  <span className="text-red-600 dark:text-red-400"> · {pasteFailed} failed</span>
+                )}
+              </span>
+            )}
+          </div>
+          <label
+            htmlFor="parser-test-auto-normalize"
+            className="inline-flex items-center gap-1.5 cursor-pointer select-none font-mono text-[10.5px] text-muted-foreground hover:text-foreground"
+            title="Run the automatic Rust OCSF post-pass after VRL: derives enum labels and profiles, casts types, and moves leftover keys into unmapped."
+          >
+            <input
+              id="parser-test-auto-normalize"
+              type="checkbox"
+              checked={autoNormalize}
+              onChange={(e) => setAutoNormalize(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-border accent-primary cursor-pointer"
+              data-testid="parser-test-auto-normalize"
+            />
+            <span>
+              Auto <Term id="ocsf">OCSF</Term> normalize
+            </span>
+          </label>
         </div>
         <div className="flex gap-2 items-start">
           <textarea

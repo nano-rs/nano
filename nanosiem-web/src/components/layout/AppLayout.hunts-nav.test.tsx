@@ -266,7 +266,8 @@ describe('Rules > Rule ideas (NAN-5850)', () => {
     const last = links.at(-1)!;
     expect(last.getAttribute('href')).toBe('/rules/ideas');
     expect(last.textContent).toBe('Rule ideas6');
-    expect(last.className).toContain('bg-primary/10');
+    expect(last.getAttribute('aria-current')).toBe('page');
+    expect(last.className).toContain('is-active');
     expect(mock.countsEnabled.at(-1)).toBe(true);
   });
 
@@ -348,7 +349,7 @@ describe('collapsed rail flyouts are keyboard and screen-reader menus (NAN-5844)
     const trigger = screen.getByRole('button', { name: 'Hunts (beta)' });
     fireEvent.keyDown(trigger, { key: 'Enter' });
     const item = screen.getAllByRole('menuitem')[0];
-    const elsewhere = screen.getByRole('button', { name: 'Toggle sidebar' });
+    const elsewhere = screen.getByRole('button', { name: 'Expand navigation' });
     fireEvent.blur(item, { relatedTarget: elsewhere });
     expect(screen.queryByRole('menu')).toBeNull();
   });

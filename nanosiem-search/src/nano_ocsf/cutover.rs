@@ -195,6 +195,10 @@ struct ResolvedRetroIndicators {
     /// Non-empty when any indicator source (feeds dir I/O, PostgreSQL query/timeout, or nanostore
     /// enrichments fallback) failed, so callers NEVER surface an outage as a clean `"not_seen"`.
     source_error: Option<String>,
+    /// Non-empty when the query named a feed or lookup table that resolved zero indicators with
+    /// no underlying I/O or PG error (e.g. typo, unknown feed, or empty/expired list), so callers
+    /// emit `RETRO_INDICATOR_SOURCE_EMPTY` instead of presenting a clean `"not_seen"`.
+    unresolved_source: Option<String>,
 }
 
 #[inline]
@@ -2907,7 +2911,7 @@ impl NanoOcsfBackend {
                     let tenant_ok = rbac
                         .tenant_id
                         .as_deref()
-                        .is_none_or(|t| rec.tenant_ids.iter().any(|ct| ct == t));
+                        .is_none_or(|t| rec.tenant_ids.iter().any(|ct| ct.eq_ignore_ascii_case(t)));
                     let source_ok = !rec.source_type_ids.is_empty()
                         && rec.source_type_ids.iter().any(|&id| rbac.allows(id));
                     time_ok && tenant_ok && source_ok
@@ -4621,6 +4625,7 @@ impl NanoOcsfBackend {
             let retro_resolved_truncated = resolved.truncated;
             let retro_indicators_truncated = resolved.indicators_truncated;
             let retro_source_error = resolved.source_error.clone();
+            let retro_unresolved_source = resolved.unresolved_source.clone();
             let total_available_exact = resolved.total_available_exact;
             if !indicators.is_empty() {
                 // Fable P2-2: Scan ALL resolved indicators (up to `RETRO_SCAN_MAX_INDICATORS`)
@@ -4720,6 +4725,8 @@ impl NanoOcsfBackend {
             let verdict = if total_hits == 0 {
                 if retro_source_error.is_some() {
                     "unavailable"
+                } else if retro_unresolved_source.is_some() {
+                    "unresolved"
                 } else {
                     "not_seen"
                 }
@@ -4787,6 +4794,23 @@ impl NanoOcsfBackend {
                     ),
                     impact: Some(
                         "Indicator list may be missing or incomplete; zero hits must not be treated as clean"
+                            .to_string(),
+                    ),
+                });
+            }
+            if let Some(ref src) = retro_unresolved_source {
+                retro_warning_list.push(nanosiem_core::search::QueryWarningOutput {
+                    severity: "warning".to_string(),
+                    code: "RETRO_INDICATOR_SOURCE_EMPTY".to_string(),
+                    message: format!(
+                        "No indicators were resolved for {src}; no historical events were searched"
+                    ),
+                    suggestion: Some(
+                        "Verify the feed or lookup table name and ensure it has active, non-expired indicators"
+                            .to_string(),
+                    ),
+                    impact: Some(
+                        "Zero indicators were hunted; zero hits must not be treated as clean"
                             .to_string(),
                     ),
                 });
@@ -6779,10 +6803,14 @@ impl NanoOcsfBackend {
         source_hints: &[String],
         label: &str,
     ) -> Result<(), SearchError> {
-        if self.is_multi_vm() || self.store().unreadable_segment_count() == 0 {
+        if self.is_multi_vm()
+            || (self.store().unreadable_segment_count() == 0
+                && self.store().missing_segment_count() == 0)
+        {
             return Ok(());
         }
-        let quarantined = self.store().unreadable_segments();
+        let mut quarantined = self.store().unreadable_segments();
+        quarantined.extend(self.store().missing_segments());
         let quarantined_set: std::collections::HashSet<&str> =
             quarantined.iter().map(String::as_str).collect();
         let matching_quarantined: Vec<String> =
@@ -10007,10 +10035,10 @@ impl NanoOcsfBackend {
     }
 
     /// Resolve retro-hunt indicators from literal `ioc=`, `ioc in lookup("tbl")`, and
-    /// `ioc in feed("arg")` (via enrichment feeds dir, PG `ioc_list_indicators` /
-    /// `ioc_enrichments` / `custom_enrichment_results`, `lookup_provider`, and live nanostore
-    /// enrichment metadata). Never silently drops indicators: returns `truncated = true` whenever
-    /// any source or the scan ceiling is exceeded.
+    /// `ioc in feed("arg")` (via enrichment feeds dir, enterprise PG `ioc_list_indicators` /
+    /// `ioc_lists`, `lookup_provider`, and live nanostore enrichment metadata). Never silently
+    /// drops indicators: returns `truncated = true` whenever any source or the scan ceiling is
+    /// exceeded.
     #[allow(clippy::too_many_arguments)]
     fn resolve_retro_indicators_sync(
         &self,
@@ -10100,8 +10128,11 @@ impl NanoOcsfBackend {
                 }
             }
 
-            // 2b. Try PostgreSQL `ioc_list_indicators` / `ioc_enrichments` / `custom_enrichment_results`
-            //     when feeds_dir had no entries and PG pool is attached.
+            // 2b. Try enterprise PostgreSQL `ioc_list_indicators` / `ioc_lists` when feeds_dir
+            //     had no entries and a PG pool is attached. (`ioc_lists` is enterprise-only;
+            //     legacy PG `ioc_enrichments` was dropped in migration 196 and
+            //     `custom_enrichment_results` is a ClickHouse table, never PostgreSQL.)
+            #[cfg(feature = "enterprise")]
             if out.is_empty() {
                 if let Some(pool) = self.pg_pool() {
                     if let Some(handle) = self.runtime_handle() {
@@ -10120,7 +10151,6 @@ impl NanoOcsfBackend {
                         let fetch = async move {
                             let mut found = Vec::new();
                             let mut errors: Vec<String> = Vec::new();
-                            let mut timed_out = false;
                             if !list_target.is_empty() {
                                 match tokio::time::timeout(
                                     std::time::Duration::from_secs(5),
@@ -10164,92 +10194,6 @@ impl NanoOcsfBackend {
                                         );
                                         errors.push(
                                             "postgres ioc_list_indicators query timed out after 5s"
-                                                .to_string(),
-                                        );
-                                        timed_out = true;
-                                    }
-                                }
-                            }
-                            if found.is_empty() && !timed_out {
-                                let pattern = format!("%{farg_owned}%");
-                                match tokio::time::timeout(
-                                    std::time::Duration::from_secs(5),
-                                    sqlx::query_scalar::<_, String>(
-                                        r#"SELECT DISTINCT ioc_value
-                                           FROM ioc_enrichments
-                                           WHERE (lower(provider) = $1 OR $1 = 'feed')
-                                             AND ($2 = '' OR lower(coalesce(malware_family, '')) LIKE $3
-                                                  OR lower(coalesce(threat_type, '')) LIKE $3
-                                                  OR lower(coalesce(tags::text, '')) LIKE $3)
-                                           LIMIT $4"#,
-                                    )
-                                    .bind(&fname_owned)
-                                    .bind(&farg_owned)
-                                    .bind(&pattern)
-                                    .bind(pg_limit)
-                                    .fetch_all(&pool),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(rows)) => found.extend(rows),
-                                    Ok(Err(e)) => {
-                                        tracing::warn!(
-                                            error = %e,
-                                            feed = %fname_owned,
-                                            "retro indicator PG ioc_enrichments query failed"
-                                        );
-                                        errors.push(format!(
-                                            "postgres ioc_enrichments query failed: {e}"
-                                        ));
-                                    }
-                                    Err(_) => {
-                                        tracing::warn!(
-                                            feed = %fname_owned,
-                                            "retro indicator PG ioc_enrichments query timed out"
-                                        );
-                                        errors.push(
-                                            "postgres ioc_enrichments query timed out after 5s"
-                                                .to_string(),
-                                        );
-                                        timed_out = true;
-                                    }
-                                }
-                            }
-                            if found.is_empty() && !timed_out {
-                                match tokio::time::timeout(
-                                    std::time::Duration::from_secs(5),
-                                    sqlx::query_scalar::<_, String>(
-                                        r#"SELECT DISTINCT key_value
-                                           FROM custom_enrichment_results
-                                           WHERE lower(enrichment_name) = $1
-                                              OR ($2 != '' AND lower(enrichment_name) = $2)
-                                           LIMIT $3"#,
-                                    )
-                                    .bind(&fname_owned)
-                                    .bind(&farg_owned)
-                                    .bind(pg_limit)
-                                    .fetch_all(&pool),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(rows)) => found.extend(rows),
-                                    Ok(Err(e)) => {
-                                        tracing::warn!(
-                                            error = %e,
-                                            feed = %fname_owned,
-                                            "retro indicator PG custom_enrichment_results query failed"
-                                        );
-                                        errors.push(format!(
-                                            "postgres custom_enrichment_results query failed: {e}"
-                                        ));
-                                    }
-                                    Err(_) => {
-                                        tracing::warn!(
-                                            feed = %fname_owned,
-                                            "retro indicator PG custom_enrichment_results query timed out"
-                                        );
-                                        errors.push(
-                                            "postgres custom_enrichment_results query timed out after 5s"
                                                 .to_string(),
                                         );
                                     }
@@ -10454,6 +10398,28 @@ impl NanoOcsfBackend {
         }
 
         let source_error = (!source_errors.is_empty()).then(|| source_errors.join("; "));
+        let named_source = feed_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|fname| {
+                let farg = feed_arg.map(str::trim).unwrap_or("");
+                if farg.is_empty() {
+                    format!("feed \"{fname}\"")
+                } else {
+                    format!("{fname}(\"{farg}\")")
+                }
+            })
+            .or_else(|| {
+                lookup_table
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|tbl| format!("lookup \"{tbl}\""))
+            });
+        let unresolved_source = if out.is_empty() && source_error.is_none() {
+            named_source
+        } else {
+            None
+        };
         let total_available = out.len();
         let cap_hit = total_available > max_scan;
         let indicators_truncated = source_truncated || cap_hit;
@@ -10466,6 +10432,7 @@ impl NanoOcsfBackend {
             indicators_truncated,
             truncated,
             source_error,
+            unresolved_source,
         }
     }
 
@@ -10604,6 +10571,7 @@ impl NanoOcsfBackend {
             let indicators_capped = resolved.indicators_truncated;
             let total_available_exact = resolved.total_available_exact;
             let source_error = resolved.source_error.clone();
+            let unresolved_source = resolved.unresolved_source.clone();
             let row_budget = effective_retro_view_row_budget();
             let mut rows_capped = false;
             let mut matched_rows: Vec<BTreeMap<String, Value>> = Vec::new();
@@ -10827,6 +10795,23 @@ impl NanoOcsfBackend {
                     ),
                 });
             }
+            if let Some(ref src) = unresolved_source {
+                retro_warnings.push(nanosiem_core::search::QueryWarningOutput {
+                    severity: "warning".to_string(),
+                    code: "RETRO_INDICATOR_SOURCE_EMPTY".to_string(),
+                    message: format!(
+                        "No indicators were resolved for {src}; no historical events were searched"
+                    ),
+                    suggestion: Some(
+                        "Verify the feed or lookup table name and ensure it has active, non-expired indicators"
+                            .to_string(),
+                    ),
+                    impact: Some(
+                        "Zero indicators were hunted; zero hits must not be treated as clean"
+                            .to_string(),
+                    ),
+                });
+            }
             if indicators_capped {
                 let scanned_n = scanned_indicators.len();
                 let omitted = total_available_indicators.saturating_sub(scanned_n);
@@ -10893,6 +10878,11 @@ impl NanoOcsfBackend {
                     "\n-- DEGRADED: indicator source unavailable ({src_err}) (RETRO_INDICATOR_SOURCE_UNAVAILABLE)"
                 ));
             }
+            if let Some(ref src) = unresolved_source {
+                note.push_str(&format!(
+                    "\n-- EMPTY: no indicators resolved for {src} (RETRO_INDICATOR_SOURCE_EMPTY)"
+                ));
+            }
             if indicators_capped {
                 if total_available_exact && total_available_indicators > scanned_indicators.len() {
                     note.push_str(&format!(
@@ -10946,6 +10936,8 @@ impl NanoOcsfBackend {
                             }
                             None => (0, 0, None, None, Vec::new(), Vec::new()),
                         };
+                    // Summary submode only runs on literal indicators (`feed_name` and `lookup_table`
+                    // are both None, so `unresolved_source` is always None here).
                     let verdict = if hits == 0 && source_error.is_some() {
                         "unavailable".to_string()
                     } else {
@@ -14734,13 +14726,13 @@ fn estimate_fleet_size(
         let tenant_max = snap
             .tenant_entries
             .iter()
-            .filter(|((t, _, _), _)| t == eff_tenant)
+            .filter(|((t, _, _), _)| t.eq_ignore_ascii_case(eff_tenant))
             .map(|(_, r)| r.host_count)
             .max()
             .unwrap_or(0);
         let max_hosts = if tenant_max > 0 {
             tenant_max
-        } else if eff_tenant.is_empty() || eff_tenant == "default" {
+        } else if eff_tenant.is_empty() || eff_tenant.eq_ignore_ascii_case("default") {
             snap.entries.values().map(|r| r.host_count).max().unwrap_or(0)
         } else {
             0
@@ -22769,7 +22761,7 @@ mod nan6140_cutover_tests {
             retro_io.warnings
         );
 
-        // 2. PostgreSQL connection failure during PG fallback -> truncated=true + warning!
+        // 2. Enterprise PostgreSQL fallback failure vs. open-core unresolved-feed guard.
         let dead_pg = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(250))
             .connect_lazy("postgres://127.0.0.1:1/nanosiem_unreachable")
@@ -22782,7 +22774,7 @@ mod nan6140_cutover_tests {
             .execute_retro_view_search_for_tenant(
                 &SearchRequest {
                     query: q_pg.to_string(),
-                    ..req_io
+                    ..req_io.clone()
                 },
                 &parsed_pg,
                 &scope,
@@ -22790,30 +22782,123 @@ mod nan6140_cutover_tests {
             )
             .await
             .unwrap();
-        assert!(
-            resp_pg.truncated,
-            "PG fallback failure must set truncated=true"
-        );
-        assert_eq!(
-            resp_pg.results[0]["_retro_summary"]["verdict"],
-            json!("unavailable"),
-            "PG outage must NEVER present as clean not_seen"
-        );
-        assert!(
-            resp_pg
-                .warnings
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .any(|w| w.code == "RETRO_INDICATOR_SOURCE_UNAVAILABLE"),
-            "PG fallback error must emit RETRO_INDICATOR_SOURCE_UNAVAILABLE: {:?}",
-            resp_pg.warnings
-        );
-
         let retro_pg = backend
             .retro_view_for_tenant(
                 &RetroRequest {
                     query: q_pg.to_string(),
+                    time_range: tr.clone(),
+                    axis: "indicator".to_string(),
+                    offset: Some(0),
+                    limit: Some(50),
+                    sort: None,
+                },
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+
+        #[cfg(feature = "enterprise")]
+        {
+            assert!(
+                resp_pg.truncated,
+                "PG fallback failure must set truncated=true"
+            );
+            assert_eq!(
+                resp_pg.results[0]["_retro_summary"]["verdict"],
+                json!("unavailable"),
+                "PG outage must NEVER present as clean not_seen"
+            );
+            assert!(
+                resp_pg
+                    .warnings
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|w| w.code == "RETRO_INDICATOR_SOURCE_UNAVAILABLE"),
+                "PG fallback error must emit RETRO_INDICATOR_SOURCE_UNAVAILABLE: {:?}",
+                resp_pg.warnings
+            );
+            assert_eq!(retro_pg.partial, Some(true));
+            assert!(
+                retro_pg
+                    .warnings
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|w| w.code == "RETRO_INDICATOR_SOURCE_UNAVAILABLE"),
+                "RetroResponse must emit RETRO_INDICATOR_SOURCE_UNAVAILABLE on PG outage: {:?}",
+                retro_pg.warnings
+            );
+        }
+
+        #[cfg(not(feature = "enterprise"))]
+        {
+            assert!(
+                !resp_pg.truncated,
+                "open-core build skips enterprise PG ioc_list_indicators fallback"
+            );
+            assert_eq!(
+                resp_pg.results[0]["_retro_summary"]["verdict"],
+                json!("unresolved"),
+                "unresolved feed in open-core must NOT present as clean not_seen"
+            );
+            assert!(
+                resp_pg
+                    .warnings
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|w| w.code == "RETRO_INDICATOR_SOURCE_EMPTY"),
+                "unresolved feed in open-core must emit RETRO_INDICATOR_SOURCE_EMPTY: {:?}",
+                resp_pg.warnings
+            );
+            assert!(
+                retro_pg
+                    .warnings
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|w| w.code == "RETRO_INDICATOR_SOURCE_EMPTY"),
+                "RetroResponse must emit RETRO_INDICATOR_SOURCE_EMPTY when feed resolves empty: {:?}",
+                retro_pg.warnings
+            );
+        }
+
+        // 3. Unresolvable lookup table (both editions) -> verdict="unresolved" + RETRO_INDICATOR_SOURCE_EMPTY.
+        let q_lookup = r#"ioc in lookup("does_not_exist") | retro"#;
+        let parsed_lookup = nanosiem_core::query::parse_query(q_lookup).unwrap();
+        let resp_lookup = backend
+            .execute_retro_view_search_for_tenant(
+                &SearchRequest {
+                    query: q_lookup.to_string(),
+                    ..req_io
+                },
+                &parsed_lookup,
+                &scope,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_lookup.results[0]["_retro_summary"]["verdict"],
+            json!("unresolved"),
+            "unknown lookup table must NOT present as clean not_seen"
+        );
+        assert!(
+            resp_lookup
+                .warnings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|w| w.code == "RETRO_INDICATOR_SOURCE_EMPTY"),
+            "unknown lookup table must emit RETRO_INDICATOR_SOURCE_EMPTY: {:?}",
+            resp_lookup.warnings
+        );
+        let retro_lookup = backend
+            .retro_view_for_tenant(
+                &RetroRequest {
+                    query: q_lookup.to_string(),
                     time_range: tr,
                     axis: "indicator".to_string(),
                     offset: Some(0),
@@ -22825,16 +22910,15 @@ mod nan6140_cutover_tests {
             )
             .await
             .unwrap();
-        assert_eq!(retro_pg.partial, Some(true));
         assert!(
-            retro_pg
+            retro_lookup
                 .warnings
                 .as_deref()
                 .unwrap_or(&[])
                 .iter()
-                .any(|w| w.code == "RETRO_INDICATOR_SOURCE_UNAVAILABLE"),
-            "RetroResponse must emit RETRO_INDICATOR_SOURCE_UNAVAILABLE on PG outage: {:?}",
-            retro_pg.warnings
+                .any(|w| w.code == "RETRO_INDICATOR_SOURCE_EMPTY"),
+            "RetroResponse must emit RETRO_INDICATOR_SOURCE_EMPTY on unknown lookup: {:?}",
+            retro_lookup.warnings
         );
 
         let _ = std::fs::remove_dir_all(&dir);

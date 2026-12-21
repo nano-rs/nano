@@ -13,7 +13,11 @@
 //! - Backward column pruning (e.g. `H4` reads ONLY `process.cmd_line`, `device.hostname`, `actor.user.name`)
 //! - Automatic Gear-1 (pure Rust) vs Gear-2 (Embedded MIT DuckDB) dispatch
 
-use crate::query::compat::{json_get_path, json_value_to_canonical_string, CompatAdapter};
+use crate::query::compat::{
+    extract_array_elems_owned, extract_json_leaf_strings, find_json_string_parent_col,
+    json_value_to_canonical_string, try_parse_json_container_str,
+    try_parse_json_primitive_array_str, CompatAdapter,
+};
 use crate::query::filter_eval::{
     numeric_eq, parse_numeric_lit, split_array_bracket_path, CompiledFilter, CompiledFilterNode,
     CompiledInSet, CompiledOp, InMemoryStripeView, NumericLit, PruningPlan, StripeColumnView,
@@ -986,12 +990,12 @@ pub fn parse_ip_addr_normalized(s: &str) -> Option<IpAddr> {
     })
 }
 
-/// Parse an IPv4 or IPv6 CIDR literal (`10.0.0.0/8`, `2001:db8::/32`).
+/// Parse an IPv4 or IPv6 CIDR literal (`10.0.0.0/8`, `2001:db8::/32`, `::ffff:10.0.0.0/104`).
 pub fn parse_ip_cidr(cidr: &str) -> Option<ParsedCidr> {
     let (net_str, prefix_str) = cidr.trim().split_once('/')?;
-    let net_ip = parse_ip_addr_normalized(net_str)?;
+    let raw_ip: IpAddr = net_str.trim().parse().ok()?;
     let prefix: u8 = prefix_str.trim().parse().ok()?;
-    match net_ip {
+    match raw_ip {
         IpAddr::V4(v4) => {
             if prefix > 32 {
                 return None;
@@ -1010,6 +1014,23 @@ pub fn parse_ip_cidr(cidr: &str) -> Option<ParsedCidr> {
         IpAddr::V6(v6) => {
             if prefix > 128 {
                 return None;
+            }
+            // Fold IPv4-mapped IPv6 CIDRs (`::ffff:10.0.0.0/104` -> `10.0.0.0/8`) whenever
+            // the prefix length is `/96..=128`, matching `parse_ip_addr_normalized`.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                if prefix >= 96 {
+                    let v4_prefix = prefix - 96;
+                    let mask = if v4_prefix == 0 {
+                        0u32
+                    } else {
+                        !0u32 << (32 - v4_prefix)
+                    };
+                    return Some(ParsedCidr::V4 {
+                        net: u32::from(v4) & mask,
+                        mask,
+                        prefix: v4_prefix,
+                    });
+                }
             }
             let mask = if prefix == 0 {
                 0u128
@@ -1038,14 +1059,23 @@ pub fn ip_str_in_cidr(ip_str: &str, cidr: ParsedCidr) -> bool {
     }
 }
 
-/// Check whether `ip_str` belongs to RFC 1918 private or loopback ranges
-/// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`).
+/// Check whether `ip_str` belongs to RFC 1918 / loopback IPv4 ranges
+/// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`) or private/local IPv6 ranges
+/// (`::1/128`, `fc00::/7` ULA, `fe80::/10` link-local).
 #[inline]
 pub fn is_rfc1918_ip(ip_str: &str) -> bool {
-    let Some(IpAddr::V4(v4)) = parse_ip_addr_normalized(ip_str) else {
-        return false;
-    };
-    is_rfc1918_u32(u32::from(v4))
+    match parse_ip_addr_normalized(ip_str) {
+        Some(IpAddr::V4(v4)) => is_rfc1918_u32(u32::from(v4)),
+        Some(IpAddr::V6(v6)) => is_private_ipv6(v6),
+        None => false,
+    }
+}
+
+/// Private / local IPv6 check: loopback (`::1/128`), ULA (`fc00::/7`), link-local (`fe80::/10`).
+#[inline]
+pub const fn is_private_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    let seg0 = v6.segments()[0];
+    v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
 }
 
 /// Fast 2ns bitwise RFC-1918 + loopback test on a big-endian IPv4 `u32`.
@@ -1066,13 +1096,20 @@ pub const fn is_non_public_ipv4_u32(bits: u32, include_link_local: bool, include
         || (include_zero && (bits & 0xFF00_0000) == 0x0000_0000) // 0.0.0.0/8
 }
 
-/// Check whether `ip_str` is a valid public IPv4 address (not RFC1918, loopback, link-local, or 0/8).
+/// Check whether `ip_str` is a valid public IPv4 or IPv6 address (excluding RFC1918, loopback,
+/// link-local, unspecified, ULA `fc00::/7`, multicast `ff00::/8`, RFC 3849 documentation
+/// `2001:db8::/32`, and `0.0.0.0/8`).
 #[inline]
 pub fn is_public_ip_str(ip_str: &str) -> bool {
-    let Some(IpAddr::V4(v4)) = parse_ip_addr_normalized(ip_str) else {
-        return false;
-    };
-    !is_non_public_ipv4_u32(u32::from(v4), true, true)
+    match parse_ip_addr_normalized(ip_str) {
+        Some(IpAddr::V4(v4)) => !is_non_public_ipv4_u32(u32::from(v4), true, true),
+        Some(IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            let is_doc_v6 = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            !is_private_ipv6(v6) && !v6.is_unspecified() && !v6.is_multicast() && !is_doc_v6
+        }
+        None => false,
+    }
 }
 
 /// Check whether `ip_str` is a loopback address (`127.0.0.0/8` or `::1`).
@@ -1882,7 +1919,17 @@ fn try_lower_regex_to_fast_ci_op(re: &crate::query::filter_eval::CompiledRegex) 
     if !re.case_insensitive {
         return None;
     }
-    let pat = re.pattern.strip_prefix("(?i)").unwrap_or(&re.pattern);
+    let (pat, dotall) = if let Some(rest) = re.pattern.strip_prefix("(?s)") {
+        (rest, true)
+    } else if let Some(rest) = re.pattern.strip_prefix("(?is)") {
+        (rest, true)
+    } else if let Some(rest) = re.pattern.strip_prefix("(?si)") {
+        (rest, true)
+    } else if let Some(rest) = re.pattern.strip_prefix("(?i)") {
+        (rest, false)
+    } else {
+        (re.pattern.as_str(), false)
+    };
     // Prefix: `^<lit>.*$` (from glob `foo*`) or `^<lit>` (from `startswith`).
     if let Some(after_caret) = pat.strip_prefix('^') {
         if let Some(body) = after_caret.strip_suffix(".*$") {
@@ -1892,7 +1939,7 @@ fn try_lower_regex_to_fast_ci_op(re: &crate::query::filter_eval::CompiledRegex) 
                 return Some(CiOp::PrefixCi {
                     prefix_lower,
                     is_ascii,
-                    reject_newline: true,
+                    reject_newline: !dotall,
                 });
             }
         }
@@ -1903,7 +1950,7 @@ fn try_lower_regex_to_fast_ci_op(re: &crate::query::filter_eval::CompiledRegex) 
                 return Some(CiOp::SuffixCi {
                     suffix_lower,
                     is_ascii,
-                    reject_newline: true,
+                    reject_newline: !dotall,
                 });
             }
         }
@@ -2291,6 +2338,7 @@ pub enum CiFilterNode {
     Keyword {
         needle_lower: String,
         ac: Option<AhoCorasick>,
+        glob_re: Option<Arc<regex::Regex>>,
     },
     And(Vec<CiFilterNode>),
     Or(Vec<CiFilterNode>),
@@ -2313,12 +2361,24 @@ impl CiFilterNode {
                 array_path: array_path.clone(),
                 predicates: predicates
                     .iter()
-                    .map(|(sub, op)| (sub.clone(), CiOp::from_compiled(sub, op)))
+                    .map(|(sub, op)| {
+                        let eff_field = if sub.is_empty() {
+                            array_path.as_str()
+                        } else {
+                            sub.as_str()
+                        };
+                        (sub.clone(), CiOp::from_compiled(eff_field, op))
+                    })
                     .collect(),
             },
-            CompiledFilterNode::Keyword { needle_lower, ac } => Self::Keyword {
+            CompiledFilterNode::Keyword {
+                needle_lower,
+                ac,
+                glob_re,
+            } => Self::Keyword {
                 needle_lower: needle_lower.clone(),
                 ac: ac.clone(),
+                glob_re: glob_re.clone(),
             },
             CompiledFilterNode::And(cs) => {
                 Self::And(cs.iter().map(Self::from_compiled).collect())
@@ -3530,6 +3590,17 @@ impl CiCompiledFilter {
         self.widened_inner.as_ref().unwrap_or(&self.inner)
     }
 
+    /// Return a packfile-safe [`PruningPlan`] that never emits `ExactValue` or `AllTrigrams`
+    /// for `unmapped`, `unmapped.*`, `ext`, `ext.*`, bare-unmapped-eligible names, or dotted
+    /// paths that may live inside JSON-encoded strings.
+    #[inline]
+    pub fn packfile_pruning_plan(&self) -> PruningPlan {
+        if matches!(self.pruning, PruningPlan::AlwaysScan) && self.widened_inner.is_none() {
+            return PruningPlan::AlwaysScan;
+        }
+        self.pruning_compiled().packfile_pruning_plan()
+    }
+
     /// Return the sound [`PruningPlan`] for a segment with `trigram_index_version`.
     #[inline]
     pub fn pruning_for_version(&self, trigram_index_version: u8) -> &PruningPlan {
@@ -3563,6 +3634,18 @@ impl CiCompiledFilter {
     #[inline]
     pub fn may_match_stripe_zone_map(&self, s_dir: &crate::storage::writer::StripeDirectory) -> bool {
         self.inner.may_match_stripe_zone_map(s_dir)
+    }
+
+    /// Segment-aware counterpart to [`Self::may_match_stripe_zone_map`] taking
+    /// `SegmentReader::may_have_spilled_root_columns()`.
+    #[inline]
+    pub fn may_match_stripe_zone_map_for_segment(
+        &self,
+        s_dir: &crate::storage::writer::StripeDirectory,
+        segment_may_have_spilled_root: bool,
+    ) -> bool {
+        self.inner
+            .may_match_stripe_zone_map_for_segment(s_dir, segment_may_have_spilled_root)
     }
 
     pub fn eval_json(&self, doc: &Value) -> bool {
@@ -3974,60 +4057,94 @@ fn eval_ci_node_json(
         CiFilterNode::True => true,
         CiFilterNode::Compare { field, op } => {
             if let Some((arr_path, sub_path)) = split_array_bracket_path(field) {
-                return match json_get_path(doc, arr_path) {
-                    Some(Value::Array(elems)) if !elems.is_empty() => elems.iter().any(|elem| {
-                        let v = if sub_path.is_empty() {
-                            json_value_to_canonical_string(elem)
+                let elems = extract_array_elems_owned(doc, arr_path, compat);
+                if elems.is_empty() {
+                    return op.eval_str("");
+                }
+                let eval_elem = |elem: &Value| {
+                    if sub_path.is_empty() {
+                        op.eval_str(&json_value_to_canonical_string(elem))
+                    } else {
+                        let vals = extract_json_leaf_strings(elem, sub_path, false);
+                        if vals.is_empty() {
+                            op.eval_str("")
+                        } else if op.is_negated_neq() {
+                            vals.iter().all(|v| op.eval_str(v))
                         } else {
-                            json_get_path(elem, sub_path)
-                                .map(json_value_to_canonical_string)
-                                .unwrap_or_default()
-                        };
-                        op.eval_str(&v)
-                    }),
-                    _ => op.eval_str(""),
+                            vals.iter().any(|v| op.eval_str(v))
+                        }
+                    }
+                };
+                return if op.is_negated_neq() {
+                    elems.iter().all(eval_elem)
+                } else {
+                    elems.iter().any(eval_elem)
                 };
             }
-            let val = match compat {
+            let vals = match compat {
                 Some((ver, cls, src)) => {
-                    CompatAdapter::extract_value_from_json(doc, field, ver, cls, src)
+                    CompatAdapter::extract_values_from_json(doc, field, ver, cls, src)
                 }
-                None if CompatAdapter::is_virtual_enrichment_field(field) => {
-                    CompatAdapter::extract_value_from_json(doc, field, OcsfVersion::V1_9, 0, None)
+                None if CompatAdapter::is_virtual_enrichment_field(field)
+                    || CompatAdapter::is_bare_unmapped_fallback_eligible(field)
+                    || field == "unmapped"
+                    || field.starts_with("unmapped.") =>
+                {
+                    CompatAdapter::extract_values_from_json(doc, field, OcsfVersion::V1_9, 0, None)
                 }
-                None => json_get_path(doc, field)
-                    .map(json_value_to_canonical_string)
-                    .unwrap_or_default(),
+                None => extract_json_leaf_strings(doc, field, field.starts_with("ext.")),
             };
-            op.eval_str(&val)
+            if vals.is_empty() {
+                return op.eval_str("");
+            }
+            if op.is_negated_neq() {
+                vals.iter().all(|v| op.eval_str(v))
+            } else {
+                vals.iter().any(|v| op.eval_str(v))
+            }
         }
         CiFilterNode::ArrayElemMatch {
             array_path,
             predicates,
         } => {
-            let Some(Value::Array(elems)) = json_get_path(doc, array_path) else {
+            let elems = extract_array_elems_owned(doc, array_path, compat);
+            if elems.is_empty() {
                 return false;
-            };
+            }
             elems.iter().any(|elem| {
                 predicates.iter().all(|(sub, op)| {
-                    let v = if sub.is_empty() {
-                        json_value_to_canonical_string(elem)
+                    if sub.is_empty() {
+                        op.eval_str(&json_value_to_canonical_string(elem))
                     } else {
-                        json_get_path(elem, sub)
-                            .map(json_value_to_canonical_string)
-                            .unwrap_or_default()
-                    };
-                    op.eval_str(&v)
+                        let vals = extract_json_leaf_strings(elem, sub, false);
+                        if vals.is_empty() {
+                            op.eval_str("")
+                        } else if op.is_negated_neq() {
+                            vals.iter().all(|v| op.eval_str(v))
+                        } else {
+                            vals.iter().any(|v| op.eval_str(v))
+                        }
+                    }
                 })
             })
         }
-        CiFilterNode::Keyword { needle_lower, ac } => {
+        CiFilterNode::Keyword {
+            needle_lower,
+            ac,
+            glob_re,
+        } => {
             if needle_lower.is_empty() {
                 return true;
             }
-            ci_json_any_leaf_matches(doc, &|s| match ac {
-                Some(a) if s.is_ascii() => a.is_match(s),
-                _ => s.to_lowercase().contains(needle_lower.as_str()),
+            ci_json_any_leaf_matches(doc, &|s| {
+                if let Some(re) = glob_re {
+                    re.is_match(s)
+                } else {
+                    match ac {
+                        Some(a) if s.is_ascii() => a.is_match(s),
+                        _ => s.to_lowercase().contains(needle_lower.as_str()),
+                    }
+                }
             })
         }
         CiFilterNode::And(children) => children.iter().all(|c| eval_ci_node_json(c, doc, compat)),
@@ -4067,6 +4184,94 @@ fn ci_typed_cell_matches_keyword(cell: TypedCellRef<'_>, pred: &dyn Fn(&str) -> 
     }
 }
 
+fn typed_cell_to_array_elems(cell: TypedCellRef<'_>) -> Vec<Value> {
+    match cell {
+        TypedCellRef::StrList(list) => list
+            .iter()
+            .map(|s| try_parse_json_container_str(s).unwrap_or_else(|| Value::String(s.clone())))
+            .collect(),
+        TypedCellRef::JsonArray(raw) | TypedCellRef::Str(raw) => {
+            match try_parse_json_container_str(raw) {
+                Some(Value::Array(elems)) => elems,
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn typed_row_extract_array_elems<'a>(
+    col_idx_map: &HashMap<&str, usize>,
+    get_cell: &dyn Fn(usize) -> TypedCellRef<'a>,
+    array_path: &str,
+) -> Vec<Value> {
+    let norm = array_path.trim_end_matches("[]");
+    let extract_from_parent = |parent: &str, sub: &str| -> Vec<Value> {
+        let Some(&idx) = col_idx_map.get(parent) else {
+            return Vec::new();
+        };
+        match get_cell(idx) {
+            TypedCellRef::Str(raw) | TypedCellRef::JsonArray(raw) => {
+                if let Some(parsed) = try_parse_json_container_str(raw) {
+                    extract_array_elems_owned(&parsed, sub, None)
+                } else {
+                    Vec::new()
+                }
+            }
+            TypedCellRef::StrList(list) => {
+                let mut out = Vec::new();
+                for raw in list {
+                    if let Some(parsed) = try_parse_json_container_str(raw) {
+                        out.extend(extract_array_elems_owned(&parsed, sub, None));
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    };
+
+    if let Some(&idx) = col_idx_map.get(norm) {
+        let elems = typed_cell_to_array_elems(get_cell(idx));
+        if !elems.is_empty() {
+            return elems;
+        }
+    }
+    if let Some((parent, sub)) = find_json_string_parent_col(norm, |p| col_idx_map.contains_key(p)) {
+        let elems = extract_from_parent(&parent, &sub);
+        if !elems.is_empty() {
+            return elems;
+        }
+    }
+    if CompatAdapter::is_bare_unmapped_fallback_eligible(norm) {
+        let u = format!("unmapped.{norm}");
+        if let Some(&idx) = col_idx_map.get(u.as_str()) {
+            let elems = typed_cell_to_array_elems(get_cell(idx));
+            if !elems.is_empty() {
+                return elems;
+            }
+        }
+        if let Some((parent, sub)) =
+            find_json_string_parent_col(&u, |p| col_idx_map.contains_key(p))
+        {
+            let elems = extract_from_parent(&parent, &sub);
+            if !elems.is_empty() {
+                return elems;
+            }
+        }
+        let elems = extract_from_parent("unmapped", norm);
+        if !elems.is_empty() {
+            return elems;
+        }
+    } else if let Some(bare) = norm.strip_prefix("unmapped.") {
+        let elems = extract_from_parent("unmapped", bare);
+        if !elems.is_empty() {
+            return elems;
+        }
+    }
+    Vec::new()
+}
+
 impl CiFilterNode {
     /// Zero-allocation evaluation directly against a typed row using a prebuilt column index map.
     pub fn eval_typed_row<'a>(
@@ -4079,33 +4284,122 @@ impl CiFilterNode {
             Self::True => true,
             Self::Compare { field, op } => {
                 if let Some((arr_path, sub_path)) = split_array_bracket_path(field) {
-                    let Some(&idx) = col_idx_map.get(arr_path) else {
+                    let elems = typed_row_extract_array_elems(col_idx_map, get_cell, arr_path);
+                    if elems.is_empty() {
                         return op.eval_str("");
-                    };
-                    return match get_cell(idx) {
-                        TypedCellRef::StrList(list) if !list.is_empty() && sub_path.is_empty() => {
-                            list.iter().any(|s| op.eval_str(s))
-                        }
-                        TypedCellRef::JsonArray(raw) => match serde_json::from_str::<Value>(raw) {
-                            Ok(Value::Array(elems)) if !elems.is_empty() => {
-                                elems.iter().any(|elem| {
-                                    let v = if sub_path.is_empty() {
-                                        json_value_to_canonical_string(elem)
-                                    } else {
-                                        json_get_path(elem, sub_path)
-                                            .map(json_value_to_canonical_string)
-                                            .unwrap_or_default()
-                                    };
-                                    op.eval_str(&v)
-                                })
+                    }
+                    let eval_elem = |elem: &Value| {
+                        if sub_path.is_empty() {
+                            op.eval_str(&json_value_to_canonical_string(elem))
+                        } else {
+                            let vals = extract_json_leaf_strings(elem, sub_path, false);
+                            if vals.is_empty() {
+                                op.eval_str("")
+                            } else if op.is_negated_neq() {
+                                vals.iter().all(|v| op.eval_str(v))
+                            } else {
+                                vals.iter().any(|v| op.eval_str(v))
                             }
-                            _ => op.eval_str(""),
-                        },
-                        _ => op.eval_str(""),
+                        }
+                    };
+                    return if op.is_negated_neq() {
+                        elems.iter().all(eval_elem)
+                    } else {
+                        elems.iter().any(eval_elem)
                     };
                 }
                 if let Some(&idx) = col_idx_map.get(field.as_str()) {
-                    return op.eval_typed_cell(get_cell(idx));
+                    let cell = get_cell(idx);
+                    let is_empty_direct =
+                        matches!(cell, TypedCellRef::Null) || matches!(cell, TypedCellRef::Str(""));
+                    if !is_empty_direct {
+                        if let TypedCellRef::Str(s) = cell {
+                            if (field.starts_with("unmapped.")
+                                || field.starts_with("ext.")
+                                || CompatAdapter::is_bare_unmapped_fallback_eligible(field))
+                                && s.starts_with('[')
+                                && s.ends_with(']')
+                            {
+                                if let Some(elems) = try_parse_json_primitive_array_str(s) {
+                                    return if op.is_negated_neq() {
+                                        elems.iter().all(|v| op.eval_str(v))
+                                    } else {
+                                        elems.iter().any(|v| op.eval_str(v)) || op.eval_str(s)
+                                    };
+                                }
+                            }
+                        }
+                        return op.eval_typed_cell(cell);
+                    }
+                }
+                // Check bare `unmapped.<field>` and parent JSON-encoded string columns in typed rows.
+                let parent_lookup = find_json_string_parent_col(field, |p| col_idx_map.contains_key(p))
+                    .or_else(|| {
+                        if CompatAdapter::is_bare_unmapped_fallback_eligible(field) {
+                            let u = format!("unmapped.{field}");
+                            if col_idx_map.contains_key(u.as_str()) {
+                                return Some((u, String::new()));
+                            }
+                            find_json_string_parent_col(&u, |p| col_idx_map.contains_key(p))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((parent_col, sub_path)) = parent_lookup {
+                    if let Some(&idx) = col_idx_map.get(parent_col.as_str()) {
+                        let cell = get_cell(idx);
+                        if sub_path.is_empty() {
+                            if let TypedCellRef::Str(s) = cell {
+                                if s.starts_with('[') && s.ends_with(']') {
+                                    if let Some(elems) = try_parse_json_primitive_array_str(s) {
+                                        return if op.is_negated_neq() {
+                                            elems.iter().all(|v| op.eval_str(v))
+                                        } else {
+                                            elems.iter().any(|v| op.eval_str(v)) || op.eval_str(s)
+                                        };
+                                    }
+                                }
+                            }
+                            return op.eval_typed_cell(cell);
+                        }
+                        let raw_opt = match cell {
+                            TypedCellRef::Str(s) | TypedCellRef::JsonArray(s) => Some(s),
+                            _ => None,
+                        };
+                        if let Some(raw) = raw_opt {
+                            if let Some(parsed) = try_parse_json_container_str(raw) {
+                                let vals = extract_json_leaf_strings(
+                                    &parsed,
+                                    &sub_path,
+                                    parent_col.starts_with("unmapped.")
+                                        || parent_col.starts_with("ext."),
+                                );
+                                if vals.is_empty() {
+                                    return op.eval_str("");
+                                }
+                                return if op.is_negated_neq() {
+                                    vals.iter().all(|v| op.eval_str(v))
+                                } else {
+                                    vals.iter().any(|v| op.eval_str(v))
+                                };
+                            }
+                        } else if let TypedCellRef::StrList(list) = cell {
+                            let mut vals = Vec::new();
+                            for raw in list {
+                                if let Some(parsed) = try_parse_json_container_str(raw) {
+                                    vals.extend(extract_json_leaf_strings(&parsed, &sub_path, false));
+                                }
+                            }
+                            if vals.is_empty() {
+                                return op.eval_str("");
+                            }
+                            return if op.is_negated_neq() {
+                                vals.iter().all(|v| op.eval_str(v))
+                            } else {
+                                vals.iter().any(|v| op.eval_str(v))
+                            };
+                        }
+                    }
                 }
                 // Virtual enrichment fallback (e.g. `enrichments.ioc_match` derived from an
                 // `enrichments` JSON array column when not projected directly as a scalar).
@@ -4134,40 +4428,44 @@ impl CiFilterNode {
                 array_path,
                 predicates,
             } => {
-                let Some(&idx) = col_idx_map.get(array_path.as_str()) else {
+                let elems = typed_row_extract_array_elems(col_idx_map, get_cell, array_path);
+                if elems.is_empty() {
                     return false;
-                };
-                match get_cell(idx) {
-                    TypedCellRef::StrList(list) => list.iter().any(|s| {
-                        predicates
-                            .iter()
-                            .all(|(sub, op)| sub.is_empty() && op.eval_str(s))
-                    }),
-                    TypedCellRef::JsonArray(raw) => match serde_json::from_str::<Value>(raw) {
-                        Ok(Value::Array(elems)) => elems.iter().any(|elem| {
-                            predicates.iter().all(|(sub, op)| {
-                                let v = if sub.is_empty() {
-                                    json_value_to_canonical_string(elem)
-                                } else {
-                                    json_get_path(elem, sub)
-                                        .map(json_value_to_canonical_string)
-                                        .unwrap_or_default()
-                                };
-                                op.eval_str(&v)
-                            })
-                        }),
-                        _ => false,
-                    },
-                    _ => false,
                 }
+                elems.iter().any(|elem| {
+                    predicates.iter().all(|(sub, op)| {
+                        if sub.is_empty() {
+                            op.eval_str(&json_value_to_canonical_string(elem))
+                        } else {
+                            let vals = extract_json_leaf_strings(elem, sub, false);
+                            if vals.is_empty() {
+                                op.eval_str("")
+                            } else if op.is_negated_neq() {
+                                vals.iter().all(|v| op.eval_str(v))
+                            } else {
+                                vals.iter().any(|v| op.eval_str(v))
+                            }
+                        }
+                    })
+                })
             }
-            Self::Keyword { needle_lower, ac } => {
+            Self::Keyword {
+                needle_lower,
+                ac,
+                glob_re,
+            } => {
                 if needle_lower.is_empty() {
                     return true;
                 }
-                let pred = |s: &str| match ac {
-                    Some(a) if s.is_ascii() => a.is_match(s),
-                    _ => s.to_lowercase().contains(needle_lower.as_str()),
+                let pred = |s: &str| {
+                    if let Some(re) = glob_re {
+                        re.is_match(s)
+                    } else {
+                        match ac {
+                            Some(a) if s.is_ascii() => a.is_match(s),
+                            _ => s.to_lowercase().contains(needle_lower.as_str()),
+                        }
+                    }
                 };
                 (0..row_len).any(|i| ci_typed_cell_matches_keyword(get_cell(i), &pred))
             }
@@ -4191,42 +4489,242 @@ fn btree_get_path<'a>(row_map: &'a BTreeMap<String, Value>, path: &str) -> Optio
     Some(cur)
 }
 
+fn btree_extract_leaf_strings(row_map: &BTreeMap<String, Value>, field: &str) -> Vec<String> {
+    fn try_path(row_map: &BTreeMap<String, Value>, path: &str, expand_prim_arr: bool) -> Vec<String> {
+        if let Some(v) = row_map.get(path) {
+            return match v {
+                Value::Null => Vec::new(),
+                Value::Array(items) => {
+                    let mut out = Vec::new();
+                    for item in items {
+                        if !item.is_null() {
+                            let s = json_value_to_canonical_string(item);
+                            if !s.is_empty() {
+                                out.push(s);
+                            }
+                        }
+                    }
+                    out
+                }
+                Value::String(s) if expand_prim_arr => {
+                    if let Some(elems) = try_parse_json_primitive_array_str(s) {
+                        elems
+                    } else if !s.is_empty() {
+                        vec![s.clone()]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                other => {
+                    let s = json_value_to_canonical_string(other);
+                    if s.is_empty() { Vec::new() } else { vec![s] }
+                }
+            };
+        }
+        if let Some((parent, sub)) = find_json_string_parent_col(path, |p| row_map.contains_key(p)) {
+            if let Some(pv) = row_map.get(&parent) {
+                let vals = extract_json_leaf_strings(pv, &sub, expand_prim_arr);
+                if !vals.is_empty() {
+                    return vals;
+                }
+            }
+        }
+        if let Some(dot) = path.find('.') {
+            let root = &path[..dot];
+            let rest = &path[dot + 1..];
+            if let Some(rv) = row_map.get(root) {
+                let vals = extract_json_leaf_strings(rv, rest, expand_prim_arr);
+                if !vals.is_empty() {
+                    return vals;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    let is_unmapped = field == "unmapped" || field.starts_with("unmapped.") || field.starts_with("ext.");
+    let direct = try_path(row_map, field, is_unmapped);
+    if !direct.is_empty() {
+        return direct;
+    }
+    if CompatAdapter::is_bare_unmapped_fallback_eligible(field) {
+        let u = format!("unmapped.{field}");
+        let from_u = try_path(row_map, &u, true);
+        if !from_u.is_empty() {
+            return from_u;
+        }
+        if let Some(u_obj) = row_map.get("unmapped") {
+            let from_obj = extract_json_leaf_strings(u_obj, field, true);
+            if !from_obj.is_empty() {
+                return from_obj;
+            }
+        }
+    } else if let Some(bare) = field.strip_prefix("unmapped.") {
+        if let Some(u_obj) = row_map.get("unmapped") {
+            let from_obj = extract_json_leaf_strings(u_obj, bare, true);
+            if !from_obj.is_empty() {
+                return from_obj;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn btree_extract_array_elems(row_map: &BTreeMap<String, Value>, array_path: &str) -> Vec<Value> {
+    fn from_val(v: &Value) -> Vec<Value> {
+        match v {
+            Value::Array(items) => items.clone(),
+            Value::String(s) => match try_parse_json_container_str(s) {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+    fn try_path(row_map: &BTreeMap<String, Value>, path: &str) -> Vec<Value> {
+        if let Some(v) = btree_get_path(row_map, path) {
+            let elems = from_val(v);
+            if !elems.is_empty() {
+                return elems;
+            }
+        }
+        if let Some((parent, sub)) = find_json_string_parent_col(path, |p| row_map.contains_key(p)) {
+            if let Some(pv) = row_map.get(&parent) {
+                let elems = extract_array_elems_owned(pv, &sub, None);
+                if !elems.is_empty() {
+                    return elems;
+                }
+            }
+        }
+        if let Some(dot) = path.find('.') {
+            let root = &path[..dot];
+            let rest = &path[dot + 1..];
+            if let Some(rv) = row_map.get(root) {
+                let elems = extract_array_elems_owned(rv, rest, None);
+                if !elems.is_empty() {
+                    return elems;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    let norm = array_path.trim_end_matches("[]");
+    let direct = try_path(row_map, norm);
+    if !direct.is_empty() {
+        return direct;
+    }
+    if CompatAdapter::is_bare_unmapped_fallback_eligible(norm) {
+        let u = format!("unmapped.{norm}");
+        let from_u = try_path(row_map, &u);
+        if !from_u.is_empty() {
+            return from_u;
+        }
+        if let Some(u_obj) = row_map.get("unmapped") {
+            let elems = extract_array_elems_owned(u_obj, norm, None);
+            if !elems.is_empty() {
+                return elems;
+            }
+        }
+    } else if let Some(bare) = norm.strip_prefix("unmapped.") {
+        if let Some(u_obj) = row_map.get("unmapped") {
+            let elems = extract_array_elems_owned(u_obj, bare, None);
+            if !elems.is_empty() {
+                return elems;
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn eval_ci_node_btree(node: &CiFilterNode, row_map: &BTreeMap<String, Value>) -> bool {
     match node {
         CiFilterNode::True => true,
         CiFilterNode::Compare { field, op } => {
             if let Some((arr_path, sub_path)) = split_array_bracket_path(field) {
-                return match btree_get_path(row_map, arr_path) {
-                    Some(Value::Array(elems)) if !elems.is_empty() => elems.iter().any(|elem| {
-                        let v = if sub_path.is_empty() {
-                            json_value_to_canonical_string(elem)
+                let elems = btree_extract_array_elems(row_map, arr_path);
+                if elems.is_empty() {
+                    return op.eval_str("");
+                }
+                let eval_elem = |elem: &Value| {
+                    if sub_path.is_empty() {
+                        op.eval_str(&json_value_to_canonical_string(elem))
+                    } else {
+                        let vals = extract_json_leaf_strings(elem, sub_path, false);
+                        if vals.is_empty() {
+                            op.eval_str("")
+                        } else if op.is_negated_neq() {
+                            vals.iter().all(|v| op.eval_str(v))
                         } else {
-                            json_get_path(elem, sub_path)
-                                .map(json_value_to_canonical_string)
-                                .unwrap_or_default()
-                        };
-                        op.eval_str(&v)
-                    }),
-                    _ => op.eval_str(""),
+                            vals.iter().any(|v| op.eval_str(v))
+                        }
+                    }
+                };
+                return if op.is_negated_neq() {
+                    elems.iter().all(eval_elem)
+                } else {
+                    elems.iter().any(eval_elem)
                 };
             }
             if let Some(v) = btree_get_path(row_map, field) {
-                return match v {
-                    Value::String(s) => op.eval_str(s),
-                    Value::Null => op.eval_str(""),
-                    Value::Bool(b) => op.eval_str(if *b { "true" } else { "false" }),
-                    Value::Number(n) => {
-                        if let Some(i) = n.as_i64() {
-                            op.eval_typed_cell(TypedCellRef::I64(i))
-                        } else if let Some(u) = n.as_u64() {
-                            op.eval_typed_cell(TypedCellRef::U64(u))
-                        } else if let Some(f) = n.as_f64() {
-                            op.eval_typed_cell(TypedCellRef::F64(f))
-                        } else {
-                            op.eval_str(&n.to_string())
+                let is_empty_direct = v.is_null() || v.as_str() == Some("");
+                if !is_empty_direct {
+                    return match v {
+                        Value::String(s) => {
+                            if (field.starts_with("unmapped.")
+                                || field.starts_with("ext.")
+                                || CompatAdapter::is_bare_unmapped_fallback_eligible(field))
+                                && s.starts_with('[')
+                                && s.ends_with(']')
+                            {
+                                if let Some(elems) = try_parse_json_primitive_array_str(s) {
+                                    return if op.is_negated_neq() {
+                                        elems.iter().all(|e| op.eval_str(e))
+                                    } else {
+                                        elems.iter().any(|e| op.eval_str(e)) || op.eval_str(s)
+                                    };
+                                }
+                            }
+                            op.eval_str(s)
                         }
-                    }
-                    other => op.eval_str(&json_value_to_canonical_string(other)),
+                        Value::Null => op.eval_str(""),
+                        Value::Bool(b) => op.eval_str(if *b { "true" } else { "false" }),
+                        Value::Number(n) => {
+                            if let Some(i) = n.as_i64() {
+                                op.eval_typed_cell(TypedCellRef::I64(i))
+                            } else if let Some(u) = n.as_u64() {
+                                op.eval_typed_cell(TypedCellRef::U64(u))
+                            } else if let Some(f) = n.as_f64() {
+                                op.eval_typed_cell(TypedCellRef::F64(f))
+                            } else {
+                                op.eval_str(&n.to_string())
+                            }
+                        }
+                        Value::Array(items) => {
+                            let vals: Vec<String> = items
+                                .iter()
+                                .filter(|i| !i.is_null())
+                                .map(json_value_to_canonical_string)
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if vals.is_empty() {
+                                op.eval_str("")
+                            } else if op.is_negated_neq() {
+                                vals.iter().all(|e| op.eval_str(e))
+                            } else {
+                                vals.iter().any(|e| op.eval_str(e))
+                            }
+                        }
+                        other => op.eval_str(&json_value_to_canonical_string(other)),
+                    };
+                }
+            }
+            let nested = btree_extract_leaf_strings(row_map, field);
+            if !nested.is_empty() {
+                return if op.is_negated_neq() {
+                    nested.iter().all(|e| op.eval_str(e))
+                } else {
+                    nested.iter().any(|e| op.eval_str(e))
                 };
             }
             if CompatAdapter::is_virtual_enrichment_field(field) {
@@ -4250,29 +4748,44 @@ fn eval_ci_node_btree(node: &CiFilterNode, row_map: &BTreeMap<String, Value>) ->
             array_path,
             predicates,
         } => {
-            let Some(Value::Array(elems)) = btree_get_path(row_map, array_path) else {
+            let elems = btree_extract_array_elems(row_map, array_path);
+            if elems.is_empty() {
                 return false;
-            };
+            }
             elems.iter().any(|elem| {
                 predicates.iter().all(|(sub, op)| {
-                    let v = if sub.is_empty() {
-                        json_value_to_canonical_string(elem)
+                    if sub.is_empty() {
+                        op.eval_str(&json_value_to_canonical_string(elem))
                     } else {
-                        json_get_path(elem, sub)
-                            .map(json_value_to_canonical_string)
-                            .unwrap_or_default()
-                    };
-                    op.eval_str(&v)
+                        let vals = extract_json_leaf_strings(elem, sub, false);
+                        if vals.is_empty() {
+                            op.eval_str("")
+                        } else if op.is_negated_neq() {
+                            vals.iter().all(|v| op.eval_str(v))
+                        } else {
+                            vals.iter().any(|v| op.eval_str(v))
+                        }
+                    }
                 })
             })
         }
-        CiFilterNode::Keyword { needle_lower, ac } => {
+        CiFilterNode::Keyword {
+            needle_lower,
+            ac,
+            glob_re,
+        } => {
             if needle_lower.is_empty() {
                 return true;
             }
-            let pred = |s: &str| match ac {
-                Some(a) if s.is_ascii() => a.is_match(s),
-                _ => s.to_lowercase().contains(needle_lower.as_str()),
+            let pred = |s: &str| {
+                if let Some(re) = glob_re {
+                    re.is_match(s)
+                } else {
+                    match ac {
+                        Some(a) if s.is_ascii() => a.is_match(s),
+                        _ => s.to_lowercase().contains(needle_lower.as_str()),
+                    }
+                }
             };
             row_map
                 .values()
@@ -4292,10 +4805,22 @@ fn eval_ci_node_stripe(
     match node {
         CiFilterNode::True => true,
         CiFilterNode::Compare { field, op } => {
+            if let Some(matched) = view.eval_array_leaf_ci_op(field, row_idx, op) {
+                return matched;
+            }
             if let Some((arr_path, sub_path)) = split_array_bracket_path(field) {
                 let len = view.array_len(arr_path, row_idx);
                 if len == 0 {
                     return op.eval_str("");
+                }
+                if op.is_negated_neq() {
+                    for elem_idx in 0..len {
+                        let v = view.array_elem_value(arr_path, row_idx, elem_idx, sub_path);
+                        if !op.eval_str(&v) {
+                            return false;
+                        }
+                    }
+                    return true;
                 }
                 for elem_idx in 0..len {
                     let v = view.array_elem_value(arr_path, row_idx, elem_idx, sub_path);
@@ -4304,9 +4829,6 @@ fn eval_ci_node_stripe(
                     }
                 }
                 return false;
-            }
-            if let Some(matched) = view.eval_array_leaf_ci_op(field, row_idx, op) {
-                return matched;
             }
             let val = view.scalar_value_cow(field, row_idx);
             op.eval_str(&val)
@@ -4327,13 +4849,23 @@ fn eval_ci_node_stripe(
             }
             false
         }
-        CiFilterNode::Keyword { needle_lower, ac } => {
+        CiFilterNode::Keyword {
+            needle_lower,
+            ac,
+            glob_re,
+        } => {
             if needle_lower.is_empty() {
                 return true;
             }
-            view.row_matches_keyword(row_idx, &|s| match ac {
-                Some(a) if s.is_ascii() => a.is_match(s),
-                _ => s.to_lowercase().contains(needle_lower.as_str()),
+            view.row_matches_keyword(row_idx, &|s| {
+                if let Some(re) = glob_re {
+                    re.is_match(s)
+                } else {
+                    match ac {
+                        Some(a) if s.is_ascii() => a.is_match(s),
+                        _ => s.to_lowercase().contains(needle_lower.as_str()),
+                    }
+                }
             })
         }
         CiFilterNode::And(children) => {
@@ -4420,8 +4952,13 @@ fn eval_sql_like_ci(haystack: &str, pattern: &str) -> bool {
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
-                if let Some(next) = chars.next() {
-                    toks.push(PatTok::Lit(next));
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '%' | '_' | '\\') {
+                        chars.next();
+                        toks.push(PatTok::Lit(next));
+                    } else {
+                        toks.push(PatTok::Lit('\\'));
+                    }
                 } else {
                     toks.push(PatTok::Lit('\\'));
                 }
@@ -6104,20 +6641,41 @@ fn rfc1918_cidr_filter(field: &str) -> FilterExpr {
             op: CmpOp::Eq,
             value: "127.0.0.0/8".to_string(),
         },
-    ])
-}
-
-/// Build the exact public IPv4 predicate (`field = "0.0.0.0/0"` AND NOT non-public IPv4 CIDRs
-/// `10/8`, `172.16/12`, `192.168/16`, `127/8`, `169.254/16`, `0/8`) for positive
-/// `is_public_ip(ip_col) = true`. Requiring `0.0.0.0/0` ensures IPv6, empty, and malformed IPs
-/// are rejected while still fusing into 2ns `PreparedIpv4Op::Rfc1918Mask` on `Ipv4Zstd` columns.
-fn public_ip_cidr_filter(field: &str) -> FilterExpr {
-    FilterExpr::And(vec![
         FilterExpr::Compare {
             field: field.to_string(),
             op: CmpOp::Eq,
-            value: "0.0.0.0/0".to_string(),
+            value: "::1/128".to_string(),
         },
+        FilterExpr::Compare {
+            field: field.to_string(),
+            op: CmpOp::Eq,
+            value: "fc00::/7".to_string(),
+        },
+        FilterExpr::Compare {
+            field: field.to_string(),
+            op: CmpOp::Eq,
+            value: "fe80::/10".to_string(),
+        },
+    ])
+}
+
+/// Build the exact public IP predicate (`(field = "0.0.0.0/0" OR field = "::/0")` AND NOT
+/// non-public IPv4/IPv6 CIDRs `10/8`, `172.16/12`, `192.168/16`, `127/8`, `169.254/16`, `0/8`,
+/// `::1/128`, `::/128`, `fc00::/7`, `fe80::/10`, `ff00::/8`) for positive `is_public_ip(ip_col) = true`.
+fn public_ip_cidr_filter(field: &str) -> FilterExpr {
+    FilterExpr::And(vec![
+        FilterExpr::Or(vec![
+            FilterExpr::Compare {
+                field: field.to_string(),
+                op: CmpOp::Eq,
+                value: "0.0.0.0/0".to_string(),
+            },
+            FilterExpr::Compare {
+                field: field.to_string(),
+                op: CmpOp::Eq,
+                value: "::/0".to_string(),
+            },
+        ]),
         FilterExpr::Not(Box::new(FilterExpr::Or(vec![
             FilterExpr::Compare {
                 field: field.to_string(),
@@ -6148,6 +6706,36 @@ fn public_ip_cidr_filter(field: &str) -> FilterExpr {
                 field: field.to_string(),
                 op: CmpOp::Eq,
                 value: "0.0.0.0/8".to_string(),
+            },
+            FilterExpr::Compare {
+                field: field.to_string(),
+                op: CmpOp::Eq,
+                value: "::1/128".to_string(),
+            },
+            FilterExpr::Compare {
+                field: field.to_string(),
+                op: CmpOp::Eq,
+                value: "::/128".to_string(),
+            },
+            FilterExpr::Compare {
+                field: field.to_string(),
+                op: CmpOp::Eq,
+                value: "fc00::/7".to_string(),
+            },
+            FilterExpr::Compare {
+                field: field.to_string(),
+                op: CmpOp::Eq,
+                value: "fe80::/10".to_string(),
+            },
+            FilterExpr::Compare {
+                field: field.to_string(),
+                op: CmpOp::Eq,
+                value: "ff00::/8".to_string(),
+            },
+            FilterExpr::Compare {
+                field: field.to_string(),
+                op: CmpOp::Eq,
+                value: "2001:db8::/32".to_string(),
             },
         ]))),
     ])
@@ -6865,20 +7453,30 @@ pub fn optimize_plan(plan: NplPlan) -> OptimizedNplPlan {
 
     let scan_filter = combine_and(scan_conjuncts);
 
-    // Pass 1.5 (`T1.2`): Commute `Sort(keys)` past any leading `[Rename | Table]+` prefix while
-    // rewriting `SortKey` aliases backward through `Rename` (unlocking Gear-1 bounded top-K on
-    // `| table ... | sort ...` AND `| rename a as b | table b, c | sort -b | head 50` while
-    // keeping exact `Table` backward column pruning and rename semantics!).
+    // Pass 1.5 (`T1.2`): Commute `Sort(keys)` past any immediately preceding `[Rename | Table]+`
+    // run (optionally preceded by a pre-agg prefix such as `Eval`) while rewriting `SortKey`
+    // aliases backward through `Rename`. Unlocks Gear-1 bounded top-K on `| table ... | sort ...`,
+    // `| eval ... | table ... | sort ... | head N`, and `| rename a as b | table b, c | sort -b | head 50`
+    // while keeping exact `Table` backward column pruning, `Eval` ordering, and rename semantics.
     if let Some(sort_idx) = stages
         .iter()
-        .position(|s| !matches!(s, PipeStage::Rename(_) | PipeStage::Table(_)))
+        .position(|s| !is_pre_agg_prefix_stage(s) && !matches!(s, PipeStage::Table(_)))
     {
-        if sort_idx > 0 {
+        let mut commute_start = sort_idx;
+        while commute_start > 0
+            && matches!(
+                stages[commute_start - 1],
+                PipeStage::Rename(_) | PipeStage::Table(_)
+            )
+        {
+            commute_start -= 1;
+        }
+        if commute_start < sort_idx {
             if let PipeStage::Sort(keys) = &stages[sort_idx] {
                 if !keys.is_empty() {
                     let mut rewritten = keys.clone();
                     let mut valid = true;
-                    for prefix_stage in stages[..sort_idx].iter().rev() {
+                    for prefix_stage in stages[commute_start..sort_idx].iter().rev() {
                         match prefix_stage {
                             PipeStage::Table(tcols) => {
                                 if !rewritten
@@ -6925,7 +7523,7 @@ pub fn optimize_plan(plan: NplPlan) -> OptimizedNplPlan {
                     }
                     if valid {
                         stages.remove(sort_idx);
-                        stages.insert(0, PipeStage::Sort(rewritten));
+                        stages.insert(commute_start, PipeStage::Sort(rewritten));
                     }
                 }
             }
@@ -8142,7 +8740,7 @@ pub fn extract_advisory_class_uid_set(expr: &FilterExpr) -> Option<ClassUidSet> 
             if (field == "class_uid" || field == "_class_uid") && matches!(op, CmpOp::Eq) {
                 return value.trim().parse::<u32>().ok().map(ClassUidSet::from_single);
             }
-            if field == "activity_name" && matches!(op, CmpOp::Eq) {
+            if (field == "activity_name" || field == "action") && matches!(op, CmpOp::Eq) {
                 return infer_class_uid_from_activity_name(value);
             }
             if compare_requires_non_empty_field(op, value) {
@@ -8162,7 +8760,7 @@ pub fn extract_advisory_class_uid_set(expr: &FilterExpr) -> Option<ClassUidSet> 
                 }
                 return Some(ClassUidSet::from_slice(&uids));
             }
-            if field == "activity_name" {
+            if field == "activity_name" || field == "action" {
                 let mut acc: Option<ClassUidSet> = None;
                 for v in values.iter() {
                     let sub = infer_class_uid_from_activity_name(v)?;
@@ -8583,29 +9181,251 @@ fn extract_time_range_hint(expr: &FilterExpr) -> (Option<i64>, Option<i64>) {
 // Lexer & Recursive-Descent Parser
 // ============================================================================
 
+/// NAN-1157 lookahead quote scanner over `chars`: returns the index of the closing
+/// quote matching `chars[open_idx]`, or `chars.len()` if unterminated.
+fn scan_npl_quoted_end_chars(chars: &[char], open_idx: usize) -> usize {
+    let Some(&q) = chars.get(open_idx) else {
+        return chars.len();
+    };
+    if q == '\'' {
+        let mut i = open_idx + 1;
+        while i < chars.len() {
+            if chars[i] == '\'' {
+                return i;
+            }
+            i += 1;
+        }
+        return chars.len();
+    }
+    let mut i = open_idx + 1;
+    let mut slash_run = 0usize;
+    let mut inner_brackets = 0usize;
+    let mut saw_interior_escaped_quote = false;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => slash_run += 1,
+            '"' => {
+                if slash_run.is_multiple_of(2) {
+                    return i;
+                }
+                let after = chars.get(i + 1).copied();
+                let at_delim = after.is_none()
+                    || after.is_some_and(|c| {
+                        c.is_whitespace() || matches!(c, '|' | ')' | ',' | ';')
+                    })
+                    || (after == Some(']') && inner_brackets == 0);
+                if after.is_none() || (!saw_interior_escaped_quote && at_delim) {
+                    return i;
+                }
+                saw_interior_escaped_quote = true;
+                slash_run = 0;
+            }
+            '[' => {
+                inner_brackets += 1;
+                slash_run = 0;
+            }
+            ']' => {
+                inner_brackets = inner_brackets.saturating_sub(1);
+                slash_run = 0;
+            }
+            _ => slash_run = 0,
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+fn has_only_even_backslash_runs_str(s: &str) -> bool {
+    let mut run = 0usize;
+    let mut saw_any = false;
+    for b in s.bytes() {
+        if b == b'\\' {
+            run += 1;
+            saw_any = true;
+        } else {
+            if run % 2 == 1 {
+                return false;
+            }
+            run = 0;
+        }
+    }
+    saw_any && run.is_multiple_of(2)
+}
+
+/// Decode the interior of a quoted string literal matching nPL's NAN-1157 rules:
+/// - Never decodes C escapes (`\n`, `\t`, `\r`, `\W`), preserving Windows paths like
+///   `"C:\Windows\System32\net.exe"` and `'C:\Windows\System32\net.exe'`.
+/// - For double quotes with interior SPL-escaped `\"`, unescapes `\"` / `\\`.
+/// - Otherwise `\\` collapses to `\` ONLY when every backslash run is even-length (matching
+///   `nanosiem-core`'s `double_quoted_string` & `single_quoted_string` so backslash-doubling
+///   callers such as web `nplLiteral` and SOAR `soar/flow/search.rs` round-trip losslessly,
+///   while raw Windows/UNC paths stay verbatim). Regex RHS skips this helper to stay strictly raw.
+fn decode_npl_quoted_chars(inner: &[char], quote: char) -> String {
+    if quote == '"' && inner.contains(&'"') {
+        let mut out = String::with_capacity(inner.len());
+        let mut i = 0usize;
+        while i < inner.len() {
+            if inner[i] == '\\' && i + 1 < inner.len() && matches!(inner[i + 1], '"' | '\\') {
+                out.push(inner[i + 1]);
+                i += 2;
+            } else {
+                out.push(inner[i]);
+                i += 1;
+            }
+        }
+        return out;
+    }
+    let raw: String = inner.iter().collect();
+    if has_only_even_backslash_runs_str(&raw) || raw.contains("\\\\\\\\") {
+        raw.replace("\\\\", "\\")
+    } else {
+        raw
+    }
+}
+
+fn is_pipe_stage_command_after_chars(chars: &[char], pipe_idx: usize) -> bool {
+    let mut k = pipe_idx + 1;
+    while k < chars.len() && chars[k].is_whitespace() {
+        k += 1;
+    }
+    let start = k;
+    while k < chars.len() && (chars[k].is_ascii_alphanumeric() || chars[k] == '_') {
+        k += 1;
+    }
+    if start == k {
+        return false;
+    }
+    // Must be followed by whitespace or end-of-input (NOT `/` like `/foo | stats/`).
+    if k < chars.len() && !chars[k].is_whitespace() {
+        return false;
+    }
+    let word: String = chars[start..k].iter().collect();
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "stats"
+            | "where"
+            | "eval"
+            | "table"
+            | "fields"
+            | "sort"
+            | "head"
+            | "tail"
+            | "dedup"
+            | "top"
+            | "rare"
+            | "rename"
+            | "rex"
+            | "regex"
+            | "timechart"
+            | "bin"
+            | "bucket"
+            | "eventstats"
+            | "streamstats"
+            | "prevalence"
+            | "fillnull"
+            | "join"
+            | "append"
+            | "spath"
+            | "mvexpand"
+            | "transaction"
+            | "reverse"
+            | "lookup"
+            | "risk"
+            | "search"
+            | "chart"
+            | "tree"
+            | "limit"
+            | "extract"
+            | "anomaly"
+            | "asof_join"
+    )
+}
+
+/// True iff `chars[open_slash]` (`'/'`) opens a complete `/pattern/flags` regex literal rather
+/// than an unquoted Unix/URL path such as `/admin | prevalence` or `/api/v1/users | stats count`.
+fn looks_like_regex_literal_at_chars(chars: &[char], open_slash: usize) -> bool {
+    if chars.get(open_slash) != Some(&'/') {
+        return false;
+    }
+    let mut i = open_slash + 1;
+    let mut escaped = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        // Only treat `|` as a pipeline stage boundary when preceded by whitespace AND followed by
+        // a known nPL pipe command + whitespace/EOF (so regexes like `/error | warning/` stay intact).
+        if c == '|'
+            && i > open_slash + 1
+            && chars[i - 1].is_whitespace()
+            && is_pipe_stage_command_after_chars(chars, i)
+        {
+            return false;
+        }
+        if c == '/' {
+            // A URL scheme `http://` / `https://` (`://`) is never a closing regex delimiter,
+            // while `/error:/` and `/user:|pass:/` (single `/` after `:`) remain valid regexes.
+            if i > open_slash + 1
+                && chars[i - 1] == ':'
+                && chars.get(i + 1) == Some(&'/')
+            {
+                return false;
+            }
+            let content: String = chars[open_slash + 1..i].iter().collect();
+            if content.is_empty() {
+                return false;
+            }
+            const UNIX_PREFIXES: &[&str] = &[
+                "var/", "etc/", "usr/", "home/", "tmp/", "opt/", "bin/", "sbin/", "lib/",
+                "proc/", "sys/", "dev/",
+            ];
+            if UNIX_PREFIXES.iter().any(|p| content.starts_with(p)) {
+                return false;
+            }
+            let mut j = i + 1;
+            let mut flag_count = 0usize;
+            while j < chars.len() && matches!(chars[j], 'i' | 'g' | 'm' | 's' | 'u' | 'y') {
+                flag_count += 1;
+                j += 1;
+            }
+            if j >= chars.len() {
+                return true;
+            }
+            let next = chars[j];
+            if next.is_whitespace() || matches!(next, '|' | ')' | ']' | ',' | ';') {
+                return true;
+            }
+            if flag_count == 0
+                && (next.is_alphanumeric() || matches!(next, '_' | '-' | '.' | '*'))
+            {
+                return false;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Split top-level pipe stages `|`, ignoring `|` inside quotes, `/regex/`, or parentheses.
 fn split_pipes(input: &str) -> Result<Vec<String>> {
     let mut parts = Vec::new();
     let mut cur = String::new();
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
-    let mut in_quote: Option<char> = None;
     let mut in_regex = false;
     let mut paren_depth = 0usize;
 
     while i < chars.len() {
         let ch = chars[i];
-        if let Some(q) = in_quote {
-            cur.push(ch);
-            if ch == '\\' && i + 1 < chars.len() {
-                i += 1;
-                cur.push(chars[i]);
-            } else if ch == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
         if in_regex {
             cur.push(ch);
             if ch == '\\' && i + 1 < chars.len() {
@@ -8619,13 +9439,21 @@ fn split_pipes(input: &str) -> Result<Vec<String>> {
         }
         match ch {
             '"' | '\'' => {
-                in_quote = Some(ch);
-                cur.push(ch);
+                let close = scan_npl_quoted_end_chars(&chars, i);
+                if close >= chars.len() {
+                    bail!("unterminated string literal in nPL query");
+                }
+                cur.extend(chars[i..=close].iter());
+                i = close + 1;
+                continue;
             }
             '/' => {
-                // Start of regex literal if preceded by `=`, `=~`, `~`, `(`, `,`, or whitespace
+                // Start of regex literal only if preceded by operator/delimiter AND followed
+                // by a valid closing `/flags` (never misclassifying `/admin | prevalence`).
                 let prev = cur.trim_end().chars().last();
-                if matches!(prev, Some('=' | '~' | '(' | ',') | None) {
+                if matches!(prev, Some('=' | '~' | '(' | ',') | None)
+                    && looks_like_regex_literal_at_chars(&chars, i)
+                {
                     in_regex = true;
                 }
                 cur.push(ch);
@@ -8653,9 +9481,6 @@ fn split_pipes(input: &str) -> Result<Vec<String>> {
         i += 1;
     }
 
-    if in_quote.is_some() {
-        bail!("unterminated string literal in nPL query");
-    }
     if in_regex {
         bail!("unterminated regex literal in nPL query");
     }
@@ -8773,26 +9598,18 @@ fn tokenize_filter(input: &str) -> Result<Vec<Tok>> {
             '"' | '\'' => {
                 let q = ch;
                 let open = i;
-                i += 1;
-                let mut s = String::new();
-                while i < chars.len() && chars[i] != q {
-                    if chars[i] == '\\' && i + 1 < chars.len() {
-                        i += 1;
-                        match chars[i] {
-                            'n' => s.push('\n'),
-                            't' => s.push('\t'),
-                            'r' => s.push('\r'),
-                            other => s.push(other),
-                        }
-                    } else {
-                        s.push(chars[i]);
-                    }
-                    i += 1;
-                }
-                if i >= chars.len() {
+                let close = scan_npl_quoted_end_chars(&chars, open);
+                if close >= chars.len() {
                     bail!("unterminated string literal");
                 }
-                i += 1; // closing quote
+                let is_regex_rhs = matches!(toks.last(), Some(Tok::RegexEq))
+                    || matches!(toks.last(), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("matches"));
+                let s = if is_regex_rhs {
+                    chars[open + 1..close].iter().collect()
+                } else {
+                    decode_npl_quoted_chars(&chars[open + 1..close], q)
+                };
+                i = close + 1; // advance past closing quote
                 // R3-a4-10: a quoted path segment (`unmapped.labels."app.kubernetes.io/name"`)
                 // continues the field name right before it. Dots inside a key are path dots
                 // too: a dotted path matches a nested key or a flat key spelled with dots, the
@@ -8820,7 +9637,7 @@ fn tokenize_filter(input: &str) -> Result<Vec<Tok>> {
                     toks.push(Tok::Str(s));
                 }
             }
-            '/' => {
+            '/' if looks_like_regex_literal_at_chars(&chars, i) => {
                 i += 1;
                 let mut pat = String::new();
                 while i < chars.len() && chars[i] != '/' {
@@ -8843,11 +9660,26 @@ fn tokenize_filter(input: &str) -> Result<Vec<Tok>> {
                 }
                 i += 1; // closing `/`
                 let mut ci = false;
+                let mut multiline = false;
+                let mut dotall = false;
                 while i < chars.len() && chars[i].is_ascii_alphabetic() {
-                    if chars[i] == 'i' || chars[i] == 'I' {
-                        ci = true;
+                    match chars[i] {
+                        'i' | 'I' => ci = true,
+                        'm' | 'M' => multiline = true,
+                        's' | 'S' => dotall = true,
+                        _ => {}
                     }
                     i += 1;
+                }
+                let mut inline_flags = String::new();
+                if multiline {
+                    inline_flags.push('m');
+                }
+                if dotall {
+                    inline_flags.push('s');
+                }
+                if !inline_flags.is_empty() {
+                    pat = format!("(?{inline_flags}){pat}");
                 }
                 toks.push(Tok::Regex(pat, ci));
             }
@@ -9182,7 +10014,11 @@ impl<'a> FilterParser<'a> {
                 break;
             }
             let val = self.expect_scalar_value()?;
-            items.push(wildcard_to_filter(field.to_string(), &val, false));
+            items.push(FilterExpr::Compare {
+                field: field.to_string(),
+                op: CmpOp::Eq,
+                value: val,
+            });
             match self.peek() {
                 Some(Tok::Comma) => {
                     self.next();
@@ -9349,8 +10185,8 @@ impl<'a> FilterParser<'a> {
 }
 
 fn glob_pattern_to_regex(raw: &str) -> String {
-    let mut re = String::with_capacity(raw.len() + 8);
-    re.push('^');
+    let mut re = String::with_capacity(raw.len() + 12);
+    re.push_str("(?s)^");
     for ch in raw.chars() {
         match ch {
             '*' => re.push_str(".*"),
@@ -9416,14 +10252,19 @@ fn is_word_cmp_op(word: &str) -> bool {
         || word.eq_ignore_ascii_case("matches")
 }
 
-fn sql_like_to_regex(pattern: &str) -> String {
-    let mut out = String::from("^");
+pub(crate) fn sql_like_to_regex(pattern: &str) -> String {
+    let mut out = String::from("(?s)^");
     let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
-                if let Some(next) = chars.next() {
-                    out.push_str(&regex::escape(&next.to_string()));
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '%' | '_' | '\\') {
+                        chars.next();
+                        out.push_str(&regex::escape(&next.to_string()));
+                    } else {
+                        out.push_str(r"\\");
+                    }
                 } else {
                     out.push_str(r"\\");
                 }
@@ -10265,26 +11106,12 @@ fn tokenize_eval(input: &str) -> Result<Vec<Tok>> {
             }
             '"' | '\'' => {
                 let q = ch;
-                i += 1;
-                let mut s = String::new();
-                while i < chars.len() && chars[i] != q {
-                    if chars[i] == '\\' && i + 1 < chars.len() {
-                        i += 1;
-                        match chars[i] {
-                            'n' => s.push('\n'),
-                            't' => s.push('\t'),
-                            'r' => s.push('\r'),
-                            other => s.push(other),
-                        }
-                    } else {
-                        s.push(chars[i]);
-                    }
-                    i += 1;
-                }
-                if i >= chars.len() {
+                let close = scan_npl_quoted_end_chars(&chars, i);
+                if close >= chars.len() {
                     bail!("unterminated string in eval");
                 }
-                i += 1;
+                let s = decode_npl_quoted_chars(&chars[i + 1..close], q);
+                i = close + 1;
                 toks.push(Tok::Str(s));
             }
             _ => {
@@ -10580,10 +11407,34 @@ fn parse_eval_atom(toks: &[Tok], pos: &mut usize, depth: usize) -> Result<EvalEx
     }
 }
 
+fn disambiguate_agg_aliases_against_by(aggs: &mut [AggSpec], by: &[String]) {
+    if by.is_empty() {
+        return;
+    }
+    let mut taken: HashSet<String> = by.iter().cloned().collect();
+    for a in aggs.iter_mut() {
+        if taken.contains(&a.alias) {
+            let base = format!("{}()", a.alias);
+            let mut candidate = base.clone();
+            let mut n = 2usize;
+            while !taken.insert(candidate.clone()) {
+                candidate = format!("{base}_{n}");
+                n += 1;
+            }
+            a.alias = candidate;
+        } else {
+            taken.insert(a.alias.clone());
+        }
+    }
+}
+
 fn parse_stats_stage(rest: &str, is_eventstats: bool) -> Result<PipeStage> {
     let (agg_part, by_part) = split_by_clause(rest);
-    let aggs = parse_agg_list(agg_part)?;
+    let mut aggs = parse_agg_list(agg_part)?;
     let by = parse_ident_list(by_part);
+    if !is_eventstats {
+        disambiguate_agg_aliases_against_by(&mut aggs, &by);
+    }
     if is_eventstats {
         Ok(PipeStage::Eventstats { aggs, by })
     } else {
@@ -10605,8 +11456,9 @@ fn parse_timechart_stage(rest: &str) -> Result<PipeStage> {
     }
 
     let (agg_part, by_part) = split_by_clause(remaining);
-    let aggs = parse_agg_list(agg_part)?;
+    let mut aggs = parse_agg_list(agg_part)?;
     let by = parse_ident_list(by_part);
+    disambiguate_agg_aliases_against_by(&mut aggs, &by);
     Ok(PipeStage::Timechart { span_ms, aggs, by })
 }
 
@@ -10920,8 +11772,8 @@ fn parse_agg_func(s: &str) -> Result<AggFunc> {
     let eval_inner: Option<&str> = {
         let trimmed = arg.trim();
         if trimmed.len() >= 6
-            && trimmed[..4].eq_ignore_ascii_case("eval")
-            && trimmed[4..].trim_start().starts_with('(')
+            && trimmed.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("eval"))
+            && trimmed.get(4..).is_some_and(|rest| rest.trim_start().starts_with('('))
             && trimmed.ends_with(')')
         {
             let lp = trimmed.find('(').unwrap();
@@ -13297,5 +14149,299 @@ mod tests {
         );
         let live = configured_gear1_max_groups();
         assert!((GEAR1_MAX_GROUPS..=GEAR1_MAX_GROUPS_CEILING).contains(&live));
+    }
+
+    #[test]
+    fn regression_p1_10_and_typed_btree_json_string_array_parity() {
+        // 1. P1-10: `arr[].sub != "false"` must use negated-existential (`!any`) semantics on
+        //    `[{"granted":true},{"granted":false}]` -> FALSE (NOT true!) across JSON, TypedRow,
+        //    and BTreeRow evaluators!
+        let auth_json = r#"[{"granted":true,"permission":"p1"},{"granted":false,"permission":"p2"}]"#;
+        let neq_filter = CiCompiledFilter::compile(&FilterExpr::Compare {
+            field: "unmapped.authorization_info[].granted".to_string(),
+            op: CmpOp::Neq,
+            value: "false".to_string(),
+        })
+        .unwrap();
+        let all_true_json = r#"[{"granted":true},{"granted":true}]"#;
+
+        // JSON evaluator
+        let doc_mixed = serde_json::json!({
+            "unmapped": { "authorization_info": auth_json }
+        });
+        let doc_all_true = serde_json::json!({
+            "unmapped": { "authorization_info": all_true_json }
+        });
+        assert!(
+            !neq_filter.eval_json_with_compat(&doc_mixed, OcsfVersion::V1_10, 6003, None),
+            "eval_ci_node_json: arr[].sub != 'false' must be FALSE when any element is false"
+        );
+        assert!(
+            neq_filter.eval_json_with_compat(&doc_all_true, OcsfVersion::V1_10, 6003, None),
+            "eval_ci_node_json: arr[].sub != 'false' must be TRUE when no element is false"
+        );
+
+        // TypedRow evaluator
+        let mut col_idx = HashMap::new();
+        col_idx.insert("unmapped.authorization_info", 0usize);
+        assert!(
+            !neq_filter.eval_typed_row(&col_idx, 1, &|_| TypedCellRef::Str(auth_json)),
+            "eval_typed_row: arr[].sub != 'false' must be FALSE when any element is false"
+        );
+        assert!(
+            neq_filter.eval_typed_row(&col_idx, 1, &|_| TypedCellRef::Str(all_true_json)),
+            "eval_typed_row: arr[].sub != 'false' must be TRUE when no element is false"
+        );
+
+        // BTreeMap evaluator
+        let mut row_mixed: BTreeMap<String, Value> = BTreeMap::new();
+        row_mixed.insert(
+            "unmapped.authorization_info".to_string(),
+            Value::String(auth_json.to_string()),
+        );
+        let mut row_all_true: BTreeMap<String, Value> = BTreeMap::new();
+        row_all_true.insert(
+            "unmapped.authorization_info".to_string(),
+            Value::String(all_true_json.to_string()),
+        );
+        assert!(
+            !neq_filter.eval_btree_row(&row_mixed),
+            "eval_ci_node_btree: arr[].sub != 'false' must be FALSE when any element is false"
+        );
+        assert!(
+            neq_filter.eval_btree_row(&row_all_true),
+            "eval_ci_node_btree: arr[].sub != 'false' must be TRUE when no element is false"
+        );
+
+        // 2. 1.8: `eval_typed_row` and `btree_extract_array_elems` resolve arrays nested inside
+        //    JSON-encoded parent columns AND JSON-encoded `"unmapped"` root!
+        let props_json = r#"{"targetResources":[{"type":"User","name":"alice"}]}"#;
+        let elem_filter = CiCompiledFilter::compile(&FilterExpr::ArrayElemMatch {
+            array_path: "unmapped.properties.targetResources".to_string(),
+            predicates: vec![("type".to_string(), CmpOp::Eq, "User".to_string())],
+        })
+        .unwrap();
+        let bracket_filter = CiCompiledFilter::compile(&FilterExpr::Compare {
+            field: "unmapped.properties.targetResources[].type".to_string(),
+            op: CmpOp::Eq,
+            value: "User".to_string(),
+        })
+        .unwrap();
+
+        let mut props_idx = HashMap::new();
+        props_idx.insert("unmapped.properties", 0usize);
+        assert!(elem_filter.eval_typed_row(&props_idx, 1, &|_| TypedCellRef::Str(props_json)));
+        assert!(bracket_filter.eval_typed_row(&props_idx, 1, &|_| TypedCellRef::Str(props_json)));
+
+        let mut props_row: BTreeMap<String, Value> = BTreeMap::new();
+        props_row.insert(
+            "unmapped.properties".to_string(),
+            Value::String(props_json.to_string()),
+        );
+        assert!(elem_filter.eval_btree_row(&props_row));
+        assert!(bracket_filter.eval_btree_row(&props_row));
+
+        let unmapped_root_json = r#"{"properties":{"targetResources":[{"type":"User","name":"bob"}]}}"#;
+        let mut root_idx = HashMap::new();
+        root_idx.insert("unmapped", 0usize);
+        assert!(elem_filter.eval_typed_row(&root_idx, 1, &|_| TypedCellRef::Str(unmapped_root_json)));
+        assert!(bracket_filter.eval_typed_row(&root_idx, 1, &|_| TypedCellRef::Str(unmapped_root_json)));
+
+        let mut root_row: BTreeMap<String, Value> = BTreeMap::new();
+        root_row.insert(
+            "unmapped".to_string(),
+            Value::String(unmapped_root_json.to_string()),
+        );
+        assert!(elem_filter.eval_btree_row(&root_row));
+        assert!(bracket_filter.eval_btree_row(&root_row));
+    }
+
+    #[test]
+    fn rc3_ws2_spool_npl_lexer_in_list_dotall_like_ipv6_and_stats_count_by_count() {
+        // 1. `tokenize_filter` & `split_pipes`: Windows paths without C-escape corruption,
+        //    trailing backslash before pipe, UNC paths, single-quoted verbatim, and unquoted
+        //    `/admin | prevalence` path (NOT falsely consumed as regex).
+        let plan_win = parse_npl(r#"file.path="C:\Windows\System32\net.exe""#).unwrap();
+        let cf_win = CiCompiledFilter::compile(&plan_win.search).unwrap();
+        assert!(cf_win.eval_json(&serde_json::json!({"file.path": r"C:\Windows\System32\net.exe"})));
+        assert!(!cf_win.eval_json(&serde_json::json!({"file.path": "C:WindowsSystem32\net.exe"})));
+
+        let plan_trail = parse_npl(r#"file.path="C:\Windows\System32\" | stats count"#).unwrap();
+        assert_eq!(plan_trail.stages.len(), 1);
+        let cf_trail = CiCompiledFilter::compile(&plan_trail.search).unwrap();
+        assert!(cf_trail.eval_json(&serde_json::json!({"file.path": r"C:\Windows\System32\"})));
+
+        let plan_unc = parse_npl(r#"file.path="\\fileserver\share\payload.dll""#).unwrap();
+        let cf_unc = CiCompiledFilter::compile(&plan_unc.search).unwrap();
+        assert!(cf_unc.eval_json(&serde_json::json!({"file.path": r"\\fileserver\share\payload.dll"})));
+
+        let plan_sq_raw = parse_npl(r#"file.path='C:\Windows\a'"#).unwrap();
+        let cf_sq_raw = CiCompiledFilter::compile(&plan_sq_raw.search).unwrap();
+        assert!(cf_sq_raw.eval_json(&serde_json::json!({"file.path": r"C:\Windows\a"})));
+
+        let plan_sq_unc = parse_npl(r#"file.path='\\fileserver\share\a.dll'"#).unwrap();
+        let cf_sq_unc = CiCompiledFilter::compile(&plan_sq_unc.search).unwrap();
+        assert!(cf_sq_unc.eval_json(&serde_json::json!({"file.path": r"\\fileserver\share\a.dll"})));
+
+        let parts = split_pipes("http_request.url.path=/admin | stats count").unwrap();
+        assert_eq!(parts.len(), 2, "unquoted /admin must not swallow pipe: {parts:?}");
+
+        // 2. `/pat/m` & `/pat/s` regex flags preserved in `nano-spool` parser.
+        let plan_flags = parse_npl(r#"message=/^line2$/m AND raw=/a.*b/s"#).unwrap();
+        let cf_flags = CiCompiledFilter::compile(&plan_flags.search).unwrap();
+        assert!(cf_flags.eval_json(&serde_json::json!({
+            "message": "line1\nline2\nline3",
+            "raw": "a\nb"
+        })));
+        assert!(!cf_flags.eval_json(&serde_json::json!({
+            "message": "line1 line2",
+            "raw": "a\nb"
+        })));
+
+        // 3. P0-4: `IN ("*", "a*b")` matches ONLY exact literals (no wildcard/existence expansion).
+        let plan_in = parse_npl(r#"process.cmd_line IN ("*", "a*b")"#).unwrap();
+        let cf_in = CiCompiledFilter::compile(&plan_in.search).unwrap();
+        assert!(cf_in.eval_json(&serde_json::json!({"process.cmd_line": "*"})));
+        assert!(cf_in.eval_json(&serde_json::json!({"process.cmd_line": "a*b"})));
+        assert!(!cf_in.eval_json(&serde_json::json!({"process.cmd_line": "powershell.exe"})));
+        assert!(!cf_in.eval_json(&serde_json::json!({"process.cmd_line": "axxxb"})));
+
+        // 4. P0-3: Multiline `(?s)` dotall for globs (`foo*`, `*bar`, `a?b`) and `LIKE`.
+        for npl in [
+            r#"message="foo*""#,
+            r#"message="*bar""#,
+            r#"message="a?b""#,
+            r#"message LIKE "foo%bar""#,
+        ] {
+            let p = parse_npl(npl).unwrap();
+            let cf = CiCompiledFilter::compile(&p.search).unwrap();
+            let val = if npl.contains("a?b") { "a\nb" } else { "foo\nmiddle\nbar" };
+            assert!(
+                cf.eval_json(&serde_json::json!({"message": val})),
+                "`{npl}` must match multiline `{val:?}`"
+            );
+        }
+
+        // 5. P0-6: `LIKE` backslash parity (`\%`, `\_`, `\\` escape; lone Windows `\` literal).
+        let p_esc = parse_npl(r#"service LIKE "svc\_%""#).unwrap();
+        let cf_esc = CiCompiledFilter::compile(&p_esc.search).unwrap();
+        assert!(cf_esc.eval_json(&serde_json::json!({"service": "svc_prod"})));
+        assert!(!cf_esc.eval_json(&serde_json::json!({"service": "svcxprod"})));
+
+        let p_pct = parse_npl(r#"note LIKE "100\%""#).unwrap();
+        let cf_pct = CiCompiledFilter::compile(&p_pct.search).unwrap();
+        assert!(cf_pct.eval_json(&serde_json::json!({"note": "100%"})));
+        assert!(!cf_pct.eval_json(&serde_json::json!({"note": "1000"})));
+
+        let p_win_like = parse_npl(r#"file.path LIKE "C:\Windows\cmd%""#).unwrap();
+        let cf_win_like = CiCompiledFilter::compile(&p_win_like.search).unwrap();
+        assert!(cf_win_like.eval_json(&serde_json::json!({"file.path": r"C:\Windows\cmd.exe"})));
+        assert!(!cf_win_like.eval_json(&serde_json::json!({"file.path": r"C:Windowscmd.exe"})));
+
+        let p_win_dir = parse_npl(r#"file.path LIKE "C:\Windows\\%""#).unwrap();
+        let cf_win_dir = CiCompiledFilter::compile(&p_win_dir.search).unwrap();
+        assert!(cf_win_dir.eval_json(&serde_json::json!({"file.path": r"C:\Windows\cmd.exe"})));
+
+        // 6. `match()` is case-sensitive by default (matching ClickHouse + docs) and honors `(?i)`.
+        assert!(!eval_cached_regex_match("PowerShell.EXE", "powershell\\.exe"));
+        assert!(eval_cached_regex_match("PowerShell.EXE", "(?i)powershell\\.exe"));
+
+        // 6b. Unquoted Unix/URL paths (`/admin | stats count`, later `https://...`) parse cleanly
+        //     without triggering `unterminated regex literal` or swallowing pipes.
+        let p_path = parse_npl("http_request.url.path=/admin | stats count").unwrap();
+        assert_eq!(p_path.stages.len(), 1);
+        assert!(matches!(
+            &p_path.search,
+            FilterExpr::Compare { field, op: CmpOp::Eq, value }
+                if field == "http_request.url.path" && value == "/admin"
+        ));
+        let p_path_url =
+            parse_npl(r#"http_request.url.path=/admin | where url="https://example.com""#).unwrap();
+        assert_eq!(p_path_url.stages.len(), 1);
+        // Valid regexes containing ` | ` or trailing `:` must NOT be split or turned into plain words!
+        let p_re_alt = parse_npl("message=/error | warning/").unwrap();
+        assert!(p_re_alt.stages.is_empty());
+        assert!(matches!(
+            &p_re_alt.search,
+            FilterExpr::Compare { op: CmpOp::RegexIgnoreCase, value, .. } if value == "error | warning"
+        ));
+        let p_re_colon = parse_npl("message=/user:|pass:/").unwrap();
+        assert!(p_re_colon.stages.is_empty());
+        assert!(matches!(
+            &p_re_colon.search,
+            FilterExpr::Compare { op: CmpOp::RegexIgnoreCase, value, .. } if value == "user:|pass:"
+        ));
+        let p_re_end_colon = parse_npl("message=/error:/").unwrap();
+        assert!(matches!(
+            &p_re_end_colon.search,
+            FilterExpr::Compare { op: CmpOp::RegexIgnoreCase, value, .. } if value == "error:"
+        ));
+
+        // 6c. Single-quoted web/SOAR doubled literal round-trips while regex RHS stays raw.
+        let p_sq_rt = parse_npl(r#"command_line='"C:\\Program Files\\a.exe" -k'"#).unwrap();
+        assert!(matches!(
+            &p_sq_rt.search,
+            FilterExpr::Compare { value, .. } if value == r#""C:\Program Files\a.exe" -k"#
+        ));
+        let p_sq_re = parse_npl(r#"command_line =~ 'C:\\Windows\\System32'"#).unwrap();
+        assert!(matches!(
+            &p_sq_re.search,
+            FilterExpr::Compare { value, .. } if value == r"C:\\Windows\\System32"
+        ));
+
+        // 7. `parse_ip_cidr` IPv4-mapped IPv6 `/96..=128` folding & IPv6 private/public checks.
+        let cidr = parse_ip_cidr("::ffff:10.0.0.0/104").expect("IPv4-mapped IPv6 /104 must parse");
+        assert!(ip_str_in_cidr("10.42.1.2", cidr));
+        assert!(ip_str_in_cidr("::ffff:10.42.1.2", cidr));
+        assert!(!ip_str_in_cidr("11.0.0.1", cidr));
+
+        assert!(is_rfc1918_ip("::1"));
+        assert!(is_rfc1918_ip("fc00::1"));
+        assert!(is_rfc1918_ip("fe80::1"));
+        assert!(!is_rfc1918_ip("2001:4860:4860::8888"));
+        assert!(is_public_ip_str("2001:4860:4860::8888"));
+        assert!(!is_public_ip_str("2001:db8::1"));
+        assert!(!is_public_ip_str("fe80::1"));
+        assert!(!is_public_ip_str("ff02::1"));
+        assert!(!is_public_ip_str("::"));
+
+        // 8. `ArrayElemMatch` on primitive IP array (`device.ips`).
+        let ip_arr_expr = FilterExpr::ArrayElemMatch {
+            array_path: "device.ips".into(),
+            predicates: vec![(String::new(), CmpOp::Eq, "10.0.0.0/8".into())],
+        };
+        let cf_ip_arr = CiCompiledFilter::compile(&ip_arr_expr).unwrap();
+        assert!(cf_ip_arr.eval_json(&serde_json::json!({"device.ips": ["10.9.8.7", "8.8.8.8"]})));
+        assert!(!cf_ip_arr.eval_json(&serde_json::json!({"device.ips": ["8.8.8.8", "1.1.1.1"]})));
+
+        // 9. Empirical RC-10: `stats count by count` disambiguates default aggregate to `count()`.
+        let p_cnt = parse_npl("* | stats count by count").unwrap();
+        match &p_cnt.stages[0] {
+            PipeStage::Stats { aggs, by } => {
+                assert_eq!(by, &vec!["count".to_string()]);
+                assert_eq!(aggs[0].alias, "count()");
+            }
+            other => panic!("expected Stats, got {other:?}"),
+        }
+
+        // 10. Bare interior wildcard keyword (`powershell*.exe`, `cmd?exe`).
+        let p_kw = parse_npl("powershell*.exe").unwrap();
+        let cf_kw = CiCompiledFilter::compile(&p_kw.search).unwrap();
+        assert!(cf_kw.eval_json(&serde_json::json!({"process.cmd_line": "PowerShell_ise.exe"})));
+        assert!(!cf_kw.eval_json(&serde_json::json!({"process.cmd_line": "notepad.exe"})));
+    }
+
+    #[test]
+    fn parse_agg_func_handles_multibyte_utf8_arg_without_panicking() {
+        // Regression: `trimmed[..4]` panicked when byte index 4 landed inside a multi-byte UTF-8 char.
+        let agg = parse_agg_func("sum(日本語フィールド)").expect("non-ASCII field arg must not panic");
+        assert!(matches!(agg, AggFunc::Sum(ref f) if f == "日本語フィールド"));
+
+        let agg_short = parse_agg_func("count(日本語)").expect("9-byte non-ASCII arg must not panic");
+        assert!(matches!(agg_short, AggFunc::CountField(ref f) if f == "日本語"));
+
+        // `func(eval(<expr>))` wrapper must still parse cleanly.
+        let eval_agg = parse_agg_func("sum(EVAL(a + b))").expect("eval wrapper must still parse");
+        assert!(matches!(eval_agg, AggFunc::EvalArg { kind: EvalAggKind::Sum, .. }));
     }
 }

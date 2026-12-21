@@ -17,6 +17,7 @@ pub mod generated_sql_tripwire;
 pub mod impact_analysis;
 pub(crate) mod command_outputs;
 mod parser;
+pub use parser::scan_npl_quoted_end;
 pub(crate) use parser::search_wildcards_to_like;
 mod pretty_print;
 pub(crate) mod time_modifiers;

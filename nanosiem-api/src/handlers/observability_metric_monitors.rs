@@ -351,7 +351,7 @@ pub async fn list_metric_monitors(
                     .cloned()
                     .collect();
                 if !missing.is_empty() {
-                    let tenant_id = crate::handlers::parsers_forge::derive_tenant_id(&auth);
+                    let tenant_id = crate::handlers::parsers_forge::try_derive_tenant_id(&auth)?;
                     let (live_summaries, live_evals) = evaluate_monitors_nano_ocsf(
                         nano,
                         &missing,

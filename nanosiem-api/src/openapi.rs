@@ -269,6 +269,8 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         // Generic enterprise extension surfaces (registered inside
         // nanosiem-enterprise; see `extension_routes`).
         sub_docs.extend(nanosiem_enterprise::handlers::extension_api_docs());
+        // Opt-in MSSP Enclave Adapter endpoints (dormant 404 unless env configured).
+        sub_docs.push(handlers::mssp_enclave::MsspEnclaveApiDoc::openapi());
     }
 
     sub_docs
@@ -1015,8 +1017,14 @@ mod tests {
         // +5 -> enterprise 847.
         // Batch dashboard panel query endpoint (DashboardsApiDoc, both editions):
         // POST /api/dashboards/panels/batch-query: +1 -> enterprise 848 / open 462.
+        // Easy Mode Parser IR compiler + OCSF schema catalog (ParsersForgeApiDoc, both editions):
+        // POST /api/parsers/forge/compile-ir & GET /api/parsers/forge/schema: +2 -> enterprise 850 / open 464.
+        // Opt-in MSSP Enclave Adapter (MsspEnclaveApiDoc, enterprise only):
+        // POST /api/mssp-enclave/exchange, GET /api/mssp-enclave/session,
+        // POST /api/mssp-enclave/session/end, GET /api/mssp-enclave/sessions,
+        // POST /api/mssp-enclave/sessions/{grant_id}/revoke: +5 -> enterprise 855.
         #[cfg(feature = "enterprise")]
-        let min_paths = 848;
+        let min_paths = 855;
         #[cfg(not(feature = "enterprise"))]
         // Open core excludes the hunts, playbooks and AI tuning surfaces along
         // with their enterprise-only relations (481 -> 415), plus NAN-5044's
@@ -1044,7 +1052,8 @@ mod tests {
         // POST /api/admin/storage-migration/dismiss (+1): 453.
         // EtchImpactApiDoc registers 8 /api/parsers/forge/proposals* paths in both editions (+8): 461.
         // DashboardsApiDoc adds POST /api/dashboards/panels/batch-query in both editions (+1): 462.
-        let min_paths = 462;
+        // ParsersForgeApiDoc adds /api/parsers/forge/compile-ir & /schema in both editions (+2): 464.
+        let min_paths = 464;
 
         assert!(
             path_count >= min_paths,
@@ -1096,6 +1105,8 @@ mod tests {
         let spec = build_openapi();
         for expected in [
             "/api/parsers/forge/profile",
+            "/api/parsers/forge/compile-ir",
+            "/api/parsers/forge/schema",
             "/api/parsers/forge/synth",
             "/api/parsers/forge/validate",
             "/api/parsers/forge/promote",

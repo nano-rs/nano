@@ -918,11 +918,13 @@ pub async fn deploy_log_source(
         };
         if result.success {
             let tenant_id = if state.nano_ocsf.is_some() {
-                crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id()
+                Some(crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id())
             } else {
-                crate::handlers::parsers_forge::derive_tenant_id(&auth)
+                crate::handlers::parsers_forge::try_derive_tenant_id(&auth).ok()
             };
-            spawn_post_deploy_fast_backparse(&state, id, &tenant_id).await;
+            if let Some(tenant_id) = tenant_id {
+                spawn_post_deploy_fast_backparse(&state, id, &tenant_id).await;
+            }
         }
         Ok(DeployOk::Result(result))
     })
@@ -1319,6 +1321,11 @@ pub struct TestVrlRequest {
     #[serde(default)]
     #[schema(value_type = Option<String>)]
     pub log_source_id: Option<TypeIdParam>,
+    /// Opt-in automatic Rust post-VRL OCSF normalization (`ocsf_derive` + `ocsf_cast` +
+    /// `unmapped` spill) applied before OCSF contract validation so minimal custom VRL
+    /// parsers can be previewed identically to `nano-spool`'s auto-normalize pass.
+    #[serde(default)]
+    pub ocsf_auto_normalize: bool,
 }
 
 /// Test VRL against a sample log
@@ -1358,11 +1365,12 @@ pub async fn test_vrl(
 
     let service = state.log_source_service.clone();
     let validate_ocsf = request.validate_ocsf;
+    let auto_normalize = request.ocsf_auto_normalize;
     let vrl_code = request.vrl_code.clone();
     let extension_vrl = request.extension_vrl.clone();
     let sample_log = request.sample_log.clone();
-    let result = run_admitted(permit, nanosiem_core::parsers::test_sandbox::admitted(async move {
-        if validate_ocsf {
+    let mut result = run_admitted(permit, nanosiem_core::parsers::test_sandbox::admitted(async move {
+        if validate_ocsf && !auto_normalize {
             service
                 .test_vrl_chain_ocsf(&vrl_code, extension_vrl.as_deref(), &sample_log)
                 .await
@@ -1375,8 +1383,43 @@ pub async fn test_vrl(
     .await?
     .map_err(parser_test_error)?;
 
+    if auto_normalize && result.success {
+        if let Some(output) = result.output.as_mut() {
+            ocsf_forge::ocsf_normalize::normalize_ocsf_event_in_place_with_hints(
+                output,
+                ocsf_forge::OcsfContract::global(),
+                ocsf_forge::OcsfNormalizeOptions::all(),
+                ocsf_forge::OcsfNormalizeHints {
+                    vendor_name: Some("Custom"),
+                    product_name: Some("Custom Parser"),
+                },
+            );
+            result.extracted_field_count = output
+                .as_object()
+                .map(|m| m.len() as u32)
+                .unwrap_or(0);
+            if validate_ocsf {
+                let validation = nanosiem_core::parsers::validate_ocsf_event(output);
+                if !validation.valid {
+                    let summary = validation
+                        .errors
+                        .iter()
+                        .take(5)
+                        .map(|error| format!("{}: {}", error.attribute_path, error.message))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    result.success = false;
+                    result.error = Some(format!("OCSF validation failed: {summary}"));
+                }
+                result.schema_validation = Some(validation);
+            }
+        }
+    }
+
     // NAN-5079: a passing OCSF test of the STORED generation is a receipt.
-    if validate_ocsf && result.success {
+    // Never attest a stored log_source from an auto-normalized preview since stored log_sources
+    // without `ocsf_auto_normalize` would behave differently on deploy.
+    if validate_ocsf && !auto_normalize && result.success {
         if let Some(id) = attest_id {
             state
                 .log_source_service
@@ -2052,11 +2095,13 @@ pub async fn publish_log_source(
         };
         if result.success {
             let tenant_id = if state.nano_ocsf.is_some() {
-                crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id()
+                Some(crate::handlers::pipeline_sync::nanostore_pipeline_tenant_id())
             } else {
-                crate::handlers::parsers_forge::derive_tenant_id(&auth)
+                crate::handlers::parsers_forge::try_derive_tenant_id(&auth).ok()
             };
-            spawn_post_deploy_fast_backparse(&state, id, &tenant_id).await;
+            if let Some(tenant_id) = tenant_id {
+                spawn_post_deploy_fast_backparse(&state, id, &tenant_id).await;
+            }
         }
         Ok(DeployOk::Result(result))
     })

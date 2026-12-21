@@ -258,7 +258,7 @@ impl PrettyPrint for Command {
                             result.push_str(&format!(" field={}", f));
                         }
                         result.push(' ');
-                        result.push_str(&super::helpers::npl_quoted_literal(pattern));
+                        result.push_str(&super::helpers::npl_rex_quoted_literal(pattern));
                     }
                     RexMode::Sed {
                         pattern: sed_pat,
@@ -282,7 +282,7 @@ impl PrettyPrint for Command {
                             .find(|d| !sed_pat.contains(*d) && !replacement.contains(*d))
                             .unwrap_or('/');
                         result.push(' ');
-                        result.push_str(&super::helpers::npl_quoted_literal(&format!(
+                        result.push_str(&super::helpers::npl_rex_quoted_literal(&format!(
                             "s{d}{p}{d}{r}{d}",
                             d = delimiter,
                             p = sed_pat,

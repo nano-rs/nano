@@ -225,7 +225,9 @@ impl StorageMigrationStore for PgStorageMigrationStore {
         const SQL: &str = concat!(
             "SELECT ",
             job_select_columns!(),
-            " FROM storage_migration_jobs WHERE tenant_id = $1 AND source_table = $2"
+            " FROM storage_migration_jobs \
+             WHERE lower(tenant_id) = lower($1) AND source_table = $2 \
+             ORDER BY (tenant_id = $1) DESC, updated_at DESC, created_at DESC LIMIT 1"
         );
         let row = sqlx::query(SQL)
             .bind(tenant_id)
@@ -243,7 +245,7 @@ impl StorageMigrationStore for PgStorageMigrationStore {
         const SQL: &str = concat!(
             "SELECT ",
             job_select_columns!(),
-            " FROM storage_migration_jobs WHERE tenant_id = $1 \
+            " FROM storage_migration_jobs WHERE lower(tenant_id) = lower($1) \
              ORDER BY updated_at DESC, created_at DESC LIMIT 1"
         );
         let row = sqlx::query(SQL)
@@ -290,6 +292,21 @@ impl StorageMigrationStore for PgStorageMigrationStore {
             ));
         }
         let job_id = Uuid::new_v4();
+        // Reuse any pre-upgrade mixed-case tenant row (e.g. `"Acme"`) instead of inserting a
+        // duplicate `"acme"` job alongside it on `ON CONFLICT (tenant_id, source_table)`.
+        let existing_tenant: Option<String> = sqlx::query_scalar(
+            "SELECT tenant_id FROM storage_migration_jobs \
+             WHERE lower(tenant_id) = lower($1) AND source_table = $2 \
+             ORDER BY (tenant_id = $1) DESC, updated_at DESC, created_at DESC LIMIT 1",
+        )
+        .bind(&params.tenant_id)
+        .bind(&params.source_table)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            StorageMigrationError::Database(format!("lookup existing migration job tenant: {e}"))
+        })?;
+        let effective_tenant = existing_tenant.as_deref().unwrap_or(&params.tenant_id);
         const SQL: &str = concat!(
             "INSERT INTO storage_migration_jobs ( \
                  id, tenant_id, source_table, status, cutover_ts, retention_floor_ts, \
@@ -353,7 +370,7 @@ impl StorageMigrationStore for PgStorageMigrationStore {
         let initial_mb = params.max_mb_per_sec.unwrap_or(super::DEFAULT_MAX_MB_PER_SEC);
         let row = sqlx::query(SQL)
             .bind(job_id)
-            .bind(&params.tenant_id)
+            .bind(effective_tenant)
             .bind(&params.source_table)
             .bind(params.cutover_ts)
             .bind(params.retention_floor_ts)
@@ -647,7 +664,7 @@ impl StorageMigrationStore for PgStorageMigrationStore {
             "UPDATE storage_migration_jobs \
              SET decommission_dismissed_at = COALESCE(decommission_dismissed_at, NOW()), \
                  updated_at = NOW() \
-             WHERE tenant_id = $1 AND source_table = $2 \
+             WHERE lower(tenant_id) = lower($1) AND source_table = $2 \
                AND status = 'completed' AND decommission_verified = TRUE \
              RETURNING ",
             job_select_columns!()
@@ -715,7 +732,10 @@ impl InMemoryStorageMigrationStore {
     pub fn seed_job(&self, job: StorageMigrationJob) {
         let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
         let mut by_key = self.by_key.write().unwrap_or_else(|e| e.into_inner());
-        by_key.insert((job.tenant_id.clone(), job.source_table.clone()), job.id);
+        by_key.insert(
+            (job.tenant_id.trim().to_ascii_lowercase(), job.source_table.clone()),
+            job.id,
+        );
         jobs.insert(job.id, job);
     }
 }
@@ -728,7 +748,7 @@ impl StorageMigrationStore for InMemoryStorageMigrationStore {
         source_table: &str,
     ) -> Result<Option<StorageMigrationJob>, StorageMigrationError> {
         let by_key = self.by_key.read().unwrap_or_else(|e| e.into_inner());
-        let Some(id) = by_key.get(&(tenant_id.to_string(), source_table.to_string())) else {
+        let Some(id) = by_key.get(&(tenant_id.trim().to_ascii_lowercase(), source_table.to_string())) else {
             return Ok(None);
         };
         let jobs = self.jobs.read().unwrap_or_else(|e| e.into_inner());
@@ -742,7 +762,7 @@ impl StorageMigrationStore for InMemoryStorageMigrationStore {
         let jobs = self.jobs.read().unwrap_or_else(|e| e.into_inner());
         Ok(jobs
             .values()
-            .filter(|j| j.tenant_id == tenant_id)
+            .filter(|j| j.tenant_id.eq_ignore_ascii_case(tenant_id))
             .max_by_key(|j| (j.updated_at, j.created_at))
             .cloned())
     }
@@ -778,7 +798,10 @@ impl StorageMigrationStore for InMemoryStorageMigrationStore {
         let now = Utc::now();
         let mut by_key = self.by_key.write().unwrap_or_else(|e| e.into_inner());
         let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
-        let key = (params.tenant_id.clone(), params.source_table.clone());
+        let key = (
+            params.tenant_id.trim().to_ascii_lowercase(),
+            params.source_table.clone(),
+        );
 
         if let Some(existing_id) = by_key.get(&key).copied() {
             let job = jobs.get_mut(&existing_id).ok_or_else(|| {
@@ -1041,7 +1064,7 @@ impl StorageMigrationStore for InMemoryStorageMigrationStore {
     ) -> Result<Option<StorageMigrationJob>, StorageMigrationError> {
         let id = {
             let by_key = self.by_key.read().unwrap_or_else(|e| e.into_inner());
-            match by_key.get(&(tenant_id.to_string(), source_table.to_string())) {
+            match by_key.get(&(tenant_id.trim().to_ascii_lowercase(), source_table.to_string())) {
                 Some(id) => *id,
                 None => return Ok(None),
             }
@@ -1057,5 +1080,95 @@ impl StorageMigrationStore for InMemoryStorageMigrationStore {
         job.decommission_dismissed_at.get_or_insert(now);
         job.updated_at = now;
         Ok(Some(job.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage_migration::{
+        DEFAULT_MAX_EPS, DEFAULT_MAX_MB_PER_SEC, DEFAULT_SOURCE_TABLE,
+    };
+
+    #[tokio::test]
+    async fn rc3_ws3_in_memory_storage_migration_store_matches_legacy_mixed_case_tenant() {
+        let store = InMemoryStorageMigrationStore::new();
+        let now = Utc::now();
+        let seeded_id = Uuid::new_v4();
+        let seeded = StorageMigrationJob {
+            id: seeded_id,
+            tenant_id: "Acme".to_string(),
+            source_table: DEFAULT_SOURCE_TABLE.to_string(),
+            status: MigrationStatus::Running,
+            cutover_ts: now,
+            retention_floor_ts: now - chrono::Duration::days(7),
+            min_ts_migrated: now,
+            priority_from_ts: None,
+            priority_to_ts: None,
+            rows_migrated: 10,
+            bytes_migrated: 1024,
+            total_estimated_rows: 100,
+            max_eps: DEFAULT_MAX_EPS,
+            max_mb_per_sec: DEFAULT_MAX_MB_PER_SEC,
+            last_error: None,
+            decommission_verified: false,
+            decommission_reclaim_bytes: 0,
+            decommission_dismissed_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store.seed_job(seeded);
+
+        // Lowercase caller `"acme"` finds the legacy `"Acme"` job in both lookup paths.
+        let found = store
+            .get_job("acme", DEFAULT_SOURCE_TABLE)
+            .await
+            .unwrap()
+            .expect("lowercase get_job must find seeded 'Acme' job");
+        assert_eq!(found.id, seeded_id);
+
+        let latest = store
+            .get_latest_job_for_tenant("acme")
+            .await
+            .unwrap()
+            .expect("lowercase get_latest_job_for_tenant must find seeded 'Acme' job");
+        assert_eq!(latest.id, seeded_id);
+
+        // Upsert with lowercase `"acme"` reuses the existing legacy job instead of creating a duplicate.
+        let upserted = store
+            .upsert_start_job_for_cutover(
+                StartMigrationParams {
+                    tenant_id: "acme".to_string(),
+                    source_table: DEFAULT_SOURCE_TABLE.to_string(),
+                    cutover_ts: now,
+                    retention_floor_ts: now - chrono::Duration::days(7),
+                    total_estimated_rows: 100,
+                    max_eps: Some(DEFAULT_MAX_EPS),
+                    max_mb_per_sec: Some(DEFAULT_MAX_MB_PER_SEC),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(upserted.id, seeded_id);
+
+        // Mark completed + verified, then dismiss banner using lowercase `"acme"`.
+        store
+            .mark_completed(
+                seeded_id,
+                DecommissionMark {
+                    decommission_verified: true,
+                    decommission_reclaim_bytes: 4096,
+                },
+            )
+            .await
+            .unwrap();
+        let dismissed = store
+            .dismiss_decommission_banner("acme", DEFAULT_SOURCE_TABLE)
+            .await
+            .unwrap()
+            .expect("lowercase dismiss_decommission_banner must match seeded 'Acme' job");
+        assert_eq!(dismissed.id, seeded_id);
+        assert!(dismissed.decommission_dismissed_at.is_some());
     }
 }

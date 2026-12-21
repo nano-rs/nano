@@ -226,15 +226,28 @@ pub const DIRECT_RENAMES_1X_TO_20: &[(&str, &str)] = &[
 
 /// Parser-provenance promotion rules: `(source_type_substring, v1_x_unmapped_path, v2_0_core_path)`.
 pub const PROVENANCE_PROMOTIONS: &[(&str, &str, &str)] = &[
+    // Bundled OCSF parsers (`okta/parser.yaml`, `duo/parser.yaml`, `windows_event*/parser.yaml`)
+    ("okta", "unmapped.factor", "auth_factor.name"),
     (
         "okta",
         "unmapped.debugContext.debugData.factor",
         "auth_factor.name",
     ),
+    ("duo", "unmapped.factor", "auth_factor.name"),
     ("duo", "unmapped.auth_device.factor_type", "auth_factor.name"),
     (
         "win",
+        "unmapped.ticket_encryption_type",
+        "kerberos.ticket_encryption_type",
+    ),
+    (
+        "win",
         "unmapped.TicketEncryptionType",
+        "kerberos.ticket_encryption_type",
+    ),
+    (
+        "kerberos",
+        "unmapped.ticket_encryption_type",
         "kerberos.ticket_encryption_type",
     ),
     (
@@ -692,18 +705,18 @@ impl CompatAdapter {
                         ValueTransform::Identity,
                         None,
                     );
-                    push_cand(
+                    Self::push_provenance_for_target(
                         &mut candidates,
-                        "unmapped.TicketEncryptionType",
+                        "kerberos.ticket_encryption_type",
+                        src_lower.as_deref(),
                         ValueTransform::Identity,
-                        None,
                     );
                 } else {
-                    push_cand(
+                    Self::push_provenance_for_target(
                         &mut candidates,
-                        "unmapped.TicketEncryptionType",
+                        "kerberos.ticket_encryption_type",
+                        src_lower.as_deref(),
                         ValueTransform::Identity,
-                        None,
                     );
                     push_cand(
                         &mut candidates,
@@ -713,8 +726,10 @@ impl CompatAdapter {
                     );
                 }
             }
-            // Reverse provenance: user writes 1.9 unmapped path against a 2.0 segment!
-            "unmapped.debugContext.debugData.factor" | "unmapped.auth_device.factor_type" => {
+            // Reverse provenance: user writes 1.9/1.10 unmapped path against a 2.0 segment!
+            "unmapped.factor"
+            | "unmapped.debugContext.debugData.factor"
+            | "unmapped.auth_device.factor_type" => {
                 if is_v2 {
                     push_cand(&mut candidates, "auth_factor.name", ValueTransform::Identity, None);
                     push_cand(&mut candidates, logical_path, ValueTransform::Identity, None);
@@ -723,7 +738,7 @@ impl CompatAdapter {
                     push_cand(&mut candidates, "auth_factor.name", ValueTransform::Identity, None);
                 }
             }
-            "unmapped.TicketEncryptionType" => {
+            "unmapped.ticket_encryption_type" | "unmapped.TicketEncryptionType" => {
                 if is_v2 {
                     push_cand(
                         &mut candidates,
@@ -1049,12 +1064,17 @@ impl CompatAdapter {
         if let Some(src) = src_lower {
             for &(vendor, v1_unmapped, v2_core) in PROVENANCE_PROMOTIONS {
                 if v2_core == target_v2_path && src.contains(vendor) {
-                    candidates.push(ResolvedCandidate {
-                        physical_path: v1_unmapped.to_string(),
-                        may_be_in_unmapped_tail: true,
-                        transform,
-                        source_type_hint: Some(vendor),
-                    });
+                    if !candidates
+                        .iter()
+                        .any(|c| c.physical_path == v1_unmapped && c.transform == transform)
+                    {
+                        candidates.push(ResolvedCandidate {
+                            physical_path: v1_unmapped.to_string(),
+                            may_be_in_unmapped_tail: true,
+                            transform,
+                            source_type_hint: Some(vendor),
+                        });
+                    }
                     added_specific = true;
                 }
             }
@@ -1159,7 +1179,16 @@ impl CompatAdapter {
                         if avail.contains(&cand.physical_path) {
                             cols.insert(cand.physical_path.clone());
                             found_in_avail = true;
-                        } else if cand.may_be_in_unmapped_tail {
+                        }
+                        if let Some((parent, _)) =
+                            find_json_string_parent_col(&cand.physical_path, |p| {
+                                avail.contains(p)
+                            })
+                        {
+                            cols.insert(parent);
+                            found_in_avail = true;
+                        }
+                        if !avail.contains(&cand.physical_path) && cand.may_be_in_unmapped_tail {
                             needs_unmapped_tail = true;
                         }
                     }
@@ -1215,7 +1244,16 @@ impl CompatAdapter {
                 if cols_map.contains_key(&cand.physical_path) {
                     cols.insert(cand.physical_path.clone());
                     found_in_avail = true;
-                } else if cand.may_be_in_unmapped_tail {
+                }
+                if let Some((parent, _)) =
+                    find_json_string_parent_col(&cand.physical_path, |p| {
+                        cols_map.contains_key(p)
+                    })
+                {
+                    cols.insert(parent);
+                    found_in_avail = true;
+                }
+                if !cols_map.contains_key(&cand.physical_path) && cand.may_be_in_unmapped_tail {
                     needs_unmapped_tail = true;
                 }
             }
@@ -1257,7 +1295,18 @@ impl CompatAdapter {
                 if avail_slice.iter().any(|c| c == &cand.physical_path) {
                     cols.insert(cand.physical_path.clone());
                     found_in_avail = true;
-                } else if cand.may_be_in_unmapped_tail {
+                }
+                if let Some((parent, _)) =
+                    find_json_string_parent_col(&cand.physical_path, |p| {
+                        avail_slice.iter().any(|c| c == p)
+                    })
+                {
+                    cols.insert(parent);
+                    found_in_avail = true;
+                }
+                if !avail_slice.iter().any(|c| c == &cand.physical_path)
+                    && cand.may_be_in_unmapped_tail
+                {
                     needs_unmapped_tail = true;
                 }
             }
@@ -1282,32 +1331,18 @@ impl CompatAdapter {
         let src_lower = source_type.map(|s| s.to_ascii_lowercase());
 
         let extract_for_cand = |c: &ResolvedCandidate| -> Option<Vec<String>> {
-            let vals = extract_json_values(payload, &c.physical_path);
-            if vals.is_empty() {
+            let expand_prim_arr = c.may_be_in_unmapped_tail
+                || c.physical_path == "unmapped"
+                || c.physical_path.starts_with("ext.");
+            let raw_vals = extract_json_leaf_strings(payload, &c.physical_path, expand_prim_arr);
+            if raw_vals.is_empty() {
                 return None;
             }
-            let mut out = Vec::with_capacity(vals.len());
-            for v in vals {
-                match v {
-                    Value::Null => {}
-                    Value::Array(items) => {
-                        for item in items {
-                            if !item.is_null() {
-                                let raw = json_value_to_canonical_string(item);
-                                let transformed = c.transform.apply(&raw);
-                                if !transformed.is_empty() {
-                                    out.push(transformed);
-                                }
-                            }
-                        }
-                    }
-                    other => {
-                        let raw = json_value_to_canonical_string(other);
-                        let transformed = c.transform.apply(&raw);
-                        if !transformed.is_empty() {
-                            out.push(transformed);
-                        }
-                    }
+            let mut out = Vec::with_capacity(raw_vals.len());
+            for raw in raw_vals {
+                let transformed = c.transform.apply(&raw);
+                if !transformed.is_empty() {
+                    out.push(transformed);
                 }
             }
             if out.is_empty() {
@@ -1365,23 +1400,24 @@ impl CompatAdapter {
     ) -> String {
         let resolved = Self::resolve_field(logical_path, version, class_uid, source_type);
         resolved.coalesce_with(source_type, |phys| {
-            let vals = extract_json_values(payload, phys);
-            match vals.len() {
-                0 => None,
-                1 => Some(json_value_to_canonical_string(vals[0])),
-                _ => {
-                    let non_null: Vec<String> = vals
-                        .into_iter()
-                        .filter(|v| !v.is_null())
-                        .map(json_value_to_canonical_string)
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    match non_null.len() {
-                        0 => None,
-                        1 => Some(non_null.into_iter().next().unwrap()),
-                        _ => serde_json::to_string(&non_null).ok(),
+            let mut non_null: Vec<String> = Vec::new();
+            let mut saw_any = false;
+            visit_json_path_values(payload, phys, &mut |v| {
+                saw_any = true;
+                if !v.is_null() {
+                    let s = json_value_to_canonical_string(v);
+                    if !s.is_empty() {
+                        non_null.push(s);
                     }
                 }
+            });
+            if !saw_any {
+                return None;
+            }
+            match non_null.len() {
+                0 => None,
+                1 => Some(non_null.into_iter().next().unwrap()),
+                _ => serde_json::to_string(&non_null).ok(),
             }
         })
     }
@@ -1860,6 +1896,315 @@ pub fn json_get_path<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
+/// Maximum byte length of an embedded JSON-encoded string we will attempt to parse during
+/// path traversal (guards against pathological oversized log blobs).
+pub const MAX_NESTED_JSON_STRING_BYTES: usize = 1024 * 1024;
+
+/// Maximum recursive JSON-string parse depth during path traversal (guards against nested
+/// double/triple-encoded JSON bombs).
+pub const MAX_JSON_STRING_PARSE_DEPTH: u8 = 4;
+
+/// Fast-reject parser for strings that encode a JSON object (`{...}`) or array (`[...]`).
+///
+/// Used when descending dotted paths through fields serialized with `encode_json(...)` by OCSF
+/// parsers (e.g. `unmapped.authorization_info = "[{\"granted\":true,...}]"`,
+/// `unmapped.iam_binding_deltas`, `unmapped.conditional_access_policies`,
+/// `firewall_rule.match_details = ["{\"conditionType\":...}"]`).
+#[inline]
+pub fn try_parse_json_container_str(s: &str) -> Option<Value> {
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || bytes.len() > MAX_NESTED_JSON_STRING_BYTES {
+        return None;
+    }
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    if !((first == b'{' && last == b'}') || (first == b'[' && last == b']')) {
+        return None;
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .filter(|v| matches!(v, Value::Object(_) | Value::Array(_)))
+}
+
+/// Parse a non-empty JSON-encoded array of scalar primitives (strings/numbers/bools) such as
+/// `unmapped.user_groups = "[\"system:masters\",\"system:authenticated\"]"` or
+/// `unmapped.firewall_rule_ids = "[\"rule-1\",\"rule-2\"]"` into canonical element strings.
+#[inline]
+pub fn try_parse_json_primitive_array_str(s: &str) -> Option<Vec<String>> {
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3 || bytes.len() > MAX_NESTED_JSON_STRING_BYTES {
+        return None;
+    }
+    if bytes[0] != b'[' || bytes[bytes.len() - 1] != b']' {
+        return None;
+    }
+    let Value::Array(items) = serde_json::from_str::<Value>(trimmed).ok()? else {
+        return None;
+    };
+    if items.is_empty() {
+        return None;
+    }
+    if !items
+        .iter()
+        .all(|v| matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_)))
+    {
+        return None;
+    }
+    let out: Vec<String> = items
+        .iter()
+        .map(json_value_to_canonical_string)
+        .filter(|e| !e.is_empty())
+        .collect();
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Find the longest dotted parent prefix of `phys_path` that physically exists according to
+/// `has_col`, returning `Some((parent_col, child_sub_path))`.
+///
+/// Used when a query asks for `unmapped.authorization_info.granted` (or
+/// `firewall_rule.match_details.conditionType`) on a segment/Parquet file where the producer
+/// stored `unmapped.authorization_info` as a JSON-encoded string column rather than shredding
+/// its child keys. Never treats `raw_data`, `message`, `unmapped_tail`, or internal `_`-prefixed
+/// envelope columns as structured JSON parent columns.
+pub fn find_json_string_parent_col<F>(phys_path: &str, mut has_col: F) -> Option<(String, String)>
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut search_end = phys_path.len();
+    while let Some(dot_idx) = phys_path[..search_end].rfind('.') {
+        let parent = &phys_path[..dot_idx];
+        let child = &phys_path[dot_idx + 1..];
+        if !parent.is_empty()
+            && !child.is_empty()
+            && !parent.starts_with('_')
+            && !matches!(parent, "raw_data" | "message" | "unmapped_tail")
+            && has_col(parent)
+        {
+            return Some((parent.to_string(), child.to_string()));
+        }
+        search_end = dot_idx;
+    }
+    None
+}
+
+/// Traverse a dotted JSON path while transparently descending through:
+/// - nested JSON objects and flat dotted keys (including flat prefix keys holding JSON strings),
+/// - intermediate JSON arrays of objects (including multi-level nested arrays and `[]` suffixes),
+/// - JSON-encoded string containers (`"{...}"` / `"[...]"`, bounded by
+///   [`MAX_NESTED_JSON_STRING_BYTES`] and [`MAX_JSON_STRING_PARSE_DEPTH`]).
+///
+/// Invokes `f` on every matched leaf `Value` in document order.
+pub fn visit_json_path_values(doc: &Value, path: &str, f: &mut impl FnMut(&Value)) {
+    if path.is_empty() {
+        return;
+    }
+    if let Some(obj) = doc.as_object() {
+        if let Some(v) = obj.get(path) {
+            if !v.is_null() && v.as_str() != Some("") {
+                f(v);
+                return;
+            }
+        }
+    }
+    let parts: Vec<&str> = path.split('.').collect();
+    fn walk(cur: &Value, parts: &[&str], depth: u8, f: &mut dyn FnMut(&Value)) {
+        if parts.is_empty() {
+            f(cur);
+            return;
+        }
+        match cur {
+            Value::Array(items) => {
+                for elem in items {
+                    walk(elem, parts, depth, f);
+                }
+            }
+            Value::Object(obj) => {
+                let raw_part = parts[0];
+                let clean_part = raw_part.strip_suffix("[]").unwrap_or(raw_part);
+                let mut found = false;
+                if let Some(next) = obj.get(clean_part) {
+                    walk(next, &parts[1..], depth, &mut |v| {
+                        found = true;
+                        f(v);
+                    });
+                }
+                if !found && parts.len() > 1 {
+                    // Check flat dotted keys (longest prefix first, starting with the full suffix)
+                    // stripping any `[]` suffixes so both flat leaves (`unmapped["a.b"]`) and
+                    // flat JSON-string containers (`unmapped["fw.match_details"] = "{...}"`)
+                    // resolve cleanly even when an unrelated nested sibling (`unmapped["a"]`) exists
+                    // or a mixed-shape flat leaf cell is null/empty alongside a JSON-string parent.
+                    let mut fallback_empty: Option<&Value> = None;
+                    for split_idx in (1..parts.len()).rev() {
+                        let key = parts[..=split_idx]
+                            .iter()
+                            .map(|seg| seg.strip_suffix("[]").unwrap_or(seg))
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        if let Some(next) = obj.get(&key) {
+                            if split_idx + 1 == parts.len()
+                                && (next.is_null() || next.as_str() == Some(""))
+                            {
+                                if fallback_empty.is_none() {
+                                    fallback_empty = Some(next);
+                                }
+                                continue;
+                            }
+                            let mut flat_found = false;
+                            walk(next, &parts[split_idx + 1..], depth, &mut |v| {
+                                flat_found = true;
+                                f(v);
+                            });
+                            if flat_found {
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(empty_val) = fallback_empty {
+                        f(empty_val);
+                    }
+                }
+            }
+            Value::String(s) if depth < MAX_JSON_STRING_PARSE_DEPTH => {
+                if let Some(parsed) = try_parse_json_container_str(s) {
+                    walk(&parsed, parts, depth + 1, f);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(doc, &parts, 0, f);
+}
+
+/// Owned counterpart to [`extract_json_values`] that also descends into JSON-encoded strings
+/// (`"{...}"` / `"[...]"`).
+pub fn extract_json_values_owned(doc: &Value, path: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    visit_json_path_values(doc, path, &mut |v| out.push(v.clone()));
+    out
+}
+
+/// Extract all non-null canonical leaf strings along `path`, transparently descending through
+/// nested objects, arrays, flat dotted keys, and JSON-encoded string containers.
+///
+/// When `expand_primitive_json_array_str` is `true` (used for `unmapped.*` / `ext.*` fields),
+/// a leaf JSON string that encodes a non-empty array of scalar primitives (e.g.
+/// `unmapped.user_groups = "[\"system:masters\",\"system:authenticated\"]"`) is expanded into
+/// its individual canonical elements so equality/membership filters match elements cleanly.
+pub fn extract_json_leaf_strings(
+    doc: &Value,
+    path: &str,
+    expand_primitive_json_array_str: bool,
+) -> Vec<String> {
+    fn push_leaf(val: &Value, expand_prim_arr: bool, out: &mut Vec<String>) {
+        match val {
+            Value::Null => {}
+            Value::Array(items) => {
+                for item in items {
+                    push_leaf(item, expand_prim_arr, out);
+                }
+            }
+            Value::String(s) if expand_prim_arr => {
+                if let Some(elems) = try_parse_json_primitive_array_str(s) {
+                    out.extend(elems);
+                } else if !s.is_empty() {
+                    out.push(s.clone());
+                }
+            }
+            other => {
+                let s = json_value_to_canonical_string(other);
+                if !s.is_empty() {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit_json_path_values(doc, path, &mut |v| {
+        push_leaf(v, expand_primitive_json_array_str, &mut out);
+    });
+    out
+}
+
+/// Resolve an array container path (supporting `[]` flattening steps, bare `unmapped.*` fallback,
+/// and JSON-encoded array strings like `unmapped.authorization_info = "[{...},{...}]"`) into its
+/// owned element `Value`s.
+pub fn extract_array_elems_owned(
+    doc: &Value,
+    array_path: &str,
+    compat: Option<(OcsfVersion, u32, Option<&str>)>,
+) -> Vec<Value> {
+    fn collect_single(root: &Value, path: &str) -> Vec<Value> {
+        let mut cur: Vec<Value> = vec![root.clone()];
+        let trimmed_path = path.strip_suffix("[]").unwrap_or(path);
+        let steps: Vec<&str> = trimmed_path.split("[]").collect();
+        for step in steps {
+            let step = step.trim_start_matches('.');
+            let mut next = Vec::new();
+            for v in cur {
+                if step.is_empty() {
+                    match v {
+                        Value::Array(items) => next.extend(items),
+                        Value::String(ref s) => {
+                            if let Some(Value::Array(items)) = try_parse_json_container_str(s) {
+                                next.extend(items);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    visit_json_path_values(&v, step, &mut |got| match got {
+                        Value::Array(items) => next.extend(items.iter().cloned()),
+                        Value::String(s) => {
+                            if let Some(Value::Array(items)) = try_parse_json_container_str(s) {
+                                next.extend(items);
+                            }
+                        }
+                        _ => {}
+                    });
+                }
+            }
+            cur = next;
+            if cur.is_empty() {
+                break;
+            }
+        }
+        cur
+    }
+
+    let direct = collect_single(doc, array_path);
+    if !direct.is_empty() {
+        return direct;
+    }
+    let clean_base = array_path.split("[]").next().unwrap_or(array_path);
+    if let Some((ver, cls, src)) = compat {
+        let rf = CompatAdapter::resolve_field(clean_base, ver, cls, src);
+        for cand in &rf.candidates {
+            if cand.physical_path == clean_base {
+                continue;
+            }
+            let rewritten = if array_path.len() > clean_base.len() {
+                format!("{}{}", cand.physical_path, &array_path[clean_base.len()..])
+            } else {
+                cand.physical_path.clone()
+            };
+            let elems = collect_single(doc, &rewritten);
+            if !elems.is_empty() {
+                return elems;
+            }
+        }
+    } else if CompatAdapter::is_bare_unmapped_fallback_eligible(clean_base) {
+        let unmapped_path = format!("unmapped.{array_path}");
+        let elems = collect_single(doc, &unmapped_path);
+        if !elems.is_empty() {
+            return elems;
+        }
+    }
+    Vec::new()
+}
+
 /// Traverse a dotted JSON path (e.g. `"file.hashes.value"`, `"observables.value"`,
 /// `"enrichments.value"`, `"attacks.tactics.uid"`, or `"unmapped.debugContext.debugData.factor"`),
 /// transparently descending through intermediate JSON arrays of objects (including multi-level
@@ -2077,15 +2422,75 @@ mod tests {
             ),
             "0x17"
         );
+        // Bundled OCSF 1.10 parser shapes (`okta`, `duo`, `windows_event*`) resolve directly!
+        let okta_bundled = serde_json::json!({
+            "unmapped": { "factor": "OKTA_VERIFY_PUSH" }
+        });
+        let duo_bundled = serde_json::json!({
+            "unmapped": { "factor": "duo_push" }
+        });
+        let win_bundled = serde_json::json!({
+            "unmapped": { "ticket_encryption_type": "0x12" }
+        });
+        assert_eq!(
+            CompatAdapter::extract_value_from_json(
+                &okta_bundled,
+                "auth_factor.name",
+                OcsfVersion::V1_10,
+                3002,
+                Some("okta")
+            ),
+            "OKTA_VERIFY_PUSH"
+        );
+        assert_eq!(
+            CompatAdapter::extract_value_from_json(
+                &okta_bundled,
+                "auth_factor.type_id",
+                OcsfVersion::V1_10,
+                3002,
+                Some("okta")
+            ),
+            "1"
+        );
+        assert_eq!(
+            CompatAdapter::extract_value_from_json(
+                &duo_bundled,
+                "auth_factor.name",
+                OcsfVersion::V1_10,
+                3002,
+                Some("duo")
+            ),
+            "duo_push"
+        );
+        assert_eq!(
+            CompatAdapter::extract_value_from_json(
+                &win_bundled,
+                "kerberos.ticket_encryption_type",
+                OcsfVersion::V1_10,
+                3002,
+                Some("windows_event")
+            ),
+            "0x12"
+        );
         assert_eq!(
             CompatAdapter::extract_value_from_json(
                 &win_20,
-                "unmapped.TicketEncryptionType",
+                "unmapped.ticket_encryption_type",
                 OcsfVersion::V2_0,
                 3002,
                 Some("windows_event")
             ),
             "0x17"
+        );
+        assert_eq!(
+            CompatAdapter::extract_value_from_json(
+                &okta_20,
+                "unmapped.factor",
+                OcsfVersion::V2_0,
+                3002,
+                Some("okta")
+            ),
+            "OKTA_VERIFY_PUSH"
         );
     }
 
@@ -2099,8 +2504,9 @@ mod tests {
         assert_eq!(r4002.candidates[0].physical_path, "http_request.url.hostname");
         assert_eq!(r4002.candidates[1].physical_path, "url.hostname");
 
-        // When unmapped column is already shredded into segment, unmapped_tail is NOT needed!
+        // When all vendor unmapped columns are already shredded into segment, unmapped_tail is NOT needed!
         let mut avail = HashSet::new();
+        avail.insert("unmapped.factor".to_string());
         avail.insert("unmapped.debugContext.debugData.factor".to_string());
         let (cols, tail) = CompatAdapter::physical_columns_for_segment(
             &["auth_factor.name".to_string()],
@@ -2109,7 +2515,13 @@ mod tests {
             Some("okta"),
             Some(&avail),
         );
-        assert_eq!(cols, vec!["unmapped.debugContext.debugData.factor".to_string()]);
+        assert_eq!(
+            cols,
+            vec![
+                "unmapped.debugContext.debugData.factor".to_string(),
+                "unmapped.factor".to_string(),
+            ]
+        );
         assert!(!tail);
 
         // When NOT shredded into segment, needs_unmapped_tail flips true!
@@ -2465,5 +2877,178 @@ mod tests {
         assert!(!seg_tail_479);
         assert!(!stripe_tail_479);
         assert!(!slice_tail_479);
+    }
+
+    #[test]
+    fn test_json_encoded_string_traversal_and_parent_column_projection() {
+        let gcp_doc = json!({
+            "class_uid": 6003,
+            "raw_data": "{\"secret\":\"should_not_project\"}",
+            "firewall_rule": {
+                "match_details": ["{\"conditionType\":\"SQL_INJECTION\",\"location\":\"BODY\"}"]
+            },
+            "unmapped": {
+                "authorization_info": "[{\"granted\":true,\"permission\":\"compute.firewalls.delete\",\"resourceAttributes\":{\"service\":\"compute.googleapis.com\"}},{\"granted\":true,\"permission\":\"compute.networks.updatePolicy\"}]",
+                "user_groups": "[\"system:masters\",\"system:authenticated\"]"
+            }
+        });
+
+        assert_eq!(
+            CompatAdapter::extract_values_from_json(
+                &gcp_doc,
+                "authorization_info.granted",
+                OcsfVersion::V1_10,
+                6003,
+                Some("gcp_audit"),
+            ),
+            vec!["true", "true"]
+        );
+        assert_eq!(
+            CompatAdapter::extract_values_from_json(
+                &gcp_doc,
+                "unmapped.authorization_info.permission",
+                OcsfVersion::V1_10,
+                6003,
+                Some("gcp_audit"),
+            ),
+            vec!["compute.firewalls.delete", "compute.networks.updatePolicy"]
+        );
+        assert_eq!(
+            CompatAdapter::extract_values_from_json(
+                &gcp_doc,
+                "authorization_info.resourceAttributes.service",
+                OcsfVersion::V1_10,
+                6003,
+                Some("gcp_audit"),
+            ),
+            vec!["compute.googleapis.com"]
+        );
+        assert_eq!(
+            CompatAdapter::extract_values_from_json(
+                &gcp_doc,
+                "user_groups",
+                OcsfVersion::V1_10,
+                6003,
+                Some("kubernetes_audit"),
+            ),
+            vec!["system:masters", "system:authenticated"]
+        );
+        assert_eq!(
+            CompatAdapter::extract_values_from_json(
+                &gcp_doc,
+                "firewall_rule.match_details.conditionType",
+                OcsfVersion::V1_10,
+                4002,
+                Some("aws_waf"),
+            ),
+            vec!["SQL_INJECTION"]
+        );
+
+        // Parent column projection across segment, stripe map, and slice entrypoints
+        let mut avail = HashSet::new();
+        avail.insert("unmapped.authorization_info".to_string());
+        avail.insert("raw_data".to_string());
+        avail.insert("message".to_string());
+        let map: BTreeMap<String, ()> = avail.iter().map(|k| (k.clone(), ())).collect();
+        let slice: Vec<String> = avail.iter().cloned().collect();
+
+        let (seg_cols, _) = CompatAdapter::physical_columns_for_segment(
+            &["authorization_info.granted".to_string()],
+            OcsfVersion::V1_10,
+            6003,
+            Some("gcp_audit"),
+            Some(&avail),
+        );
+        let (stripe_cols, _) = CompatAdapter::physical_columns_for_stripe_map(
+            &["authorization_info.granted".to_string()],
+            OcsfVersion::V1_10,
+            6003,
+            Some("gcp_audit"),
+            &map,
+            0,
+        );
+        let (slice_cols, _) = CompatAdapter::physical_columns_for_slice(
+            &["authorization_info.granted".to_string()],
+            OcsfVersion::V1_10,
+            6003,
+            Some("gcp_audit"),
+            &slice,
+            0,
+        );
+        assert_eq!(seg_cols, vec!["unmapped.authorization_info".to_string()]);
+        assert_eq!(stripe_cols, vec!["unmapped.authorization_info".to_string()]);
+        assert_eq!(slice_cols, vec!["unmapped.authorization_info".to_string()]);
+
+        // Guardrail: never treat `raw_data` or `message` as structured JSON parent columns
+        assert!(find_json_string_parent_col("raw_data.secret", |p| avail.contains(p)).is_none());
+        assert!(find_json_string_parent_col("message.foo", |p| avail.contains(p)).is_none());
+    }
+
+    #[test]
+    fn regression_flat_dotted_fallback_with_sibling_brackets_and_mixed_shape_projection() {
+        // 1. Flat dotted key fallback MUST still run when an unrelated nested sibling (`a`) exists!
+        let doc = serde_json::json!({
+            "unmapped": {
+                "a": { "x": 1 },
+                "a.b": "v",
+                "fw.match_details": "[{\"conditionType\":\"SQL_INJECTION\"}]"
+            }
+        });
+        assert_eq!(
+            extract_json_values_owned(&doc, "unmapped.a.b"),
+            vec![serde_json::json!("v")],
+            "flat dotted key unmapped['a.b'] must resolve even when nested unmapped['a'] exists"
+        );
+        // 2. Bracket suffix `[]` stripped when joining flat dotted prefix keys!
+        assert_eq!(
+            extract_json_values_owned(&doc, "unmapped.fw.match_details[].conditionType"),
+            vec![serde_json::json!("SQL_INJECTION")],
+            "bracketed flat dotted key must strip `[]` before joining prefix"
+        );
+        // 3. Mixed-shape projection (P0-5): when BOTH direct child `unmapped.req.user` AND parent
+        //    `unmapped.req` exist in the stripe, ALL 3 projection helpers must project BOTH!
+        let mut avail = HashSet::new();
+        avail.insert("unmapped.req.user".to_string());
+        avail.insert("unmapped.req".to_string());
+        let mut map: BTreeMap<String, ()> = BTreeMap::new();
+        map.insert("unmapped.req.user".to_string(), ());
+        map.insert("unmapped.req".to_string(), ());
+        let slice = vec!["unmapped.req.user".to_string(), "unmapped.req".to_string()];
+
+        let (seg_cols, _) = CompatAdapter::physical_columns_for_segment_with_arrays(
+            &["unmapped.req.user".to_string()],
+            OcsfVersion::V1_10,
+            6003,
+            None,
+            Some(&avail),
+            0,
+        );
+        let (stripe_cols, _) = CompatAdapter::physical_columns_for_stripe_map(
+            &["unmapped.req.user".to_string()],
+            OcsfVersion::V1_10,
+            6003,
+            None,
+            &map,
+            0,
+        );
+        let (slice_cols, _) = CompatAdapter::physical_columns_for_slice(
+            &["unmapped.req.user".to_string()],
+            OcsfVersion::V1_10,
+            6003,
+            None,
+            &slice,
+            0,
+        );
+        for (label, cols) in [
+            ("seg", seg_cols),
+            ("stripe", stripe_cols),
+            ("slice", slice_cols),
+        ] {
+            assert!(
+                cols.contains(&"unmapped.req.user".to_string())
+                    && cols.contains(&"unmapped.req".to_string()),
+                "{label} mixed-shape projection must include both child and parent, got {cols:?}"
+            );
+        }
     }
 }

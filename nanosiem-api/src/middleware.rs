@@ -18,6 +18,8 @@ pub mod ip_allowlist;
 #[cfg(feature = "enterprise")]
 pub mod license_guard;
 pub mod logging;
+#[cfg(feature = "enterprise")]
+pub mod mssp_enclave_isolation;
 pub mod query_class;
 pub mod rate_limit;
 pub mod sanitize_errors;
@@ -35,6 +37,8 @@ pub use ip_allowlist::{ip_allowlist_middleware, IpAllowlistState};
 #[cfg(feature = "enterprise")]
 pub use license_guard::{license_guard, license_state_extension, licensed_surface_guard};
 pub use logging::request_logging_layer;
+#[cfg(feature = "enterprise")]
+pub use mssp_enclave_isolation::mssp_enclave_isolation_middleware;
 pub use nanosiem_api_lib::api_cache_control::api_default_cache_control;
 pub use rate_limit::{
     dry_resolve_rate_limit_middleware, kafka_probe_rate_limit_middleware,

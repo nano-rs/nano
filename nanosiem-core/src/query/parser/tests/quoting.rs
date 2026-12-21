@@ -549,3 +549,172 @@ fn glued_string_concat_after_unmapped_preserves_concat_and_quoted_paths() {
         }
     }
 }
+
+#[test]
+fn rc3_ws2_lexer_trailing_backslash_unc_single_quote_regex_flags_and_stats_count_by_count() {
+    use crate::query::ast::Comparator;
+    use crate::query::parser::split_time_modifiers;
+
+    // 1. Trailing-backslash Windows paths followed by time modifiers or pipes.
+    let (cleaned, outer_mods, sub_mods) =
+        split_time_modifiers(r#"file.path="C:\Windows\System32\" earliest=-7d"#);
+    assert_eq!(cleaned.trim(), r#"file.path="C:\Windows\System32\""#);
+    assert_eq!(outer_mods, vec!["earliest=-7d"]);
+    assert!(sub_mods.is_empty());
+
+    match crate::query::parse_query(r#"file.path="C:\Windows\System32\" earliest=-7d"#).unwrap() {
+        Query::Search(SearchExpr::FieldFilter {
+            field,
+            value: Value::String(v),
+            ..
+        }) => {
+            assert_eq!(field, "file.path");
+            assert_eq!(v, r"C:\Windows\System32\");
+        }
+        other => panic!("expected single FieldFilter after stripping earliest=-7d, got {other:?}"),
+    }
+
+    match crate::query::parse_query(r#"file.path="C:\Windows\System32\" | stats count"#).unwrap() {
+        Query::Piped { source, command } => {
+            assert!(matches!(command, Command::Stats { .. }));
+            match *source {
+                Query::Search(SearchExpr::FieldFilter {
+                    field,
+                    value: Value::String(v),
+                    ..
+                }) => {
+                    assert_eq!(field, "file.path");
+                    assert_eq!(v, r"C:\Windows\System32\");
+                }
+                other => panic!("expected FieldFilter before pipe, got {other:?}"),
+            }
+        }
+        other => panic!("expected Piped, got {other:?}"),
+    }
+
+    // Trailing backslash inside subsearch does not break subsearch_depths or outer modifier.
+    let (_, outer_sub, inner_sub) = split_time_modifiers(
+        r#"src_ip IN [search file.path="C:\Windows\System32\" earliest=-1h | table src_ip] earliest=-7d"#,
+    );
+    assert_eq!(outer_sub, vec!["earliest=-7d"]);
+    assert_eq!(inner_sub, vec!["earliest=-1h"]);
+
+    // 2. Single-quoted strings preserve raw Windows/UNC paths verbatim while round-tripping
+    //    backslash-doubled literals emitted by web `nplLiteral` and SOAR `soar/flow/search.rs`.
+    match crate::query::parse_query(r#"file.path='C:\Windows\System32\cmd.exe'"#).unwrap() {
+        Query::Search(SearchExpr::FieldFilter {
+            value: Value::String(v),
+            ..
+        }) => assert_eq!(v, r"C:\Windows\System32\cmd.exe"),
+        other => panic!("expected single-quoted raw Windows path preserved, got {other:?}"),
+    }
+    match crate::query::parse_query(r#"file.path='\\fileserver\share\payload.dll'"#).unwrap() {
+        Query::Search(SearchExpr::FieldFilter {
+            value: Value::String(v),
+            ..
+        }) => assert_eq!(v, r"\\fileserver\share\payload.dll"),
+        other => panic!("expected single-quoted raw UNC path preserved, got {other:?}"),
+    }
+    match crate::query::parse_query(r#"command_line='"C:\\Program Files\\a.exe" -k'"#).unwrap() {
+        Query::Search(SearchExpr::FieldFilter {
+            value: Value::String(v),
+            ..
+        }) => assert_eq!(v, r#""C:\Program Files\a.exe" -k"#),
+        other => panic!("expected web/SOAR single-quoted doubled literal to round-trip, got {other:?}"),
+    }
+    match crate::query::parse_query(r#"cmd_line=~'C:\\Windows\\System32'"#).unwrap() {
+        Query::Search(SearchExpr::FieldFilter {
+            op: Comparator::Regex,
+            value: Value::Regex(pat),
+            ..
+        }) => assert_eq!(pat, r"C:\\Windows\\System32"),
+        other => panic!("expected single-quoted regex RHS to stay verbatim, got {other:?}"),
+    }
+
+    // 3. Raw UNC path in double quotes preserves `\\server\share\payload.dll`, while
+    //    4-slash NAN-1157 UNC path still collapses to `\\server\share`.
+    match crate::query::parse_query(r#"file.path="\\fileserver\share\payload.dll""#).unwrap() {
+        Query::Search(SearchExpr::FieldFilter {
+            value: Value::String(v),
+            ..
+        }) => assert_eq!(v, r"\\fileserver\share\payload.dll"),
+        other => panic!("expected raw UNC path preserved, got {other:?}"),
+    }
+    match crate::query::parse_query(r#"file.path="\\\\fileserver\share""#).unwrap() {
+        Query::Search(SearchExpr::FieldFilter {
+            value: Value::String(v),
+            ..
+        }) => assert_eq!(v, r"\\fileserver\share"),
+        other => panic!("expected 4-slash UNC path collapsed, got {other:?}"),
+    }
+
+    // 4. Regex RHS (`=~`, `!~`, `| regex`) preserves `\\` verbatim for the regex engine.
+    match crate::query::parse_query(r#"cmd_line=~"C:\\Windows\\System32""#).unwrap() {
+        Query::Search(SearchExpr::FieldFilter {
+            op: Comparator::Regex,
+            value: Value::Regex(pat),
+            ..
+        }) => assert_eq!(pat, r"C:\\Windows\\System32"),
+        other => panic!("expected raw regex RHS, got {other:?}"),
+    }
+    match crate::query::parse_query(r#"* | regex cmd_line="C:\\Windows\\System32""#).unwrap() {
+        Query::Piped { command, .. } => match command {
+            Command::Where {
+                condition:
+                    SearchExpr::FieldFilter {
+                        op: Comparator::Regex,
+                        value: Value::Regex(pattern),
+                        ..
+                    },
+            } => assert_eq!(pattern, r"C:\\Windows\\System32"),
+            other => panic!("expected Command::Where regex filter, got {other:?}"),
+        },
+        other => panic!("expected Piped, got {other:?}"),
+    }
+
+    // 5. `/pat/m`, `/pat/s`, `/pat/ims` regex flags preserved as inline flags.
+    for (npl, expected_pat) in [
+        ("message=/^err/m", "(?m)^err"),
+        ("message=/a.*b/s", "(?s)a.*b"),
+        ("message=/^a.*b$/ims", "(?ims)^a.*b$"),
+    ] {
+        match crate::query::parse_query(npl).unwrap() {
+            Query::Search(SearchExpr::FieldFilter {
+                value: Value::Regex(pat),
+                ..
+            }) => assert_eq!(pat, expected_pat, "query: {npl}"),
+            other => panic!("{npl}: expected regex FieldFilter, got {other:?}"),
+        }
+    }
+
+    // 6. Empirical RC-10: `stats count by count` disambiguates aggregate alias to `count()`.
+    match crate::query::parse_query("* | stats count by count").unwrap() {
+        Query::Piped { command, .. } => match command {
+            Command::Stats {
+                aggregations,
+                group_by,
+            } => {
+                assert_eq!(group_by.as_deref(), Some(&["count".to_string()][..]));
+                assert_eq!(aggregations[0].output_alias(), "count()");
+            }
+            other => panic!("expected Command::Stats, got {other:?}"),
+        },
+        other => panic!("expected Piped, got {other:?}"),
+    }
+
+    // 7. Fable R2 P1-1 regression: single-quoted `| rex` extract & sed patterns carrying BOTH
+    //    `"` and `\` round-trip bit-for-bit through `pretty_print` -> `parse_query` (critical for
+    //    `enforce_source_scope` and detection rule timestamp injection!).
+    use crate::query::pretty_print::PrettyPrint;
+    for q in [
+        r#"* | rex field=message '"name":"(?<v>\w+)"'"#,
+        r#"* | rex mode=sed 's/"\d+"/X/'"#,
+        r#"* | rex field=message "(?<v>\\w+)""#,
+    ] {
+        let ast1 = crate::query::parse_query(q).unwrap();
+        let printed = ast1.pretty_print();
+        let ast2 = crate::query::parse_query(&printed)
+            .unwrap_or_else(|e| panic!("re-parse failed for `{printed}`: {e}"));
+        assert_eq!(ast1, ast2, "rex pretty_print round-trip drifted: in=`{q}` printed=`{printed}`");
+    }
+}

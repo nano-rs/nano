@@ -50,6 +50,7 @@ import { getSsoIcon } from '@/enterprise/components/icons/SsoIcons';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { OUTSIDE_ARRIVAL_STATE } from '@/lib/search-auto-run';
+import { enclaveStorageKey, resolveEnclaveUrl } from '@/lib/enclave-isolation';
 import { cn } from '@/lib/utils';
 import {
   SSO_PANEL_CLASS,
@@ -72,7 +73,7 @@ type Step = 'email' | 'sso' | 'password' | 'mfa' | 'done';
 
 function readDefault(): string | null {
   try {
-    return window.localStorage.getItem(LOGIN_DEFAULT_KEY);
+    return window.localStorage.getItem(enclaveStorageKey(LOGIN_DEFAULT_KEY));
   } catch {
     return null;
   }
@@ -80,8 +81,9 @@ function readDefault(): string | null {
 
 function writeDefault(value: string | null) {
   try {
-    if (value === null) window.localStorage.removeItem(LOGIN_DEFAULT_KEY);
-    else window.localStorage.setItem(LOGIN_DEFAULT_KEY, value);
+    const key = enclaveStorageKey(LOGIN_DEFAULT_KEY);
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
   } catch {
     // Storage blocked (private mode, policy): the default is a convenience only.
   }
@@ -294,7 +296,7 @@ export function Login() {
     }
     let cancelled = false;
     setProvidersFailed(false);
-    fetch(`${API_BASE_URL}/api/auth/oidc/providers`)
+    fetch(API_BASE_URL ? `${API_BASE_URL}/api/auth/oidc/providers` : resolveEnclaveUrl('/api/auth/oidc/providers'))
       .then(async (res) => {
         if (!res.ok) throw new Error(`providers request failed: ${res.status}`);
         return (await res.json()) as OidcProvider[];
@@ -322,7 +324,7 @@ export function Login() {
   // password enabled; the server still refuses it on an SSO-only tenant.
   useEffect(() => {
     let cancelled = false;
-    fetch(`${API_BASE_URL}/api/auth/methods`)
+    fetch(API_BASE_URL ? `${API_BASE_URL}/api/auth/methods` : resolveEnclaveUrl('/api/auth/methods'))
       .then(async (res) => {
         if (!res.ok) throw new Error(`auth methods request failed: ${res.status}`);
         return (await res.json()) as { localPassword: boolean };

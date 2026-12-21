@@ -44,7 +44,13 @@ parser_vrl: |
   # The wire format is the raw <Event><System>..</System><EventData><Data Name=..>
   # rendering, so extraction is XML-based; routing mirrors parsers-ocsf/windows_sysmon.
   raw_log = string!(.message)
-  parsed, err = parse_xml(raw_log)
+  xml_src = raw_log
+  trimmed_raw = strip_whitespace(raw_log)
+  if !starts_with(trimmed_raw, "<Event") && !starts_with(trimmed_raw, "<?xml") && !starts_with(trimmed_raw, "<event") {
+      xm, xmerr = parse_regex(raw_log, r'(?s)(?P<xml><[Ee]vent\b.*)$')
+      if xmerr == null { xml_src = string(xm.xml) ?? raw_log }
+  }
+  parsed, err = parse_xml(xml_src)
 
   if err != null || !is_object(parsed) {
       . = {
@@ -147,19 +153,40 @@ parser_vrl: |
       pnm, pnmerr = parse_regex(pimg, r'(?P<b>[^\\/]+)$')
       if pnmerr == null { parent_name = string(pnm.b) ?? "" }
 
-      # SHA-256 out of the "SHA256=..,MD5=.." Hashes string
-      sha = ""
+      # All hash algorithms out of the "MD5=..,SHA1=..,SHA256=..,SHA512=..,IMPHASH=.." Hashes string
+      hashes = []
       hs = to_string(get(kv, ["Hashes"]) ?? null) ?? ""
-      if hs != "" {
-          hm, hmerr = parse_regex(hs, r'SHA256=(?P<h>[0-9A-Fa-f]+)')
-          if hmerr == null { sha = downcase(string(hm.h) ?? "") }
+      if hs != "" && hs != "-" {
+          for_each(split(hs, ",")) -> |_hi, htok| {
+              htrim = strip_whitespace(htok)
+              if contains(htrim, "=") {
+                  hp = split(htrim, "=", limit: 2)
+                  halg = upcase(strip_whitespace(string(hp[0]) ?? ""))
+                  hval = downcase(strip_whitespace(string(hp[1]) ?? ""))
+                  if hval != "" && hval != "-" {
+                      if halg == "MD5" {
+                          hashes = push(hashes, { "algorithm_id": 1, "algorithm": "MD5", "value": hval })
+                      } else if halg == "SHA1" || halg == "SHA-1" {
+                          hashes = push(hashes, { "algorithm_id": 2, "algorithm": "SHA-1", "value": hval })
+                      } else if halg == "SHA256" || halg == "SHA-256" {
+                          hashes = push(hashes, { "algorithm_id": 3, "algorithm": "SHA-256", "value": hval })
+                      } else if halg == "SHA512" || halg == "SHA-512" {
+                          hashes = push(hashes, { "algorithm_id": 4, "algorithm": "SHA-512", "value": hval })
+                      } else if halg == "IMPHASH" {
+                          hashes = push(hashes, { "algorithm_id": 99, "algorithm": "IMPHASH", "value": hval })
+                      }
+                  }
+              }
+          }
       }
 
       # The Image-based process. For the 1007 process-family events this is the
       # OCSF top-level `process` (the SUBJECT); everywhere else it is the
       # initiator (actor.process).
       subject_file = { "name": proc_name, "path": img, "type_id": 1 }
-      if sha != "" { subject_file.hashes = [{ "algorithm_id": 3, "value": sha }] }
+      # Only attach `Hashes` to the acting process on EID 1 (ProcessCreate); on EID 6/7/15/23/26
+      # `Hashes` describes the loaded driver/DLL/target file, not the acting process image.
+      if eid == 1 && length(hashes) > 0 { subject_file.hashes = hashes }
       subject_process = {
           "name": proc_name,
           "cmd_line": to_string(get(kv, ["CommandLine"]) ?? null) ?? "",
@@ -188,7 +215,7 @@ parser_vrl: |
       fnm, fnmerr = parse_regex(tf, r'(?P<b>[^\\/]+)$')
       if fnmerr == null { file_name = string(fnm.b) ?? "" }
       target_file = { "name": file_name, "path": tf, "type_id": 1 }
-      if sha != "" { target_file.hashes = [{ "algorithm_id": 3, "value": sha }] }
+      if length(hashes) > 0 { target_file.hashes = hashes }
 
       # RuleName carries the Sysmon config's MITRE annotation.
       rule_name = to_string(get(kv, ["RuleName"]) ?? null) ?? ""
@@ -217,8 +244,11 @@ parser_vrl: |
           } else {
               activity_id = 2; activity_name = "Terminate"
           }
-          # The NEW process is `process`; its launcher is `actor.process`.
-          ocsf.process = subject_process
+          # The NEW process is `process` (with `process.parent_process` on EID 1);
+          # its launcher is `actor.process`.
+          proc_out = subject_process
+          if eid == 1 && has_parent { proc_out.parent_process = parent_process }
+          ocsf.process = proc_out
           if eid == 1 && has_parent {
               ocsf.actor = { "process": parent_process, "user": { "name": actor_user } }
           } else {
@@ -338,7 +368,7 @@ parser_vrl: |
           mnm, mnmerr = parse_regex(loaded, r'(?P<b>[^\\/]+)$')
           if mnmerr == null { mod_name = string(mnm.b) ?? "" }
           module_file = { "path": loaded, "name": mod_name, "type_id": 1 }
-          if sha != "" { module_file.hashes = [{ "algorithm_id": 3, "value": sha }] }
+          if length(hashes) > 0 { module_file.hashes = hashes }
           signed_raw = downcase(to_string(get(kv, ["Signed"]) ?? null) ?? "")
           signature_state = to_string(get(kv, ["SignatureStatus"]) ?? null) ?? ""
           signature_state_id = 99
@@ -378,7 +408,7 @@ parser_vrl: |
           dnm, dnmerr = parse_regex(loaded, r'(?P<b>[^\\/]+)$')
           if dnmerr == null { drv_name = string(dnm.b) ?? "" }
           driver_file = { "path": loaded, "name": drv_name, "type_id": 1 }
-          if sha != "" { driver_file.hashes = [{ "algorithm_id": 3, "value": sha }] }
+          if length(hashes) > 0 { driver_file.hashes = hashes }
           ocsf.driver = { "file": driver_file }
           # EID 6 has no Image/initiating process of its own; the kernel loads it.
           ocsf.actor = { "user": { "name": actor_user } }
@@ -452,7 +482,34 @@ parser_vrl: |
           if qtype != "" { query.type = qtype }
           ocsf.query = query
           qr = to_string(get(kv, ["QueryResults"]) ?? null) ?? ""
-          if qr != "" { ocsf.answers = [{ "rdata": qr }] }
+          if qr != "" && qr != "-" {
+              ans_list = []
+              for_each(split(qr, ";")) -> |_ai, raw_a| {
+                  at = strip_whitespace(raw_a)
+                  if at != "" && at != "-" {
+                      ans = {}
+                      tm, tmerr = parse_regex(at, r'^type:\s*(?P<t>\d+)\s+(?P<d>.+)$')
+                      if tmerr == null {
+                          rt = to_int(tm.t) ?? 0
+                          rd = replace(downcase(strip_whitespace(string(tm.d) ?? "")), "::ffff:", "")
+                          ans.rdata = rd
+                          if rt == 1 { ans.type = "A" }
+                          if rt == 2 { ans.type = "NS" }
+                          if rt == 5 { ans.type = "CNAME" }
+                          if rt == 6 { ans.type = "SOA" }
+                          if rt == 12 { ans.type = "PTR" }
+                          if rt == 15 { ans.type = "MX" }
+                          if rt == 16 { ans.type = "TXT" }
+                          if rt == 28 { ans.type = "AAAA" }
+                          if rt == 33 { ans.type = "SRV" }
+                      } else {
+                          ans.rdata = replace(downcase(at), "::ffff:", "")
+                      }
+                      if ans.rdata != "" { ans_list = push(ans_list, ans) }
+                  }
+              }
+              if length(ans_list) > 0 { ocsf.answers = ans_list }
+          }
           # QueryStatus 0 is success; anything else is a resolver failure.
           qstatus = to_string(get(kv, ["QueryStatus"]) ?? null) ?? ""
           if qstatus != "" && qstatus != "0" {

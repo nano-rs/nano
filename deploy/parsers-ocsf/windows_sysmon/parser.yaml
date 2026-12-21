@@ -53,38 +53,74 @@ parser_vrl: |
       }
   } else {
       p = object!(parsed)
+      wl = object(p.winlog) ?? {}
       ed = object(p.event_data) ?? {}
+      if length(ed) == 0 { ed = object(p.EventData) ?? {} }
+      if length(ed) == 0 { ed = object(wl.event_data) ?? {} }
+      if length(ed) == 0 { ed = p }
       eid = to_int(p.event_id) ?? 0
+      if eid == 0 { eid = to_int(p.EventID) ?? 0 }
+      if eid == 0 { eid = to_int(wl.event_id) ?? 0 }
 
-      computer = downcase(string(p.computer) ?? string(p.host) ?? "")
+      computer = downcase(string(p.computer) ?? "")
+      if computer == "" { computer = downcase(string(p.Computer) ?? "") }
+      if computer == "" { computer = downcase(string(p.Hostname) ?? "") }
+      if computer == "" { computer = downcase(string(wl.computer_name) ?? "") }
+      if computer == "" {
+          if is_object(p.host) {
+              computer = downcase(string(object!(p.host).name) ?? "")
+          } else {
+              computer = downcase(string(p.host) ?? "")
+          }
+      }
 
       # ---- event time (common Sysmon JSON shapes) -> epoch ms ----------
+      # Prefer timestamps with an explicit zone (`timestamp`/`@timestamp`/`EventTime`,
+      # then `time_created`), then Sysmon's always-UTC `EventData.UtcTime`, and ONLY
+      # fall back to zoneless/naive envelope timestamps if none of those yielded a time.
       time_ms = 0
-      ts_str = string(p.timestamp) ?? ""
+      env_ts = string(p.timestamp) ?? ""
+      if env_ts == "" { env_ts = string(p."@timestamp") ?? "" }
+      if env_ts == "" { env_ts = string(p.EventTime) ?? "" }
+      ts_str = env_ts
       if ts_str != "" {
           t, terr = parse_timestamp(ts_str, "%+")
           if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
       }
       if time_ms == 0 {
-          ts_str = string(p.time_created) ?? ""
-          if ts_str != "" {
-              t, terr = parse_timestamp(ts_str, "%+")
+          tc_str = string(p.time_created) ?? ""
+          if tc_str != "" {
+              ts_str = tc_str
+              t, terr = parse_timestamp(tc_str, "%+")
               if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
           }
       }
       if time_ms == 0 {
-          ts_str = string(ed.UtcTime) ?? ""
-          if ts_str != "" {
-              t, terr = parse_timestamp(ts_str, "%+")
+          utc_raw = string(ed.UtcTime) ?? ""
+          if utc_raw != "" {
+              ts_str = utc_raw
+              t, terr = parse_timestamp(utc_raw, "%+")
               if terr == null { time_ms = to_unix_timestamp(t, unit: "milliseconds") }
               if terr != null {
                   # EventData.UtcTime omits an explicit zone but is UTC by
                   # contract. Add it before parsing so host timezone cannot
                   # shift the event clock.
-                  utc_ts = replace(ts_str, " ", "T") + "Z"
+                  utc_ts = replace(utc_raw, " ", "T") + "Z"
                   t2, terr2 = parse_timestamp(utc_ts, "%+")
                   if terr2 == null { time_ms = to_unix_timestamp(t2, unit: "milliseconds") }
               }
+          }
+      }
+      if time_ms == 0 {
+          naive_ts = env_ts
+          if naive_ts == "" { naive_ts = string(p.time_created) ?? "" }
+          if naive_ts != "" {
+              ts_str = naive_ts
+              tn, tnerr = parse_timestamp(naive_ts, "%Y-%m-%d %H:%M:%S%.f")
+              if tnerr != null { tn, tnerr = parse_timestamp(naive_ts, "%Y-%m-%d %H:%M:%S") }
+              if tnerr != null { tn, tnerr = parse_timestamp(naive_ts, "%Y-%m-%dT%H:%M:%S%.f") }
+              if tnerr != null { tn, tnerr = parse_timestamp(naive_ts, "%Y-%m-%dT%H:%M:%S") }
+              if tnerr == null { time_ms = to_unix_timestamp(tn, unit: "milliseconds") }
           }
       }
 
@@ -107,25 +143,47 @@ parser_vrl: |
       parent_proc_name = ""
       pnm, pnmerr = parse_regex(pimg, r'(?P<b>[^\\/]+)$')
       if pnmerr == null { parent_proc_name = string(pnm.b) ?? "" }
-      # SHA-256 out of the "SHA256=..,MD5=.." Hashes string
-      sha = ""
+      # All hash algorithms out of the "MD5=..,SHA1=..,SHA256=..,SHA512=..,IMPHASH=.." Hashes string
+      hashes = []
       hs = string(ed.Hashes) ?? ""
-      if hs != "" {
-          hm, hmerr = parse_regex(hs, r'SHA256=(?P<h>[0-9A-Fa-f]+)')
-          if hmerr == null { sha = downcase(string(hm.h) ?? "") }
+      if hs != "" && hs != "-" {
+          for_each(split(hs, ",")) -> |_hi, htok| {
+              htrim = strip_whitespace(htok)
+              if contains(htrim, "=") {
+                  hp = split(htrim, "=", limit: 2)
+                  halg = upcase(strip_whitespace(string(hp[0]) ?? ""))
+                  hval = downcase(strip_whitespace(string(hp[1]) ?? ""))
+                  if hval != "" && hval != "-" {
+                      if halg == "MD5" {
+                          hashes = push(hashes, { "algorithm_id": 1, "algorithm": "MD5", "value": hval })
+                      } else if halg == "SHA1" || halg == "SHA-1" {
+                          hashes = push(hashes, { "algorithm_id": 2, "algorithm": "SHA-1", "value": hval })
+                      } else if halg == "SHA256" || halg == "SHA-256" {
+                          hashes = push(hashes, { "algorithm_id": 3, "algorithm": "SHA-256", "value": hval })
+                      } else if halg == "SHA512" || halg == "SHA-512" {
+                          hashes = push(hashes, { "algorithm_id": 4, "algorithm": "SHA-512", "value": hval })
+                      } else if halg == "IMPHASH" {
+                          hashes = push(hashes, { "algorithm_id": 99, "algorithm": "IMPHASH", "value": hval })
+                      }
+                  }
+              }
+          }
       }
 
       # The Image-based (acting/subject) process, assembled once. For 1007
       # process-family events this is the OCSF top-level `process` (the SUBJECT);
       # for the network/file/dns classes it is the initiator (actor.process).
+      subject_file = { "name": actor_proc_name, "path": img, "type_id": 1 }
+      # Only attach `Hashes` to the acting process on EID 1 (ProcessCreate); on EID 6/7/15/23/26
+      # `Hashes` describes the loaded driver/DLL/target file, not the acting process image.
+      if eid == 1 && length(hashes) > 0 { subject_file.hashes = hashes }
       subject_process = {
           "name": actor_proc_name,
           "cmd_line": string(ed.CommandLine) ?? "",
           "pid": to_int(ed.ProcessId) ?? 0,
           "uid": string(ed.ProcessGuid) ?? "",
-          "file": { "name": actor_proc_name, "path": img, "type_id": 1 }
+          "file": subject_file
       }
-      if sha != "" { subject_process.file = { "name": actor_proc_name, "path": img, "type_id": 1, "hashes": [{ "algorithm_id": 3, "value": sha }] } }
 
       # The PARENT process (initiator), present on Process Create (EID 1).
       parent_process = {
@@ -133,6 +191,9 @@ parser_vrl: |
           "cmd_line": string(ed.ParentCommandLine) ?? "",
           "pid": to_int(ed.ParentProcessId) ?? 0
       }
+      pguid = string(ed.ParentProcessGuid) ?? ""
+      if pguid != "" { parent_process.uid = pguid }
+      if pimg != "" { parent_process.file = { "name": parent_proc_name, "path": pimg, "type_id": 1 } }
       has_parent = pimg != "" || (string(ed.ParentCommandLine) ?? "") != ""
 
       # actor.process for the non-1007 classes (network/file/dns): the initiator
@@ -155,8 +216,11 @@ parser_vrl: |
           class_uid = 1007; class_name = "Process Activity"; category_uid = 1; category_name = "System Activity"
           if eid == 1 { activity_id = 1; activity_name = "Launch" }
           if eid == 5 { activity_id = 2; activity_name = "Terminate" }
-          # OCSF 1007: top-level `process` (REQUIRED) = the SUBJECT process.
-          ocsf.process = subject_process
+          # OCSF 1007: top-level `process` (REQUIRED) = the SUBJECT process,
+          # with `process.parent_process` populated alongside `actor.process` on EID 1.
+          proc_out = subject_process
+          if eid == 1 && has_parent { proc_out.parent_process = parent_process }
+          ocsf.process = proc_out
           # EID 1 (Create) carries a parent/initiator -> actor.process. Terminate
           # has no separate initiator, so actor is the user only.
           if eid == 1 {
@@ -204,7 +268,7 @@ parser_vrl: |
           mnm, mnmerr = parse_regex(loaded, r'(?P<b>[^\\/]+)$')
           if mnmerr == null { mod_name = string(mnm.b) ?? "" }
           ocsf.actor = { "process": subject_process, "user": { "name": actor_user } }
-          signed_raw = downcase(string(ed.Signed) ?? "")
+          signed_raw = downcase(to_string(ed.Signed) ?? "")
           signature_state = string(ed.SignatureStatus) ?? ""
           signature_state_id = 99
           if downcase(signature_state) == "valid" { signature_state_id = 1; signature_state = "Valid" }
@@ -216,6 +280,7 @@ parser_vrl: |
               "name": mod_name,
               "type_id": 1
           }
+          if length(hashes) > 0 { module_file.hashes = hashes }
           if signed_raw == "true" {
               module_file.signatures = [{
                   "algorithm_id": 4,
@@ -289,7 +354,7 @@ parser_vrl: |
           fnm, fnmerr = parse_regex(tf, r'(?P<b>[^\\/]+)$')
           if fnmerr == null { file_name = string(fnm.b) ?? "" }
           file_obj = { "name": file_name, "path": tf, "type_id": 1 }
-          if sha != "" { file_obj.hashes = [{ "algorithm_id": 3, "value": sha }] }
+          if length(hashes) > 0 { file_obj.hashes = hashes }
           ocsf.file = file_obj
           ocsf.actor = { "process": actor_process, "user": { "name": actor_user } }
           ocsf.device = { "hostname": computer }
@@ -303,7 +368,34 @@ parser_vrl: |
           if computer != "" { ocsf.src_endpoint = { "hostname": computer } }
           ocsf.query = { "hostname": downcase(string(ed.QueryName) ?? "") }
           qr = string(ed.QueryResults) ?? ""
-          if qr != "" { ocsf.answers = [{ "rdata": qr }] }
+          if qr != "" && qr != "-" {
+              ans_list = []
+              for_each(split(qr, ";")) -> |_ai, raw_a| {
+                  at = strip_whitespace(raw_a)
+                  if at != "" && at != "-" {
+                      ans = {}
+                      tm, tmerr = parse_regex(at, r'^type:\s*(?P<t>\d+)\s+(?P<d>.+)$')
+                      if tmerr == null {
+                          rt = to_int(tm.t) ?? 0
+                          rd = replace(downcase(strip_whitespace(string(tm.d) ?? "")), "::ffff:", "")
+                          ans.rdata = rd
+                          if rt == 1 { ans.type = "A" }
+                          if rt == 2 { ans.type = "NS" }
+                          if rt == 5 { ans.type = "CNAME" }
+                          if rt == 6 { ans.type = "SOA" }
+                          if rt == 12 { ans.type = "PTR" }
+                          if rt == 15 { ans.type = "MX" }
+                          if rt == 16 { ans.type = "TXT" }
+                          if rt == 28 { ans.type = "AAAA" }
+                          if rt == 33 { ans.type = "SRV" }
+                      } else {
+                          ans.rdata = replace(downcase(at), "::ffff:", "")
+                      }
+                      if ans.rdata != "" { ans_list = push(ans_list, ans) }
+                  }
+              }
+              if length(ans_list) > 0 { ocsf.answers = ans_list }
+          }
           ocsf.actor = { "process": actor_process, "user": { "name": actor_user } }
           ocsf.device = { "hostname": computer }
       } else {
@@ -333,8 +425,20 @@ parser_vrl: |
       # reused after a log reset. Include the source event time so replaying the
       # same event stays idempotent while a later reused RecordID cannot collide.
       record_id = to_string(p.record_id) ?? ""
-      log_name = downcase(string(p.channel) ?? "Microsoft-Windows-Sysmon/Operational")
-      log_provider = downcase(string(p.provider_name) ?? "Microsoft-Windows-Sysmon")
+      if record_id == "" { record_id = to_string(p.EventRecordID) ?? "" }
+      if record_id == "" { record_id = to_string(p.RecordNumber) ?? "" }
+      if record_id == "" { record_id = to_string(wl.record_id) ?? "" }
+      ch_name = string(p.channel) ?? ""
+      if ch_name == "" { ch_name = string(p.Channel) ?? "" }
+      if ch_name == "" { ch_name = string(wl.channel) ?? "" }
+      if ch_name == "" { ch_name = "Microsoft-Windows-Sysmon/Operational" }
+      prov_name = string(p.provider_name) ?? ""
+      if prov_name == "" { prov_name = string(p.ProviderName) ?? "" }
+      if prov_name == "" { prov_name = string(p.SourceName) ?? "" }
+      if prov_name == "" { prov_name = string(wl.provider_name) ?? "" }
+      if prov_name == "" { prov_name = "Microsoft-Windows-Sysmon" }
+      log_name = downcase(ch_name)
+      log_provider = downcase(prov_name)
       record_uid = ""
       if record_id != "" && computer != "" && ts_str != "" {
           record_uid = join!(["windows_sysmon", computer, log_name, log_provider, record_id, ts_str], "|")
@@ -347,8 +451,8 @@ parser_vrl: |
           "uid": record_uid,
           "original_event_uid": record_uid,
           "event_code": to_string(eid),
-          "log_name": string(p.channel) ?? "Microsoft-Windows-Sysmon/Operational",
-          "log_provider": string(p.provider_name) ?? "Microsoft-Windows-Sysmon",
+          "log_name": ch_name,
+          "log_provider": prov_name,
           "product": { "name": "Sysmon", "vendor_name": "Microsoft" }
       }
 

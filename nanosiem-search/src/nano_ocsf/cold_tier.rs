@@ -1003,7 +1003,7 @@ pub(crate) fn filter_cold_2004_segments_for_scope(
         let tenant_ok = rbac
             .tenant_id
             .as_deref()
-            .is_none_or(|t| cref.tenant_ids.iter().any(|ct| ct == t));
+            .is_none_or(|t| cref.tenant_ids.iter().any(|ct| ct.eq_ignore_ascii_case(t)));
         let source_ok = !cref.source_type_ids.is_empty()
             && cref.source_type_ids.iter().any(|&id| rbac.allows(id));
         if !tenant_ok
@@ -2195,7 +2195,7 @@ impl NanoOcsfBackend {
         if signals_denied {
             for seg in &snap.segments {
                 let meta = seg.meta();
-                if effective_tenant.is_some_and(|t| meta.tenant_id != t) {
+                if effective_tenant.is_some_and(|t| !meta.tenant_id.eq_ignore_ascii_case(t)) {
                     continue;
                 }
                 if meta.class_uid != 2004 {
@@ -2204,7 +2204,9 @@ impl NanoOcsfBackend {
                 }
             }
             for cref in &snap.cold_segments {
-                if effective_tenant.is_some_and(|t| !cref.tenant_ids.iter().any(|tid| tid == t)) {
+                if effective_tenant
+                    .is_some_and(|t| !cref.tenant_ids.iter().any(|tid| tid.eq_ignore_ascii_case(t)))
+                {
                     continue;
                 }
                 if cref.class_uid != 2004 {
@@ -2213,7 +2215,9 @@ impl NanoOcsfBackend {
                 }
             }
             for rec in &mvm_hot {
-                if effective_tenant.is_some_and(|t| !rec.tenant_ids.iter().any(|tid| tid == t)) {
+                if effective_tenant
+                    .is_some_and(|t| !rec.tenant_ids.iter().any(|tid| tid.eq_ignore_ascii_case(t)))
+                {
                     continue;
                 }
                 if rec.class_uid != 2004 {
@@ -2257,7 +2261,8 @@ impl NanoOcsfBackend {
                 denied_ids.insert(id);
             }
         }
-        let source_restricted = !denied_names.is_empty();
+        let has_row_denies = !denied_names.is_empty();
+        let per_source_restricted = scope.is_artifact_restricted();
         let mut inspect_source_maps =
             |class_uid: u32, st_ids: &[u16], st_names: &BTreeMap<u16, String>| {
                 for (&st_id, seg_name) in st_names {
@@ -2266,36 +2271,50 @@ impl NanoOcsfBackend {
                     let denied_by_signals = signals_denied
                         && (is_unambiguous_detection_finding_source_name(&seg_lc)
                             || (class_uid == 2004
-                                && is_detection_finding_source_name(&seg_lc)
+                                && (seg_lc.is_empty() || is_detection_finding_source_name(&seg_lc))
                                 && !non_2004_source_type_ids.contains(&st_id)));
                     if denied_by_signals
-                        || (source_restricted
+                        || (has_row_denies
                             && (denied_names.contains(&seg_lc)
                                 || denied_bases.contains(seg_base)
-                                || seg_lc.is_empty()
-                                || seg_lc == "unknown"
                                 || is_reserved_source_type(&seg_lc)))
+                        || (per_source_restricted && (seg_lc.is_empty() || seg_lc == "unknown"))
                     {
                         denied_ids.insert(st_id);
                     }
                 }
-                // Carbon-15 P1-4: fail closed on ANY unattributed source_type_id (not just 0).
-                if source_restricted || signals_denied {
+                // Carbon-15 P1-4 + RC3 WS3 P0: fail closed on ANY unattributed source_type_id
+                // strictly when genuine per-source RBAC restrictions are active (or on
+                // `class_uid == 2004` segments under `signals_denied` when the ID is not shared
+                // with a non-2004 source in this tenant).
+                if per_source_restricted {
                     for &st_id in st_ids {
                         if !st_names.contains_key(&st_id) {
+                            denied_ids.insert(st_id);
+                        }
+                    }
+                } else if signals_denied && class_uid == 2004 {
+                    for &st_id in st_ids {
+                        if !st_names.contains_key(&st_id)
+                            && !non_2004_source_type_ids.contains(&st_id)
+                        {
                             denied_ids.insert(st_id);
                         }
                     }
                 }
             };
         for cref in &snap.cold_segments {
-            if effective_tenant.is_some_and(|t| !cref.tenant_ids.iter().any(|tid| tid == t)) {
+            if effective_tenant
+                .is_some_and(|t| !cref.tenant_ids.iter().any(|tid| tid.eq_ignore_ascii_case(t)))
+            {
                 continue;
             }
             inspect_source_maps(cref.class_uid, &cref.source_type_ids, &cref.source_type_names);
         }
         for rec in &mvm_hot {
-            if effective_tenant.is_some_and(|t| !rec.tenant_ids.iter().any(|tid| tid == t)) {
+            if effective_tenant
+                .is_some_and(|t| !rec.tenant_ids.iter().any(|tid| tid.eq_ignore_ascii_case(t)))
+            {
                 continue;
             }
             inspect_source_maps(rec.class_uid, &rec.source_type_ids, &rec.source_type_names);

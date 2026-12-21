@@ -134,10 +134,16 @@ pub struct ParsedParserYaml {
     pub name: String,
     pub source_type: Option<String>,
     pub ocsf_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
     pub parser_vrl: String,
     pub golden_samples: Vec<GoldenSample>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ir: Option<OcsfParserIr>,
+    #[serde(default)]
+    pub ocsf_auto_normalize: bool,
 }
 
 /// Function pointer type for lowering an [`OcsfParserIr`] to VRL 0.38 source.
@@ -2927,6 +2933,16 @@ pub fn parse_parser_yaml(yaml: &str) -> Result<ParsedParserYaml> {
             bail!("parser.yaml `allow_base_event` must be a boolean");
         }
     }
+    let ocsf_auto_normalize = if let Some(norm_val) =
+        map.get(serde_yaml::Value::String("ocsf_auto_normalize".to_string()))
+    {
+        let Some(b) = norm_val.as_bool() else {
+            bail!("parser.yaml `ocsf_auto_normalize` must be a boolean");
+        };
+        b
+    } else {
+        false
+    };
     for opt_str_key in [
         "display_name",
         "version",
@@ -2958,6 +2974,8 @@ pub fn parse_parser_yaml(yaml: &str) -> Result<ParsedParserYaml> {
 
     let name = get_str("name").unwrap_or_else(|| "unknown_parser".to_string());
     let ocsf_version = get_str("ocsf_version");
+    let vendor = get_str("vendor");
+    let product = get_str("product");
 
     let source_type = get_str("source_type")
         .or(match_values_first)
@@ -3012,9 +3030,12 @@ pub fn parse_parser_yaml(yaml: &str) -> Result<ParsedParserYaml> {
         name,
         source_type,
         ocsf_version,
+        vendor,
+        product,
         parser_vrl,
         golden_samples,
         ir,
+        ocsf_auto_normalize,
     })
 }
 

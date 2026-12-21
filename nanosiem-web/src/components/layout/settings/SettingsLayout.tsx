@@ -24,6 +24,7 @@ import { LicenseBanner } from '@/components/LicenseBanner';
 import { UpdateAvailableBanner } from '@/components/UpdateAvailableBanner';
 import { BackupStatusBanner } from '@/components/BackupStatusBanner';
 import { CapacityWarningBanner } from '@/components/CapacityWarningBanner';
+import { EnclaveContextBanner } from '@/components/enclave/EnclaveContextBanner';
 import { DemoBanner } from '@/components/DemoBanner';
 import { SettingsRail } from './SettingsRail';
 import { SettingsTopbar } from './SettingsTopbar';
@@ -88,6 +89,7 @@ export function SettingsLayout({ children }: SettingsLayoutProps) {
             className="h-screen text-foreground flex flex-col overflow-hidden"
             style={{ background: 'var(--background)' }}
           >
+            <EnclaveContextBanner />
             <DiskSpaceBanner />
             <LicenseBanner />
             <UpdateAvailableBanner />

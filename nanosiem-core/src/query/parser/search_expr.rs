@@ -16,7 +16,7 @@ use nom::{
 };
 
 use super::eval_expr::{eval_expression, eval_operand_expression, eval_predicate_expression};
-use super::values::{comparator, field_name, filter_value, quoted_string};
+use super::values::{comparator, field_name, filter_value, quoted_string, raw_quoted_string};
 use super::ParseResult;
 use crate::query::ast::*;
 
@@ -373,17 +373,28 @@ fn eval_is_boolean(expr: &EvalExpression) -> bool {
 /// This is commonly used for parameter expansion checks like: "$user"="*"
 /// When both sides are equal, it evaluates to true (wildcard match pattern)
 fn quoted_string_comparison(input: &str) -> ParseResult<'_, SearchExpr> {
-    let (input, left) = quoted_string(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, op) = comparator(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, right) = quoted_string(input)?;
+    let (rest, left) = quoted_string(input)?;
+    // Quoted vendor/extension field paths (`"ext.User Agent"="v"`,
+    // `"unmapped.aws:SourceIp"!="v"`) must fall through to `field_filter` so
+    // they filter the field rather than comparing two string constants.
+    if (left.starts_with("ext.") && left.len() > "ext.".len())
+        || (left.starts_with("unmapped.") && left.len() > "unmapped.".len())
+    {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Verify,
+        )));
+    }
+    let (rest, _) = multispace0(rest)?;
+    let (rest, op) = comparator(rest)?;
+    let (rest, _) = multispace0(rest)?;
+    let (rest, right) = quoted_string(rest)?;
 
     // Convert to a literal comparison expression
     // This handles patterns like "$user"="*" which is used for conditional filtering
     // SQL generators will convert this to 'left' = 'right' which ClickHouse can evaluate
     Ok((
-        input,
+        rest,
         SearchExpr::LiteralComparison {
             left,
             op,
@@ -578,11 +589,11 @@ fn grouped_where_expr_unguarded(input: &str) -> ParseResult<'_, SearchExpr> {
 /// Registered ahead of `regex_filter`/`field_filter`; it fails through cleanly for `=`, `!=`,
 /// and `=/…/` because those don't match the `=~` / `!~` tags.
 fn regex_match_operator_filter(input: &str) -> ParseResult<'_, SearchExpr> {
-    let (input, field) = field_name(input)?;
+    let (input, field) = alt((quoted_string, field_name)).parse(input)?;
     let (input, _) = multispace0(input)?;
     let (input, negated) = alt((value(true, tag("!~")), value(false, tag("=~")))).parse(input)?;
     let (input, _) = multispace0(input)?;
-    let (input, pattern) = quoted_string(input)?;
+    let (input, pattern) = raw_quoted_string(input)?;
 
     let op = if negated {
         Comparator::NotRegex
@@ -607,8 +618,8 @@ fn regex_filter(input: &str) -> ParseResult<'_, SearchExpr> {
     // Pattern: field_name whitespace? (= or !=) whitespace? /...pattern.../
     let check_input = input;
 
-    // Try to parse field name
-    let (rest, field) = field_name(check_input)?;
+    // Try to parse field name (quoted or bare, matching field_filter)
+    let (rest, field) = alt((quoted_string, field_name)).parse(check_input)?;
     let (rest, _) = multispace0(rest)?;
 
     // Try to parse = or !=
@@ -814,9 +825,19 @@ pub(super) fn regex_literal(input: &str) -> ParseResult<'_, String> {
                         break;
                     }
                 }
-                // Prepend inline flags to pattern for ClickHouse (e.g., (?i) for case-insensitive)
+                // Prepend inline flags supported by ClickHouse RE2 and Rust regex (i, m, s).
+                let mut inline_flags = String::new();
                 if flags.contains('i') {
-                    result = format!("(?i){}", result);
+                    inline_flags.push('i');
+                }
+                if flags.contains('m') {
+                    inline_flags.push('m');
+                }
+                if flags.contains('s') {
+                    inline_flags.push('s');
+                }
+                if !inline_flags.is_empty() {
+                    result = format!("(?{}){}", inline_flags, result);
                 }
                 return Ok((&input[consumed + flag_len..], result));
             }
@@ -834,7 +855,7 @@ pub(super) fn regex_literal(input: &str) -> ParseResult<'_, String> {
 
 /// Parse IN list filter: field IN (val1, val2, ...) or field NOT IN (val1, val2, ...)
 fn in_list_filter(input: &str) -> ParseResult<'_, SearchExpr> {
-    let (input, field) = field_name(input)?;
+    let (input, field) = alt((quoted_string, field_name)).parse(input)?;
     let (input, _) = multispace1(input)?;
 
     // Check for NOT IN or IN
@@ -1080,7 +1101,7 @@ fn lookup_table_ident(input: &str) -> ParseResult<'_, String> {
 
 /// Parse word-based comparators: field LIKE "pattern", field CONTAINS "value", etc.
 fn word_comparator_filter(input: &str) -> ParseResult<'_, SearchExpr> {
-    let (input, field) = field_name(input)?;
+    let (input, field) = alt((quoted_string, field_name)).parse(input)?;
     let (input, _) = multispace1(input)?;
 
     // Parse the word-based operator (NOT variants must come before positive variants for longest-match)

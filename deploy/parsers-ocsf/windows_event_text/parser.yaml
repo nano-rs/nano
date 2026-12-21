@@ -491,12 +491,18 @@ parser_vrl: |
               parent_pid = to_int(parent_pid_str) ?? 0
           }
 
-          # The NEW process is the subject; its creator is the actor.
+          # The NEW process is the subject (with process.parent_process alongside actor.process).
+          parent_proc = {
+              "name": parent_name,
+              "pid": parent_pid,
+              "file": { "name": parent_name, "path": parent_path, "type_id": 1 }
+          }
           ocsf.process = {
               "name": new_proc_name,
               "pid": new_pid,
               "cmd_line": to_string(get(body_fields, ["Process Information.Process Command Line"]) ?? "") ?? "",
-              "file": { "name": new_proc_name, "path": new_proc_path, "type_id": 1 }
+              "file": { "name": new_proc_name, "path": new_proc_path, "type_id": 1 },
+              "parent_process": parent_proc
           }
           # 4688 names the process owner in Target Subject and the launcher in
           # Creator Subject; prefer Creator Subject as the actor identity.
@@ -509,11 +515,7 @@ parser_vrl: |
           act_user = { "name": creator_name, "domain": creator_domain }
           if creator_sid != "" { act_user.uid = creator_sid }
           ocsf.actor = {
-              "process": {
-                  "name": parent_name,
-                  "pid": parent_pid,
-                  "file": { "name": parent_name, "path": parent_path, "type_id": 1 }
-              },
+              "process": parent_proc,
               "user": act_user
           }
           ocsf.unmapped = {

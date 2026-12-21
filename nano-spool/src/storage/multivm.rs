@@ -938,6 +938,31 @@ impl BootRecoveryProgress {
     }
 }
 
+/// Immutable durability receipt for one flushed segment committed to object storage and the
+/// distributed segment catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlushedSegmentReceipt {
+    pub segment_id: String,
+    pub object_key: String,
+    pub object_uri: String,
+    pub sha256: String,
+    pub row_count: u64,
+    pub bytes: u64,
+}
+
+impl FlushedSegmentReceipt {
+    pub fn from_catalog_record(record: &CatalogSegmentRecord) -> Self {
+        Self {
+            segment_id: record.segment_id.clone(),
+            object_key: record.object_key.clone(),
+            object_uri: record.object_uri.clone(),
+            sha256: record.sha256.clone(),
+            row_count: record.row_count,
+            bytes: record.bytes,
+        }
+    }
+}
+
 /// Summary report emitted by [`MultiVmIngestFlusher::flush_ready`] or [`MultiVmIngestFlusher::recover_from_wal`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultiVmFlushReport {
@@ -948,6 +973,9 @@ pub struct MultiVmFlushReport {
     pub failed_queued_for_retry: usize,
     pub wal_files_pruned: usize,
     pub flushed_segment_ids: Vec<String>,
+    /// Per-segment durability receipts populated alongside `flushed_segment_ids`.
+    #[serde(default)]
+    pub flushed_segments: Vec<FlushedSegmentReceipt>,
     /// Peak rows buffered simultaneously in memory during streaming [`MultiVmIngestFlusher::recover_from_wal`].
     #[serde(default)]
     pub peak_buffered_rows: usize,
@@ -973,6 +1001,24 @@ pub struct MultiVmFlushReport {
     /// (causing `/readyz` to stay unhealthy until operator intervention).
     #[serde(default)]
     pub recovery_unhealthy_reasons: Vec<String>,
+    /// Monotonic segment commit generation of this flusher after the flush barrier completed.
+    /// Increments on every segment durably registered in object storage + catalog (including
+    /// commits performed by concurrent background flushes).
+    #[serde(default)]
+    pub commit_generation: u64,
+    /// Most recent segment durability receipt committed by this flusher as of `commit_generation`,
+    /// populated even when a concurrent background flusher already drained buffered buckets before
+    /// `flush_ready(true)` ran.
+    #[serde(default)]
+    pub last_committed_receipt: Option<FlushedSegmentReceipt>,
+    /// Total pending rows still remaining in memory (queued buckets + queued retries) after the
+    /// flush barrier completed.
+    #[serde(default)]
+    pub pending_rows_remaining: usize,
+    /// Number of un-committed retry segments or failed/unrecovered seals still pending after the
+    /// flush barrier completed.
+    #[serde(default)]
+    pub pending_retries_remaining: usize,
 }
 
 impl MultiVmFlushReport {
@@ -1549,6 +1595,14 @@ pub struct MultiVmIngestFlusher {
     total_segments_flushed: Arc<AtomicU64>,
     total_rows_flushed: Arc<AtomicU64>,
     total_bytes_uploaded: Arc<AtomicU64>,
+    /// Monotonic commit generation incremented every time a segment is durably uploaded and
+    /// registered in the distributed segment catalog (across forced flushes, background flushes,
+    /// retries, and WAL recovery).
+    commit_generation: Arc<AtomicU64>,
+    /// Latest committed `(commit_generation, FlushedSegmentReceipt)` recorded atomically under a
+    /// short-lived mutex (never held across I/O) so `POST /internal/wal/ingest-batch` can verify
+    /// that a racing background flusher already committed pushed rows without false errors.
+    last_committed_receipt: Arc<Mutex<Option<(u64, FlushedSegmentReceipt)>>>,
     /// Hash-only GDPR erasure rules in `<local_dir>/gdpr_erasure_rules.json`, applied to rows as
     /// buckets are sealed (round 3 #7).
     gdpr_rules: GdprRulesCache,
@@ -1576,6 +1630,19 @@ impl std::fmt::Debug for MultiVmIngestFlusher {
             .field("rows_flushed", &self.total_rows_flushed.load(Ordering::Relaxed))
             .finish()
     }
+}
+
+fn record_flushed_segment_receipt(
+    commit_generation: &AtomicU64,
+    last_committed_receipt: &Mutex<Option<(u64, FlushedSegmentReceipt)>>,
+    receipt: FlushedSegmentReceipt,
+) -> u64 {
+    let mut guard = last_committed_receipt
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let generation = commit_generation.fetch_add(1, Ordering::AcqRel) + 1;
+    *guard = Some((generation, receipt));
+    generation
 }
 
 fn sweep_committed_frames_shards_locked(
@@ -2149,6 +2216,8 @@ impl MultiVmIngestFlusher {
             total_segments_flushed: Arc::new(AtomicU64::new(0)),
             total_rows_flushed: Arc::new(AtomicU64::new(0)),
             total_bytes_uploaded: Arc::new(AtomicU64::new(0)),
+            commit_generation: Arc::new(AtomicU64::new(0)),
+            last_committed_receipt: Arc::new(Mutex::new(None)),
             gdpr_rules,
             recovery_unhealthy: Mutex::new(initial_unhealthy),
             test_seal_fault_mode: Arc::new(std::sync::atomic::AtomicU8::new(0)),
@@ -2776,6 +2845,61 @@ impl MultiVmIngestFlusher {
         self.total_bytes_uploaded.load(Ordering::Relaxed)
     }
 
+    /// Monotonic segment commit generation incremented on every segment durably committed to
+    /// object storage + catalog (including commits performed by concurrent background flushes).
+    #[inline]
+    pub fn commit_generation(&self) -> u64 {
+        self.commit_generation.load(Ordering::Acquire)
+    }
+
+    /// Snapshot of `(commit_generation, last_committed_receipt)` for durable commit verification.
+    pub fn last_committed_receipt(&self) -> (u64, Option<FlushedSegmentReceipt>) {
+        let guard = self
+            .last_committed_receipt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some((generation, receipt)) => (*generation, Some(receipt.clone())),
+            None => (self.commit_generation.load(Ordering::Acquire), None),
+        }
+    }
+
+    /// Total pending rows currently buffered in memory across queued buckets and retry queue.
+    pub fn pending_rows(&self) -> usize {
+        self.state
+            .lock()
+            .map(|g| {
+                let bucket_rows: usize = g.buckets.values().map(|b| b.records.len()).sum();
+                let retry_rows: usize = g
+                    .retry_queue
+                    .iter()
+                    .map(|p| usize::try_from(p.record.row_count).unwrap_or(usize::MAX))
+                    .fold(0usize, usize::saturating_add);
+                bucket_rows.saturating_add(retry_rows)
+            })
+            .unwrap_or(0)
+    }
+
+    fn populate_commit_snapshot(&self, report: &mut MultiVmFlushReport) {
+        let (commit_gen, last_receipt) = self.last_committed_receipt();
+        report.commit_generation = commit_gen;
+        report.last_committed_receipt = last_receipt;
+        if let Ok(guard) = self.state.lock() {
+            let bucket_rows: usize = guard.buckets.values().map(|b| b.records.len()).sum();
+            let retry_rows: usize = guard
+                .retry_queue
+                .iter()
+                .map(|p| usize::try_from(p.record.row_count).unwrap_or(usize::MAX))
+                .fold(0usize, usize::saturating_add);
+            report.pending_rows_remaining = bucket_rows.saturating_add(retry_rows);
+            report.pending_retries_remaining = guard
+                .retry_queue
+                .len()
+                .saturating_add(guard.failed_seal_buckets.len())
+                .saturating_add(guard.unrecoverable_seal_failures);
+        }
+    }
+
     /// Persist a batch to local NVMe WAL (`fsync`) and stage it into event-time UTC-day buckets.
     pub fn ingest_batch(&self, records: Vec<OcsfRecord>) -> Result<IngestBatchOutcome> {
         if records.is_empty() {
@@ -3194,6 +3318,13 @@ impl MultiVmIngestFlusher {
                     report
                         .flushed_segment_ids
                         .push(item.record.segment_id.clone());
+                    let receipt = FlushedSegmentReceipt::from_catalog_record(&item.record);
+                    record_flushed_segment_receipt(
+                        &self.commit_generation,
+                        &self.last_committed_receipt,
+                        receipt.clone(),
+                    );
+                    report.flushed_segments.push(receipt);
                     self.record_committed_metrics(item.record.row_count, item.record.bytes);
                     if let Err(err) = record_committed_wal_frames_checked(
                         &self.cfg.local_dir,
@@ -3519,6 +3650,9 @@ impl MultiVmIngestFlusher {
                     report
                         .flushed_segment_ids
                         .push(pending.record.segment_id.clone());
+                    report
+                        .flushed_segments
+                        .push(FlushedSegmentReceipt::from_catalog_record(&pending.record));
                     report.wal_files_pruned += wal_pruned;
                     if let Some(err) = wal_ack_err {
                         if step3_err.is_none() {
@@ -3664,6 +3798,8 @@ impl MultiVmIngestFlusher {
             let segs_flushed_cl = Arc::clone(&self.total_segments_flushed);
             let rows_flushed_cl = Arc::clone(&self.total_rows_flushed);
             let bytes_uploaded_cl = Arc::clone(&self.total_bytes_uploaded);
+            let commit_gen_cl = Arc::clone(&self.commit_generation);
+            let last_receipt_cl = Arc::clone(&self.last_committed_receipt);
             let fault_mode_cl = Arc::clone(&self.test_seal_fault_mode);
             let preserved_slot: Arc<Mutex<Option<(BufferedBucket, BucketAccountingGuard)>>> =
                 Arc::new(Mutex::new(Some((bucket, accounting_guard))));
@@ -3763,6 +3899,11 @@ impl MultiVmIngestFlusher {
                         segs_flushed_cl.fetch_add(1, Ordering::Relaxed);
                         rows_flushed_cl.fetch_add(pending.record.row_count, Ordering::Relaxed);
                         bytes_uploaded_cl.fetch_add(pending.record.bytes, Ordering::Relaxed);
+                        record_flushed_segment_receipt(
+                            &commit_gen_cl,
+                            &last_receipt_cl,
+                            FlushedSegmentReceipt::from_catalog_record(&pending.record),
+                        );
 
                         // Fast-lane DHCP (`class_uid == 4004`) L1 delta: best-effort emit
                         // `entity_directory/delta/g{gen}_{seg_id}.idl` so fresh DHCP leases
@@ -4044,6 +4185,7 @@ impl MultiVmIngestFlusher {
         }
 
         self.refresh_disk_pressure();
+        self.populate_commit_snapshot(&mut report);
 
         if let Some(err) = step3_err {
             return Err(err);
@@ -5219,6 +5361,13 @@ impl MultiVmIngestFlusher {
             report
                 .flushed_segment_ids
                 .push(pending.record.segment_id.clone());
+            let receipt = FlushedSegmentReceipt::from_catalog_record(&pending.record);
+            record_flushed_segment_receipt(
+                &self.commit_generation,
+                &self.last_committed_receipt,
+                receipt.clone(),
+            );
+            report.flushed_segments.push(receipt);
             self.record_committed_metrics(pending.record.row_count, pending.record.bytes);
             if let Some(p) = progress {
                 p.record_segment(pending.record.row_count);
@@ -6563,6 +6712,13 @@ impl MultiVmIngestFlusher {
                 report.rows_flushed = report.rows_flushed.saturating_add(record.row_count);
                 report.bytes_uploaded = report.bytes_uploaded.saturating_add(record.bytes);
                 report.flushed_segment_ids.push(record.segment_id.clone());
+                let receipt = FlushedSegmentReceipt::from_catalog_record(&record);
+                record_flushed_segment_receipt(
+                    &self.commit_generation,
+                    &self.last_committed_receipt,
+                    receipt.clone(),
+                );
+                report.flushed_segments.push(receipt);
                 self.record_committed_metrics(record.row_count, record.bytes);
                 if let Some(p) = progress {
                     p.record_segment(record.row_count);
@@ -7073,6 +7229,7 @@ impl MultiVmIngestFlusher {
             }
         }
         self.refresh_disk_pressure();
+        self.populate_commit_snapshot(&mut report);
         Ok(report)
     }
 
@@ -9582,6 +9739,12 @@ impl MultiVmIngestHandle {
                     total_report.bytes_uploaded += rep.bytes_uploaded;
                     total_report.wal_files_pruned += rep.wal_files_pruned;
                     total_report.retry_spills_replayed += rep.retry_spills_replayed;
+                    total_report
+                        .flushed_segment_ids
+                        .extend(rep.flushed_segment_ids);
+                    total_report
+                        .flushed_segments
+                        .extend(rep.flushed_segments);
                     total_report.peak_buffered_rows =
                         total_report.peak_buffered_rows.max(rep.peak_buffered_rows);
                     None
@@ -12587,6 +12750,11 @@ fn reparse_single_record(
             return (orig, false, false, false);
         }
     }
+    // Direct OCSF events (`POST /v1/direct-ocsf`) are already OCSF-normalized by the upstream
+    // pipeline and must never be overwritten by VRL back-parse/reparse.
+    if crate::types::is_direct_ocsf_marked_payload(&orig.payload) {
+        return (orig, false, false, false);
+    }
 
     let raw_text = orig
         .payload
@@ -13821,8 +13989,10 @@ pub(crate) fn segment_belongs_to_tenant_for_erasure(
     if target.is_empty() {
         return false;
     }
-    seg.tenant_ids.iter().any(|t| t == target)
-        || (target == DEFAULT_TENANT_ID && seg.tenant_ids.is_empty())
+    seg.tenant_ids
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(target))
+        || (target.eq_ignore_ascii_case(DEFAULT_TENANT_ID) && seg.tenant_ids.is_empty())
 }
 
 /// Rewrite every active catalog segment of the rules' tenants that names a subject: drop or
@@ -13862,7 +14032,7 @@ pub async fn purge_gdpr_catalog_segments_with_cold_store(
     }
     let tenants: BTreeSet<String> = rules
         .iter()
-        .map(|r| r.tenant_id.trim().to_string())
+        .map(|r| r.tenant_id.trim().to_ascii_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
     for tenant in &tenants {
@@ -20481,5 +20651,171 @@ mod tests {
         assert!(matches!(third, EntityDirectorySyncOutcome::Updated { .. }));
         assert!(state.last_failed_etag.is_none());
         assert_eq!(applied, 1);
+    }
+
+    #[test]
+    fn multivm_reparse_skips_direct_ocsf_base_events_even_when_parser_or_pipeline_exists() {
+        let registry = crate::ingest::ParserRegistry::new();
+        let vrl = ".class_uid = 4001\n.category_uid = 4\n.activity_id = 1\n.type_uid = 400101";
+        registry.hot_swap_compiled_parser_with_metadata(
+            "vendor_x_ocsf",
+            crate::ingest::registry::compile_vrl(vrl).unwrap(),
+            vrl.len(),
+            "1.10.0",
+            &["vendor_x".to_string()],
+            None,
+            crate::ingest::HotSwapParserMetadata {
+                tenant_scope: Some("acme".to_string()),
+                ..Default::default()
+            },
+        );
+        let ts = 1_797_700_000_000i64;
+        let orig_payload = serde_json::json!({
+            "class_uid": 0,
+            "category_uid": 0,
+            "activity_id": 0,
+            "type_uid": 0,
+            "severity_id": 3,
+            "time": ts,
+            "device": { "hostname": "edge-01" },
+            "metadata": { "version": "1.10.0", "log_source": "vendor_x" },
+            "message": "direct base event",
+            "unmapped": {
+                "vendor_tag": "KEEPME",
+                "_nano_direct_ocsf": true
+            }
+        });
+        let orig = OcsfRecord {
+            id: crate::types::mint_uuidv8(ts, 0, 0, 123),
+            event_time_ms: ts,
+            ingest_time_ms: ts + 5,
+            class_uid: 0,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: crate::ingest::deterministic_source_type_id("vendor_x"),
+            source_type: "vendor_x".to_string(),
+            payload: orig_payload.clone(),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        let opts = ReparseOptions {
+            source_type: Some("vendor_x".to_string()),
+            class_uid: Some(0),
+            tenant_id: Some("acme".to_string()),
+            ..Default::default()
+        };
+        let (out, changed, reclassified, dry_matching) =
+            reparse_single_record(orig, &registry, "acme", Some("vendor_x"), &opts);
+        assert!(!changed, "direct OCSF Base Event must not be modified by Multi-VM reparse");
+        assert!(!reclassified);
+        assert!(!dry_matching, "direct OCSF Base Event must not count as dry-run unparsed match");
+        assert_eq!(out.class_uid, 0);
+        assert_eq!(out.event_time_ms, ts);
+        assert_eq!(out.payload, orig_payload);
+    }
+
+    #[tokio::test]
+    async fn rc3_ws3_multivm_gdpr_erasure_purges_mixed_case_acme_segment_for_lowercase_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch_dir = tmp.path().join("scratch");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let base_ts = 1_765_600_000_000i64;
+
+        let mk_rec = |seq: u64, email: &str| OcsfRecord {
+            id: crate::types::mint_uuidv8(base_ts + seq as i64 * 100, 1007, 1, seq),
+            event_time_ms: base_ts + seq as i64 * 100,
+            ingest_time_ms: base_ts + seq as i64 * 100,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "sysmon".to_string(),
+            payload: serde_json::json!({
+                "class_uid": 1007,
+                "actor": { "user": { "email_addr": email } }
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+
+        let (bytes, meta) = SegmentWriter::write_to_vec(
+            vec![
+                mk_rec(1, "erase-mvm@acme.test"),
+                mk_rec(2, "keep-mvm@acme.test"),
+            ],
+            WriterConfig {
+                segment_id: "rc3_mvm_gdpr_acme".to_string(),
+                tenant_id: "Acme".to_string(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        let sha = hex_encode(&sha256(&bytes));
+        let key = "segments/node=ing/day=2026-12-20/rc3_mvm_gdpr_acme.seg";
+        store.put(key, &bytes).unwrap();
+        catalog
+            .register_segment(CatalogSegmentRecord {
+                segment_id: "rc3_mvm_gdpr_acme".to_string(),
+                node_id: "ing".to_string(),
+                object_key: key.to_string(),
+                object_uri: format!("mem://{key}"),
+                format: SegmentFormat::Seg,
+                sha256: sha,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: 2,
+                bytes: bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: vec![1],
+                source_type_names: std::collections::BTreeMap::from([(1, "sysmon".to_string())]),
+                tenant_ids: vec!["Acme".to_string()],
+                tier: CatalogTier::Hot,
+                compaction_level: 0,
+                created_at_ms: base_ts,
+                tombstoned_at_ms: None,
+            })
+            .await
+            .unwrap();
+
+        let rule = GdprErasureRule {
+            rule_id: "rc3-mvm-mixed-case".to_string(),
+            tenant_id: "acme".to_string(),
+            subject_values: vec!["erase-mvm@acme.test".to_string()],
+            subject_hashes: Vec::new(),
+            subject_lengths: Vec::new(),
+            created_at_ms: base_ts + 60_000,
+            mode: crate::storage::GdprErasureMode::DropMatchingRows,
+            subject_hash_alg: None,
+        };
+        let target = GdprCatalogRewriteTarget {
+            node_id: "ing",
+            key_prefix: "segments",
+            uri_base: "mem://",
+            scratch_dir: &scratch_dir,
+        };
+        let mut report = GdprPurgeReport::default();
+        purge_gdpr_catalog_segments(store.as_ref(), catalog.as_ref(), &target, &[rule], &mut report)
+            .await;
+
+        assert!(
+            report.errors.is_empty(),
+            "Multi-VM GDPR purge must succeed with zero errors: {:?}",
+            report.errors
+        );
+        assert_eq!(report.segments_scanned, 1, "mixed-case 'Acme' catalog segment MUST be scanned");
+        assert_eq!(report.segments_rewritten, 1, "mixed-case 'Acme' catalog segment MUST be rewritten");
+        assert_eq!(report.rows_dropped, 1, "matching PII row MUST be dropped from Multi-VM catalog segment");
+
+        let active = catalog
+            .list_active_segments(&CatalogFilter {
+                tenant_id: Some("acme".to_string()),
+                ..CatalogFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].row_count, 1);
     }
 }

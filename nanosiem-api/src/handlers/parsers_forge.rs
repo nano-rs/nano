@@ -42,7 +42,7 @@ use ocsf_forge::profiler::profile_samples;
 use ocsf_forge::types::FeedProfile;
 use ocsf_forge::verifier::{
     clamp_min_entity_coverage, compile_vrl_safe, execute_vrl_on_sample,
-    verify_parser_with_contract, DEFAULT_MIN_ENTITY_COVERAGE,
+    DEFAULT_MIN_ENTITY_COVERAGE,
 };
 use ocsf_forge::vrl_compiler::compile_ir_to_vrl_with_contract;
 use serde::{Deserialize, Serialize};
@@ -129,6 +129,43 @@ const ENV_FORGE_PROFILES_URL: &str = "NANO_FORGE_PROFILES_URL";
 // =============================================================================
 // Request / Response Types
 // =============================================================================
+
+/// Request body for `POST /api/parsers/forge/compile-ir`.
+///
+/// Deterministically compiles an analyst-edited declarative `OcsfParserIr` (JSON or human-friendly
+/// Easy Mode `recipe_yaml`) into `parser_vrl` + `parser.yaml`, runs 5-Gate verification, and
+/// returns side-by-side normalized OCSF sample previews.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ParsersForgeCompileIrRequest {
+    /// Declarative `OcsfParserIr` JSON payload (used when `recipe_yaml` is omitted).
+    #[serde(default)]
+    pub ir: Option<Value>,
+    /// Concise Easy Mode Recipe YAML (takes precedence over `ir` when non-empty).
+    #[serde(default)]
+    pub recipe_yaml: Option<String>,
+    /// Raw sample log lines to preview and verify against (1..=500; falls back to IR goldens).
+    #[serde(default)]
+    pub samples: Vec<String>,
+    /// Enable automatic Rust post-VRL OCSF normalization (`ocsf_derive` + `ocsf_cast` +
+    /// `unmapped` spill) during verification, preview, and in the emitted `parser.yaml`.
+    #[serde(default = "default_compile_ir_auto_normalize")]
+    pub ocsf_auto_normalize: bool,
+    /// Optional Gate-5 entity coverage floor (clamped to `[0.55, 1.0]`, default `0.55`).
+    #[serde(default)]
+    pub min_entity_coverage: Option<f64>,
+}
+
+fn default_compile_ir_auto_normalize() -> bool {
+    true
+}
+
+/// Query parameters for `GET /api/parsers/forge/schema`.
+#[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
+pub struct ParsersForgeSchemaQuery {
+    /// When set, return bindable OCSF leaf field paths and valid activities for this `class_uid`.
+    #[serde(default)]
+    pub class_uid: Option<u32>,
+}
 
 /// Request body for `POST /api/parsers/forge/profile`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -748,8 +785,9 @@ async fn acquire_pg_forged_parser_lock(
 ) -> Result<String, ApiError> {
     let canonical = canonical_forged_parser_name(parser_name)
         .unwrap_or_else(|| parser_name.trim().to_ascii_lowercase());
+    let tenant_lc = tenant_id.trim().to_ascii_lowercase();
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))")
-        .bind(tenant_id)
+        .bind(&tenant_lc)
         .bind(&canonical)
         .execute(&mut **tx)
         .await
@@ -882,7 +920,7 @@ pub async fn scrub_forged_parser_artifacts_for_gdpr(
 
     // Discover all parser names in `forged_parsers` and `forged_parser_revisions` for `tenant_id`.
     let active_names: Vec<String> = match sqlx::query_scalar(
-        "SELECT name FROM forged_parsers WHERE tenant_id = $1 ORDER BY name ASC",
+        "SELECT name FROM forged_parsers WHERE lower(tenant_id) = lower($1) ORDER BY name ASC",
     )
     .bind(tenant_id)
     .fetch_all(pool)
@@ -897,7 +935,7 @@ pub async fn scrub_forged_parser_artifacts_for_gdpr(
         }
     };
     let rev_only_names: Vec<String> = match sqlx::query_scalar(
-        "SELECT DISTINCT parser_name FROM forged_parser_revisions WHERE tenant_id = $1 ORDER BY parser_name ASC",
+        "SELECT DISTINCT parser_name FROM forged_parser_revisions WHERE lower(tenant_id) = lower($1) ORDER BY parser_name ASC",
     )
     .bind(tenant_id)
     .fetch_all(pool)
@@ -932,7 +970,7 @@ pub async fn scrub_forged_parser_artifacts_for_gdpr(
             let active_row_ext = sqlx::query(
                 "SELECT current_revision, yaml_body, ir_json, fingerprint, fingerprints \
                  FROM forged_parsers \
-                 WHERE tenant_id = $1 AND name = $2 \
+                 WHERE lower(tenant_id) = lower($1) AND name = $2 \
                  FOR UPDATE",
             )
             .bind(tenant_id)
@@ -951,7 +989,7 @@ pub async fn scrub_forged_parser_artifacts_for_gdpr(
                     let r = sqlx::query(
                         "SELECT current_revision, yaml_body, ir_json, fingerprint \
                          FROM forged_parsers \
-                         WHERE tenant_id = $1 AND name = $2 \
+                         WHERE lower(tenant_id) = lower($1) AND name = $2 \
                          FOR UPDATE",
                     )
                     .bind(tenant_id)
@@ -999,7 +1037,7 @@ pub async fn scrub_forged_parser_artifacts_for_gdpr(
                         sqlx::query(
                             "UPDATE forged_parsers \
                              SET yaml_body = $3, ir_json = $4, fingerprint = $5, fingerprints = COALESCE($6, fingerprints), updated_at = NOW() \
-                             WHERE tenant_id = $1 \
+                             WHERE lower(tenant_id) = lower($1) \
                                AND name = $2 \
                                AND current_revision = $7 \
                                AND yaml_body = $8",
@@ -1018,7 +1056,7 @@ pub async fn scrub_forged_parser_artifacts_for_gdpr(
                         sqlx::query(
                             "UPDATE forged_parsers \
                              SET yaml_body = $3, ir_json = $4, fingerprint = $5, updated_at = NOW() \
-                             WHERE tenant_id = $1 \
+                             WHERE lower(tenant_id) = lower($1) \
                                AND name = $2 \
                                AND current_revision = $6 \
                                AND yaml_body = $7",
@@ -1055,7 +1093,7 @@ pub async fn scrub_forged_parser_artifacts_for_gdpr(
             let rev_rows_with_verif = sqlx::query(
                 "SELECT id, yaml_body, ir_json, verification_json, fingerprints \
                  FROM forged_parser_revisions \
-                 WHERE tenant_id = $1 AND parser_name = $2 \
+                 WHERE lower(tenant_id) = lower($1) AND parser_name = $2 \
                  FOR UPDATE",
             )
             .bind(tenant_id)
@@ -1074,7 +1112,7 @@ pub async fn scrub_forged_parser_artifacts_for_gdpr(
                     // Re-apply active scrub if needed (safe/idempotent on retry).
                     if let Ok(Some(row)) = sqlx::query(
                         "SELECT current_revision, yaml_body, ir_json, fingerprint \
-                         FROM forged_parsers WHERE tenant_id = $1 AND name = $2 FOR UPDATE",
+                         FROM forged_parsers WHERE lower(tenant_id) = lower($1) AND name = $2 FOR UPDATE",
                     )
                     .bind(tenant_id)
                     .bind(&name)
@@ -1092,7 +1130,7 @@ pub async fn scrub_forged_parser_artifacts_for_gdpr(
                             let res = sqlx::query(
                                 "UPDATE forged_parsers \
                                  SET yaml_body = $3, ir_json = $4, fingerprint = $5, updated_at = NOW() \
-                                 WHERE tenant_id = $1 AND name = $2 AND current_revision = $6 AND yaml_body = $7",
+                                 WHERE lower(tenant_id) = lower($1) AND name = $2 AND current_revision = $6 AND yaml_body = $7",
                             )
                             .bind(tenant_id)
                             .bind(&name)
@@ -1119,7 +1157,7 @@ pub async fn scrub_forged_parser_artifacts_for_gdpr(
                     let mid_rows = sqlx::query(
                         "SELECT id, yaml_body, ir_json, verification_json \
                          FROM forged_parser_revisions \
-                         WHERE tenant_id = $1 AND parser_name = $2 \
+                         WHERE lower(tenant_id) = lower($1) AND parser_name = $2 \
                          FOR UPDATE",
                     )
                     .bind(tenant_id)
@@ -1140,7 +1178,7 @@ pub async fn scrub_forged_parser_artifacts_for_gdpr(
                             let legacy_rows = sqlx::query(
                                 "SELECT id, yaml_body, ir_json \
                                  FROM forged_parser_revisions \
-                                 WHERE tenant_id = $1 AND parser_name = $2 \
+                                 WHERE lower(tenant_id) = lower($1) AND parser_name = $2 \
                                  FOR UPDATE",
                             )
                             .bind(tenant_id)
@@ -1287,7 +1325,7 @@ impl<'a> PgForgeRegistryStore<'a> {
         requested_name: &str,
     ) -> Result<Option<String>, ApiError> {
         let existing_names: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM forged_parsers WHERE tenant_id = $1 ORDER BY name ASC",
+            "SELECT name FROM forged_parsers WHERE lower(tenant_id) = lower($1) ORDER BY name ASC",
         )
         .bind(tenant_id)
         .fetch_all(&mut **tx)
@@ -1352,7 +1390,7 @@ impl<'a> PgForgeRegistryStore<'a> {
                     fingerprint, fingerprints, source_hint, log_source_id, is_builtin_override, \
                     updated_by, created_at, updated_at \
              FROM forged_parsers \
-             WHERE tenant_id = $1 AND name = $2 \
+             WHERE lower(tenant_id) = lower($1) AND name = $2 \
              FOR UPDATE",
         )
         .bind(input.tenant_id)
@@ -1376,7 +1414,7 @@ impl<'a> PgForgeRegistryStore<'a> {
                             fingerprint, source_hint, log_source_id, is_builtin_override, \
                             updated_by, created_at, updated_at \
                      FROM forged_parsers \
-                     WHERE tenant_id = $1 AND name = $2 \
+                     WHERE lower(tenant_id) = lower($1) AND name = $2 \
                      FOR UPDATE",
                 )
                 .bind(input.tenant_id)
@@ -1425,7 +1463,7 @@ impl<'a> PgForgeRegistryStore<'a> {
                         })?;
                     let res = sqlx::query(
                         "SELECT yaml_body, fingerprints FROM forged_parser_revisions \
-                         WHERE tenant_id = $1 AND parser_name = $2 AND revision = $3 \
+                         WHERE lower(tenant_id) = lower($1) AND parser_name = $2 AND revision = $3 \
                          FOR UPDATE",
                     )
                     .bind(t_id)
@@ -1463,7 +1501,7 @@ impl<'a> PgForgeRegistryStore<'a> {
                                 .await;
                             let yaml: Option<String> = sqlx::query_scalar(
                                 "SELECT yaml_body FROM forged_parser_revisions \
-                                 WHERE tenant_id = $1 AND parser_name = $2 AND revision = $3 \
+                                 WHERE lower(tenant_id) = lower($1) AND parser_name = $2 AND revision = $3 \
                                  FOR UPDATE",
                             )
                             .bind(t_id)
@@ -1493,7 +1531,7 @@ impl<'a> PgForgeRegistryStore<'a> {
                     // deleted or legacy-named parser.
                     let rev_names: Vec<String> = sqlx::query_scalar(
                         "SELECT DISTINCT parser_name FROM forged_parser_revisions \
-                         WHERE tenant_id = $1 AND revision = $2 \
+                         WHERE lower(tenant_id) = lower($1) AND revision = $2 \
                          ORDER BY parser_name ASC",
                     )
                     .bind(input.tenant_id)
@@ -1571,7 +1609,7 @@ impl<'a> PgForgeRegistryStore<'a> {
             sqlx::query(
                 "UPDATE forged_parser_revisions \
                  SET parser_name = $3 \
-                 WHERE tenant_id = $1 AND parser_name = $2",
+                 WHERE lower(tenant_id) = lower($1) AND parser_name = $2",
             )
             .bind(input.tenant_id)
             .bind(&legacy_name)
@@ -1592,7 +1630,7 @@ impl<'a> PgForgeRegistryStore<'a> {
         let existing_current = existing_rec.as_ref().map(|r| r.current_revision);
         let max_hist: i32 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(revision), 0) FROM forged_parser_revisions \
-             WHERE tenant_id = $1 AND parser_name = $2",
+             WHERE lower(tenant_id) = lower($1) AND parser_name = $2",
         )
         .bind(input.tenant_id)
         .bind(target_name)
@@ -1655,7 +1693,7 @@ impl<'a> PgForgeRegistryStore<'a> {
                          is_builtin_override = forged_parsers.is_builtin_override OR $12, \
                          updated_by = $13, \
                          updated_at = NOW() \
-                     WHERE tenant_id = $1 \
+                     WHERE lower(tenant_id) = lower($1) \
                        AND name = $2 \
                        AND current_revision = $14 \
                        AND status = $16 \
@@ -1696,7 +1734,7 @@ impl<'a> PgForgeRegistryStore<'a> {
                          is_builtin_override = forged_parsers.is_builtin_override OR $10, \
                          updated_by = $11, \
                          updated_at = NOW() \
-                     WHERE tenant_id = $1 \
+                     WHERE lower(tenant_id) = lower($1) \
                        AND name = $2 \
                        AND current_revision = $12 \
                        AND status = $14 \
@@ -1879,7 +1917,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
             "SELECT tenant_id, name, current_revision, status, fingerprint, source_hint, \
                     log_source_id, updated_by, created_at, updated_at \
              FROM forged_parsers \
-             WHERE tenant_id = $1 \
+             WHERE lower(tenant_id) = lower($1) \
              ORDER BY updated_at DESC, name ASC",
         )
         .bind(tenant_id)
@@ -1956,7 +1994,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
                     fingerprint, fingerprints, source_hint, log_source_id, is_builtin_override, \
                     updated_by, created_at, updated_at \
              FROM forged_parsers \
-             WHERE tenant_id = $1 AND (name = $2 OR ($3::TEXT IS NOT NULL AND canonical_name = $3)) \
+             WHERE lower(tenant_id) = lower($1) AND (name = $2 OR ($3::TEXT IS NOT NULL AND canonical_name = $3)) \
              ORDER BY (name = $2) DESC, current_revision DESC \
              LIMIT 1",
         )
@@ -1972,7 +2010,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
                         fingerprint, source_hint, log_source_id, is_builtin_override, \
                         updated_by, created_at, updated_at \
                  FROM forged_parsers \
-                 WHERE tenant_id = $1 AND name = $2",
+                 WHERE lower(tenant_id) = lower($1) AND name = $2",
             )
             .bind(tenant_id)
             .bind(name)
@@ -2003,7 +2041,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
             "SELECT revision, change_reason, created_by, created_at, yaml_body, ir_json, \
                     fingerprints, samples_count, verification_json \
              FROM forged_parser_revisions \
-             WHERE tenant_id = $1 AND parser_name = $2 \
+             WHERE lower(tenant_id) = lower($1) AND parser_name = $2 \
              ORDER BY revision DESC",
         )
         .bind(tenant_id)
@@ -2016,7 +2054,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
                 "SELECT revision, change_reason, created_by, created_at, yaml_body, ir_json, \
                         samples_count, verification_json \
                  FROM forged_parser_revisions \
-                 WHERE tenant_id = $1 AND parser_name = $2 \
+                 WHERE lower(tenant_id) = lower($1) AND parser_name = $2 \
                  ORDER BY revision DESC",
             )
             .bind(tenant_id)
@@ -2067,7 +2105,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
             "SELECT revision, change_reason, created_by, created_at, yaml_body, ir_json, \
                     fingerprints, samples_count, verification_json \
              FROM forged_parser_revisions \
-             WHERE tenant_id = $1 AND parser_name = $2 AND revision = $3",
+             WHERE lower(tenant_id) = lower($1) AND parser_name = $2 AND revision = $3",
         )
         .bind(tenant_id)
         .bind(&resolved_name)
@@ -2080,7 +2118,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
                 "SELECT revision, change_reason, created_by, created_at, yaml_body, ir_json, \
                         samples_count, verification_json \
                  FROM forged_parser_revisions \
-                 WHERE tenant_id = $1 AND parser_name = $2 AND revision = $3",
+                 WHERE lower(tenant_id) = lower($1) AND parser_name = $2 AND revision = $3",
             )
             .bind(tenant_id)
             .bind(&resolved_name)
@@ -2155,7 +2193,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
         let row = match sqlx::query(
             "UPDATE forged_parsers \
              SET status = $3, updated_by = $4, updated_at = NOW() \
-             WHERE tenant_id = $1 AND name = $2 \
+             WHERE lower(tenant_id) = lower($1) AND name = $2 \
              RETURNING tenant_id, name, current_revision, status, yaml_body, ir_json, \
                        fingerprint, fingerprints, source_hint, log_source_id, is_builtin_override, \
                        updated_by, created_at, updated_at",
@@ -2177,7 +2215,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
                 sqlx::query(
                     "UPDATE forged_parsers \
                      SET status = $3, updated_by = $4, updated_at = NOW() \
-                     WHERE tenant_id = $1 AND name = $2 \
+                     WHERE lower(tenant_id) = lower($1) AND name = $2 \
                      RETURNING tenant_id, name, current_revision, status, yaml_body, ir_json, \
                                fingerprint, source_hint, log_source_id, is_builtin_override, \
                                updated_by, created_at, updated_at",
@@ -2248,7 +2286,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
         let existing_res = sqlx::query(
             "SELECT current_revision, yaml_body, ir_json, fingerprint, fingerprints \
              FROM forged_parsers \
-             WHERE tenant_id = $1 AND name = $2 \
+             WHERE lower(tenant_id) = lower($1) AND name = $2 \
              FOR UPDATE",
         )
         .bind(tenant_id)
@@ -2266,7 +2304,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
                 let opt = sqlx::query(
                     "SELECT current_revision, yaml_body, ir_json, fingerprint \
                      FROM forged_parsers \
-                     WHERE tenant_id = $1 AND name = $2 \
+                     WHERE lower(tenant_id) = lower($1) AND name = $2 \
                      FOR UPDATE",
                 )
                 .bind(tenant_id)
@@ -2300,7 +2338,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
 
         let max_hist: i32 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(revision), 0) FROM forged_parser_revisions \
-             WHERE tenant_id = $1 AND parser_name = $2",
+             WHERE lower(tenant_id) = lower($1) AND parser_name = $2",
         )
         .bind(tenant_id)
         .bind(&target_name)
@@ -2350,7 +2388,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
             .map_err(|e| ApiError::DatabaseError(format!("insert deletion archive revision: {e}")))?;
         }
 
-        sqlx::query("DELETE FROM forged_parsers WHERE tenant_id = $1 AND name = $2")
+        sqlx::query("DELETE FROM forged_parsers WHERE lower(tenant_id) = lower($1) AND name = $2")
             .bind(tenant_id)
             .bind(&target_name)
             .execute(&mut *tx)
@@ -2416,7 +2454,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
         let live_row = sqlx::query(
             "SELECT current_revision, status, yaml_body \
              FROM forged_parsers \
-             WHERE tenant_id = $1 AND name = $2 \
+             WHERE lower(tenant_id) = lower($1) AND name = $2 \
              FOR UPDATE",
         )
         .bind(tenant_id)
@@ -2470,7 +2508,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
                      is_builtin_override = $11, \
                      updated_by = $12, \
                      updated_at = $13 \
-                 WHERE tenant_id = $1 \
+                 WHERE lower(tenant_id) = lower($1) \
                    AND name = $2 \
                    AND current_revision = $14 \
                    AND status = 'active' \
@@ -2513,7 +2551,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
                              is_builtin_override = $10, \
                              updated_by = $11, \
                              updated_at = $12 \
-                         WHERE tenant_id = $1 \
+                         WHERE lower(tenant_id) = lower($1) \
                            AND name = $2 \
                            AND current_revision = $13 \
                            AND status = 'active' \
@@ -2551,7 +2589,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
         } else {
             sqlx::query(
                 "DELETE FROM forged_parsers \
-                 WHERE tenant_id = $1 \
+                 WHERE lower(tenant_id) = lower($1) \
                    AND name = $2 \
                    AND current_revision = $3 \
                    AND status = 'active' \
@@ -2575,7 +2613,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
         // Delete the aborted revision history row ONLY after the conditional main-table revert succeeded.
         sqlx::query(
             "DELETE FROM forged_parser_revisions \
-             WHERE tenant_id = $1 AND parser_name = $2 AND revision = $3",
+             WHERE lower(tenant_id) = lower($1) AND parser_name = $2 AND revision = $3",
         )
         .bind(tenant_id)
         .bind(&target_name)
@@ -2610,7 +2648,7 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
         sqlx::query(
             "UPDATE forged_parsers \
              SET log_source_id = $3, updated_at = NOW() \
-             WHERE tenant_id = $1 AND name = $2",
+             WHERE lower(tenant_id) = lower($1) AND name = $2",
         )
         .bind(tenant_id)
         .bind(name)
@@ -2631,62 +2669,40 @@ impl ForgeRegistryStore for PgForgeRegistryStore<'_> {
 
 /// Validate a tenant scope identifier (`P0-08`).
 ///
-/// Permits colons (`:`) so dynamic ingest token tenant scopes such as `north:lab` round-trip
-/// cleanly without silently falling back to the deployment tenant, while rejecting empty strings,
-/// path traversal segments (`..`, `/`, `\`), control characters, and overlong values.
+/// Delegates to [`nanosiem_core::auth::scope::is_valid_tenant_id`] (`[A-Za-z0-9._-]`,
+/// 1..=64 bytes, rejecting `.`, `..`, colons, whitespace, and path separators) so every
+/// surface enforces the exact same fail-closed grammar.
 pub(crate) fn is_valid_tenant_scope(t: &str) -> bool {
-    !t.is_empty()
-        && t.len() <= 128
-        && !t.contains("..")
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    nanosiem_core::auth::scope::is_valid_tenant_id(t)
 }
 
 /// Fail-closed tenant derivation from server-verified [`AuthContext`] (`P0-4`, `P0-08`).
 ///
-/// - Splits any `tenant:<id>` role claim on the FIRST `:` only so tenant scopes containing colons
-///   (e.g. `north:lab`) round-trip identically.
-/// - Fails closed with `403 Forbidden` if any `tenant:*` role claim is malformed, unparseable, or
-///   conflicts with another `tenant:*` role claim — NEVER silently falling back to the deployment
-///   tenant!
-/// - Falls back to `resolve_deployment_tenant_id()` ONLY when the caller carries zero `tenant:*`
-///   role claims.
+/// Delegates to [`nanosiem_core::auth::explicit_tenant_from_roles`]:
+/// - Fails closed with `403 Forbidden` if any `tenant:*` role claim is malformed, unparseable,
+///   or conflicts with another `tenant:*` role claim — NEVER silently falling back to the
+///   deployment tenant!
+/// - Falls back to `resolve_deployment_tenant_id()` ONLY when the caller carries zero
+///   `tenant:*` role claims.
 pub(crate) fn try_derive_tenant_id(auth: &AuthContext) -> Result<String, ApiError> {
-    let mut resolved: Option<String> = None;
-    for role in &auth.claims.roles {
-        let trimmed = role.trim();
-        let Some((prefix, rest)) = trimmed.split_once(':') else {
-            continue;
-        };
-        if !prefix.eq_ignore_ascii_case("tenant") {
-            continue;
-        }
-        let candidate = rest.trim();
-        if !is_valid_tenant_scope(candidate) {
-            return Err(ApiError::Forbidden(
-                "invalid tenant scope claim in authentication token".to_string(),
-            ));
-        }
-        if let Some(ref existing) = resolved {
-            if existing != candidate {
-                return Err(ApiError::Forbidden(
-                    "conflicting tenant scope claims in authentication token".to_string(),
-                ));
-            }
-        } else {
-            resolved = Some(candidate.to_string());
-        }
+    match nanosiem_core::auth::explicit_tenant_from_roles(&auth.claims.roles) {
+        Some(t) if t == nanosiem_core::auth::INVALID_TENANT_SENTINEL => Err(ApiError::Forbidden(
+            "invalid or conflicting tenant scope claim in authentication token".to_string(),
+        )),
+        Some(t) => Ok(t),
+        None => Ok(resolve_deployment_tenant_id()),
     }
-    Ok(resolved.unwrap_or_else(resolve_deployment_tenant_id))
 }
 
 /// Derive the authoritative tenant identifier strictly from server-verified [`AuthContext`]
 /// (or deployment `NANO_TENANT_ID`), NEVER from untrusted client request payloads (`P0-4`, `P0-08`).
 ///
-/// Forge handlers MUST prefer [`try_derive_tenant_id`] so malformed `tenant:*` claims fail closed
-/// with `403 Forbidden` instead of falling back to the deployment tenant.
+/// Fails closed to [`nanosiem_core::auth::INVALID_TENANT_SENTINEL`] on malformed or conflicting
+/// `tenant:*` claims — NEVER falls back to the deployment tenant. Handlers that return `ApiError`
+/// SHOULD still prefer [`try_derive_tenant_id`] to reject with `403 Forbidden` immediately.
 pub(crate) fn derive_tenant_id(auth: &AuthContext) -> String {
-    try_derive_tenant_id(auth).unwrap_or_else(|_| resolve_deployment_tenant_id())
+    nanosiem_core::auth::explicit_tenant_from_roles(&auth.claims.roles)
+        .unwrap_or_else(resolve_deployment_tenant_id)
 }
 
 /// Returns `true` when the caller carries any `tenant:*` role claim.
@@ -2864,13 +2880,26 @@ pub(crate) fn resolve_existing_parser_yaml_in_dirs(
     None
 }
 
-/// Resolve the deployment's canonical tenant identifier (`NANO_TENANT_ID` or `"default"`).
+/// Resolve the deployment's canonical tenant identifier (`NANO_ENCLAVE_ID` ->
+/// `NANO_TENANT_ID` -> `"default"`), aligned with `nano-spool` ingest and
+/// `nanosiem_core::search::external_executor::DEFAULT_TENANT_ENV_KEYS`.
 pub(crate) fn resolve_deployment_tenant_id() -> String {
-    std::env::var("NANO_TENANT_ID")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "default".to_string())
+    resolve_deployment_tenant_id_from_lookup(|key| std::env::var(key).ok())
+}
+
+pub(crate) fn resolve_deployment_tenant_id_from_lookup<F>(lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    for key in ["NANO_ENCLAVE_ID", "NANO_TENANT_ID"] {
+        if let Some(val) = lookup(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_ascii_lowercase();
+            }
+        }
+    }
+    "default".to_string()
 }
 
 /// Round 3 #6: a reqwest builder for calls to nanostore nodes, carrying the internal CA and the
@@ -3206,6 +3235,397 @@ pub(crate) fn build_forge_audit_event(
 // =============================================================================
 // Handlers (all mounted behind `auth_middleware` + explicit RBAC checks)
 // =============================================================================
+
+/// Compile an Easy Mode declarative IR (JSON or Recipe YAML) to VRL + `parser.yaml`, run
+/// 5-Gate verification, and return live normalized OCSF sample previews.
+#[utoipa::path(
+    post,
+    path = "/api/parsers/forge/compile-ir",
+    tag = "parsers_forge",
+    request_body = ParsersForgeCompileIrRequest,
+    responses(
+        (status = 200, description = "IR compiled to VRL/parser.yaml with 5-Gate verification and normalized previews", body = ParsersForgeJsonResponse),
+        (status = 400, description = "Invalid IR, recipe YAML, or sample bounds"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden — missing parsers:view permission"),
+    ),
+    security(("bearer_auth" = []), ("api_key" = []))
+)]
+pub async fn forge_compile_ir(
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<ParsersForgeCompileIrRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    forge_compile_ir_inner(&auth, req).await
+}
+
+/// Inspect the embedded OCSF 1.10.0 class catalog (or bindable leaf paths for one `class_uid`)
+/// to drive Easy Mode parser dropdowns and field autocomplete.
+#[utoipa::path(
+    get,
+    path = "/api/parsers/forge/schema",
+    tag = "parsers_forge",
+    params(ParsersForgeSchemaQuery),
+    responses(
+        (status = 200, description = "OCSF class catalog or bindable field list for the requested class_uid", body = ParsersForgeJsonResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden — missing parsers:view permission"),
+        (status = 404, description = "Unknown OCSF class_uid"),
+    ),
+    security(("bearer_auth" = []), ("api_key" = []))
+)]
+pub async fn forge_schema(
+    Extension(auth): Extension<AuthContext>,
+    axum::extract::Query(query): axum::extract::Query<ParsersForgeSchemaQuery>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    ensure_permission(&auth, permissions::PARSERS_VIEW)?;
+    let contract = OcsfContract::global();
+
+    if let Some(uid) = query.class_uid {
+        let Some((class_name, category_uid, category_name)) = contract.class_metadata(uid) else {
+            return Err(ApiError::NotFound(format!("unknown OCSF class_uid {uid}")));
+        };
+        let activities: Vec<Value> = contract
+            .valid_activity_ids(uid)
+            .into_iter()
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "name": contract.activity_enum_name(uid, id).unwrap_or_else(|| "Other".to_string()),
+                })
+            })
+            .collect();
+        let required_attributes = contract.required_class_attributes(uid);
+        let leaves = contract.enumerate_bindable_leaf_paths_cached(uid, 4);
+        let fields: Vec<Value> = leaves
+            .iter()
+            .map(|leaf| {
+                json!({
+                    "path": leaf.path,
+                    "type_name": leaf.type_name,
+                    "requirement": leaf.requirement,
+                    "is_array": leaf.info.is_array,
+                    "profiles": leaf.profiles,
+                    "sibling": leaf.sibling,
+                    "enum_values": leaf.enum_values,
+                })
+            })
+            .collect();
+        return Ok((
+            StatusCode::OK,
+            Json(json!({
+                "ocsf_version": contract.version(),
+                "class_uid": uid,
+                "class_name": class_name,
+                "category_uid": category_uid,
+                "category_name": category_name,
+                "activities": activities,
+                "required_attributes": required_attributes,
+                "fields": fields,
+            })),
+        ));
+    }
+
+    let classes: Vec<Value> = contract
+        .class_uids()
+        .into_iter()
+        .filter_map(|uid| {
+            let (class_name, category_uid, category_name) = contract.class_metadata(uid)?;
+            let activities: Vec<Value> = contract
+                .valid_activity_ids(uid)
+                .into_iter()
+                .map(|id| {
+                    json!({
+                        "id": id,
+                        "name": contract.activity_enum_name(uid, id).unwrap_or_else(|| "Other".to_string()),
+                    })
+                })
+                .collect();
+            Some(json!({
+                "class_uid": uid,
+                "class_name": class_name,
+                "category_uid": category_uid,
+                "category_name": category_name,
+                "activities": activities,
+            }))
+        })
+        .collect();
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "ocsf_version": contract.version(),
+            "classes": classes,
+            "envelopes": [
+                "none",
+                "syslog_prefix",
+                "splunk_hec",
+                "single_message_json",
+                "aws_event_bridge",
+                "azure_event_hub"
+            ],
+            "formats": [
+                "json",
+                "key_value",
+                "cef",
+                "leef",
+                "syslog",
+                "apache_combined",
+                "apache_common",
+                "nginx_combined",
+                "xml",
+                "csv",
+                "json_or_kv",
+                "section_kv",
+                "unstructured_text"
+            ],
+            "transforms": [
+                "path",
+                "lowercase",
+                "uppercase",
+                "to_int",
+                "to_float",
+                "to_bool",
+                "to_string",
+                "ip_guard",
+                "hostname_guard",
+                "parse_timestamp",
+                "basename",
+                "split_host_port_host",
+                "split_host_port_port",
+                "wrap_array",
+                "constant"
+            ],
+        })),
+    ))
+}
+
+pub(crate) async fn forge_compile_ir_inner(
+    auth: &AuthContext,
+    req: ParsersForgeCompileIrRequest,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    ensure_permission(auth, permissions::PARSERS_VIEW)?;
+    if let Some(ref yaml) = req.recipe_yaml {
+        if yaml.len() > MAX_PARSER_YAML_BYTES {
+            return Err(ApiError::PayloadTooLarge(format!(
+                "recipe_yaml exceeds maximum allowed size of {MAX_PARSER_YAML_BYTES} bytes"
+            )));
+        }
+    }
+    if let Some(ref ir_val) = req.ir {
+        let ir_bytes = serde_json::to_vec(ir_val)
+            .map(|v| v.len())
+            .unwrap_or(MAX_PARSER_YAML_BYTES + 1);
+        if ir_bytes > MAX_PARSER_YAML_BYTES {
+            return Err(ApiError::PayloadTooLarge(format!(
+                "ir payload exceeds maximum allowed size of {MAX_PARSER_YAML_BYTES} bytes"
+            )));
+        }
+    }
+    if req.samples.len() > MAX_FORGE_SAMPLES {
+        return Err(ApiError::BadRequest(format!(
+            "too many samples ({}); maximum allowed is {MAX_FORGE_SAMPLES}",
+            req.samples.len()
+        )));
+    }
+    let mut total_sample_bytes = 0usize;
+    for s in &req.samples {
+        let len = s.trim().len();
+        if len > MAX_FORGE_SAMPLE_BYTES {
+            return Err(ApiError::PayloadTooLarge(format!(
+                "single sample exceeds maximum allowed size of {MAX_FORGE_SAMPLE_BYTES} bytes"
+            )));
+        }
+        total_sample_bytes = total_sample_bytes.saturating_add(len);
+        if total_sample_bytes > MAX_FORGE_TOTAL_BYTES {
+            return Err(ApiError::PayloadTooLarge(format!(
+                "total sample payload exceeds maximum allowed size of {MAX_FORGE_TOTAL_BYTES} bytes"
+            )));
+        }
+    }
+    let min_cov = validate_and_clamp_min_entity_coverage(req.min_entity_coverage)?;
+
+    let response = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let contract = OcsfContract::global();
+        let mut ir: OcsfParserIr = if let Some(recipe) = req
+            .recipe_yaml
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ocsf_forge::recipe_yaml::recipe_yaml_to_ir(recipe, contract)
+                .map_err(|e| ApiError::BadRequest(format!("invalid recipe_yaml: {e}")))?
+        } else if let Some(ir_val) = req.ir {
+            serde_json::from_value(ir_val)
+                .map_err(|e| ApiError::BadRequest(format!("invalid IR JSON: {e}")))?
+        } else {
+            return Err(ApiError::BadRequest(
+                "provide either `ir` or non-empty `recipe_yaml`".to_string(),
+            ));
+        };
+
+        ir.normalize_weak_model_transforms();
+        // Refresh canonical class/category/activity names from the embedded contract so callers
+        // only need to edit `class_uid` / `activity_id` in Easy Mode.
+        for branch in &mut ir.router.branches {
+            if let Some((cn, cat_uid, cat_name)) = contract.class_metadata(branch.class_uid) {
+                branch.class_name = cn;
+                branch.category_uid = cat_uid;
+                branch.category_name = cat_name;
+            }
+            if let ActivityRule::Constant {
+                activity_id,
+                ref mut activity_name,
+            } = branch.activity
+            {
+                if let Some(cap) = contract.activity_enum_name(branch.class_uid, activity_id) {
+                    *activity_name = cap;
+                }
+            }
+        }
+
+        if ir.router.branches.len() > 64 {
+            return Err(ApiError::BadRequest(format!(
+                "IR exceeds maximum allowed branch count (64, got {})",
+                ir.router.branches.len()
+            )));
+        }
+        let total_bindings: usize = ir.router.branches.iter().map(|b| b.bindings.len()).sum();
+        if total_bindings > 1024 {
+            return Err(ApiError::BadRequest(format!(
+                "IR exceeds maximum allowed total field bindings (1024, got {total_bindings})"
+            )));
+        }
+
+        if let Err(static_errs) = ir.validate_static() {
+            return Err(ApiError::BadRequest(format!(
+                "IR failed static validation: {}",
+                static_errs.join("; ")
+            )));
+        }
+
+        let parser_vrl = compile_ir_to_vrl_with_contract(&ir, contract)
+            .map_err(|e| ApiError::BadRequest(format!("IR failed VRL compilation: {e}")))?;
+
+        let sample_lines: Vec<String> = if !req.samples.is_empty() {
+            req.samples
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        } else {
+            ir.golden_samples
+                .iter()
+                .map(|g| g.raw.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        };
+
+        let compiled = compile_vrl_safe(&parser_vrl)
+            .map_err(|e| ApiError::BadRequest(format!("compiled VRL failed safety check: {e}")))?;
+
+        let hints = ocsf_forge::OcsfNormalizeHints {
+            vendor_name: (!ir.vendor_name.trim().is_empty()).then_some(ir.vendor_name.as_str()),
+            product_name: (!ir.product_name.trim().is_empty()).then_some(ir.product_name.as_str()),
+        };
+
+        // Build up to 5 live Raw -> Normalized OCSF previews and seed golden_samples if empty so
+        // the emitted parser.yaml can be directly promoted with zero extra edits.
+        let mut previews: Vec<Value> = Vec::new();
+        let mut auto_goldens: Vec<ocsf_forge::ir::GoldenSample> = Vec::new();
+        for raw in sample_lines.iter().take(5) {
+            match execute_vrl_on_sample(&compiled.program, raw) {
+                Ok(mut out) => {
+                    let norm_report = if req.ocsf_auto_normalize {
+                        ocsf_forge::ocsf_normalize::normalize_ocsf_event_with_hints(
+                            &mut out,
+                            contract,
+                            ocsf_forge::OcsfNormalizeOptions::all(),
+                            hints,
+                        )
+                    } else {
+                        ocsf_forge::OcsfNormalizeReport::default()
+                    };
+                    if ir.golden_samples.is_empty() {
+                        if let Some(uid) = out
+                            .get("class_uid")
+                            .and_then(Value::as_u64)
+                            .and_then(|u| u32::try_from(u).ok())
+                        {
+                            let aid = out
+                                .get("activity_id")
+                                .and_then(Value::as_u64)
+                                .and_then(|u| u32::try_from(u).ok());
+                            auto_goldens.push(ocsf_forge::ir::GoldenSample {
+                                raw: raw.clone(),
+                                expect_class_uid: uid,
+                                expect_activity_id: aid,
+                            });
+                        }
+                    }
+                    previews.push(json!({
+                        "raw": raw,
+                        "ocsf": out,
+                        "normalization": norm_report,
+                        "error": Value::Null,
+                    }));
+                }
+                Err(err) => {
+                    previews.push(json!({
+                        "raw": raw,
+                        "ocsf": Value::Null,
+                        "normalization": Value::Null,
+                        "error": err,
+                    }));
+                }
+            }
+        }
+        if ir.golden_samples.is_empty() && !auto_goldens.is_empty() {
+            ir.golden_samples = auto_goldens;
+        }
+
+        let verification = if !sample_lines.is_empty() {
+            let profile = profile_samples(&sample_lines);
+            Some(ocsf_forge::verifier::verify_parser_with_contract_and_auto_normalize(
+                &profile,
+                &ir,
+                &parser_vrl,
+                &sample_lines,
+                min_cov,
+                contract,
+                req.ocsf_auto_normalize,
+            ))
+        } else {
+            None
+        };
+
+        let parser_yaml = ocsf_forge::vrl_compiler::render_parser_yaml_with_auto_normalize(
+            &ir,
+            &parser_vrl,
+            req.ocsf_auto_normalize,
+        )
+        .map_err(|e| ApiError::InternalError(format!("render parser.yaml failed: {e}")))?;
+
+        let recipe_yaml = ocsf_forge::recipe_yaml::ir_to_recipe_yaml(&ir)
+            .map_err(|e| ApiError::InternalError(format!("render recipe_yaml failed: {e}")))?;
+
+        Ok(json!({
+            "ir": ir,
+            "recipe_yaml": recipe_yaml,
+            "parser_vrl": parser_vrl,
+            "parser_yaml": parser_yaml,
+            "ocsf_auto_normalize": req.ocsf_auto_normalize,
+            "ocsf_version": contract.version(),
+            "verification": verification,
+            "previews": previews,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError::InternalError(format!("compile-ir worker failed: {e}")))??;
+
+    Ok((StatusCode::OK, Json(response)))
+}
 
 /// Profile raw log samples via Stage-1 `ocsf-forge` deterministic profiler.
 #[utoipa::path(
@@ -4296,12 +4716,17 @@ pub(crate) fn decode_log_source_id(raw: &str) -> Result<Uuid, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Explicitly pinned deployment tenant (`NANO_TENANT_ID`), or `None` when unset.
+/// Explicitly pinned deployment tenant (`NANO_ENCLAVE_ID` -> `NANO_TENANT_ID`), or `None` when unset.
 fn resolve_explicit_deployment_tenant_id() -> Option<String> {
-    std::env::var("NANO_TENANT_ID")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+    for key in ["NANO_ENCLAVE_ID", "NANO_TENANT_ID"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    None
 }
 
 /// Store abstraction for PostgreSQL `log_sources` lookup and zero-Vector activation.
@@ -5673,6 +6098,8 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
                 "rejection_reason": rejection_reason,
                 "diagnostics": artifact.verification.errors,
                 "verification": artifact.verification,
+                "ir": artifact.ir,
+                "recipe_yaml": ocsf_forge::recipe_yaml::ir_to_recipe_yaml(&artifact.ir).ok(),
                 "parser_vrl": artifact.parser_vrl,
                 "vrl_code": vrl_code,
                 "parser_yaml": artifact.parser_yaml,
@@ -5702,6 +6129,8 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
                 "rejection_reason": "Promotion refused: 5-Gate verification failed",
                 "diagnostics": artifact.verification.errors,
                 "verification": artifact.verification,
+                "ir": artifact.ir,
+                "recipe_yaml": ocsf_forge::recipe_yaml::ir_to_recipe_yaml(&artifact.ir).ok(),
                 "parser_vrl": artifact.parser_vrl,
                 "vrl_code": vrl_code,
                 "parser_yaml": artifact.parser_yaml,
@@ -5970,6 +6399,8 @@ pub(crate) async fn forge_synth_inner_with_stores_and_backparse_guarded(
                     "rejection_reason": Value::Null,
                     "diagnostics": artifact.verification.errors,
                     "verification": artifact.verification,
+                    "ir": artifact.ir,
+                    "recipe_yaml": ocsf_forge::recipe_yaml::ir_to_recipe_yaml(&artifact.ir).ok(),
                     "parser_vrl": artifact.parser_vrl,
                     "vrl_code": vrl_code,
                     "parser_yaml": artifact.parser_yaml,
@@ -6910,7 +7341,7 @@ fn reconcile_422_cache(
 fn reconcile_422_key(node: &str, tenant_id: &str, parser_name: &str) -> (String, String, String) {
     (
         node.trim().trim_end_matches('/').to_string(),
-        tenant_id.to_string(),
+        normalize_forge_status_tenant(tenant_id),
         parser_name.trim().to_ascii_lowercase(),
     )
 }
@@ -6964,7 +7395,7 @@ fn normalize_forge_status_tenant(tenant_id: &str) -> String {
     if tenant.is_empty() {
         "default".to_string()
     } else {
-        tenant.to_string()
+        tenant.to_ascii_lowercase()
     }
 }
 
@@ -7324,7 +7755,10 @@ fn forge_key_locks(
 /// The shared lock for one forged parser. Names compare case-insensitively on ingest, so the
 /// key is lowercased (two spellings of one name then serialize too, which is harmless).
 fn forge_key_lock(tenant_id: &str, parser_name: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let key = (tenant_id.to_string(), parser_name.trim().to_ascii_lowercase());
+    let key = (
+        normalize_forge_status_tenant(tenant_id),
+        parser_name.trim().to_ascii_lowercase(),
+    );
     let mut map = forge_key_locks().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
         return existing;
@@ -10470,20 +10904,31 @@ fn validate_parser_yaml_detailed_with_options(
         .ir
         .as_ref()
         .and_then(|ir| serde_json::to_value(ir).ok());
-    let validation_ir = parsed
+    let mut validation_ir = parsed
         .ir
         .clone()
         .unwrap_or_else(|| placeholder_ir_for_validation(&parsed.name, &profile, contract));
+    if validation_ir.vendor_name.trim().is_empty() {
+        if let Some(v) = parsed.vendor.as_deref() {
+            validation_ir.vendor_name = v.to_string();
+        }
+    }
+    if validation_ir.product_name.trim().is_empty() {
+        if let Some(p) = parsed.product.as_deref() {
+            validation_ir.product_name = p.to_string();
+        }
+    }
     let min_cov = clamp_min_entity_coverage(
         min_entity_coverage.unwrap_or(DEFAULT_MIN_ENTITY_COVERAGE),
     );
-    let mut report = verify_parser_with_contract(
+    let mut report = ocsf_forge::verifier::verify_parser_with_contract_and_auto_normalize(
         &profile,
         &validation_ir,
         &parsed.parser_vrl,
         &sample_lines,
         min_cov,
         contract,
+        parsed.ocsf_auto_normalize,
     );
 
     // B2: Enforce deterministic IR->VRL equivalence whenever `ir:` is present, and reject
@@ -10555,8 +11000,20 @@ fn validate_parser_yaml_detailed_with_options(
     if !parsed.golden_samples.is_empty() {
         match compile_vrl_safe(&parsed.parser_vrl) {
             Ok(compiled) => {
+                let golden_hints = ocsf_forge::OcsfNormalizeHints {
+                    vendor_name: (!validation_ir.vendor_name.trim().is_empty())
+                        .then_some(validation_ir.vendor_name.as_str()),
+                    product_name: (!validation_ir.product_name.trim().is_empty())
+                        .then_some(validation_ir.product_name.as_str()),
+                };
                 for (idx, g) in parsed.golden_samples.iter().enumerate() {
-                    match execute_vrl_on_sample(&compiled.program, &g.raw) {
+                    match ocsf_forge::verifier::execute_vrl_on_sample_normalized_with_hints(
+                        &compiled.program,
+                        &g.raw,
+                        contract,
+                        parsed.ocsf_auto_normalize,
+                        golden_hints,
+                    ) {
                         Ok(out) => {
                             let actual = out.get("class_uid").and_then(Value::as_u64);
                             let validation = contract.validate_event(&out);
@@ -11134,6 +11591,8 @@ async fn forge_sync_profiles_inner_with_dir_and_pool(
 #[openapi(
     paths(
         forge_profile,
+        forge_compile_ir,
+        forge_schema,
         forge_synth,
         forge_validate,
         forge_promote,
@@ -11147,6 +11606,7 @@ async fn forge_sync_profiles_inner_with_dir_and_pool(
         forge_delete
     ),
     components(schemas(
+        ParsersForgeCompileIrRequest,
         ParsersForgeProfileRequest,
         ParsersForgeSynthRequest,
         ParsersForgeValidateRequest,
@@ -19694,24 +20154,37 @@ parser_vrl: |
 
     #[tokio::test]
     async fn astra_r3_p0_08_colon_tenant_round_trip_and_fail_closed() {
-        // 1. Dynamic token scope with colon (`north:lab`) MUST round-trip verbatim without
-        //    falling back to deployment tenant!
-        let mut colon_auth = auth_with_perms(&[permissions::PARSERS_VIEW, permissions::PARSERS_CREATE]);
-        colon_auth.claims.roles.push("tenant:north:lab".to_string());
+        // 1. Valid tenant scopes (`[A-Za-z0-9._-]`) MUST round-trip verbatim without
+        //    falling back to deployment tenant.
+        let mut valid_auth = auth_with_perms(&[permissions::PARSERS_VIEW, permissions::PARSERS_CREATE]);
+        valid_auth.claims.roles.push("tenant:north.lab".to_string());
         assert_eq!(
-            try_derive_tenant_id(&colon_auth).expect("north:lab must parse cleanly"),
-            "north:lab"
+            try_derive_tenant_id(&valid_auth).expect("north.lab must parse cleanly"),
+            "north.lab"
         );
-        assert_eq!(derive_tenant_id(&colon_auth), "north:lab");
+        assert_eq!(derive_tenant_id(&valid_auth), "north.lab");
 
-        // 2. Malformed or conflicting `tenant:*` roles MUST fail closed with Forbidden — NEVER
-        //    silently fall back to deployment tenant!
-        for bad_role in ["tenant:", "tenant:../escape", "tenant:a/b", "tenant:a b"] {
+        // 2. Malformed (including embedded colon `north:lab`), empty, or conflicting `tenant:*`
+        //    roles MUST fail closed — NEVER silently fall back to deployment tenant!
+        for bad_role in [
+            "tenant:",
+            "tenant:.",
+            "tenant:..",
+            "tenant:../escape",
+            "tenant:a/b",
+            "tenant:a b",
+            "tenant:north:lab",
+        ] {
             let mut bad_auth = auth_with_perms(&[permissions::PARSERS_VIEW]);
             bad_auth.claims.roles.push(bad_role.to_string());
             assert!(
                 matches!(try_derive_tenant_id(&bad_auth), Err(ApiError::Forbidden(_))),
                 "P0-08: malformed role `{bad_role}` must fail closed with Forbidden"
+            );
+            assert_eq!(
+                derive_tenant_id(&bad_auth),
+                nanosiem_core::auth::INVALID_TENANT_SENTINEL,
+                "derive_tenant_id must fail closed to INVALID_TENANT_SENTINEL for `{bad_role}`"
             );
             let store = InMemoryForgeRegistryStore::default();
             assert!(
@@ -19724,11 +20197,16 @@ parser_vrl: |
         }
 
         let mut conflict_auth = auth_with_perms(&[permissions::PARSERS_VIEW]);
-        conflict_auth.claims.roles.push("tenant:north:lab".to_string());
-        conflict_auth.claims.roles.push("tenant:south:lab".to_string());
+        conflict_auth.claims.roles.push("tenant:north.lab".to_string());
+        conflict_auth.claims.roles.push("tenant:south.lab".to_string());
         assert!(
             matches!(try_derive_tenant_id(&conflict_auth), Err(ApiError::Forbidden(_))),
             "P0-08: conflicting tenant claims must fail closed"
+        );
+        assert_eq!(
+            derive_tenant_id(&conflict_auth),
+            nanosiem_core::auth::INVALID_TENANT_SENTINEL,
+            "derive_tenant_id must fail closed to INVALID_TENANT_SENTINEL on conflicting claims"
         );
     }
 
@@ -19967,5 +20445,114 @@ parser_vrl: |
         assert_eq!(cur3.current_revision, 1);
         assert_eq!(cur3.yaml_body, yaml_a);
         assert_eq!(store3.list_revisions(tenant, name).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn forge_compile_ir_compiles_recipe_yaml_and_previews_normalized_ocsf() {
+        let auth = auth_with_perms(&[permissions::PARSERS_VIEW]);
+        let recipe = r#"
+parser: acme_vpn_easy_ocsf
+source_type: acme_vpn_easy
+vendor: Acme
+product: VPN
+ocsf_version: "1.10.0"
+framing:
+  envelope: none
+  format: json
+branches:
+  - name: auth
+    class_uid: 3002
+    activity: 1
+    status:
+      from: result
+      success: [ok]
+      failure: [deny]
+      emit_disposition: true
+    time: timestamp(ts)
+    map:
+      user.name: username
+      service.name: const("acme-vpn")
+      src_endpoint.ip: ip(client_ip)
+      src_endpoint.port: int(client_port)
+"#;
+        let sample = r#"{"ts":"2026-12-18T15:00:00Z","username":"jdoe","client_ip":"10.1.2.3","client_port":"51422","result":"ok","tenant_tag":"prod-us"}"#;
+        let (status, Json(body)) = forge_compile_ir_inner(
+            &auth,
+            ParsersForgeCompileIrRequest {
+                ir: None,
+                recipe_yaml: Some(recipe.to_string()),
+                samples: vec![sample.to_string()],
+                ocsf_auto_normalize: true,
+                min_entity_coverage: None,
+            },
+        )
+        .await
+        .expect("compile-ir succeeds");
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ocsf_auto_normalize"], true);
+        assert!(body["parser_vrl"].as_str().is_some_and(|s| s.contains("class_uid")));
+        assert!(body["parser_yaml"]
+            .as_str()
+            .is_some_and(|s| s.contains("ocsf_auto_normalize: true")));
+        assert!(body["recipe_yaml"].as_str().is_some_and(|s| s.contains("acme_vpn_easy_ocsf")));
+        let preview = &body["previews"][0]["ocsf"];
+        assert_eq!(preview["class_uid"], 3002);
+        assert_eq!(preview["type_uid"], 300201);
+        assert_eq!(preview["user"]["name"], "jdoe");
+        assert_eq!(preview["src_endpoint"]["ip"], "10.1.2.3");
+        assert_eq!(preview["src_endpoint"]["port"], 51422);
+        assert_eq!(body["verification"]["passed"], true);
+    }
+
+    #[tokio::test]
+    async fn forge_schema_returns_classes_and_bindable_fields() {
+        let auth = auth_with_perms(&[permissions::PARSERS_VIEW]);
+        let (st_all, Json(catalog)) = forge_schema(
+            Extension(auth.clone()),
+            axum::extract::Query(ParsersForgeSchemaQuery { class_uid: None }),
+        )
+        .await
+        .expect("schema catalog");
+        assert_eq!(st_all, StatusCode::OK);
+        assert!(catalog["classes"].as_array().unwrap().len() >= 80);
+
+        let (st_one, Json(auth_cls)) = forge_schema(
+            Extension(auth),
+            axum::extract::Query(ParsersForgeSchemaQuery {
+                class_uid: Some(3002),
+            }),
+        )
+        .await
+        .expect("schema for 3002");
+        assert_eq!(st_one, StatusCode::OK);
+        assert_eq!(auth_cls["class_name"], "Authentication");
+        assert!(auth_cls["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "user.name"));
+    }
+
+    #[test]
+    fn rc3_ws3_resolve_deployment_tenant_id_prefers_enclave_id_over_generic_tenant_id() {
+        let enclave = "11111111-2222-3333-4444-555555555555";
+        assert_eq!(
+            resolve_deployment_tenant_id_from_lookup(|k| match k {
+                "NANO_ENCLAVE_ID" => Some(format!("  {enclave}  ")),
+                "NANO_TENANT_ID" => Some("default".to_string()),
+                _ => None,
+            }),
+            enclave
+        );
+        assert_eq!(
+            resolve_deployment_tenant_id_from_lookup(|k| match k {
+                "NANO_ENCLAVE_ID" => Some("  ".to_string()),
+                "NANO_TENANT_ID" => Some("acme".to_string()),
+                _ => None,
+            }),
+            "acme"
+        );
+        assert_eq!(resolve_deployment_tenant_id_from_lookup(|_| None), "default");
     }
 }

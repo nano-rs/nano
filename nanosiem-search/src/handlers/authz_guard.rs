@@ -61,6 +61,21 @@ fn search_execute_gate_forbids_under_scoped_keys() {
     ));
     // A real principal holding search:execute is allowed past the gate.
     assert!(require_search_execute(&auth_with(&[permissions::SEARCH_EXECUTE])).is_ok());
+
+    // RC3 WS3: malformed or conflicting `tenant:` role claims (`INVALID_TENANT_SENTINEL`)
+    // MUST return Forbidden (403) instead of silently proceeding to return 200 with 0 results.
+    for bad_roles in [
+        vec!["tenant:acme".to_string(), "tenant:globex".to_string()],
+        vec!["tenant:../escape".to_string()],
+        vec!["tenant:".to_string()],
+    ] {
+        let mut auth = auth_with(&[permissions::SEARCH_EXECUTE]);
+        auth.claims.roles = bad_roles.clone();
+        assert!(
+            matches!(require_search_execute(&auth), Err(SearchError::Forbidden(_))),
+            "require_search_execute must reject {bad_roles:?} with Forbidden"
+        );
+    }
 }
 
 /// NAN-5612: searching the detections needs `detections:view` (what a

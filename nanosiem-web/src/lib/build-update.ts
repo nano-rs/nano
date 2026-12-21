@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { resolveEnclaveUrl } from './enclave-isolation';
+
 const selector = 'meta[name="nano-build-id"]';
 
 // The loaded document is the baseline: never adopt a fetched ID without reloading.
@@ -15,7 +17,7 @@ export function watchForNewBuild(notify: () => void, intervalMs = 60_000) {
     controller = new AbortController();
     const timeout = window.setTimeout(() => controller?.abort(), 10_000);
     try {
-      const response = await fetch('/index.html', { cache: 'no-cache', signal: controller.signal });
+      const response = await fetch(resolveEnclaveUrl('/index.html'), { cache: 'no-cache', signal: controller.signal });
       if (!response.ok || !response.headers.get('content-type')?.includes('text/html')) return;
       const html = new DOMParser().parseFromString(await response.text(), 'text/html');
       const next = html.querySelector<HTMLMetaElement>(selector)?.content;

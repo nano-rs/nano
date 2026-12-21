@@ -85,7 +85,9 @@ const MetricPageView = lazy(() => import('./metric-page-view').then(m => ({ defa
 import {
   flattenEventFields,
   buildFieldCategories,
+  extractDistinctPrimitiveArrayValues,
 } from './event-flatten';
+import { extractRowEventTimestamp } from '@/lib/time-range';
 import { FieldName } from '@/components/ui/field-label';
 import { formatVendorField, vendorFieldQueryName } from '@/lib/vendor-fields';
 
@@ -116,15 +118,16 @@ import { buildEventRowLine } from './event-row-line';
 interface SearchResult {
   id: string;
   timestamp: Date;
+  hasEventTimestamp?: boolean;
   source: string;
   fields: Record<string, unknown>;
 }
 
 import type { DisplayType } from '@/lib/api/types';
-import { nplQuotedBody, nplRegexBody } from '@/lib/npl-quote';
+import { canNplExactExclude, nplExactEquals, nplRegexBody } from '@/lib/npl-quote';
 // NAN-2209: the single regex-aware base-search extractor. SearchResults
 // previously carried a quote-only copy that split inside `field=/re|gex/`.
-import { getBaseSearch, buildGroupByQuery, nplFilterFieldRef } from '@/lib/npl-pipeline';
+import { appendBaseSearchFilter, getBaseSearch, buildGroupByQuery, nplFilterFieldRef } from '@/lib/npl-pipeline';
 import { csvCell } from '@/lib/csv-safe';
 import { csvExportFilename, downloadCsv } from '@/lib/csv-download';
 import { grantSearchAutoRun } from '@/lib/search-auto-run';
@@ -150,7 +153,7 @@ interface SearchResultsProps {
   dataScopeRestricted?: boolean;
   query?: string;
   executedQuery?: string; // The query that was actually executed (for highlighting)
-  onAddToQuery: (field: string, value: string, exclude: boolean) => void;
+  onAddToQuery: (field: string, value: string, exclude: boolean, eventTimestamp?: Date) => void;
   onSetQuery?: (query: string) => void;
   /** Replace the running query AND jump the time window in one search (retro entity drill-down). */
   onSetQueryWithTime?: (query: string, startIso: string, endIso: string) => void;
@@ -388,7 +391,7 @@ interface FieldValueMenuProps {
   fieldName: string;
   value: unknown;
   displayValue: string;
-  onAddToQuery: (field: string, value: string, exclude: boolean) => void;
+  onAddToQuery: (field: string, value: string, exclude: boolean, eventTimestamp?: Date) => void;
   onSetQuery?: (query: string) => void;
   query?: string;
   highlightKeywords?: string[];
@@ -484,17 +487,32 @@ export function FieldValueMenu({
   const knownSchemaFields = useKnownSchemaFieldsOptional(knownSchemaFieldsProp);
   const vendorInfo = formatVendorField(fieldName, { isOcsf, knownSchemaFields });
   const queryFieldName = vendorInfo.queryName;
-  // NAN-1466: Array(String) columns (url.categories, tags, *_tags) must filter
-  // on an ELEMENT — the backend compiles `field="x"` to has(col,'x'). Using the
-  // JSON-stringified whole array (`["x"]`) matches nothing. Single-element is the
-  // common case (a category list); multi-element filters on the first element.
-  const scalarArray =
-    Array.isArray(value) && value.every((v) => v === null || typeof v !== 'object');
+  // NAN-1466 / RC3 P0-2: Array(String) columns (url.categories, tags, *_tags)
+  // must filter on an ELEMENT — never JSON.stringify of the whole array.
+  // Collect EVERY distinct primitive element so multi-element arrays expose
+  // filter/exclude actions for every value (not only index 0). Unflattened
+  // plain objects / object arrays must never emit broken JSON.stringify
+  // exact-equals predicates.
+  const extractedArrayValues = extractDistinctPrimitiveArrayValues(value);
+  const scalarArray = extractedArrayValues !== null;
+  const distinctArrayValues = extractedArrayValues ?? [];
+  const isMultiElementScalarArray = scalarArray && distinctArrayValues.length > 1;
+  const isComplexObject = value !== null && typeof value === 'object' && !scalarArray;
+  const canFilterScalar = !isComplexObject && (!scalarArray || distinctArrayValues.length > 0);
   const stringValue = scalarArray
-    ? String((value as unknown[]).find((v) => v !== null && v !== undefined) ?? '')
-    : typeof value === 'object'
+    ? (distinctArrayValues[0] ?? '')
+    : isComplexObject
       ? JSON.stringify(value)
-      : String(value);
+      : String(value ?? '');
+  const canExcludeScalar = canFilterScalar && canNplExactExclude(stringValue);
+  const copyableValue = isMultiElementScalarArray ? distinctArrayValues.join(', ') : stringValue;
+  const triggerAddToQuery = (val: string, exclude: boolean) => {
+    if (eventTimestamp !== undefined) {
+      onAddToQuery(queryFieldName, val, exclude, eventTimestamp);
+    } else {
+      onAddToQuery(queryFieldName, val, exclude);
+    }
+  };
   const fieldType = getFieldType(queryFieldName);
   // On-demand threat-intel enrichment for external IPs, hashes, domains and
   // URLs: the enterprise Enrich flyout, gated on the `threatIntel` capability
@@ -502,7 +520,10 @@ export function FieldValueMenu({
   const threatIntelCapability = !!useCapabilitiesOptional()?.capabilities.threatIntel;
   const enrichAllowed = useEnrichEnabled();
   const threatIntel = threatIntelCapability && enrichAllowed;
-  const enrichType = threatIntel ? enrichTypeFor(fieldType === 'generic' ? null : fieldType, stringValue) : null;
+  const enrichType =
+    threatIntel && canFilterScalar && !isMultiElementScalarArray
+      ? enrichTypeFor(fieldType === 'generic' ? null : fieldType, stringValue)
+      : null;
   const entityType = resolveEntityType(fieldName);
   const assetField =
     entityType && ASSET_VIEW_ENTITY_TYPES.has(entityType)
@@ -513,14 +534,13 @@ export function FieldValueMenu({
     typeof value === 'string' &&
     value.trim().length > 0;
 
-  // NAN-2184: double backslashes and strip `"` — nPL has no `\"` escape.
-  const escapeValue = (v: string) => nplQuotedBody(v);
-
-  // Build prevalence query: base search + field filter + prevalence command
+  // Build prevalence query: base search + exact field filter + prevalence command
   const buildPrevalenceQuery = (field: string, val: string) => {
     const baseSearch = query ? getBaseSearch(query) : '';
-    const prefix = baseSearch && baseSearch !== '*' ? `${baseSearch} ` : '';
-    return `${prefix}${field}="${escapeValue(val)}" | prevalence enrich=true window=24h`;
+    const filter = nplExactEquals(nplFilterFieldRef(field), val);
+    const searchClause =
+      baseSearch && baseSearch !== '*' ? appendBaseSearchFilter(baseSearch, filter) : filter;
+    return `${searchClause} | prevalence enrich=true window=24h`;
   };
 
   // Check if query has host-level scoping (for process trees). Either profile's
@@ -714,7 +734,7 @@ export function FieldValueMenu({
     return actions;
   };
 
-  const contextualActions = getContextualActions();
+  const contextualActions = canFilterScalar && !isMultiElementScalarArray ? getContextualActions() : [];
   const showContextualActions = contextualActions.length > 0 && onSetQuery;
   const [menuOpen, setMenuOpen] = React.useState(false);
   const valueRef = useRef<HTMLSpanElement>(null);
@@ -762,26 +782,72 @@ export function FieldValueMenu({
         valueRef.current?.focus();
       }}>
         <DropdownMenuLabel className="px-2 py-1 text-[11px] tracking-normal normal-case text-muted-foreground font-normal break-all">
-          {vendorInfo.displayName} ={' '}
-          <span className="text-primary font-medium">{stringValue}</span>
+          {vendorInfo.displayName}
+          {isMultiElementScalarArray ? (
+            <span className="text-primary font-medium"> ({distinctArrayValues.length} values)</span>
+          ) : (
+            <>
+              {' '}= <span className="text-primary font-medium">{stringValue}</span>
+            </>
+          )}
         </DropdownMenuLabel>
         <DropdownMenuSeparator className="-mx-1 my-1 h-px bg-border" />
-        <DropdownMenuItem
-          onClick={() => onAddToQuery(queryFieldName, stringValue, false)}
-          className="gap-1.5 px-2 py-1 text-[12px]"
-        >
-          <Plus className="w-[13px] h-[13px]" />
-          <span>Add to filter</span>
-          <DropdownMenuShortcut className="text-[10.5px]">⏎</DropdownMenuShortcut>
-        </DropdownMenuItem>
-        <DropdownMenuItem
-          onClick={() => onAddToQuery(queryFieldName, stringValue, true)}
-          className="gap-1.5 px-2 py-1 text-[12px]"
-        >
-          <Minus className="w-[13px] h-[13px]" />
-          <span>Exclude</span>
-          <DropdownMenuShortcut className="text-[10.5px]">⇧⏎</DropdownMenuShortcut>
-        </DropdownMenuItem>
+        {isMultiElementScalarArray ? (
+          <div className="max-h-60 overflow-y-auto">
+            {distinctArrayValues.map((elem) => {
+              const canExcludeElem = canNplExactExclude(elem);
+              return (
+                <React.Fragment key={elem}>
+                  <DropdownMenuItem
+                    onClick={() => triggerAddToQuery(elem, false)}
+                    className="gap-1.5 px-2 py-1 text-[12px]"
+                  >
+                    <Plus className="w-[13px] h-[13px] shrink-0" />
+                    <span className="truncate">Add {elem} to filter</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={!canExcludeElem}
+                    onClick={canExcludeElem ? () => triggerAddToQuery(elem, true) : undefined}
+                    className="gap-1.5 px-2 py-1 text-[12px]"
+                    title={canExcludeElem ? undefined : 'Exact exclusion unavailable for >1024-byte multiline or mixed-quote values'}
+                  >
+                    <Minus className="w-[13px] h-[13px] shrink-0" />
+                    <span className="truncate">
+                      {canExcludeElem ? `Exclude ${elem}` : 'Exclude unavailable (>1024B)'}
+                    </span>
+                  </DropdownMenuItem>
+                </React.Fragment>
+              );
+            })}
+          </div>
+        ) : canFilterScalar ? (
+          <>
+            <DropdownMenuItem
+              onClick={() => triggerAddToQuery(stringValue, false)}
+              className="gap-1.5 px-2 py-1 text-[12px]"
+            >
+              <Plus className="w-[13px] h-[13px]" />
+              <span>Add to filter</span>
+              <DropdownMenuShortcut className="text-[10.5px]">⏎</DropdownMenuShortcut>
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              disabled={!canExcludeScalar}
+              onClick={canExcludeScalar ? () => triggerAddToQuery(stringValue, true) : undefined}
+              className="gap-1.5 px-2 py-1 text-[12px]"
+              title={canExcludeScalar ? undefined : 'Exact exclusion unavailable for >1024-byte multiline or mixed-quote values'}
+            >
+              <Minus className="w-[13px] h-[13px]" />
+              <span>{canExcludeScalar ? 'Exclude' : 'Exclude unavailable (>1024B)'}</span>
+              {canExcludeScalar && (
+                <DropdownMenuShortcut className="text-[10.5px]">⇧⏎</DropdownMenuShortcut>
+              )}
+            </DropdownMenuItem>
+          </>
+        ) : (
+          <DropdownMenuItem disabled className="px-2 py-1 text-[11px] text-muted-foreground">
+            Expand nested fields to filter
+          </DropdownMenuItem>
+        )}
         {/* NAN-2209: grouping by a single field is the most common triage move
             and previously required hand-writing the pipeline. Field-scoped, not
             value-scoped — it keeps the base filters and ignores the clicked
@@ -797,7 +863,7 @@ export function FieldValueMenu({
           </DropdownMenuItem>
         )}
         <DropdownMenuItem
-          onClick={() => { void copyText(stringValue); }}
+          onClick={() => { void copyText(copyableValue); }}
           className="gap-1.5 px-2 py-1 text-[12px]"
         >
           <Copy className="w-[13px] h-[13px]" />
@@ -813,7 +879,7 @@ export function FieldValueMenu({
         {canOpenAssetView && (
           <DropdownMenuItem
             onClick={() => {
-              const assetQuery = `${assetField}="${escapeValue(stringValue)}" | asset field=${assetField}`;
+              const assetQuery = `${nplExactEquals(nplFilterFieldRef(assetField), stringValue)} | asset field=${assetField}`;
               const params = new URLSearchParams({
                 q: assetQuery,
                 run: grantSearchAutoRun(assetQuery),
@@ -1403,13 +1469,12 @@ title="These results were saved from an earlier run. Click to run the search aga
               nodes={(results[0]?.fields?._tree_nodes as TreeNode[]) || []}
               config={(results[0]?.fields?._tree_config as TreeConfig) || { parent_field: '', child_field: '', label_field: '' }}
               onFilter={(field, value) => {
-                // Tree clicks: keep base search, add filter, drop pipe commands
-                const escapedValue = nplQuotedBody(value);
+                // Tree clicks: keep base search, add exact filter, drop pipe commands
                 const queryField = vendorFieldQueryName(field, { knownSchemaFields, isOcsf });
-                const newFilter = `${nplFilterFieldRef(queryField)}="${escapedValue}"`;
+                const newFilter = nplExactEquals(nplFilterFieldRef(queryField), value);
                 // Extract base search (before pipes) from current query
                 const baseSearch = query ? getBaseSearch(query) : '';
-                const newQuery = baseSearch ? `${baseSearch} ${newFilter}` : newFilter;
+                const newQuery = appendBaseSearchFilter(baseSearch, newFilter);
                 if (onSetQuery) {
                   onSetQuery(newQuery);
                 } else {
@@ -1777,7 +1842,7 @@ function RawView({
   detailViewMode,
 }: {
   results: SearchResult[];
-  onAddToQuery: (field: string, value: string, exclude: boolean) => void;
+  onAddToQuery: (field: string, value: string, exclude: boolean, eventTimestamp?: Date) => void;
   onSetQuery?: (query: string) => void;
   query?: string;
   highlightTerms?: HighlightTerms;
@@ -2036,6 +2101,11 @@ function RawView({
         });
         const hasKeyFields = keyChips.some((c) => c.value !== undefined && c.value !== null && c.value !== '');
         const isRowOpen = isInlineMode ? expandedFields.has(result.id) : selectedEventId === result.id;
+        // RC3 P1-1: only pass an event timestamp when the row actually carries
+        // a parseable timestamp (e.g. never fabricate "now" for `| fields` rows).
+        const rowEventTimestamp =
+          extractRowEventTimestamp(displayFields) ??
+          (result.hasEventTimestamp === true ? result.timestamp : undefined);
 
         return (
           <div
@@ -2191,7 +2261,7 @@ function RawView({
                               className={item.tone ?? 'text-str'}
                               notebookActive={notebookActive}
                               onAddToNotebook={onAddToNotebook}
-                              eventTimestamp={result.timestamp}
+                              eventTimestamp={rowEventTimestamp}
                             />
                           </span>
                         ))}
@@ -2352,34 +2422,71 @@ function RawView({
                                           </button>
                                         </div>
                                         <div className="min-w-0 font-mono text-[12px] break-all whitespace-pre-wrap">
-                                          <FieldValueMenu
-                                            fieldName={row.key}
-                                            knownSchemaFields={knownSchemaFields}
-                                            isOcsf={isOcsf}
-                                            value={row.value}
-                                            displayValue={truncatedValue}
-                                            onAddToQuery={onAddToQuery}
-                                            onSetQuery={onSetQuery}
-                                            query={query}
-                                            highlightKeywords={keywordsForField(highlightTerms, row.key, presentKeys)}
-                                            className="text-str"
-                                            notebookActive={notebookActive}
-                                            onAddToNotebook={onAddToNotebook}
-                                            eventTimestamp={result.timestamp}
-                                          />
-                                          {shouldTruncate && (
-                                            <button
-                                              type="button"
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                setExpandedDetailValues((prev) => new Set(prev).add(detailKey));
-                                              }}
-                                              className="ml-1 inline-flex items-center px-1 rounded-sm align-baseline whitespace-nowrap text-muted-foreground hover:text-primary hover:bg-foreground/10 cursor-pointer"
-                                              title="Show full value"
-                                            >
-                                              …
-                                            </button>
-                                          )}
+                                          {(() => {
+                                            const distinctItems = extractDistinctPrimitiveArrayValues(row.value) ?? [];
+
+                                            if (distinctItems.length > 1) {
+                                              return (
+                                                <span className="inline-flex flex-wrap items-baseline gap-x-1 gap-y-0.5">
+                                                  {distinctItems.map((item, idx) => (
+                                                    <React.Fragment key={`${detailKey}:${idx}:${item}`}>
+                                                      <FieldValueMenu
+                                                        fieldName={row.key}
+                                                        knownSchemaFields={knownSchemaFields}
+                                                        isOcsf={isOcsf}
+                                                        value={item}
+                                                        displayValue={item}
+                                                        onAddToQuery={onAddToQuery}
+                                                        onSetQuery={onSetQuery}
+                                                        query={query}
+                                                        highlightKeywords={keywordsForField(highlightTerms, row.key, presentKeys)}
+                                                        className="text-str"
+                                                        notebookActive={notebookActive}
+                                                        onAddToNotebook={onAddToNotebook}
+                                                        eventTimestamp={rowEventTimestamp}
+                                                      />
+                                                      {idx < distinctItems.length - 1 && (
+                                                        <span className="text-muted-foreground/60 select-none">,</span>
+                                                      )}
+                                                    </React.Fragment>
+                                                  ))}
+                                                </span>
+                                              );
+                                            }
+
+                                            return (
+                                              <>
+                                                <FieldValueMenu
+                                                  fieldName={row.key}
+                                                  knownSchemaFields={knownSchemaFields}
+                                                  isOcsf={isOcsf}
+                                                  value={row.value}
+                                                  displayValue={truncatedValue}
+                                                  onAddToQuery={onAddToQuery}
+                                                  onSetQuery={onSetQuery}
+                                                  query={query}
+                                                  highlightKeywords={keywordsForField(highlightTerms, row.key, presentKeys)}
+                                                  className="text-str"
+                                                  notebookActive={notebookActive}
+                                                  onAddToNotebook={onAddToNotebook}
+                                                  eventTimestamp={rowEventTimestamp}
+                                                />
+                                                {shouldTruncate && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                      e.stopPropagation();
+                                                      setExpandedDetailValues((prev) => new Set(prev).add(detailKey));
+                                                    }}
+                                                    className="ml-1 inline-flex items-center px-1 rounded-sm align-baseline whitespace-nowrap text-muted-foreground hover:text-primary hover:bg-foreground/10 cursor-pointer"
+                                                    title="Show full value"
+                                                  >
+                                                    …
+                                                  </button>
+                                                )}
+                                              </>
+                                            );
+                                          })()}
                                         </div>
                                       </div>
                                     );
@@ -2497,7 +2604,7 @@ function RawView({
                                 className={accent ? 'text-primary font-semibold' : 'text-str'}
                                 notebookActive={notebookActive}
                                 onAddToNotebook={onAddToNotebook}
-                                eventTimestamp={result.timestamp}
+                                eventTimestamp={rowEventTimestamp}
                               />
                             </span>
                           </span>

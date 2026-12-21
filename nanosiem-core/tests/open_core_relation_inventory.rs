@@ -565,6 +565,35 @@ fn temporary_relations(direct_sql_literals: &[LiteralSource]) -> BTreeMap<PathBu
     by_file
 }
 
+/// Optional PostgreSQL contrib extensions whose presence the same file checks
+/// explicitly via `pg_extension` in a direct `sqlx` query before reading their
+/// view (for example `pg_stat_statements` in `db/slow_query.rs`).
+///
+/// Only literals handed straight to `sqlx` count (with SQL comments removed),
+/// scoped per file, and the live check also requires the relation to be in
+/// PostgreSQL's `pg_catalog.pg_available_extensions` and absent from migration
+/// `candidates` so an application table can never be exempted.
+fn extension_guarded_relations(
+    direct_sql_literals: &[LiteralSource],
+) -> BTreeMap<PathBuf, BTreeSet<String>> {
+    let probe = Regex::new(
+        r#"(?is)\bFROM\s+(?:(?:(?-i:"pg_catalog")|pg_catalog)\s*\.\s*)?(?:(?-i:"pg_extension")|pg_extension\b)(?:\s+(?:AS\s+)?[a-z_][a-z0-9_]*)?\s+WHERE\s+(?:[a-z_][a-z0-9_]*\s*\.\s*)?extname\s*=\s*'([a-z_][a-z0-9_-]*)'"#,
+    )
+    .unwrap();
+    let comments = sql_comments();
+    let mut by_file: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for literal in direct_sql_literals {
+        let sql = comments.replace_all(&literal.value, " ");
+        for capture in probe.captures_iter(&sql) {
+            by_file
+                .entry(literal.path.clone())
+                .or_default()
+                .insert(capture[1].to_lowercase());
+        }
+    }
+    by_file
+}
+
 /// Normalizes a matched schema qualifier the way PostgreSQL resolves it:
 /// unquoted identifiers fold to lower case, quoted ones are exact.
 fn schema_name(raw: &str) -> String {
@@ -627,6 +656,7 @@ fn from_is_expression_syntax(sql_before: &str) -> bool {
 
 fn relation_references(
     candidates: &BTreeSet<String>,
+    available_extensions: &BTreeSet<String>,
     runtime_literals: Vec<LiteralSource>,
     direct_sql_literals: Vec<LiteralSource>,
 ) -> BTreeMap<String, BTreeSet<PathBuf>> {
@@ -651,6 +681,8 @@ fn relation_references(
     // (for example the `ON COMMIT DROP` slice table in content_bundle/store.rs).
     let temporary = temporary_relations(&direct_sql_literals);
     let no_temporary = BTreeSet::new();
+    let extension_guarded = extension_guarded_relations(&direct_sql_literals);
+    let no_extension_guarded = BTreeSet::new();
     let mut references: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
 
     for (literal, allow_unknown) in runtime_literals
@@ -668,6 +700,9 @@ fn relation_references(
             .map(|capture| capture[1].to_lowercase())
             .collect();
         let file_temporary = temporary.get(&literal.path).unwrap_or(&no_temporary);
+        let file_extension_guarded = extension_guarded
+            .get(&literal.path)
+            .unwrap_or(&no_extension_guarded);
         for capture in relation.captures_iter(&sql) {
             let matched = capture.get(0).expect("relation match has a span");
             if capture["operation"].eq_ignore_ascii_case("UPDATE")
@@ -704,8 +739,13 @@ fn relation_references(
             // An explicit `public.` qualifier names a permanent relation; a
             // temp table never lives in `public`, so it is never exempt.
             let session_local = schema.is_none() && file_temporary.contains(&name);
+            let optional_extension = schema.is_none()
+                && !candidates.contains(&name)
+                && available_extensions.contains(&name)
+                && file_extension_guarded.contains(&name);
             if ctes.contains(&name)
                 || session_local
+                || optional_extension
                 || (!allow_unknown && !candidates.contains(&name))
             {
                 continue;
@@ -719,10 +759,18 @@ fn relation_references(
     references
 }
 
-fn referenced_relations(workspace: &Path) -> BTreeMap<String, BTreeSet<PathBuf>> {
+fn referenced_relations(
+    workspace: &Path,
+    available_extensions: &BTreeSet<String>,
+) -> BTreeMap<String, BTreeSet<PathBuf>> {
     let candidates = relation_candidates(workspace);
     let (runtime_literals, direct_sql_literals) = runtime_literals(workspace);
-    relation_references(&candidates, runtime_literals, direct_sql_literals)
+    relation_references(
+        &candidates,
+        available_extensions,
+        runtime_literals,
+        direct_sql_literals,
+    )
 }
 
 fn admin_url() -> Option<String> {
@@ -782,6 +830,16 @@ async fn available_relations(pool: &PgPool) -> BTreeSet<String> {
     .collect()
 }
 
+async fn available_extensions(pool: &PgPool) -> BTreeSet<String> {
+    sqlx::query("SELECT name FROM pg_catalog.pg_available_extensions")
+        .fetch_all(pool)
+        .await
+        .expect("list available PostgreSQL extensions")
+        .into_iter()
+        .map(|row| row.get::<String, _>(0).to_lowercase())
+        .collect()
+}
+
 #[tokio::test]
 async fn open_runtime_only_references_fresh_open_relations() {
     let Some(admin_url) = admin_url() else {
@@ -807,7 +865,8 @@ async fn open_runtime_only_references_fresh_open_relations() {
     std::env::remove_var("NANOSIEM_MIGRATION_MODE");
 
     let schema = available_relations(&pool).await;
-    let references = referenced_relations(workspace);
+    let extensions = available_extensions(&pool).await;
+    let references = referenced_relations(workspace, &extensions);
     let missing: Vec<_> = references
         .iter()
         .filter(|(relation, _)| !schema.contains(*relation))
@@ -856,11 +915,21 @@ fn scan(
     runtime: Vec<LiteralSource>,
     direct: Vec<LiteralSource>,
 ) -> BTreeMap<String, BTreeSet<PathBuf>> {
+    scan_with_extensions(candidates, &[], runtime, direct)
+}
+
+fn scan_with_extensions(
+    candidates: &[&str],
+    extensions: &[&str],
+    runtime: Vec<LiteralSource>,
+    direct: Vec<LiteralSource>,
+) -> BTreeMap<String, BTreeSet<PathBuf>> {
     let candidates = candidates.iter().map(|name| name.to_string()).collect();
+    let extensions = extensions.iter().map(|name| name.to_string()).collect();
     // `runtime_literals` is a superset of the direct sqlx literals, as in
     // `collect_items`.
     let runtime = runtime.into_iter().chain(direct.iter().cloned()).collect();
-    relation_references(&candidates, runtime, direct)
+    relation_references(&candidates, &extensions, runtime, direct)
 }
 
 #[test]
@@ -1037,4 +1106,137 @@ fn expression_from_does_not_hide_a_real_from_clause() {
         vec![sql("a.rs", "SELECT EXTRACT(EPOCH FROM created_at) FROM missing_table")],
     );
     assert!(references.contains_key("missing_table"), "{references:?}");
+}
+
+#[test]
+fn pg_extension_guarded_available_extension_is_exempt_in_same_file() {
+    for probe in [
+        "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')",
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_stat_statements')",
+        "SELECT 1 FROM \"pg_catalog\".\"pg_extension\" e WHERE e.extname = 'pg_stat_statements'",
+    ] {
+        let references = scan_with_extensions(
+            &[],
+            &["pg_stat_statements"],
+            vec![],
+            vec![
+                sql("slow_query.rs", probe),
+                sql("slow_query.rs", "SELECT query FROM pg_stat_statements LIMIT 10"),
+            ],
+        );
+        assert!(
+            !references.contains_key("pg_stat_statements"),
+            "{probe}: {references:?}"
+        );
+    }
+}
+
+#[test]
+fn pg_extension_guard_in_another_file_does_not_exempt_unguarded_file() {
+    let references = scan_with_extensions(
+        &[],
+        &["pg_stat_statements"],
+        vec![],
+        vec![
+            sql(
+                "slow_query.rs",
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')",
+            ),
+            sql("slow_query.rs", "SELECT query FROM pg_stat_statements"),
+            sql("other.rs", "SELECT query FROM pg_stat_statements"),
+        ],
+    );
+    assert_eq!(
+        references.get("pg_stat_statements"),
+        Some(&BTreeSet::from([PathBuf::from("other.rs")])),
+        "an unguarded file must still be checked against the fresh schema"
+    );
+}
+
+#[test]
+fn pg_extension_guard_never_exempts_unavailable_or_application_table() {
+    // 1. Not in pg_available_extensions -> never exempt.
+    let references = scan_with_extensions(
+        &["custom_enrichments"],
+        &["pg_stat_statements"],
+        vec![],
+        vec![
+            sql(
+                "a.rs",
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'custom_enrichments')",
+            ),
+            sql("a.rs", "SELECT id FROM custom_enrichments"),
+        ],
+    );
+    assert!(references.contains_key("custom_enrichments"), "{references:?}");
+
+    // 2. Even if an application table in migrations happened to share an extension name,
+    //    `!candidates.contains(&name)` ensures it is still checked against the fresh open schema.
+    let collision = scan_with_extensions(
+        &["pg_stat_statements"],
+        &["pg_stat_statements"],
+        vec![],
+        vec![
+            sql(
+                "a.rs",
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')",
+            ),
+            sql("a.rs", "SELECT id FROM pg_stat_statements"),
+        ],
+    );
+    assert!(collision.contains_key("pg_stat_statements"), "{collision:?}");
+}
+
+#[test]
+fn pg_extension_guard_does_not_exempt_public_qualified_reference() {
+    let references = scan_with_extensions(
+        &[],
+        &["pg_stat_statements"],
+        vec![],
+        vec![
+            sql(
+                "slow_query.rs",
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')",
+            ),
+            sql("slow_query.rs", "SELECT query FROM public.pg_stat_statements"),
+        ],
+    );
+    assert!(references.contains_key("pg_stat_statements"), "{references:?}");
+}
+
+#[test]
+fn prose_comments_and_negated_checks_do_not_create_extension_exemptions() {
+    let references = scan_with_extensions(
+        &[],
+        &["pg_stat_statements"],
+        vec![sql(
+            "a.rs",
+            "FROM pg_extension WHERE extname = 'pg_stat_statements' is required",
+        )],
+        vec![
+            sql(
+                "a.rs",
+                "-- SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements'\n\
+                 SELECT 1 FROM pg_extension WHERE extname <> 'pg_stat_statements'",
+            ),
+            sql(
+                "a.rs",
+                "SELECT 1 FROM pg_extension WHERE NOT (extname = 'pg_stat_statements')",
+            ),
+            sql(
+                "a.rs",
+                "SELECT 1 FROM pg_extension WHERE NOT extname = 'pg_stat_statements'",
+            ),
+            sql(
+                "a.rs",
+                "SELECT 1 FROM pg_extension WHERE extname <> 'other' OR extname = 'pg_stat_statements'",
+            ),
+            sql(
+                "a.rs",
+                "SELECT 1 FROM \"PG_CATALOG\".\"pg_extension\" WHERE extname = 'pg_stat_statements'",
+            ),
+            sql("a.rs", "SELECT query FROM pg_stat_statements"),
+        ],
+    );
+    assert!(references.contains_key("pg_stat_statements"), "{references:?}");
 }

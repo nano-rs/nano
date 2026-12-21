@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { getAccessToken } from './auth-token.ts';
+import { getAccessToken, isCookieOnlySession } from './auth-token.ts';
 import { sessionCredentials } from './session-credentials.ts';
 
 /** Only authentication / bootstrap routes may be sent without a bearer.
@@ -30,7 +30,8 @@ export async function authenticatedFetch(
   const isPasswordChange =
     endpoint === '/api/auth/password' &&
     (options.method ?? 'GET').toUpperCase() === 'PUT';
-  const token = anonymous ? getAccessToken() : await sessionCredentials.credential();
+  const cookieSession = !anonymous && isCookieOnlySession();
+  const token = anonymous || cookieSession ? getAccessToken() : await sessionCredentials.credential();
   const send = (credential: string | null) => {
     assertCurrent();
     options.signal?.throwIfAborted();
@@ -42,6 +43,11 @@ export async function authenticatedFetch(
   assertCurrent();
   if (response.status === 401 && !anonymous && !isPasswordChange) {
     await response.body?.cancel();
+    if (cookieSession) {
+      // Enclave HttpOnly-cookie pivot sessions have no refresh token; 401 means
+      // the TTL expired or the Customer Admin kill-switch revoked the grant.
+      throw sessionCredentials.expire();
+    }
     const fresh = await sessionCredentials.credential(token ?? undefined);
     response = await send(fresh);
     assertCurrent();

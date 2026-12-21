@@ -616,6 +616,10 @@ export interface ForgeSynthResponse {
   verification: ForgeVerificationReport;
   parser_vrl: string;
   parser_yaml: string;
+  /** Declarative Easy Mode IR returned by synthesis for visual/recipe editing. */
+  ir?: ForgeParserIr | null;
+  /** Concise human-readable Recipe YAML matching `ir`. */
+  recipe_yaml?: string | null;
   vrl_code?: string | null;
   log_source_activated?: boolean;
   log_source_id?: string | null;
@@ -712,6 +716,195 @@ export interface ForgeProfilesSyncResponse extends ForgeProfilesListResponse {
   synced_nodes: string[];
   failed_nodes: NodeSyncFailure[];
   sync_complete: boolean;
+}
+
+export type ForgeHostPortPart = 'host' | 'port';
+export type ForgeHashAlgo = 'md5' | 'sha1' | 'sha256' | 'sha512';
+
+export type ForgeTransformOp =
+  | { op: 'path'; segments: string[] }
+  | { op: 'coalesce'; paths: string[][] }
+  | { op: 'constant'; value: unknown }
+  | { op: 'lowercase'; input: ForgeTransformOp }
+  | { op: 'uppercase'; input: ForgeTransformOp }
+  | { op: 'to_int'; input: ForgeTransformOp }
+  | { op: 'to_float'; input: ForgeTransformOp }
+  | { op: 'to_bool'; input: ForgeTransformOp }
+  | { op: 'to_string'; input: ForgeTransformOp }
+  | { op: 'wrap_array'; input: ForgeTransformOp }
+  | { op: 'split_host_port'; input: ForgeTransformOp; part: ForgeHostPortPart }
+  | { op: 'split_index'; input: ForgeTransformOp; delim: string; index: number }
+  | { op: 'basename'; input: ForgeTransformOp }
+  | { op: 'regex_extract'; input: ForgeTransformOp; pattern: string; group: string }
+  | { op: 'parse_timestamp'; input: ForgeTransformOp; format_hint?: string | null }
+  | { op: 'kv_hash_extract'; input: ForgeTransformOp; algo: ForgeHashAlgo }
+  | { op: 'enum_map'; input: ForgeTransformOp; table: Record<string, unknown>; default: unknown }
+  | { op: 'ip_guard'; input: ForgeTransformOp }
+  | { op: 'hostname_guard'; input: ForgeTransformOp }
+  | { op: 'hash_entry_array'; input: ForgeTransformOp; algo: ForgeHashAlgo }
+  | { op: 'concat'; parts: ForgeTransformOp[]; separator?: string }
+  | { op: 'object'; fields: Record<string, ForgeTransformOp> }
+  | { op: 'object_array'; fields: Record<string, ForgeTransformOp> }
+  | {
+      op: 'kv_array_lookup';
+      array_path: string[];
+      key_field: string;
+      key_value: string;
+      value_field: string;
+    };
+
+export interface ForgeFieldBinding {
+  target_path: string;
+  transform: ForgeTransformOp;
+  omit_if_empty?: boolean;
+}
+
+export type ForgeActivityRule =
+  | { kind: 'constant'; activity_id: number; activity_name: string }
+  | {
+      kind: 'mapped';
+      source: ForgeTransformOp;
+      cases: Record<string, [number, string]>;
+      default_id: number;
+      default_name: string;
+    };
+
+export interface ForgeStatusRule {
+  source: ForgeTransformOp;
+  failure_values?: string[];
+  success_values?: string[];
+  emit_disposition?: boolean;
+}
+
+export interface ForgeNamedRegexRule {
+  name: string;
+  pattern: string;
+}
+
+export interface ForgeFramingSpec {
+  envelope: ForgeEnvelopeKind;
+  format: { kind: 'csv'; headers: string[] } | { kind: string };
+  regex_templates?: ForgeNamedRegexRule[];
+}
+
+export type ForgeBranchMatch =
+  | { kind: 'equals'; value: string; field_path?: string[] | null }
+  | { kind: 'equals_any'; values: string[]; field_path?: string[] | null }
+  | { kind: 'starts_with'; prefix: string; field_path?: string[] | null }
+  | { kind: 'regex_match'; pattern: string; field_path?: string[] | null };
+
+export interface ForgeBranchSpec {
+  name: string;
+  match_values?: string[];
+  match_conditions?: ForgeBranchMatch[];
+  class_uid: number;
+  class_name: string;
+  category_uid: number;
+  category_name: string;
+  activity: ForgeActivityRule;
+  time?: ForgeTransformOp | null;
+  status?: ForgeStatusRule | null;
+  severity_source?: ForgeTransformOp | null;
+  bindings: ForgeFieldBinding[];
+  explicit_profiles?: string[];
+}
+
+export interface ForgeRouterSpec {
+  discriminator_path?: string[] | null;
+  branches: ForgeBranchSpec[];
+}
+
+export interface ForgeGoldenSample {
+  raw: string;
+  expect_class_uid: number;
+  expect_activity_id?: number | null;
+}
+
+export interface ForgeParserIr {
+  parser_name: string;
+  source_type: string;
+  vendor_name: string;
+  product_name: string;
+  ocsf_version: string;
+  framing: ForgeFramingSpec;
+  router: ForgeRouterSpec;
+  golden_samples?: ForgeGoldenSample[];
+}
+
+export interface OcsfNormalizeReport {
+  derived_fields: string[];
+  cast_fields: string[];
+  spilled_to_unmapped: string[];
+  dropped_sentinels: string[];
+  added_profiles: string[];
+}
+
+export interface ForgeCompileIrRequest {
+  ir?: ForgeParserIr | null;
+  recipe_yaml?: string | null;
+  samples?: string[];
+  ocsf_auto_normalize?: boolean;
+  min_entity_coverage?: number | null;
+}
+
+export interface ForgeCompileIrPreview {
+  raw: string;
+  ocsf: Record<string, unknown> | null;
+  normalization: OcsfNormalizeReport | null;
+  error: string | null;
+}
+
+export interface ForgeCompileIrResponse {
+  ir: ForgeParserIr;
+  recipe_yaml: string;
+  parser_vrl: string;
+  parser_yaml: string;
+  ocsf_auto_normalize: boolean;
+  ocsf_version: string;
+  verification: ForgeVerificationReport | null;
+  previews: ForgeCompileIrPreview[];
+}
+
+export interface ForgeSchemaActivity {
+  id: number;
+  name: string;
+}
+
+export interface ForgeSchemaClassSummary {
+  class_uid: number;
+  class_name: string;
+  category_uid: number;
+  category_name: string;
+  activities: ForgeSchemaActivity[];
+}
+
+export interface ForgeSchemaCatalogResponse {
+  ocsf_version: string;
+  classes: ForgeSchemaClassSummary[];
+  envelopes: string[];
+  formats: string[];
+  transforms: string[];
+}
+
+export interface ForgeSchemaFieldInfo {
+  path: string;
+  type_name: string;
+  requirement: string;
+  is_array: boolean;
+  profiles: string[];
+  sibling?: string | null;
+  enum_values?: Record<string, string> | null;
+}
+
+export interface ForgeClassSchemaResponse {
+  ocsf_version: string;
+  class_uid: number;
+  class_name: string;
+  category_uid: number;
+  category_name: string;
+  activities: ForgeSchemaActivity[];
+  required_attributes: string[];
+  fields: ForgeSchemaFieldInfo[];
 }
 
 /** Format a proposal trigger kind into a concise human label. */
@@ -922,6 +1115,28 @@ export class ParsersForgeApi {
       method: 'POST',
       body: JSON.stringify(req),
     });
+  }
+
+  async compileIr(req: ForgeCompileIrRequest): Promise<ForgeCompileIrResponse> {
+    const payload: ForgeCompileIrRequest = {
+      ...(req.ir !== undefined && req.ir !== null ? { ir: req.ir } : {}),
+      ...(req.recipe_yaml !== undefined && req.recipe_yaml !== null ? { recipe_yaml: req.recipe_yaml } : {}),
+      ...(req.samples !== undefined ? { samples: req.samples } : {}),
+      ...(req.ocsf_auto_normalize !== undefined ? { ocsf_auto_normalize: req.ocsf_auto_normalize } : {}),
+      ...(req.min_entity_coverage !== undefined ? { min_entity_coverage: req.min_entity_coverage } : {}),
+    };
+    return this.request('/api/parsers/forge/compile-ir', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async schemaCatalog(): Promise<ForgeSchemaCatalogResponse> {
+    return this.request('/api/parsers/forge/schema');
+  }
+
+  async classSchema(classUid: number): Promise<ForgeClassSchemaResponse> {
+    return this.request(`/api/parsers/forge/schema?class_uid=${encodeURIComponent(String(classUid))}`);
   }
 
   async synth(req: ForgeSynthRequest): Promise<ForgeSynthResponse> {

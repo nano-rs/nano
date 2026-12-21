@@ -99,6 +99,9 @@ mod direct_ocsf;
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum HTTP request body size on `/internal/*` control-plane routes (2 MiB; P0-2).
 pub const MAX_INTERNAL_CONTROL_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum HTTP request body size on `POST /internal/wal/ingest-batch` (20 MiB to accept up to
+/// 16 MiB base64-encoded Durable Object WAL flush envelopes).
+pub const MAX_INTERNAL_WAL_INGEST_BODY_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum raw byte length of a single sample submitted to `/internal/parsers/forge/*` (64 KiB; P1-3).
 pub const MAX_FORGE_SAMPLE_BYTES: usize = 64 * 1024;
 /// Maximum cumulative byte length across all samples in one `/internal/parsers/forge/*` request (1 MiB; P1-3).
@@ -305,6 +308,68 @@ pub type RetentionUpdateHandler =
 /// behind `NANO_INTERNAL_CONTROL_TOKEN`.
 pub type RetentionRunHandler =
     Arc<dyn Fn(Option<u32>) -> anyhow::Result<serde_json::Value> + Send + Sync>;
+
+/// Synchronous force-flush callback mounted for `POST /internal/wal/ingest-batch` so Durable
+/// Object WAL flush requests only receive HTTP 200 OK AFTER newly ingested events are sealed,
+/// uploaded + HEAD-verified in object storage (R2/S3/RustFS), and registered in the segment catalog.
+pub type WalFlushNowHandler = Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::storage::MultiVmFlushReport, String>,
+                    > + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
+/// O(1) lock-free probe returning the flusher's current monotonic segment commit generation
+/// (`MultiVmIngestFlusher::commit_generation`), captured before pushing new WAL batches so
+/// `POST /internal/wal/ingest-batch` can verify segments already committed by a racing background
+/// flusher without returning false `wal_flush_unverified` errors or duplicating events.
+pub type WalCommitGenProbe = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Request envelope for `POST /internal/wal/ingest-batch` sent by the Cloudflare Durable Object
+/// WAL flusher to commit buffered ingest batches into `nano-spool` + object storage + catalog.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WalIngestBatchRequest {
+    pub enclave_id: String,
+    #[serde(default)]
+    pub slug: Option<String>,
+    pub batches: Vec<WalIngestBatchItem>,
+}
+
+/// One buffered ingest batch inside [`WalIngestBatchRequest`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct WalIngestBatchItem {
+    pub seq: u64,
+    pub batch_id: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub content_encoding: Option<String>,
+    #[serde(default)]
+    pub source_type: Option<String>,
+    #[serde(alias = "payload_b64")]
+    pub payload_base64: String,
+}
+
+/// Verified durability commit acknowledgement returned by `POST /internal/wal/ingest-batch`
+/// strictly AFTER object-store upload + segment catalog registration succeed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalIngestBatchResponse {
+    pub committed: bool,
+    pub segment_id: String,
+    pub acked_seqs: Vec<u64>,
+    pub r2_key: String,
+    pub sha256: String,
+    pub events_committed: usize,
+    pub event_count: usize,
+    pub bytes_written: u64,
+    pub segments: Vec<crate::storage::FlushedSegmentReceipt>,
+}
 
 /// Request body for `POST /internal/storage/gdpr/erase` (R2 B1): one physical right-to-erasure
 /// request for one tenant.
@@ -1266,6 +1331,21 @@ pub struct IngestServerConfig {
     /// Optional immediate retention run handler mounted at `POST /internal/storage/retention/run`
     /// behind `NANO_INTERNAL_CONTROL_TOKEN`.
     pub retention_run_handler: Option<RetentionRunHandler>,
+    /// Optional synchronous force-flush callback mounted at `POST /internal/wal/ingest-batch`
+    /// (wired in Multi-VM `NodeRole::Ingest` to `MultiVmIngestFlusher::flush_ready(true)`).
+    /// Fails closed with HTTP 503 when unset so DO-WAL batches are never acknowledged without
+    /// verified durable object-store + catalog commit.
+    pub wal_flush_handler: Option<WalFlushNowHandler>,
+    /// Optional O(1) commit generation probe paired with `wal_flush_handler` (wired in Multi-VM
+    /// `NodeRole::Ingest` to `MultiVmIngestFlusher::commit_generation`). When unset, falls back
+    /// to the last commit generation observed by [`WalBatchLedger`].
+    pub wal_commit_gen_probe: Option<WalCommitGenProbe>,
+    /// Optional pinned enclave ID enforced fail-closed (HTTP 403) on
+    /// `POST /internal/wal/ingest-batch` (falls back to `NANO_ENCLAVE_ID` env var when `None`).
+    pub wal_enclave_id: Option<String>,
+    /// Optional cold-tier object key prefix combined with flushed segment keys on
+    /// `POST /internal/wal/ingest-batch` (falls back to `NANO_COLD_TIER_PREFIX` env var when `None`).
+    pub wal_cold_tier_prefix: Option<String>,
     /// Optional shared dynamic ingest token store updated by `POST /internal/ingest/tokens` (NAN-6079).
     pub dynamic_tokens: Option<Arc<DynamicIngestTokenStore>>,
     /// Optional shared atomic ingestion pause gate controlled by `POST /internal/ingest/pause` (NAN-6079).
@@ -1420,6 +1500,13 @@ impl std::fmt::Debug for IngestServerConfig {
                 "has_retention_run_handler",
                 &self.retention_run_handler.is_some(),
             )
+            .field("has_wal_flush_handler", &self.wal_flush_handler.is_some())
+            .field(
+                "has_wal_commit_gen_probe",
+                &self.wal_commit_gen_probe.is_some(),
+            )
+            .field("wal_enclave_id", &self.wal_enclave_id)
+            .field("wal_cold_tier_prefix", &self.wal_cold_tier_prefix)
             .field("has_dynamic_tokens", &self.dynamic_tokens.is_some())
             .field("has_pause_gate", &self.pause_gate.is_some())
             .field("syslog_udp_addr", &self.syslog_udp_addr)
@@ -1636,6 +1723,10 @@ impl Default for IngestServerConfig {
             gdpr_erase_handler: None,
             retention_update_handler: None,
             retention_run_handler: None,
+            wal_flush_handler: None,
+            wal_commit_gen_probe: None,
+            wal_enclave_id: None,
+            wal_cold_tier_prefix: None,
             dynamic_tokens: None,
             pause_gate: None,
             syslog_udp_addr: None,
@@ -3462,6 +3553,12 @@ pub(crate) struct ServerState {
     gdpr_erase_handler: Option<GdprEraseHandler>,
     retention_update_handler: Option<RetentionUpdateHandler>,
     retention_run_handler: Option<RetentionRunHandler>,
+    wal_flush_handler: Option<WalFlushNowHandler>,
+    wal_commit_gen_probe: Option<WalCommitGenProbe>,
+    wal_enclave_id: Option<String>,
+    wal_cold_tier_prefix: Option<String>,
+    wal_batch_ledger: Arc<WalBatchLedger>,
+    wal_flush_mutex: Arc<tokio::sync::Mutex<()>>,
     reparse_permits: Arc<Semaphore>,
     ingest_latency: Arc<IngestLatencyHistogram>,
     sink_error_events: Arc<AtomicU64>,
@@ -3577,9 +3674,9 @@ impl ServerState {
     /// 1. If authenticated via a tenant-bound [`DynamicIngestToken`] (`bound_tenant_id = Some(t)`),
     ///    ALWAYS enforce `t` and fail closed (`Err(())` -> HTTP `403 Forbidden`) when a caller
     ///    passes a mismatching `X-Tenant-Id` header attempting cross-tenant spoofing.
-    /// 2. If authenticated via [`IngestPrincipal::StaticKey`], default to [`DEFAULT_TENANT_ID`]
-    ///    unless either explicit internal-control token auth succeeded OR
-    ///    `NANO_ALLOW_STATIC_KEY_TENANT_HEADER=true` (`allow_static_key_tenant_header`).
+    /// 2. If authenticated via [`IngestPrincipal::StaticKey`], default to `NANO_ENCLAVE_ID` ->
+    ///    `NANO_TENANT_ID` -> [`DEFAULT_TENANT_ID`] unless either explicit internal-control token
+    ///    auth succeeded OR `NANO_ALLOW_STATIC_KEY_TENANT_HEADER=true` (`allow_static_key_tenant_header`).
     /// 3. Otherwise (unscoped dynamic or explicit unauthenticated test mode), honor `X-Tenant-Id`
     ///    ONLY when `trusted_internal` (`authorize_internal`) succeeded.
     fn resolve_ingest_tenant(
@@ -3598,11 +3695,11 @@ impl ServerState {
                         return Err(());
                     };
                     let trimmed = val_str.trim();
-                    if !trimmed.is_empty() && trimmed != bound.as_str() {
+                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(bound.as_str()) {
                         return Err(());
                     }
                 }
-                Ok(bound.clone())
+                Ok(bound.trim().to_ascii_lowercase())
             }
             IngestPrincipal::StaticKey => {
                 let explicit_internal = self.internal_control_token.is_some() && trusted_internal;
@@ -3636,6 +3733,36 @@ impl ServerState {
             self.internal_control_token.as_deref(),
             self.allow_unauthenticated_internal,
         )
+    }
+
+    /// Fail-closed internal control auth for `POST /internal/wal/ingest-batch`:
+    /// accepts `X-Nano-Internal-Token` (via [`Self::authorize_internal`]) OR
+    /// `Authorization: Bearer <NANO_INTERNAL_CONTROL_TOKEN>` in constant time.
+    /// Fails closed whenever `internal_control_token` is unset unless
+    /// `allow_unauthenticated_internal` is explicitly `true`.
+    #[inline]
+    fn authorize_wal_internal(&self, headers: &HeaderMap) -> bool {
+        if self.authorize_internal(headers) {
+            return true;
+        }
+        let Some(expected) = self.internal_control_token.as_deref() else {
+            return false;
+        };
+        if let Some(auth) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            let trimmed = auth.trim();
+            if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace) {
+                if scheme.eq_ignore_ascii_case("bearer") {
+                    let tok = rest.trim();
+                    if !tok.is_empty() && constant_time_eq(tok.as_bytes(), expected.as_bytes()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Narrow-scope auth for `POST /internal/entity-directory/fdr-lookups` (P1-12):
@@ -4973,6 +5100,18 @@ async fn require_internal_control_auth(
     next.run(req).await
 }
 
+async fn require_internal_wal_auth(
+    State(state): State<ServerState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !state.authorize_wal_internal(req.headers()) {
+        return internal_unauthorized_response().into_response();
+    }
+    next.run(req).await
+}
+
 async fn require_fdr_lookups_auth(
     State(state): State<ServerState>,
     req: axum::extract::Request,
@@ -5350,6 +5489,18 @@ fn build_router_with_config_inner(
         gdpr_erase_handler: config.gdpr_erase_handler,
         retention_update_handler: config.retention_update_handler,
         retention_run_handler: config.retention_run_handler,
+        wal_flush_handler: config.wal_flush_handler,
+        wal_commit_gen_probe: config.wal_commit_gen_probe,
+        wal_enclave_id: config
+            .wal_enclave_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        wal_cold_tier_prefix: config
+            .wal_cold_tier_prefix
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        wal_batch_ledger: Arc::new(WalBatchLedger::default()),
+        wal_flush_mutex: Arc::new(tokio::sync::Mutex::new(())),
         reparse_permits: Arc::new(Semaphore::new(1)),
         ingest_latency: Arc::new(IngestLatencyHistogram::default()),
         sink_error_events: Arc::new(AtomicU64::new(0)),
@@ -5585,10 +5736,26 @@ fn build_router_with_config_inner(
         ))
         .layer(DefaultBodyLimit::max(MAX_FDR_LOOKUPS_DECOMPRESSED_BYTES));
 
+    // Durable Object WAL batch ingest endpoint (`POST /internal/wal/ingest-batch`):
+    // accepts up to 20 MiB JSON envelopes (16 MiB base64-encoded batches + envelope overhead)
+    // behind fail-closed internal control auth (`Authorization: Bearer` or `X-Nano-Internal-Token`)
+    // and only returns 200 OK after verified durable object-store + catalog flush.
+    let wal_ingest_internal_router = Router::new()
+        .route(
+            "/internal/wal/ingest-batch",
+            post(handle_internal_wal_ingest_batch),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_internal_wal_auth,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_INTERNAL_WAL_INGEST_BODY_BYTES));
+
     ingest_router
         .merge(probe_router)
         .merge(internal_router)
         .merge(fdr_lookups_internal_router)
+        .merge(wal_ingest_internal_router)
         .merge(vector_native_internal_router)
         .with_state(state)
 }
@@ -8397,10 +8564,14 @@ async fn handle_forge_status(
         .forge
         .list_tracked_parsers()
         .into_iter()
-        .filter(|p| tenant_filter.is_none_or(|t| p.tenant_id == t))
+        .filter(|p| {
+            tenant_filter.is_none_or(|t| p.tenant_id.eq_ignore_ascii_case(t))
+        })
         .map(|mut p| {
-            let loaded =
-                active_auto_keys.contains(&(p.tenant_id.clone(), p.parser_name.to_ascii_lowercase()));
+            let loaded = active_auto_keys.contains(&(
+                p.tenant_id.trim().to_ascii_lowercase(),
+                p.parser_name.to_ascii_lowercase(),
+            ));
             p.loaded_in_registry = Some(loaded);
             p
         })
@@ -8958,7 +9129,8 @@ async fn handle_tier0_get_signals(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        resp.signals.retain(|sig| sig.tenant_id == req_tid);
+        resp.signals
+            .retain(|sig| sig.tenant_id.eq_ignore_ascii_case(req_tid));
     }
     (
         StatusCode::OK,
@@ -9758,6 +9930,1600 @@ async fn handle_internal_entity_directory_fdr_lookups(
             )
         }
     }
+}
+
+#[inline]
+fn is_valid_wal_enclave_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && !id
+            .bytes()
+            .any(|b| b == b'/' || b == b'\\' || b <= 0x20 || b == 0x7f)
+}
+
+#[inline]
+fn is_json_media_type(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else {
+        return false;
+    };
+    let media = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    media == "application/json"
+        || media == "text/json"
+        || media == "application/x-ndjson"
+        || media == "application/ndjson"
+        || media.ends_with("+json")
+}
+
+fn parse_wal_content_encoding(raw: Option<&str>) -> Result<HttpContentEncoding, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(HttpContentEncoding::Identity);
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "identity" => Ok(HttpContentEncoding::Identity),
+        "gzip" | "x-gzip" => Ok(HttpContentEncoding::Gzip),
+        "zstd" => Ok(HttpContentEncoding::Zstd),
+        other => Err(format!("unsupported WAL batch content_encoding '{other}'")),
+    }
+}
+
+fn extract_query_param_from_endpoint(endpoint: &str, keys: &[&str]) -> Option<String> {
+    let (_, query) = endpoint.split_once('?')?;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if keys.iter().any(|wanted| k.eq_ignore_ascii_case(wanted)) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_wal_committed_r2_key(
+    enclave_id: &str,
+    cold_tier_prefix: Option<&str>,
+    primary_object_key: &str,
+) -> String {
+    let required_prefix = format!("enclaves/{enclave_id}/");
+    let key = primary_object_key.trim().trim_start_matches('/');
+    if key.starts_with(&required_prefix) {
+        return key.to_string();
+    }
+    if let Some(raw_pfx) = cold_tier_prefix {
+        let pfx = raw_pfx.trim().trim_matches('/');
+        if !pfx.is_empty() {
+            let combined = if key.starts_with(&format!("{pfx}/")) {
+                key.to_string()
+            } else if key.is_empty() {
+                pfx.to_string()
+            } else {
+                format!("{pfx}/{key}")
+            };
+            if combined.starts_with(&required_prefix) {
+                return combined;
+            }
+        }
+    }
+    format!("{required_prefix}{key}")
+}
+
+fn wal_error_response(
+    status: StatusCode,
+    code: &'static str,
+    message: impl Into<String>,
+) -> axum::response::Response {
+    (
+        status,
+        Json(serde_json::json!({
+            "error": code,
+            "message": message.into(),
+        })),
+    )
+        .into_response()
+}
+
+/// Default bounded capacity for [`WalBatchLedger`] (`(enclave_id, batch_id)` entries).
+const DEFAULT_WAL_BATCH_LEDGER_MAX_ENTRIES: usize = 100_000;
+/// Default TTL for `Committed` entries in [`WalBatchLedger`].
+/// `PendingCommit` entries NEVER expire via TTL or LRU eviction while in-process so a batch
+/// already pushed into the spool buffer / retry queue is NEVER pushed a second time.
+const DEFAULT_WAL_BATCH_LEDGER_COMMITTED_TTL: Duration = Duration::from_secs(3600);
+
+/// Immutable verified commit receipt recorded for a durably flushed WAL batch.
+#[derive(Debug, Clone)]
+pub(crate) struct WalCommitReceipt {
+    segment_id: String,
+    r2_key: String,
+    sha256: String,
+    bytes_written: u64,
+    segments: Vec<crate::storage::FlushedSegmentReceipt>,
+}
+
+#[derive(Debug, Clone)]
+enum WalBatchState {
+    /// Batch records HAVE been pushed to the sink / `MultiVmIngestFlusher` buffer and MUST NEVER
+    /// be pushed a second time. Retries wait for / trigger a flush of the already-buffered copy.
+    PendingCommit {
+        events: u64,
+        payload_sha256: [u8; 32],
+        commit_gen_before_push: u64,
+    },
+    /// Batch records have been durably committed to object storage + segment catalog and acked.
+    Committed {
+        events: u64,
+        receipt: Arc<WalCommitReceipt>,
+        payload_sha256: [u8; 32],
+        committed_at: Instant,
+    },
+}
+
+#[derive(Debug, Default)]
+struct WalBatchLedgerInner {
+    entries: HashMap<(String, String), WalBatchState>,
+    /// LRU order over `Committed` entries ONLY (`PendingCommit` entries are never placed here
+    /// and are never evicted by cache pressure).
+    committed_lru: BTreeMap<u64, (String, String)>,
+    next_lru_seq: u64,
+    last_observed_commit_gen: u64,
+}
+
+impl WalBatchLedgerInner {
+    fn purge_expired_committed(&mut self, now: Instant, ttl: Duration) {
+        while let Some((&seq, key)) = self.committed_lru.iter().next() {
+            let expired = match self.entries.get(key) {
+                Some(WalBatchState::Committed { committed_at, .. }) => {
+                    now.saturating_duration_since(*committed_at) >= ttl
+                }
+                _ => true,
+            };
+            if !expired {
+                break;
+            }
+            if let Some(removed_key) = self.committed_lru.remove(&seq) {
+                if matches!(
+                    self.entries.get(&removed_key),
+                    Some(WalBatchState::Committed { .. })
+                ) {
+                    self.entries.remove(&removed_key);
+                }
+            }
+        }
+    }
+
+    fn ensure_capacity_for_new(&mut self, needed_slots: usize, max_entries: usize) -> bool {
+        if needed_slots == 0 {
+            return true;
+        }
+        while self.entries.len().saturating_add(needed_slots) > max_entries {
+            let Some((&seq, _)) = self.committed_lru.iter().next() else {
+                return false;
+            };
+            if let Some(evicted_key) = self.committed_lru.remove(&seq) {
+                if matches!(
+                    self.entries.get(&evicted_key),
+                    Some(WalBatchState::Committed { .. })
+                ) {
+                    self.entries.remove(&evicted_key);
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Durable-in-process per-enclave WAL batch commit ledger tracking `(enclave_id, batch_id)`
+/// across `PendingCommit -> Committed` transitions with bounded LRU/TTL eviction for committed
+/// entries and strict payload SHA-256 conflict detection (`409 Conflict`).
+#[derive(Debug)]
+pub(crate) struct WalBatchLedger {
+    max_entries: usize,
+    committed_ttl: Duration,
+    inner: StdMutex<WalBatchLedgerInner>,
+}
+
+impl Default for WalBatchLedger {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_WAL_BATCH_LEDGER_MAX_ENTRIES,
+            DEFAULT_WAL_BATCH_LEDGER_COMMITTED_TTL,
+        )
+    }
+}
+
+#[derive(Debug)]
+struct PendingWalBatchRef {
+    batch_id: String,
+    events: u64,
+    commit_gen_before_push: u64,
+}
+
+#[derive(Debug)]
+struct WalBatchClassification {
+    already_pending: Vec<PendingWalBatchRef>,
+    new_indices: Vec<usize>,
+}
+
+#[derive(Debug)]
+enum WalLedgerClassifyError {
+    Conflict(String),
+    Full,
+}
+
+impl WalBatchLedger {
+    fn new(max_entries: usize, committed_ttl: Duration) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            committed_ttl,
+            inner: StdMutex::new(WalBatchLedgerInner::default()),
+        }
+    }
+
+    fn last_observed_commit_gen(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_observed_commit_gen
+    }
+
+    /// Classify every unique `(batch_id, payload_sha256)` in one request against the ledger:
+    /// - Rejects any `batch_id` whose `payload_sha256` differs from an existing `PendingCommit`
+    ///   or `Committed` entry (`409 Conflict`).
+    /// - Returns batches already `PendingCommit` (must NOT be pushed to sink again) and indices
+    ///   of genuinely new batches.
+    /// - Fails closed with `WalLedgerClassifyError::Full` if all `max_entries` slots are occupied
+    ///   by active `PendingCommit` entries (never evicts `PendingCommit`).
+    fn classify_batches(
+        &self,
+        enclave_id: &str,
+        batches: &[(String, [u8; 32])],
+    ) -> Result<WalBatchClassification, WalLedgerClassifyError> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.purge_expired_committed(now, self.committed_ttl);
+
+        let mut already_pending = Vec::new();
+        let mut new_indices = Vec::new();
+        for (idx, (batch_id, payload_sha256)) in batches.iter().enumerate() {
+            let key = (enclave_id.to_string(), batch_id.clone());
+            match inner.entries.get(&key) {
+                Some(WalBatchState::Committed {
+                    events,
+                    receipt,
+                    payload_sha256: existing_sha,
+                    ..
+                }) => {
+                    if existing_sha != payload_sha256 {
+                        return Err(WalLedgerClassifyError::Conflict(format!(
+                            "batch_id '{batch_id}' already committed with different payload"
+                        )));
+                    }
+                    tracing::debug!(
+                        enclave_id = %enclave_id,
+                        batch_id = %batch_id,
+                        events = *events,
+                        segment_id = %receipt.segment_id,
+                        r2_key = %receipt.r2_key,
+                        "replayed WAL batch already durably committed; skipping sink push"
+                    );
+                }
+                Some(WalBatchState::PendingCommit {
+                    events,
+                    payload_sha256: existing_sha,
+                    commit_gen_before_push,
+                }) => {
+                    if existing_sha != payload_sha256 {
+                        return Err(WalLedgerClassifyError::Conflict(format!(
+                            "batch_id '{batch_id}' already pending commit with different payload"
+                        )));
+                    }
+                    already_pending.push(PendingWalBatchRef {
+                        batch_id: batch_id.clone(),
+                        events: *events,
+                        commit_gen_before_push: *commit_gen_before_push,
+                    });
+                }
+                None => {
+                    new_indices.push(idx);
+                }
+            }
+        }
+
+        if !inner.ensure_capacity_for_new(new_indices.len(), self.max_entries) {
+            return Err(WalLedgerClassifyError::Full);
+        }
+
+        Ok(WalBatchClassification {
+            already_pending,
+            new_indices,
+        })
+    }
+
+    /// Record batches whose records have ALREADY been accepted by the downstream sink / flusher
+    /// buffer into state `PendingCommit` so retries never push duplicates.
+    fn record_pending(
+        &self,
+        enclave_id: &str,
+        items: &[(String, [u8; 32], u64)],
+        commit_gen_before_push: u64,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.purge_expired_committed(now, self.committed_ttl);
+        let _ = inner.ensure_capacity_for_new(items.len(), self.max_entries);
+        for (batch_id, payload_sha256, events) in items {
+            let key = (enclave_id.to_string(), batch_id.clone());
+            inner
+                .entries
+                .entry(key)
+                .or_insert(WalBatchState::PendingCommit {
+                    events: *events,
+                    payload_sha256: *payload_sha256,
+                    commit_gen_before_push,
+                });
+        }
+    }
+
+    /// Transition `PendingCommit` batches to `Committed` strictly AFTER durable flush
+    /// verification succeeds and record the observed flusher commit generation watermark.
+    fn mark_committed(
+        &self,
+        enclave_id: &str,
+        batch_ids: &[String],
+        receipt: Arc<WalCommitReceipt>,
+        observed_commit_gen: u64,
+    ) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.last_observed_commit_gen = inner.last_observed_commit_gen.max(observed_commit_gen);
+        for batch_id in batch_ids {
+            let key = (enclave_id.to_string(), batch_id.clone());
+            let transition = match inner.entries.get(&key) {
+                Some(WalBatchState::PendingCommit {
+                    events,
+                    payload_sha256,
+                    ..
+                }) => Some((*events, *payload_sha256)),
+                _ => None,
+            };
+            if let Some((events, payload_sha256)) = transition {
+                inner.next_lru_seq = inner.next_lru_seq.saturating_add(1);
+                let lru_seq = inner.next_lru_seq;
+                inner.entries.insert(
+                    key.clone(),
+                    WalBatchState::Committed {
+                        events,
+                        receipt: Arc::clone(&receipt),
+                        payload_sha256,
+                        committed_at: now,
+                    },
+                );
+                inner.committed_lru.insert(lru_seq, key);
+            }
+        }
+        inner.purge_expired_committed(now, self.committed_ttl);
+    }
+}
+
+fn build_verified_wal_commit_receipt(
+    enclave_id: &str,
+    cold_tier_prefix: Option<&str>,
+    primary: &crate::storage::FlushedSegmentReceipt,
+    segments: Vec<crate::storage::FlushedSegmentReceipt>,
+) -> Result<WalCommitReceipt, (StatusCode, &'static str, &'static str)> {
+    let seg_id = primary.segment_id.trim().to_string();
+    let norm_sha = primary.sha256.trim().to_ascii_lowercase();
+    let raw_obj_key = primary.object_key.trim();
+    if seg_id.is_empty()
+        || raw_obj_key.is_empty()
+        || crate::storage::validate_sha256_hex(&norm_sha).is_err()
+    {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "wal_flush_invalid_receipt",
+            "flushed segment receipt missing valid segment_id, object_key, or sha256",
+        ));
+    }
+    let r2_key = resolve_wal_committed_r2_key(enclave_id, cold_tier_prefix, raw_obj_key);
+    if r2_key
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || r2_key.contains('\\')
+        || r2_key.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "wal_flush_invalid_r2_key",
+            "resolved r2_key failed path safety validation",
+        ));
+    }
+    let bytes_written = segments
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.bytes));
+    Ok(WalCommitReceipt {
+        segment_id: seg_id,
+        r2_key,
+        sha256: norm_sha,
+        bytes_written,
+        segments,
+    })
+}
+
+/// Pure parsing + strict validation for one decoded Durable Object WAL batch without touching
+/// any sink, so poison batches are rejected with HTTP 400 before anything is written or flushed.
+#[allow(clippy::too_many_arguments)]
+fn parse_wal_batch_records(
+    registry: &ParserRegistry,
+    enclave_id: &str,
+    endpoint: &str,
+    content_type: Option<&str>,
+    source_type: Option<&str>,
+    body: &[u8],
+    ingest_time_ms: i64,
+    shard_id: u16,
+    max_records_per_request: usize,
+    max_body_bytes: usize,
+) -> Result<(Vec<OcsfRecord>, bool), (StatusCode, String)> {
+    let raw_path = endpoint.split('?').next().unwrap_or("").trim();
+    let norm_path = if raw_path.len() > 1 {
+        raw_path.trim_end_matches('/')
+    } else {
+        raw_path
+    };
+    let explicit_source = sanitize_untrusted_source_hint(
+        source_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        false,
+    );
+
+    match norm_path {
+        "/v1/direct-ocsf" => {
+            let records = direct_ocsf::parse_wal_direct_ocsf_records(
+                registry,
+                enclave_id,
+                explicit_source.as_deref(),
+                body,
+                ingest_time_ms,
+                shard_id,
+                max_records_per_request,
+            )?;
+            Ok((records, true))
+        }
+        "/v1/logs" | "/otlp/v1/logs" => {
+            let mut otlp_headers = HeaderMap::new();
+            if let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
+                let val = axum::http::HeaderValue::from_str(ct).map_err(|_| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid content_type header '{ct}'"),
+                    )
+                })?;
+                otlp_headers.insert(header::CONTENT_TYPE, val);
+            }
+            let policy = registry.dirty_data_policy();
+            let max_decompressed = otlp_max_decompressed_bytes(max_body_bytes);
+            let (records, _fmt) = decode_and_unpack_otlp_logs_with_guard(
+                &otlp_headers,
+                body,
+                max_decompressed,
+                ingest_time_ms,
+                shard_id,
+                &policy,
+                DEFAULT_MAX_OTLP_MATERIALIZED_BYTES,
+                None,
+            )
+            .map_err(|err| {
+                let status = match err {
+                    OtlpDecodeError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                (status, format!("invalid OTLP logs WAL batch: {err}"))
+            })?;
+            if records.len() > max_records_per_request {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "OTLP logs WAL batch exceeds max_records_per_request limit of {max_records_per_request}"
+                    ),
+                ));
+            }
+            let mut filtered = Vec::with_capacity(records.len());
+            for r in records {
+                match registry.apply_tenant_pipeline_to_record(enclave_id, r, shard_id) {
+                    PipelineParseOutcome::Record(rec) => filtered.push(rec),
+                    PipelineParseOutcome::Dropped => {}
+                }
+            }
+            Ok((filtered, false))
+        }
+        "/services/collector"
+        | "/services/collector/event"
+        | "/services/collector/event/1.0" => {
+            if memchr::memchr(0, body).is_some() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid HEC WAL batch: payload contains NUL bytes".to_string(),
+                ));
+            }
+            let text = std::str::from_utf8(body).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid UTF-8 in HEC WAL batch: {e}"),
+                )
+            })?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok((Vec::new(), false));
+            }
+            let mut acc = BatchAccumulator::new(
+                registry,
+                enclave_id,
+                explicit_source.as_deref(),
+                None,
+                ingest_time_ms,
+                shard_id,
+                false,
+                max_records_per_request,
+            );
+            if trimmed.starts_with('[') {
+                let parsed: JsonValue = serde_json::from_str(trimmed).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid HEC JSON array in WAL batch: {e}"),
+                    )
+                })?;
+                let JsonValue::Array(items) = parsed else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "expected JSON array in HEC WAL batch".to_string(),
+                    ));
+                };
+                if items.len() > acc.max_records_per_request {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        format!(
+                            "HEC WAL batch exceeds max_records_per_request limit of {}",
+                            acc.max_records_per_request
+                        ),
+                    ));
+                }
+                acc.reserve_bounded(items.len());
+                for item in items {
+                    if acc.record_limit_exceeded {
+                        break;
+                    }
+                    acc.ingest_hec_value(item);
+                }
+            } else {
+                let mut stream =
+                    serde_json::Deserializer::from_str(trimmed).into_iter::<JsonValue>();
+                let mut last_end = 0usize;
+                while let Some(res) = stream.next() {
+                    if acc.record_limit_exceeded {
+                        break;
+                    }
+                    let val = res.map_err(|e| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            format!("invalid HEC JSON payload in WAL batch: {e}"),
+                        )
+                    })?;
+                    let cur_end = stream.byte_offset();
+                    let item_wire_len = trimmed[last_end..cur_end].trim().len();
+                    last_end = cur_end;
+                    if acc.max_event_bytes > 0
+                        && item_wire_len > acc.max_event_bytes
+                        && !is_hec_batch_envelope(&val)
+                    {
+                        registry.record_oversize_rejected();
+                        acc.oversize_rejected += 1;
+                        continue;
+                    }
+                    acc.ingest_hec_value(val);
+                }
+            }
+            if acc.record_limit_exceeded {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "HEC WAL batch exceeds max_records_per_request limit of {}",
+                        acc.max_records_per_request
+                    ),
+                ));
+            }
+            if acc.records.is_empty() && acc.oversize_rejected > 0 {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "all {} event(s) in HEC WAL batch exceeded max_event_bytes",
+                        acc.oversize_rejected
+                    ),
+                ));
+            }
+            Ok((acc.records, false))
+        }
+        "/services/collector/raw" => {
+            if memchr::memchr(0, body).is_some() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid raw HEC WAL batch: payload contains NUL bytes".to_string(),
+                ));
+            }
+            let text = std::str::from_utf8(body).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid UTF-8 in raw HEC WAL batch: {e}"),
+                )
+            })?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok((Vec::new(), false));
+            }
+            let query_source = sanitize_untrusted_source_hint(
+                extract_query_param_from_endpoint(endpoint, &["sourcetype", "source_type"]),
+                false,
+            );
+            let raw_hint = explicit_source.or(query_source);
+            let mut acc = BatchAccumulator::new(
+                registry,
+                enclave_id,
+                raw_hint.as_deref(),
+                None,
+                ingest_time_ms,
+                shard_id,
+                false,
+                max_records_per_request,
+            );
+            let mut handled_pretty_batch = false;
+            if trimmed.starts_with('{')
+                && trimmed.ends_with('}')
+                && trimmed.contains('\n')
+                && (trimmed.contains("\"records\"") || trimmed.contains("\"Records\""))
+            {
+                if let Ok(JsonValue::Object(obj)) = serde_json::from_str::<JsonValue>(trimmed) {
+                    if let Some(items) = split_json_batch_envelope(&obj) {
+                        if items.len() > acc.max_records_per_request {
+                            return Err((
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                format!(
+                                    "raw HEC WAL batch exceeds max_records_per_request limit of {}",
+                                    acc.max_records_per_request
+                                ),
+                            ));
+                        }
+                        acc.reserve_bounded(items.len());
+                        for item in items {
+                            if acc.record_limit_exceeded {
+                                break;
+                            }
+                            acc.ingest_json_item_with_hint(item, acc.header_hint, None, 1);
+                        }
+                        handled_pretty_batch = true;
+                    }
+                }
+            }
+            if !handled_pretty_batch {
+                let require_json = is_json_media_type(content_type);
+                for event_text in coalesce_multiline_text_events(trimmed) {
+                    if acc.record_limit_exceeded {
+                        break;
+                    }
+                    let ev_trimmed = event_text.trim();
+                    if ev_trimmed.is_empty() {
+                        continue;
+                    }
+                    if line_is_malformed_with_utf8(ev_trimmed, false)
+                        || (require_json
+                            && serde_json::from_str::<serde::de::IgnoredAny>(ev_trimmed).is_err())
+                    {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "malformed JSON event in raw HEC WAL batch".to_string(),
+                        ));
+                    }
+                    acc.ingest_raw_str(&event_text, acc.header_hint, None, 0);
+                }
+            }
+            if acc.record_limit_exceeded {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "raw HEC WAL batch exceeds max_records_per_request limit of {}",
+                        acc.max_records_per_request
+                    ),
+                ));
+            }
+            if acc.records.is_empty() && acc.oversize_rejected > 0 {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "all {} event(s) in raw HEC WAL batch exceeded max_event_bytes",
+                        acc.oversize_rejected
+                    ),
+                ));
+            }
+            Ok((acc.records, false))
+        }
+        "/ingest" | "/" | "" => {
+            if memchr::memchr(0, body).is_some() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid ingest WAL batch: payload contains NUL bytes".to_string(),
+                ));
+            }
+            let text = std::str::from_utf8(body).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid UTF-8 in ingest WAL batch: {e}"),
+                )
+            })?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok((Vec::new(), false));
+            }
+            let mut acc = BatchAccumulator::new(
+                registry,
+                enclave_id,
+                explicit_source.as_deref(),
+                None,
+                ingest_time_ms,
+                shard_id,
+                false,
+                max_records_per_request,
+            );
+
+            // 1. JSON array body `[...]`
+            if trimmed.starts_with('[') {
+                let parsed: JsonValue = serde_json::from_str(trimmed).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("malformed JSON array in ingest WAL batch: {e}"),
+                    )
+                })?;
+                let JsonValue::Array(items) = parsed else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "expected JSON array in ingest WAL batch".to_string(),
+                    ));
+                };
+                if items.len() > acc.max_records_per_request {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        format!(
+                            "ingest WAL batch exceeds max_records_per_request limit of {}",
+                            acc.max_records_per_request
+                        ),
+                    ));
+                }
+                acc.reserve_bounded(items.len());
+                for item in items {
+                    if acc.record_limit_exceeded {
+                        break;
+                    }
+                    acc.ingest_json_item(item, 0);
+                }
+            } else if trimmed.starts_with('{')
+                && trimmed.ends_with('}')
+                && trimmed.contains('\n')
+                && !trimmed.lines().next().unwrap_or("").trim().ends_with('}')
+            {
+                // 1b. Pretty-printed single JSON object or batch envelope
+                let parsed: JsonValue = serde_json::from_str(trimmed).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("malformed JSON object in ingest WAL batch: {e}"),
+                    )
+                })?;
+                let JsonValue::Object(obj) = parsed else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "expected JSON object in ingest WAL batch".to_string(),
+                    ));
+                };
+                if let Some(items) = split_json_batch_envelope(&obj) {
+                    if items.len() > acc.max_records_per_request {
+                        return Err((
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!(
+                                "ingest WAL batch exceeds max_records_per_request limit of {}",
+                                acc.max_records_per_request
+                            ),
+                        ));
+                    }
+                    acc.reserve_bounded(items.len());
+                    for item in items {
+                        if acc.record_limit_exceeded {
+                            break;
+                        }
+                        acc.ingest_json_item(item, 1);
+                    }
+                } else if acc.max_event_bytes > 0 && trimmed.len() > acc.max_event_bytes {
+                    registry.record_oversize_rejected();
+                    acc.oversize_rejected += 1;
+                } else {
+                    acc.ingest_json_item(JsonValue::Object(obj), 0);
+                }
+            } else {
+                // 2. NDJSON or plain-text lines (strictly reject malformed JSON lines or
+                //    non-JSON lines when `content_type` explicitly declares JSON).
+                let require_json = is_json_media_type(content_type);
+                for event_text in coalesce_multiline_text_events(trimmed) {
+                    if acc.record_limit_exceeded {
+                        break;
+                    }
+                    let ev_trimmed = event_text.trim();
+                    if ev_trimmed.is_empty() {
+                        continue;
+                    }
+                    if require_json
+                        && serde_json::from_str::<serde::de::IgnoredAny>(ev_trimmed).is_err()
+                    {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "malformed JSON payload in ingest WAL batch".to_string(),
+                        ));
+                    }
+                    acc.ingest_line(&event_text);
+                    if acc.malformed_count > 0 {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "malformed JSON line in ingest WAL batch".to_string(),
+                        ));
+                    }
+                }
+            }
+
+            if acc.record_limit_exceeded {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "ingest WAL batch exceeds max_records_per_request limit of {}",
+                        acc.max_records_per_request
+                    ),
+                ));
+            }
+            if acc.records.is_empty() && acc.oversize_rejected > 0 {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "all {} event(s) in ingest WAL batch exceeded max_event_bytes",
+                        acc.oversize_rejected
+                    ),
+                ));
+            }
+            Ok((acc.records, false))
+        }
+        other => Err((
+            StatusCode::BAD_REQUEST,
+            format!("unsupported WAL ingest endpoint '{other}'"),
+        )),
+    }
+}
+
+/// `POST /internal/wal/ingest-batch` — durable batch ingest endpoint invoked by the Cloudflare
+/// Durable Object WAL flusher after waking an enclave container.
+///
+/// Guarantees:
+/// - Fail-closed internal control auth (`Authorization: Bearer <NANO_INTERNAL_CONTROL_TOKEN>` or
+///   `X-Nano-Internal-Token`).
+/// - Fail-closed enclave pinning when `NANO_ENCLAVE_ID` (or `wal_enclave_id`) is configured.
+/// - Fail-closed 503 if `wal_flush_handler` is unconfigured, flush fails, any segment is queued
+///   for retry, or >0 events ingested cannot be verified committed to a durable segment.
+/// - Per-enclave durable-in-process [`WalBatchLedger`] tracking `(enclave_id, batch_id)` across
+///   `PendingCommit -> Committed` states under `wal_flush_mutex` so failed flushes and concurrent
+///   background flushes NEVER re-push buffered records or create duplicate events.
+async fn handle_internal_wal_ingest_batch(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    payload: std::result::Result<Json<WalIngestBatchRequest>, axum::extract::rejection::JsonRejection>,
+) -> axum::response::Response {
+    // Defense-in-depth auth check (in addition to `require_internal_wal_auth` middleware).
+    if !state.authorize_wal_internal(&headers) {
+        return internal_unauthorized_response().into_response();
+    }
+
+    let Json(req) = match payload {
+        Ok(p) => p,
+        Err(rej) => {
+            let status = if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return wal_error_response(status, "invalid_wal_ingest_request", rej.body_text());
+        }
+    };
+
+    let enclave_id = req.enclave_id.trim().to_string();
+    let expected_enclave_id = state.wal_enclave_id.clone().or_else(|| {
+        std::env::var("NANO_ENCLAVE_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    if let Some(ref expected) = expected_enclave_id {
+        if enclave_id != *expected {
+            return wal_error_response(
+                StatusCode::FORBIDDEN,
+                "enclave_id_mismatch",
+                "request enclave_id does not match configured NANO_ENCLAVE_ID",
+            );
+        }
+    }
+    for raw_hdr in headers.get_all("x-nano-enclave-id") {
+        let Ok(hdr_str) = raw_hdr.to_str() else {
+            return wal_error_response(
+                StatusCode::FORBIDDEN,
+                "enclave_id_mismatch",
+                "invalid X-Nano-Enclave-Id header",
+            );
+        };
+        let hdr_trimmed = hdr_str.trim();
+        if hdr_trimmed.is_empty()
+            || hdr_trimmed != enclave_id
+            || expected_enclave_id
+                .as_deref()
+                .is_some_and(|exp| hdr_trimmed != exp)
+        {
+            return wal_error_response(
+                StatusCode::FORBIDDEN,
+                "enclave_id_mismatch",
+                "X-Nano-Enclave-Id header does not match enclave_id",
+            );
+        }
+    }
+    if !is_valid_wal_enclave_id(&enclave_id) {
+        return wal_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_enclave_id",
+            "enclave_id must be a non-empty safe identifier",
+        );
+    }
+
+    if req.batches.is_empty() {
+        return wal_error_response(
+            StatusCode::BAD_REQUEST,
+            "empty_batches",
+            "batches must be a non-empty array",
+        );
+    }
+
+    // Validate batch metadata (non-empty batch_id, unique seq within this request).
+    let mut seen_seqs = std::collections::HashSet::with_capacity(req.batches.len());
+    let mut acked_seqs = Vec::with_capacity(req.batches.len());
+    let mut digest_hasher = crate::storage::Sha256Hasher::new();
+    digest_hasher.update(enclave_id.as_bytes());
+    for (idx, b) in req.batches.iter().enumerate() {
+        let bid = b.batch_id.trim();
+        if bid.is_empty() {
+            return wal_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_batch_id",
+                format!("batch at index {idx} has an empty batch_id"),
+            );
+        }
+        if !seen_seqs.insert(b.seq) {
+            return wal_error_response(
+                StatusCode::BAD_REQUEST,
+                "duplicate_seq",
+                format!("duplicate seq {} within request", b.seq),
+            );
+        }
+        acked_seqs.push(b.seq);
+        digest_hasher.update(b"\0");
+        digest_hasher.update(&b.seq.to_be_bytes());
+        digest_hasher.update(b":");
+        digest_hasher.update(bid.as_bytes());
+    }
+    let batch_digest = crate::storage::hex_encode(&digest_hasher.finalize());
+
+    // Fail-closed readiness checks BEFORE decoding or ingesting any events.
+    let Some(wal_flush_handler) = state.wal_flush_handler.clone() else {
+        return wal_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "wal_flush_unconfigured",
+            "durable WAL flush handler is not configured on this node",
+        );
+    };
+    if state
+        .draining
+        .as_ref()
+        .is_some_and(|d| d.load(Ordering::Acquire))
+    {
+        return wal_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node_draining",
+            "ingest node is draining; retry WAL flush",
+        );
+    }
+    if state.is_ingestion_paused() {
+        return wal_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ingestion_paused",
+            "ingestion is currently paused; retry WAL flush",
+        );
+    }
+    if state.is_disk_backpressured() {
+        return wal_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "disk_backpressure",
+            "local disk pressure active; retry WAL flush",
+        );
+    }
+
+    // Stateless decode (base64 + bounded decompress + SHA-256 digest + within-request dedup)
+    // BEFORE acquiring `wal_flush_mutex` so malformed requests fail fast without queueing.
+    struct DecodedWalBatch {
+        batch_id: String,
+        payload_sha256: [u8; 32],
+        endpoint: String,
+        content_type: Option<String>,
+        source_type: Option<String>,
+        body: Vec<u8>,
+    }
+
+    let max_decompressed = state
+        .max_body_bytes
+        .max(MAX_INTERNAL_WAL_INGEST_BODY_BYTES);
+    let mut seen_in_req: HashMap<String, [u8; 32]> = HashMap::with_capacity(req.batches.len());
+    let mut decoded_batches: Vec<DecodedWalBatch> = Vec::with_capacity(req.batches.len());
+
+    for (idx, batch) in req.batches.iter().enumerate() {
+        let batch_id = batch.batch_id.trim();
+        let raw_decoded =
+            match crate::storage::object_store::base64_decode(&batch.payload_base64) {
+                Ok(b) => b,
+                Err(err) => {
+                    return wal_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_base64",
+                        format!("batch {idx} (batch_id={batch_id}) has invalid base64: {err}"),
+                    );
+                }
+            };
+        let encoding = match parse_wal_content_encoding(batch.content_encoding.as_deref()) {
+            Ok(enc) => enc,
+            Err(msg) => {
+                return wal_error_response(StatusCode::BAD_REQUEST, "invalid_encoding", msg);
+            }
+        };
+        let decoded_body = match decompress_bounded_with_guard(
+            encoding,
+            &raw_decoded,
+            max_decompressed,
+            None,
+        ) {
+            Ok(b) => b,
+            Err(DecompressError::LimitExceeded(limit)) => {
+                return wal_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                    format!(
+                        "decompressed WAL batch {idx} (batch_id={batch_id}) exceeded {limit} bytes"
+                    ),
+                );
+            }
+            Err(DecompressError::InvalidGzip(msg)) => {
+                return wal_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_gzip",
+                    format!("invalid gzip payload in batch {idx}: {msg}"),
+                );
+            }
+            Err(DecompressError::InvalidZstd(msg)) => {
+                return wal_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_zstd",
+                    format!("invalid zstd payload in batch {idx}: {msg}"),
+                );
+            }
+            Err(DecompressError::InflightBudgetExceeded) => {
+                return wal_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "inflight_budget_exceeded",
+                    "in-flight memory budget exceeded",
+                );
+            }
+        };
+
+        let payload_sha256 = crate::storage::sha256(&decoded_body);
+        if let Some(prev_sha) = seen_in_req.get(batch_id) {
+            if prev_sha != &payload_sha256 {
+                return wal_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "conflicting_duplicate_batch_id",
+                    format!(
+                        "batch_id '{batch_id}' repeated within request with different payload"
+                    ),
+                );
+            }
+            // Identical duplicate within the same request envelope: skip re-ingesting.
+            continue;
+        }
+        seen_in_req.insert(batch_id.to_string(), payload_sha256);
+
+        decoded_batches.push(DecodedWalBatch {
+            batch_id: batch_id.to_string(),
+            payload_sha256,
+            endpoint: batch.endpoint.clone(),
+            content_type: batch.content_type.clone(),
+            source_type: batch.source_type.clone(),
+            body: decoded_body,
+        });
+    }
+
+    // Serialize WAL ledger classification -> sink push -> flush -> commit so concurrent retries
+    // wait for the in-flight commit instead of racing or double-ingesting.
+    let mut wal_flush_guard = Arc::clone(&state.wal_flush_mutex).lock_owned().await;
+
+    // Re-check node readiness after acquiring `wal_flush_mutex`.
+    if state
+        .draining
+        .as_ref()
+        .is_some_and(|d| d.load(Ordering::Acquire))
+    {
+        return wal_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node_draining",
+            "ingest node is draining; retry WAL flush",
+        );
+    }
+    if state.is_ingestion_paused() {
+        return wal_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ingestion_paused",
+            "ingestion is currently paused; retry WAL flush",
+        );
+    }
+    if state.is_disk_backpressured() {
+        return wal_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "disk_backpressure",
+            "local disk pressure active; retry WAL flush",
+        );
+    }
+
+    let ledger_keys: Vec<(String, [u8; 32])> = decoded_batches
+        .iter()
+        .map(|b| (b.batch_id.clone(), b.payload_sha256))
+        .collect();
+    let classification = match state
+        .wal_batch_ledger
+        .classify_batches(&enclave_id, &ledger_keys)
+    {
+        Ok(c) => c,
+        Err(WalLedgerClassifyError::Conflict(msg)) => {
+            return wal_error_response(StatusCode::CONFLICT, "idempotency_conflict", msg);
+        }
+        Err(WalLedgerClassifyError::Full) => {
+            return wal_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "wal_ledger_full",
+                "in-process WAL pending-commit ledger is at capacity; retry after flushes drain",
+            );
+        }
+    };
+
+    let mut new_batches: Vec<DecodedWalBatch> =
+        Vec::with_capacity(classification.new_indices.len());
+    let mut decoded_slots: Vec<Option<DecodedWalBatch>> =
+        decoded_batches.into_iter().map(Some).collect();
+    for idx in classification.new_indices {
+        if let Some(item) = decoded_slots[idx].take() {
+            new_batches.push(item);
+        }
+    }
+
+    // Track every batch in this request that is in `PendingCommit` (both previously-pushed
+    // batches retrying flush AND newly-pushed batches) so all transition to `Committed` together.
+    let mut uncommitted_batch_ids: Vec<String> = Vec::with_capacity(
+        classification
+            .already_pending
+            .len()
+            .saturating_add(new_batches.len()),
+    );
+    let mut events_needing_commit: usize = 0;
+    let mut required_commit_gen: u64 = 0;
+    for pending in &classification.already_pending {
+        uncommitted_batch_ids.push(pending.batch_id.clone());
+        let ev = usize::try_from(pending.events).unwrap_or(usize::MAX);
+        events_needing_commit = events_needing_commit.saturating_add(ev);
+        if pending.events > 0 {
+            required_commit_gen = required_commit_gen.max(pending.commit_gen_before_push);
+        }
+    }
+
+    // Offload CPU-bound parsing & sink push ONLY for genuinely NEW batches (never re-push
+    // batches already in `PendingCommit` or `Committed`!).
+    if !new_batches.is_empty() {
+        let probe_gen = state.wal_commit_gen_probe.as_ref().map(|p| p()).unwrap_or(0);
+        let commit_gen_before_push =
+            probe_gen.max(state.wal_batch_ledger.last_observed_commit_gen());
+
+        let registry = Arc::clone(&state.registry);
+        let sink = state.sink.clone();
+        let fallible_sink = state.fallible_sink.clone();
+        let sink_error_events = Arc::clone(&state.sink_error_events);
+        let enricher = state.enricher.clone();
+        let enrichment_grant = state.enrichment_grant;
+        let tier0_engine = Arc::clone(&state.tier0_engine);
+        let tier0_ring = Arc::clone(&state.tier0_ring);
+        let tier0_breaker = Arc::clone(&state.tier0_breaker);
+        let wal_batch_ledger = Arc::clone(&state.wal_batch_ledger);
+        let shard_id = state.shard_id;
+        let max_records_per_request = state.max_records_per_request;
+        let max_body_bytes = state.max_body_bytes;
+        let tenant_id = enclave_id.clone();
+        let ingest_time_ms = now_ms();
+
+        // Move `wal_flush_guard` INTO `spawn_blocking` so even if this HTTP request future is
+        // cancelled mid-push, no concurrent retry can observe the ledger until `record_pending`
+        // finishes recording the pushed batches!
+        let blocking_res = tokio::task::spawn_blocking(move || {
+            let guard = wal_flush_guard;
+            // Phase 1: strictly parse and validate ALL new batches before touching any sink.
+            let mut parsed_batches: Vec<(Vec<OcsfRecord>, bool)> =
+                Vec::with_capacity(new_batches.len());
+            for item in &new_batches {
+                match parse_wal_batch_records(
+                    &registry,
+                    &tenant_id,
+                    &item.endpoint,
+                    item.content_type.as_deref(),
+                    item.source_type.as_deref(),
+                    &item.body,
+                    ingest_time_ms,
+                    shard_id,
+                    max_records_per_request,
+                    max_body_bytes,
+                ) {
+                    Ok(parsed) => parsed_batches.push(parsed),
+                    Err(err) => return (guard, Err(err)),
+                }
+            }
+
+            // Phase 2: sanitize, enrich, stamp authoritative tenant_id, and push into sink.
+            let mut pending_items: Vec<(String, [u8; 32], u64)> =
+                Vec::with_capacity(new_batches.len());
+            let mut all_records = Vec::new();
+            for (item, (mut recs, is_direct_ocsf)) in
+                new_batches.into_iter().zip(parsed_batches)
+            {
+                if !recs.is_empty() {
+                    strip_untrusted_nano_unmapped_fields(&mut recs);
+                    sanitize_untrusted_privileged_records(&mut recs, &registry, None, shard_id);
+                    if is_direct_ocsf {
+                        stamp_direct_ocsf_flag(&mut recs);
+                    }
+                    if let Some(ref enr) = enricher {
+                        enr.enrich_batch_for_tenant(&tenant_id, &mut recs, &enrichment_grant);
+                    }
+                }
+                pending_items.push((item.batch_id, item.payload_sha256, recs.len() as u64));
+                all_records.extend(recs);
+            }
+
+            if !all_records.is_empty() {
+                match (fallible_sink.as_ref(), sink.as_ref()) {
+                    (Some(fs), Some(s)) => {
+                        stamp_batch_authoritative_tenant(&mut all_records, &tenant_id);
+                        if let Err(err) = fs(all_records.clone()) {
+                            sink_error_events.fetch_add(1, Ordering::Relaxed);
+                            return (
+                                guard,
+                                Err((
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    format!("WAL ingest fallible_sink failed: {err}"),
+                                )),
+                            );
+                        }
+                        wal_batch_ledger.record_pending(
+                            &tenant_id,
+                            &pending_items,
+                            commit_gen_before_push,
+                        );
+                        evaluate_tier0_on_batch(
+                            &tier0_engine,
+                            &tier0_ring,
+                            &tier0_breaker,
+                            &tenant_id,
+                            &mut all_records,
+                        );
+                        s(all_records);
+                    }
+                    (Some(fs), None) => {
+                        let pending_tier0 = pre_evaluate_tier0_for_post_wal_emit(
+                            &tier0_engine,
+                            &tenant_id,
+                            &all_records,
+                        );
+                        stamp_batch_authoritative_tenant(&mut all_records, &tenant_id);
+                        if let Err(err) = fs(all_records) {
+                            sink_error_events.fetch_add(1, Ordering::Relaxed);
+                            return (
+                                guard,
+                                Err((
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    format!("WAL ingest fallible_sink failed: {err}"),
+                                )),
+                            );
+                        }
+                        wal_batch_ledger.record_pending(
+                            &tenant_id,
+                            &pending_items,
+                            commit_gen_before_push,
+                        );
+                        commit_pending_tier0(
+                            pending_tier0,
+                            &tier0_ring,
+                            &tier0_breaker,
+                            &tenant_id,
+                        );
+                    }
+                    (None, Some(s)) => {
+                        evaluate_tier0_on_batch(
+                            &tier0_engine,
+                            &tier0_ring,
+                            &tier0_breaker,
+                            &tenant_id,
+                            &mut all_records,
+                        );
+                        stamp_batch_authoritative_tenant(&mut all_records, &tenant_id);
+                        s(all_records);
+                        wal_batch_ledger.record_pending(
+                            &tenant_id,
+                            &pending_items,
+                            commit_gen_before_push,
+                        );
+                    }
+                    (None, None) => {
+                        evaluate_tier0_on_batch(
+                            &tier0_engine,
+                            &tier0_ring,
+                            &tier0_breaker,
+                            &tenant_id,
+                            &mut all_records,
+                        );
+                        wal_batch_ledger.record_pending(
+                            &tenant_id,
+                            &pending_items,
+                            commit_gen_before_push,
+                        );
+                    }
+                }
+            } else {
+                wal_batch_ledger.record_pending(
+                    &tenant_id,
+                    &pending_items,
+                    commit_gen_before_push,
+                );
+            }
+
+            (guard, Ok::<Vec<(String, [u8; 32], u64)>, (StatusCode, String)>(pending_items))
+        })
+        .await;
+
+        let pushed_items = match blocking_res {
+            Ok((guard, Ok(items))) => {
+                wal_flush_guard = guard;
+                items
+            }
+            Ok((_guard, Err((status, msg)))) => {
+                let code = if status == StatusCode::SERVICE_UNAVAILABLE {
+                    "wal_sink_unavailable"
+                } else if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    "payload_too_large"
+                } else {
+                    "invalid_wal_batch_payload"
+                };
+                return wal_error_response(status, code, msg);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "WAL ingest blocking worker failed");
+                return wal_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "wal_worker_failed",
+                    "WAL ingest worker failed",
+                );
+            }
+        };
+
+        for (bid, _sha, ev_u64) in pushed_items {
+            uncommitted_batch_ids.push(bid);
+            let ev = usize::try_from(ev_u64).unwrap_or(usize::MAX);
+            events_needing_commit = events_needing_commit.saturating_add(ev);
+            if ev_u64 > 0 {
+                required_commit_gen = required_commit_gen.max(commit_gen_before_push);
+            }
+        }
+    }
+
+    // Keep the exclusive WAL flush guard alive through flush verification and ledger commit.
+    let _wal_flush_guard = wal_flush_guard;
+
+    // If all batches were already `Committed` (idempotent replay) or parsed to 0 events,
+    // acknowledge cleanly without triggering a spurious flush failure or duplicating events.
+    if events_needing_commit == 0 {
+        let noop_receipt = WalCommitReceipt {
+            segment_id: format!("noop-{batch_digest}"),
+            r2_key: format!("enclaves/{enclave_id}/noop/{batch_digest}"),
+            sha256: batch_digest,
+            bytes_written: 0,
+            segments: Vec::new(),
+        };
+        if !uncommitted_batch_ids.is_empty() {
+            state.wal_batch_ledger.mark_committed(
+                &enclave_id,
+                &uncommitted_batch_ids,
+                Arc::new(noop_receipt.clone()),
+                0,
+            );
+        }
+        return (
+            StatusCode::OK,
+            Json(WalIngestBatchResponse {
+                committed: true,
+                segment_id: noop_receipt.segment_id,
+                acked_seqs,
+                r2_key: noop_receipt.r2_key,
+                sha256: noop_receipt.sha256,
+                events_committed: 0,
+                event_count: 0,
+                bytes_written: noop_receipt.bytes_written,
+                segments: noop_receipt.segments,
+            }),
+        )
+            .into_response();
+    }
+
+    // Phase 3: Force durable flush to object storage + segment catalog BEFORE acking!
+    // On ANY failure, batches remain in `PendingCommit` so retries flush the already-buffered
+    // copy instead of pushing duplicate events.
+    let report = match (wal_flush_handler)().await {
+        Ok(rep) => rep,
+        Err(msg) => {
+            tracing::warn!(
+                enclave_id = %enclave_id,
+                events_needing_commit,
+                error = %msg,
+                "POST /internal/wal/ingest-batch durable flush failed; withholding ack (batches kept PendingCommit)"
+            );
+            return wal_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "wal_flush_failed",
+                format!("durable segment flush failed: {msg}"),
+            );
+        }
+    };
+
+    if report.failed_queued_for_retry > 0 || report.pending_retries_remaining > 0 {
+        tracing::warn!(
+            enclave_id = %enclave_id,
+            failed_queued_for_retry = report.failed_queued_for_retry,
+            pending_retries_remaining = report.pending_retries_remaining,
+            "POST /internal/wal/ingest-batch flush had failed segments queued for retry; withholding ack (batches kept PendingCommit)"
+        );
+        return wal_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "wal_flush_incomplete",
+            format!(
+                "{} segment(s) failed object-store upload or catalog registration and remain queued for retry",
+                report
+                    .failed_queued_for_retry
+                    .max(report.pending_retries_remaining)
+            ),
+        );
+    }
+
+    let cold_tier_prefix = state.wal_cold_tier_prefix.clone().or_else(|| {
+        std::env::var("NANO_COLD_TIER_PREFIX")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    let verified_receipt = if !report.flushed_segments.is_empty() {
+        let primary = report.flushed_segments[0].clone();
+        match build_verified_wal_commit_receipt(
+            &enclave_id,
+            cold_tier_prefix.as_deref(),
+            &primary,
+            report.flushed_segments,
+        ) {
+            Ok(receipt) => receipt,
+            Err((status, code, msg)) => return wal_error_response(status, code, msg),
+        }
+    } else if report.pending_rows_remaining == 0 && report.commit_generation > required_commit_gen {
+        // The concurrent background flusher already drained and durably committed our pushed
+        // rows to object storage + catalog strictly after we pushed them, leaving 0 pending rows
+        // and 0 pending retries. Verify and return that real committed receipt instead of a
+        // false `wal_flush_unverified` error.
+        let Some(bg_receipt) = report.last_committed_receipt else {
+            tracing::error!(
+                enclave_id = %enclave_id,
+                events_needing_commit,
+                commit_generation = report.commit_generation,
+                "POST /internal/wal/ingest-batch commit generation advanced without a receipt; withholding ack"
+            );
+            return wal_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "wal_flush_unverified",
+                "ingested events were not committed to any durable object-store segment",
+            );
+        };
+        let receipt = match build_verified_wal_commit_receipt(
+            &enclave_id,
+            cold_tier_prefix.as_deref(),
+            &bg_receipt,
+            vec![bg_receipt.clone()],
+        ) {
+            Ok(r) => r,
+            Err((status, code, msg)) => return wal_error_response(status, code, msg),
+        };
+        tracing::info!(
+            enclave_id = %enclave_id,
+            events_needing_commit,
+            segment_id = %receipt.segment_id,
+            commit_generation = report.commit_generation,
+            "POST /internal/wal/ingest-batch verified durable commit already completed by background flusher"
+        );
+        receipt
+    } else {
+        tracing::error!(
+            enclave_id = %enclave_id,
+            events_needing_commit,
+            pending_rows_remaining = report.pending_rows_remaining,
+            commit_generation = report.commit_generation,
+            required_commit_gen,
+            "POST /internal/wal/ingest-batch ingested events but flush produced 0 verified committed segments; withholding ack"
+        );
+        return wal_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "wal_flush_unverified",
+            "ingested events were not committed to any durable object-store segment",
+        );
+    };
+
+    // Transition all `PendingCommit` batches in this request to `Committed` strictly AFTER
+    // verified durable flush succeeds!
+    let receipt_arc = Arc::new(verified_receipt);
+    state.wal_batch_ledger.mark_committed(
+        &enclave_id,
+        &uncommitted_batch_ids,
+        Arc::clone(&receipt_arc),
+        report.commit_generation,
+    );
+
+    (
+        StatusCode::OK,
+        Json(WalIngestBatchResponse {
+            committed: true,
+            segment_id: receipt_arc.segment_id.clone(),
+            acked_seqs,
+            r2_key: receipt_arc.r2_key.clone(),
+            sha256: receipt_arc.sha256.clone(),
+            events_committed: events_needing_commit,
+            event_count: events_needing_commit,
+            bytes_written: receipt_arc.bytes_written,
+            segments: receipt_arc.segments.clone(),
+        }),
+    )
+        .into_response()
 }
 
 /// `POST /internal/enrichment/reload` — trigger an immediate object-store sync + hot-swap
@@ -11887,6 +13653,33 @@ fn stamp_replay_flag(records: &mut [OcsfRecord]) {
     }
 }
 
+/// Stamp trusted `unmapped._nano_direct_ocsf = true` onto events accepted via `POST /v1/direct-ocsf`.
+/// Must run strictly AFTER `strip_untrusted_nano_unmapped_fields` so untrusted shippers on standard
+/// routes can never forge it and direct senders can never clear it.
+fn stamp_direct_ocsf_flag(records: &mut [OcsfRecord]) {
+    for rec in records {
+        if let JsonValue::Object(ref mut payload) = rec.payload {
+            let needs_object = !matches!(payload.get("unmapped"), Some(JsonValue::Object(_)));
+            if needs_object {
+                let prev = payload.remove("unmapped");
+                let mut map = serde_json::Map::new();
+                if let Some(other) = prev {
+                    if !other.is_null() {
+                        map.insert("_raw_unmapped".to_string(), other);
+                    }
+                }
+                payload.insert("unmapped".to_string(), JsonValue::Object(map));
+            }
+            if let Some(JsonValue::Object(ref mut unmapped)) = payload.get_mut("unmapped") {
+                unmapped.insert(
+                    crate::types::INTERNAL_DIRECT_OCSF_UNMAPPED_KEY.to_string(),
+                    JsonValue::Bool(true),
+                );
+            }
+        }
+    }
+}
+
 /// Maximum byte length preserved for a sender-declared `claimed_source_type` when overridden by
 /// a per-source dynamic ingest token (`NAN-4907`).
 const MAX_CLAIMED_SOURCE_TYPE_BYTES: usize = 128;
@@ -12119,6 +13912,109 @@ fn finalize_batch(
     batch_dedup_prefix: Option<&str>,
     record_idempotency_keys: &[Option<String>],
     shard_id: u16,
+    records: Vec<OcsfRecord>,
+    unknown_quarantined: usize,
+    malformed_events: usize,
+    oversize_rejected_events: usize,
+) -> BatchFinalOutcome {
+    finalize_batch_inner(
+        registry,
+        sink,
+        fallible_sink,
+        sink_error_events,
+        enricher,
+        enrichment_grant,
+        tier0_engine,
+        tier0_ring,
+        tier0_breaker,
+        tenant_quota,
+        tenant_id,
+        bound_source_type,
+        is_replay,
+        trusted_internal,
+        allow_client_dedup,
+        false,
+        batch_dedup_prefix,
+        record_idempotency_keys,
+        shard_id,
+        records,
+        unknown_quarantined,
+        malformed_events,
+        oversize_rejected_events,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_batch_direct_ocsf(
+    registry: &ParserRegistry,
+    sink: Option<&IngestSink>,
+    fallible_sink: Option<&FallibleIngestSink>,
+    sink_error_events: &AtomicU64,
+    enricher: Option<&IngestEnricher>,
+    enrichment_grant: &EnrichmentGrant,
+    tier0_engine: &Tier0DetectionEngine,
+    tier0_ring: &Tier0SignalRingBuffer,
+    tier0_breaker: &Tier0RuleFloodBreaker,
+    tenant_quota: &TenantQuotaLimiter,
+    tenant_id: &str,
+    bound_source_type: Option<&str>,
+    allow_client_dedup: bool,
+    batch_dedup_prefix: Option<&str>,
+    record_idempotency_keys: &[Option<String>],
+    shard_id: u16,
+    records: Vec<OcsfRecord>,
+    unknown_quarantined: usize,
+    malformed_events: usize,
+    oversize_rejected_events: usize,
+) -> BatchFinalOutcome {
+    finalize_batch_inner(
+        registry,
+        sink,
+        fallible_sink,
+        sink_error_events,
+        enricher,
+        enrichment_grant,
+        tier0_engine,
+        tier0_ring,
+        tier0_breaker,
+        tenant_quota,
+        tenant_id,
+        bound_source_type,
+        false,
+        false,
+        allow_client_dedup,
+        true,
+        batch_dedup_prefix,
+        record_idempotency_keys,
+        shard_id,
+        records,
+        unknown_quarantined,
+        malformed_events,
+        oversize_rejected_events,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_batch_inner(
+    registry: &ParserRegistry,
+    sink: Option<&IngestSink>,
+    fallible_sink: Option<&FallibleIngestSink>,
+    sink_error_events: &AtomicU64,
+    enricher: Option<&IngestEnricher>,
+    enrichment_grant: &EnrichmentGrant,
+    tier0_engine: &Tier0DetectionEngine,
+    tier0_ring: &Tier0SignalRingBuffer,
+    tier0_breaker: &Tier0RuleFloodBreaker,
+    tenant_quota: &TenantQuotaLimiter,
+    tenant_id: &str,
+    bound_source_type: Option<&str>,
+    is_replay: bool,
+    trusted_internal: bool,
+    allow_client_dedup: bool,
+    mark_direct_ocsf: bool,
+    batch_dedup_prefix: Option<&str>,
+    record_idempotency_keys: &[Option<String>],
+    shard_id: u16,
     mut records: Vec<OcsfRecord>,
     unknown_quarantined: usize,
     malformed_events: usize,
@@ -12170,6 +14066,9 @@ fn finalize_batch(
         if !trusted_internal {
             strip_untrusted_nano_unmapped_fields(&mut records);
             sanitize_untrusted_privileged_records(&mut records, registry, bound_source_type, shard_id);
+        }
+        if mark_direct_ocsf {
+            stamp_direct_ocsf_flag(&mut records);
         }
         if allow_client_dedup {
             stamp_client_dedup_keys(
@@ -12398,16 +14297,50 @@ fn extract_raw_tenant_header(headers: &HeaderMap) -> Option<String> {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .map(str::to_ascii_lowercase)
+}
+
+/// Resolve the default HTTP/HEC ingest tenant ID from `NANO_ENCLAVE_ID` -> `NANO_TENANT_ID`
+/// (aligned with `syslog::resolve_syslog_tenant_id`, `vector_v2::resolve_vector_native_tenant_id`,
+/// and `external_executor::resolve_default_gdpr_tenant_id`), falling back to [`DEFAULT_TENANT_ID`].
+pub(crate) fn resolve_default_http_tenant_id() -> String {
+    resolve_default_http_tenant_id_from_lookup(|k| std::env::var(k).ok())
+}
+
+fn resolve_default_http_tenant_id_from_lookup<F>(lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup("NANO_ENCLAVE_ID")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            lookup("NANO_TENANT_ID")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
 }
 
 /// Extract `X-Tenant-Id` ONLY when `trusted_internal` (`authorize_internal`) succeeded;
-/// untrusted callers NEVER override tenant scope and default to [`DEFAULT_TENANT_ID`].
+/// untrusted callers NEVER override tenant scope and default to `NANO_ENCLAVE_ID` ->
+/// `NANO_TENANT_ID` -> [`DEFAULT_TENANT_ID`].
 fn extract_tenant_header(headers: &HeaderMap, trusted_internal: bool) -> String {
+    extract_tenant_header_with_default(headers, trusted_internal, resolve_default_http_tenant_id)
+}
+
+fn extract_tenant_header_with_default<F>(
+    headers: &HeaderMap,
+    trusted_internal: bool,
+    default_tenant: F,
+) -> String
+where
+    F: FnOnce() -> String,
+{
     if !trusted_internal {
-        return DEFAULT_TENANT_ID.to_string();
+        return default_tenant();
     }
-    extract_raw_tenant_header(headers).unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
+    extract_raw_tenant_header(headers).unwrap_or_else(default_tenant)
 }
 
 fn extract_replay_header(headers: &HeaderMap) -> bool {
@@ -14717,6 +16650,7 @@ if parsed.force_fallback == true {
                     baseline_unmapped_keys: Some(HashSet::new()),
                     baseline_warmup_events: Some(0),
                     allow_tenant_builtin_override: false,
+                    ocsf_auto_normalize: false,
                 },
             )
             .unwrap();
@@ -14744,6 +16678,7 @@ if parsed.force_fallback == true {
                         baseline_unmapped_keys: Some(HashSet::new()),
                         baseline_warmup_events: Some(0),
                         allow_tenant_builtin_override: false,
+                        ocsf_auto_normalize: false,
                     },
                 )
                 .unwrap();
@@ -19046,6 +20981,1713 @@ mod headroom_telemetry_tests {
             .unwrap();
         assert_eq!(ok_ctrl.status(), StatusCode::OK);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+    }
+
+    #[test]
+    fn rc3_ws3_extract_tenant_header_aligns_default_with_nano_tenant_id_and_enclave_id() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tenant-id", "spoofed-tenant".parse().unwrap());
+
+        // 1. Untrusted / static-key caller without header override uses NANO_TENANT_ID (not hardcoded "default").
+        let from_env = || {
+            resolve_default_http_tenant_id_from_lookup(|k| match k {
+                "NANO_TENANT_ID" => Some("  acme-prod  ".to_string()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            extract_tenant_header_with_default(&headers, false, from_env),
+            "acme-prod",
+            "static-key ingest must resolve NANO_TENANT_ID instead of hardcoding default"
+        );
+
+        // 2. Trusted caller (internal control or allow_static_key_tenant_header) honors explicit X-Tenant-Id
+        //    and normalizes mixed case to ASCII lowercase so ingest never splits `"Acme"` vs `"acme"`.
+        assert_eq!(
+            extract_tenant_header_with_default(&headers, true, from_env),
+            "spoofed-tenant",
+            "explicit X-Tenant-Id override must still work when trusted_internal is true"
+        );
+        let mut mixed_headers = HeaderMap::new();
+        mixed_headers.insert("x-tenant-id", "  Acme-Prod  ".parse().unwrap());
+        assert_eq!(
+            extract_tenant_header_with_default(&mixed_headers, true, from_env),
+            "acme-prod",
+            "explicit X-Tenant-Id must be normalized to lowercase at HTTP ingest"
+        );
+        assert_eq!(
+            resolve_default_http_tenant_id_from_lookup(|k| match k {
+                "NANO_TENANT_ID" => Some("  Acme-Prod  ".to_string()),
+                _ => None,
+            }),
+            "acme-prod",
+            "NANO_TENANT_ID default must be normalized to lowercase at HTTP ingest"
+        );
+
+        // 3. Trusted caller with no X-Tenant-Id falls back to NANO_TENANT_ID.
+        let empty_headers = HeaderMap::new();
+        assert_eq!(
+            extract_tenant_header_with_default(&empty_headers, true, from_env),
+            "acme-prod"
+        );
+
+        // 4. NANO_ENCLAVE_ID takes precedence over generic NANO_TENANT_ID=default.
+        let enclave_uuid = "0195a1b2-c3d4-7e5f-8901-23456789abcd";
+        assert_eq!(
+            resolve_default_http_tenant_id_from_lookup(|k| match k {
+                "NANO_ENCLAVE_ID" => Some(enclave_uuid.to_string()),
+                "NANO_TENANT_ID" => Some("default".to_string()),
+                _ => None,
+            }),
+            enclave_uuid
+        );
+
+        // 5. Blank env vars fall back cleanly to DEFAULT_TENANT_ID ("default").
+        assert_eq!(
+            resolve_default_http_tenant_id_from_lookup(|k| match k {
+                "NANO_ENCLAVE_ID" => Some("   ".to_string()),
+                "NANO_TENANT_ID" => Some("".to_string()),
+                _ => None,
+            }),
+            DEFAULT_TENANT_ID
+        );
+    }
+}
+
+#[cfg(test)]
+mod wal_ingest_batch_tests {
+    use super::*;
+
+    fn b64(s: &[u8]) -> String {
+        crate::storage::object_store::base64_encode(s)
+    }
+
+    fn sample_direct_ocsf_event(class_uid: u32, msg: &str) -> String {
+        serde_json::json!({
+            "class_uid": class_uid,
+            "category_uid": class_uid / 1000,
+            "activity_id": 1,
+            "time": 1_795_000_000_000i64,
+            "metadata": { "version": "1.10.0", "log_source": "edr_agent" },
+            "message": msg,
+        })
+        .to_string()
+    }
+
+    fn dummy_flushed_receipt(seg_id: &str, object_key: &str, rows: u64) -> crate::storage::FlushedSegmentReceipt {
+        crate::storage::FlushedSegmentReceipt {
+            segment_id: seg_id.to_string(),
+            object_key: object_key.to_string(),
+            object_uri: format!("r2://bucket/{object_key}"),
+            sha256: "a".repeat(64),
+            row_count: rows,
+            bytes: 1024,
+        }
+    }
+
+    #[tokio::test]
+    async fn wal_ingest_batch_unauthenticated_returns_401() {
+        let reg = Arc::new(ParserRegistry::new());
+        let flush_handler: WalFlushNowHandler = Arc::new(|| {
+            Box::pin(async {
+                Ok(crate::storage::MultiVmFlushReport {
+                    segments_flushed: 1,
+                    rows_flushed: 1,
+                    bytes_uploaded: 1024,
+                    flushed_segment_ids: vec!["seg-auth-1".to_string()],
+                    flushed_segments: vec![dummy_flushed_receipt(
+                        "seg-auth-1",
+                        "segments/node=n1/day=2026-11-15/seg_auth_c1007.seg",
+                        1,
+                    )],
+                    ..Default::default()
+                })
+            })
+        });
+
+        // 1. Token configured: missing or wrong token -> 401; Bearer and X-Nano-Internal-Token -> 200.
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("wal-ctrl-secret".to_string()),
+            allow_unauthenticated_internal: false,
+            wal_flush_handler: Some(flush_handler.clone()),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(Arc::clone(&reg), None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/internal/wal/ingest-batch");
+        let make_req = |bid: &str| {
+            serde_json::json!({
+                "enclave_id": "enc-auth",
+                "batches": [{
+                    "seq": 1,
+                    "batch_id": bid,
+                    "endpoint": "/v1/direct-ocsf",
+                    "content_type": "application/json",
+                    "payload_base64": b64(sample_direct_ocsf_event(1007, "auth-ok").as_bytes()),
+                }]
+            })
+        };
+
+        let r_missing = client.post(&url).json(&make_req("b-1")).send().await.unwrap();
+        assert_eq!(r_missing.status(), StatusCode::UNAUTHORIZED);
+
+        let r_wrong_bearer = client
+            .post(&url)
+            .header("Authorization", "Bearer wrong-secret")
+            .json(&make_req("b-2"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_wrong_bearer.status(), StatusCode::UNAUTHORIZED);
+
+        let r_wrong_hdr = client
+            .post(&url)
+            .header("X-Nano-Internal-Token", "wrong-secret")
+            .json(&make_req("b-3"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_wrong_hdr.status(), StatusCode::UNAUTHORIZED);
+
+        let r_ok_bearer = client
+            .post(&url)
+            .header("Authorization", "Bearer wal-ctrl-secret")
+            .json(&make_req("b-4"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok_bearer.status(), StatusCode::OK);
+
+        let r_ok_hdr = client
+            .post(&url)
+            .header("X-Nano-Internal-Token", "wal-ctrl-secret")
+            .json(&make_req("b-5"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok_hdr.status(), StatusCode::OK);
+        srv.abort();
+
+        // 2. Fail-closed when `internal_control_token` is unset and `allow_unauthenticated_internal == false`.
+        let cfg_unset = IngestServerConfig {
+            internal_control_token: None,
+            allow_unauthenticated_internal: false,
+            wal_flush_handler: Some(flush_handler),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app2 = build_router_with_config(reg, None, cfg_unset);
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, app2).await;
+        });
+
+        let r_unset = client
+            .post(format!("http://{addr2}/internal/wal/ingest-batch"))
+            .header("Authorization", "Bearer anything")
+            .json(&make_req("b-6"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unset.status(), StatusCode::UNAUTHORIZED);
+        srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn wal_ingest_batch_wrong_enclave_returns_403() {
+        let reg = Arc::new(ParserRegistry::new());
+        let received = Arc::new(StdMutex::new(Vec::<OcsfRecord>::new()));
+        let rec_cl = Arc::clone(&received);
+        let flush_calls = Arc::new(AtomicUsize::new(0));
+        let flush_calls_cl = Arc::clone(&flush_calls);
+        let fallible_sink: FallibleIngestSink = Arc::new(move |batch| {
+            rec_cl.lock().unwrap().extend(batch);
+            Ok(())
+        });
+        let flush_handler: WalFlushNowHandler = Arc::new(move || {
+            let c = Arc::clone(&flush_calls_cl);
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::storage::MultiVmFlushReport {
+                    segments_flushed: 1,
+                    rows_flushed: 1,
+                    bytes_uploaded: 512,
+                    flushed_segment_ids: vec!["seg-enc-1".to_string()],
+                    flushed_segments: vec![dummy_flushed_receipt(
+                        "seg-enc-1",
+                        "segments/node=n1/day=2026-11-15/seg_enc_c1007.seg",
+                        1,
+                    )],
+                    ..Default::default()
+                })
+            })
+        });
+
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("ctrl-enc".to_string()),
+            allow_unauthenticated_internal: false,
+            fallible_sink: Some(fallible_sink),
+            wal_flush_handler: Some(flush_handler),
+            wal_enclave_id: Some("enclave-alpha".to_string()),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(reg, None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/internal/wal/ingest-batch");
+        let payload_b64 = b64(sample_direct_ocsf_event(1007, "enclave-check").as_bytes());
+
+        // 1. Body enclave_id mismatch -> 403
+        let r1 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-enc")
+            .json(&serde_json::json!({
+                "enclave_id": "enclave-beta",
+                "batches": [{
+                    "seq": 1,
+                    "batch_id": "b-wrong-body",
+                    "endpoint": "/v1/direct-ocsf",
+                    "payload_base64": payload_b64,
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+        assert_eq!(received.lock().unwrap().len(), 0);
+        assert_eq!(flush_calls.load(Ordering::SeqCst), 0);
+
+        // 2. X-Nano-Enclave-Id header mismatch -> 403
+        let r2 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-enc")
+            .header("X-Nano-Enclave-Id", "enclave-beta")
+            .json(&serde_json::json!({
+                "enclave_id": "enclave-alpha",
+                "batches": [{
+                    "seq": 2,
+                    "batch_id": "b-wrong-hdr",
+                    "endpoint": "/v1/direct-ocsf",
+                    "payload_base64": payload_b64,
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+        assert_eq!(received.lock().unwrap().len(), 0);
+        assert_eq!(flush_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Matching enclave_id and X-Nano-Enclave-Id -> 200
+        let r3 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-enc")
+            .header("X-Nano-Enclave-Id", "enclave-alpha")
+            .json(&serde_json::json!({
+                "enclave_id": "enclave-alpha",
+                "batches": [{
+                    "seq": 3,
+                    "batch_id": "b-ok",
+                    "endpoint": "/v1/direct-ocsf",
+                    "payload_base64": payload_b64,
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert_eq!(flush_calls.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wal_ingest_batch_missing_flush_handler_returns_503() {
+        let reg = Arc::new(ParserRegistry::new());
+        let received = Arc::new(StdMutex::new(Vec::<OcsfRecord>::new()));
+        let rec_cl = Arc::clone(&received);
+        let fallible_sink: FallibleIngestSink = Arc::new(move |batch| {
+            rec_cl.lock().unwrap().extend(batch);
+            Ok(())
+        });
+
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("ctrl-503".to_string()),
+            allow_unauthenticated_internal: false,
+            fallible_sink: Some(fallible_sink),
+            wal_flush_handler: None,
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(reg, None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/internal/wal/ingest-batch"))
+            .header("Authorization", "Bearer ctrl-503")
+            .json(&serde_json::json!({
+                "enclave_id": "enc-no-flusher",
+                "batches": [{
+                    "seq": 1,
+                    "batch_id": "b-no-flusher",
+                    "endpoint": "/v1/direct-ocsf",
+                    "payload_base64": b64(sample_direct_ocsf_event(1007, "unflushed").as_bytes()),
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: JsonValue = resp.json().await.unwrap();
+        assert!(body.get("acked_seqs").is_none());
+        assert_eq!(
+            received.lock().unwrap().len(),
+            0,
+            "must fail closed BEFORE pushing records to sink when wal_flush_handler is None"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wal_ingest_batch_flush_failures_return_503_with_zero_ack_and_remain_retryable() {
+        let reg = Arc::new(ParserRegistry::new());
+        // Mode: 0 = Err, 1 = failed_queued_for_retry > 0, 2 = empty flushed_segments, 3 = Ok!
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_cl = Arc::clone(&mode);
+        let received = Arc::new(StdMutex::new(Vec::<OcsfRecord>::new()));
+        let rec_cl = Arc::clone(&received);
+        let fallible_sink: FallibleIngestSink = Arc::new(move |batch| {
+            rec_cl.lock().unwrap().extend(batch);
+            Ok(())
+        });
+        let flush_handler: WalFlushNowHandler = Arc::new(move || {
+            let m = mode_cl.load(Ordering::SeqCst);
+            Box::pin(async move {
+                match m {
+                    0 => Err("simulated R2 503 outage".to_string()),
+                    1 => Ok(crate::storage::MultiVmFlushReport {
+                        segments_flushed: 1,
+                        failed_queued_for_retry: 1,
+                        flushed_segment_ids: vec!["seg-partial".to_string()],
+                        flushed_segments: vec![dummy_flushed_receipt(
+                            "seg-partial",
+                            "segments/node=n1/day=2026-11-15/seg_partial_c1007.seg",
+                            1,
+                        )],
+                        ..Default::default()
+                    }),
+                    2 => Ok(crate::storage::MultiVmFlushReport::default()),
+                    _ => Ok(crate::storage::MultiVmFlushReport {
+                        segments_flushed: 1,
+                        rows_flushed: 1,
+                        bytes_uploaded: 1024,
+                        flushed_segment_ids: vec!["seg-recovered".to_string()],
+                        flushed_segments: vec![dummy_flushed_receipt(
+                            "seg-recovered",
+                            "segments/node=n1/day=2026-11-15/seg_recovered_c1007.seg",
+                            1,
+                        )],
+                        ..Default::default()
+                    }),
+                }
+            })
+        });
+
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("ctrl-fail".to_string()),
+            allow_unauthenticated_internal: false,
+            fallible_sink: Some(fallible_sink),
+            wal_flush_handler: Some(flush_handler),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(reg, None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/internal/wal/ingest-batch");
+        let req_body = serde_json::json!({
+            "enclave_id": "enc-retry",
+            "batches": [{
+                "seq": 42,
+                "batch_id": "same-retry-batch",
+                "endpoint": "/v1/direct-ocsf",
+                "payload_base64": b64(sample_direct_ocsf_event(1007, "retry-me").as_bytes()),
+            }]
+        });
+
+        // 1. Err from flush_handler -> 503, zero ack
+        mode.store(0, Ordering::SeqCst);
+        let r0 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-fail")
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let b0: JsonValue = r0.json().await.unwrap();
+        assert!(b0.get("acked_seqs").is_none());
+        assert_eq!(
+            received.lock().unwrap().len(),
+            1,
+            "initial attempt pushed exactly 1 record into sink"
+        );
+
+        // 2. failed_queued_for_retry > 0 -> 503, zero ack, ZERO duplicate sink push
+        mode.store(1, Ordering::SeqCst);
+        let r1 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-fail")
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let b1: JsonValue = r1.json().await.unwrap();
+        assert!(b1.get("acked_seqs").is_none());
+        assert_eq!(
+            received.lock().unwrap().len(),
+            1,
+            "retry while PendingCommit must NOT re-push records to sink"
+        );
+
+        // 3. flushed_segments empty when events_ingested > 0 -> 503, zero ack, ZERO duplicate push
+        mode.store(2, Ordering::SeqCst);
+        let r2 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-fail")
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let b2: JsonValue = r2.json().await.unwrap();
+        assert!(b2.get("acked_seqs").is_none());
+        assert_eq!(
+            received.lock().unwrap().len(),
+            1,
+            "second retry while PendingCommit must NOT re-push records to sink"
+        );
+
+        // 4. Flush recovers -> retrying the EXACT SAME batch_id commits cleanly WITHOUT re-pushing!
+        mode.store(3, Ordering::SeqCst);
+        let r3 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-fail")
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let b3: WalIngestBatchResponse = r3.json().await.unwrap();
+        assert!(b3.committed);
+        assert_eq!(b3.acked_seqs, vec![42]);
+        assert_eq!(b3.events_committed, 1);
+        assert_eq!(b3.segment_id, "seg-recovered");
+        assert!(b3.r2_key.starts_with("enclaves/enc-retry/"));
+        assert_eq!(
+            received.lock().unwrap().len(),
+            1,
+            "recovery retry must flush the existing buffered copy with ZERO duplicate pushes"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wal_ingest_batch_direct_ocsf_ingest_hec_otlp_end_to_end_real_flusher() {
+        use crate::storage::{
+            CatalogFilter, InMemoryObjectStore, InMemorySegmentCatalog, MultiVmFlusherConfig,
+            MultiVmIngestFlusher, ObjectStore, SegmentCatalog,
+        };
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        catalog.ensure_schema().await.unwrap();
+
+        let mut fcfg = MultiVmFlusherConfig::new("enclave-node-1", tmp.path().join("wal"));
+        fcfg.uri_base = "r2://test-bucket/enclaves/enc-e2e".to_string();
+        fcfg.wal_enabled = false;
+        let flusher = Arc::new(
+            MultiVmIngestFlusher::open(
+                fcfg,
+                Arc::clone(&store) as Arc<dyn ObjectStore>,
+                Arc::clone(&catalog) as Arc<dyn SegmentCatalog>,
+            )
+            .unwrap(),
+        );
+
+        let sink_flusher = Arc::clone(&flusher);
+        let fallible_sink: FallibleIngestSink = Arc::new(move |batch| {
+            sink_flusher.ingest_batch(batch).map(|_| ())
+        });
+        let flush_flusher = Arc::clone(&flusher);
+        let wal_flush_handler: WalFlushNowHandler = Arc::new(move || {
+            let f = Arc::clone(&flush_flusher);
+            Box::pin(async move { f.flush_ready(true).await.map_err(|e| format!("{e:#}")) })
+        });
+
+        let reg = Arc::new(ParserRegistry::new());
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("ctrl-e2e".to_string()),
+            allow_unauthenticated_internal: false,
+            fallible_sink: Some(fallible_sink),
+            wal_flush_handler: Some(wal_flush_handler),
+            wal_enclave_id: Some("enc-e2e".to_string()),
+            wal_cold_tier_prefix: Some("enclaves/enc-e2e".to_string()),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(reg, None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Batch 1: /v1/direct-ocsf (2 OCSF events: class 1007 & class 3002)
+        let direct_ndjson = format!(
+            "{}\n{}",
+            sample_direct_ocsf_event(1007, "proc-start"),
+            sample_direct_ocsf_event(3002, "user-logon"),
+        );
+        // Batch 2: /ingest generic auto-OCSF JSON
+        let generic_json = serde_json::json!({
+            "event_source": "custom_app",
+            "action": "login_attempt",
+            "user": "alice"
+        })
+        .to_string();
+        // Batch 3: /services/collector/event Splunk HEC (using `payload_b64` alias!)
+        let hec_json = serde_json::json!({
+            "time": 1_795_000_001,
+            "sourcetype": "custom_hec",
+            "event": { "msg": "hec hello", "src_ip": "10.1.2.3" }
+        })
+        .to_string();
+        // Batch 4: /v1/logs OTLP JSON compressed with gzip
+        let otlp_json = serde_json::json!({
+            "resourceLogs": [{
+                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "edge-gw" } }] },
+                "scopeLogs": [{
+                    "logRecords": [{
+                        "timeUnixNano": "1795000002000000000",
+                        "severityText": "INFO",
+                        "body": { "stringValue": "otlp via do wal" }
+                    }]
+                }]
+            }]
+        })
+        .to_string();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(otlp_json.as_bytes()).unwrap();
+        let otlp_gz = gz.finish().unwrap();
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{addr}/internal/wal/ingest-batch"))
+            .header("Authorization", "Bearer ctrl-e2e")
+            .header("X-Nano-Enclave-Id", "enc-e2e")
+            .json(&serde_json::json!({
+                "enclave_id": "enc-e2e",
+                "slug": "acme",
+                "batches": [
+                    {
+                        "seq": 10,
+                        "batch_id": "b-direct",
+                        "endpoint": "/v1/direct-ocsf",
+                        "content_type": "application/x-ndjson",
+                        "source_type": "edr_direct",
+                        "payload_base64": b64(direct_ndjson.as_bytes()),
+                    },
+                    {
+                        "seq": 11,
+                        "batch_id": "b-ingest",
+                        "endpoint": "/ingest",
+                        "content_type": "application/json",
+                        "payload_base64": b64(generic_json.as_bytes()),
+                    },
+                    {
+                        "seq": 12,
+                        "batch_id": "b-hec",
+                        "endpoint": "/services/collector/event",
+                        "content_type": "application/json",
+                        "payload_b64": b64(hec_json.as_bytes()),
+                    },
+                    {
+                        "seq": 13,
+                        "batch_id": "b-otlp",
+                        "endpoint": "/v1/logs",
+                        "content_type": "application/json",
+                        "content_encoding": "gzip",
+                        "payload_base64": b64(&otlp_gz),
+                    },
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: WalIngestBatchResponse = resp.json().await.unwrap();
+        assert!(body.committed);
+        assert_eq!(body.acked_seqs, vec![10, 11, 12, 13]);
+        assert_eq!(body.events_committed, 5);
+        assert_eq!(body.event_count, 5);
+        assert!(
+            body.r2_key.starts_with("enclaves/enc-e2e/segments/"),
+            "unexpected r2_key: {}",
+            body.r2_key
+        );
+        assert!(crate::storage::validate_sha256_hex(&body.sha256).is_ok());
+        assert!(!body.segments.is_empty());
+        assert_eq!(
+            body.segments.iter().map(|s| s.row_count).sum::<u64>(),
+            5,
+            "committed segment row_counts must sum to 5"
+        );
+        assert_eq!(body.segment_id, body.segments[0].segment_id);
+        assert_eq!(body.sha256, body.segments[0].sha256);
+
+        // Verify real catalog + object store durability and tenant scoping (`enc-e2e`)!
+        let active = catalog
+            .list_active_segments(&CatalogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(active.len(), body.segments.len());
+        for seg in &active {
+            assert_eq!(seg.tenant_ids, vec!["enc-e2e".to_string()]);
+            let meta = store.head(&seg.object_key).unwrap();
+            assert_eq!(meta.size, seg.bytes);
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wal_ingest_batch_duplicate_batch_id_is_idempotent() {
+        let reg = Arc::new(ParserRegistry::new());
+        let received = Arc::new(StdMutex::new(Vec::<OcsfRecord>::new()));
+        let rec_cl = Arc::clone(&received);
+        let fallible_sink: FallibleIngestSink = Arc::new(move |batch| {
+            rec_cl.lock().unwrap().extend(batch);
+            Ok(())
+        });
+        let flush_calls = Arc::new(AtomicUsize::new(0));
+        let flush_calls_cl = Arc::clone(&flush_calls);
+        let flush_handler: WalFlushNowHandler = Arc::new(move || {
+            let c = Arc::clone(&flush_calls_cl);
+            Box::pin(async move {
+                let n = c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(crate::storage::MultiVmFlushReport {
+                        segments_flushed: 1,
+                        rows_flushed: 2,
+                        bytes_uploaded: 2048,
+                        flushed_segment_ids: vec!["seg-dup-1".to_string()],
+                        flushed_segments: vec![dummy_flushed_receipt(
+                            "seg-dup-1",
+                            "segments/node=n1/day=2026-11-15/seg_dup_c1007.seg",
+                            2,
+                        )],
+                        ..Default::default()
+                    })
+                } else {
+                    Ok(crate::storage::MultiVmFlushReport::default())
+                }
+            })
+        });
+
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("ctrl-dup".to_string()),
+            allow_unauthenticated_internal: false,
+            fallible_sink: Some(fallible_sink),
+            wal_flush_handler: Some(flush_handler),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(reg, None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/internal/wal/ingest-batch");
+        let two_events = format!(
+            "{}\n{}",
+            sample_direct_ocsf_event(1007, "ev-1"),
+            sample_direct_ocsf_event(1007, "ev-2"),
+        );
+        let req_body = serde_json::json!({
+            "enclave_id": "enc-dup",
+            "batches": [{
+                "seq": 7,
+                "batch_id": "idem-batch-7",
+                "endpoint": "/v1/direct-ocsf",
+                "payload_base64": b64(two_events.as_bytes()),
+            }]
+        });
+
+        // 1. First delivery commits 2 events.
+        let r1 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-dup")
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1: WalIngestBatchResponse = r1.json().await.unwrap();
+        assert_eq!(b1.acked_seqs, vec![7]);
+        assert_eq!(b1.events_committed, 2);
+        assert_eq!(received.lock().unwrap().len(), 2);
+
+        // 2. Duplicate replay of identical batch_id does NOT double-ingest and returns valid noop ack.
+        let r2 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-dup")
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2: WalIngestBatchResponse = r2.json().await.unwrap();
+        assert!(b2.committed);
+        assert_eq!(b2.acked_seqs, vec![7]);
+        assert_eq!(b2.events_committed, 0);
+        assert!(
+            b2.r2_key.starts_with("enclaves/enc-dup/noop/"),
+            "expected noop r2_key, got {}",
+            b2.r2_key
+        );
+        assert!(crate::storage::validate_sha256_hex(&b2.sha256).is_ok());
+        assert_eq!(
+            received.lock().unwrap().len(),
+            2,
+            "duplicate batch_id must NOT double-ingest into sink"
+        );
+
+        // 3. Reusing the same batch_id with a different payload returns 409 Conflict.
+        let r3 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-dup")
+            .json(&serde_json::json!({
+                "enclave_id": "enc-dup",
+                "batches": [{
+                    "seq": 8,
+                    "batch_id": "idem-batch-7",
+                    "endpoint": "/v1/direct-ocsf",
+                    "payload_base64": b64(sample_direct_ocsf_event(1007, "different").as_bytes()),
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::CONFLICT);
+        assert_eq!(received.lock().unwrap().len(), 2);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wal_ingest_batch_rejects_malformed_payloads_with_400_atomically() {
+        let reg = Arc::new(ParserRegistry::new());
+        let received = Arc::new(StdMutex::new(Vec::<OcsfRecord>::new()));
+        let rec_cl = Arc::clone(&received);
+        let fallible_sink: FallibleIngestSink = Arc::new(move |batch| {
+            rec_cl.lock().unwrap().extend(batch);
+            Ok(())
+        });
+        let flush_calls = Arc::new(AtomicUsize::new(0));
+        let flush_calls_cl = Arc::clone(&flush_calls);
+        let flush_handler: WalFlushNowHandler = Arc::new(move || {
+            let c = Arc::clone(&flush_calls_cl);
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::storage::MultiVmFlushReport::default())
+            })
+        });
+
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("ctrl-bad".to_string()),
+            allow_unauthenticated_internal: false,
+            fallible_sink: Some(fallible_sink),
+            wal_flush_handler: Some(flush_handler),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(reg, None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/internal/wal/ingest-batch");
+
+        // 1. Empty batches -> 400
+        let r_empty = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-bad")
+            .json(&serde_json::json!({ "enclave_id": "enc-bad", "batches": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_empty.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Invalid base64 -> 400
+        let r_b64 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-bad")
+            .json(&serde_json::json!({
+                "enclave_id": "enc-bad",
+                "batches": [{
+                    "seq": 1,
+                    "batch_id": "bad-b64",
+                    "endpoint": "/ingest",
+                    "payload_base64": "!!!not-base64!!!",
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_b64.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Malformed JSON on each supported endpoint -> 400
+        for (i, ep) in [
+            "/v1/direct-ocsf",
+            "/ingest",
+            "/services/collector/event",
+            "/v1/logs",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = client
+                .post(&url)
+                .header("Authorization", "Bearer ctrl-bad")
+                .json(&serde_json::json!({
+                    "enclave_id": "enc-bad",
+                    "batches": [{
+                        "seq": (i as u64) + 10,
+                        "batch_id": format!("bad-json-{i}"),
+                        "endpoint": ep,
+                        "content_type": "application/json",
+                        "payload_base64": b64(b"{truncated json"),
+                    }]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for malformed JSON on {ep}"
+            );
+        }
+
+        // 4. Multi-batch [valid, poison] -> 400 with ZERO records pushed to sink (atomic validation!)
+        let r_mixed = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-bad")
+            .json(&serde_json::json!({
+                "enclave_id": "enc-bad",
+                "batches": [
+                    {
+                        "seq": 100,
+                        "batch_id": "good-before-poison",
+                        "endpoint": "/v1/direct-ocsf",
+                        "payload_base64": b64(sample_direct_ocsf_event(1007, "should-not-leak").as_bytes()),
+                    },
+                    {
+                        "seq": 101,
+                        "batch_id": "poison-after-good",
+                        "endpoint": "/v1/direct-ocsf",
+                        "payload_base64": b64(b"{not valid json"),
+                    },
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_mixed.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            received.lock().unwrap().len(),
+            0,
+            "poison batch must abort before pushing ANY batch in the envelope to sink"
+        );
+        assert_eq!(flush_calls.load(Ordering::SeqCst), 0);
+
+        srv.abort();
+    }
+
+    #[test]
+    fn wal_ingest_batch_r2_key_prefix_normalization() {
+        assert_eq!(
+            resolve_wal_committed_r2_key(
+                "enc-1",
+                Some("enclaves/enc-1"),
+                "segments/node=n1/day=2026-11-15/seg_1.seg"
+            ),
+            "enclaves/enc-1/segments/node=n1/day=2026-11-15/seg_1.seg"
+        );
+        assert_eq!(
+            resolve_wal_committed_r2_key(
+                "enc-1",
+                Some("/enclaves/enc-1/"),
+                "/segments/seg_1.seg"
+            ),
+            "enclaves/enc-1/segments/seg_1.seg"
+        );
+        assert_eq!(
+            resolve_wal_committed_r2_key(
+                "enc-1",
+                Some("enclaves/enc-1"),
+                "enclaves/enc-1/segments/seg_1.seg"
+            ),
+            "enclaves/enc-1/segments/seg_1.seg"
+        );
+        assert_eq!(
+            resolve_wal_committed_r2_key("enc-1", None, "/segments/seg_1.seg"),
+            "enclaves/enc-1/segments/seg_1.seg"
+        );
+        assert_eq!(
+            resolve_wal_committed_r2_key("enc-1", Some("other-prefix"), "segments/seg_1.seg"),
+            "enclaves/enc-1/segments/seg_1.seg"
+        );
+    }
+
+    #[derive(Debug)]
+    struct FailInjectingObjectStore {
+        inner: crate::storage::InMemoryObjectStore,
+        fail_puts: Arc<AtomicBool>,
+    }
+
+    impl FailInjectingObjectStore {
+        fn new(fail_puts: Arc<AtomicBool>) -> Self {
+            Self {
+                inner: crate::storage::InMemoryObjectStore::new(),
+                fail_puts,
+            }
+        }
+    }
+
+    impl crate::storage::ObjectStore for FailInjectingObjectStore {
+        fn head(&self, key: &str) -> crate::storage::Result<crate::storage::ObjectMeta> {
+            self.inner.head(key)
+        }
+
+        fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+            self.inner.get_range(key, offset, len)
+        }
+
+        fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+            self.inner.get_all(key)
+        }
+
+        fn download_to_path(&self, key: &str, dest: &Path) -> crate::storage::Result<(u64, String)> {
+            self.inner.download_to_path(key, dest)
+        }
+
+        fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<crate::storage::ObjectMeta> {
+            if self.fail_puts.load(Ordering::SeqCst) {
+                return Err(crate::storage::StorageError::ObjectStore {
+                    backend: "FailInjectingObjectStore",
+                    detail: "simulated transient R2 PUT 503 outage".into(),
+                });
+            }
+            self.inner.put(key, data)
+        }
+
+        fn put_if_match(
+            &self,
+            key: &str,
+            data: &[u8],
+            expected_etag: Option<&str>,
+        ) -> crate::storage::Result<crate::storage::ObjectMeta> {
+            if self.fail_puts.load(Ordering::SeqCst) {
+                return Err(crate::storage::StorageError::ObjectStore {
+                    backend: "FailInjectingObjectStore",
+                    detail: "simulated transient R2 PUT CAS 503 outage".into(),
+                });
+            }
+            self.inner.put_if_match(key, data, expected_etag)
+        }
+
+        fn delete(&self, key: &str) -> crate::storage::Result<()> {
+            self.inner.delete(key)
+        }
+
+        fn list_prefix(
+            &self,
+            prefix: &str,
+        ) -> crate::storage::Result<Vec<crate::storage::ObjectMeta>> {
+            self.inner.list_prefix(prefix)
+        }
+    }
+
+    /// P2-3 regression Test 1: Transient flush failure (`503`) with a real `MultiVmIngestFlusher`
+    /// keeps the failed segment in the flusher retry queue AND keeps the batch in `PendingCommit`.
+    /// Retrying the exact same batch MUST NOT call `sink.push_batch` again (ZERO duplicate events
+    /// pushed or committed to object storage / segment catalog!).
+    #[tokio::test]
+    async fn wal_ingest_batch_transient_flush_failure_retry_commits_once_with_real_flusher() {
+        use crate::storage::{
+            CatalogFilter, InMemorySegmentCatalog, MultiVmFlusherConfig, MultiVmIngestFlusher,
+            ObjectStore, SegmentCatalog,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fail_puts = Arc::new(AtomicBool::new(true));
+        let store = Arc::new(FailInjectingObjectStore::new(Arc::clone(&fail_puts)));
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        catalog.ensure_schema().await.unwrap();
+
+        let mut fcfg = MultiVmFlusherConfig::new("enclave-p23-1", tmp.path().join("wal"));
+        fcfg.uri_base = "r2://test-bucket/enclaves/enc-p23-retry".to_string();
+        fcfg.wal_enabled = false;
+        fcfg.max_upload_retries = 1;
+        fcfg.retry_backoff_ms = 0;
+        let flusher = Arc::new(
+            MultiVmIngestFlusher::open(
+                fcfg,
+                Arc::clone(&store) as Arc<dyn ObjectStore>,
+                Arc::clone(&catalog) as Arc<dyn SegmentCatalog>,
+            )
+            .unwrap(),
+        );
+
+        let sink_calls = Arc::new(AtomicUsize::new(0));
+        let pushed_rows = Arc::new(AtomicUsize::new(0));
+        let sink_calls_cl = Arc::clone(&sink_calls);
+        let pushed_rows_cl = Arc::clone(&pushed_rows);
+        let sink_flusher = Arc::clone(&flusher);
+        let fallible_sink: FallibleIngestSink = Arc::new(move |batch| {
+            sink_calls_cl.fetch_add(1, Ordering::SeqCst);
+            pushed_rows_cl.fetch_add(batch.len(), Ordering::SeqCst);
+            sink_flusher.ingest_batch(batch).map(|_| ())
+        });
+        let flush_flusher = Arc::clone(&flusher);
+        let wal_flush_handler: WalFlushNowHandler = Arc::new(move || {
+            let f = Arc::clone(&flush_flusher);
+            Box::pin(async move { f.flush_ready(true).await.map_err(|e| format!("{e:#}")) })
+        });
+        let probe_flusher = Arc::clone(&flusher);
+        let wal_commit_gen_probe: WalCommitGenProbe =
+            Arc::new(move || probe_flusher.commit_generation());
+
+        let reg = Arc::new(ParserRegistry::new());
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("ctrl-p23-1".to_string()),
+            allow_unauthenticated_internal: false,
+            fallible_sink: Some(fallible_sink),
+            wal_flush_handler: Some(wal_flush_handler),
+            wal_commit_gen_probe: Some(wal_commit_gen_probe),
+            wal_enclave_id: Some("enc-p23-retry".to_string()),
+            wal_cold_tier_prefix: Some("enclaves/enc-p23-retry".to_string()),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(reg, None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/internal/wal/ingest-batch");
+        let two_events = format!(
+            "{}\n{}",
+            sample_direct_ocsf_event(1007, "p23-ev-1"),
+            sample_direct_ocsf_event(1007, "p23-ev-2"),
+        );
+        let req_body = serde_json::json!({
+            "enclave_id": "enc-p23-retry",
+            "batches": [{
+                "seq": 101,
+                "batch_id": "p23-retry-batch-1",
+                "endpoint": "/v1/direct-ocsf",
+                "payload_base64": b64(two_events.as_bytes()),
+            }]
+        });
+
+        // 1. Object store is failing -> 503 with zero ack; events queued in flusher retry_queue.
+        let r1 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-p23-1")
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pushed_rows.load(Ordering::SeqCst), 2);
+        assert_eq!(flusher.pending_retry_count(), 1);
+        assert_eq!(
+            catalog
+                .list_active_segments(&CatalogFilter::default())
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // 2. Object store recovers -> retry exact same batch_id.
+        //    Must NOT push to sink again; flushes the queued segment and commits ONCE!
+        fail_puts.store(false, Ordering::SeqCst);
+        let r2 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-p23-1")
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2: WalIngestBatchResponse = r2.json().await.unwrap();
+        assert!(b2.committed);
+        assert_eq!(b2.acked_seqs, vec![101]);
+        assert_eq!(b2.events_committed, 2);
+        assert_eq!(b2.event_count, 2);
+        assert!(b2.r2_key.starts_with("enclaves/enc-p23-retry/segments/"));
+        assert!(crate::storage::validate_sha256_hex(&b2.sha256).is_ok());
+        assert_eq!(b2.segments.len(), 1);
+        assert_eq!(b2.segment_id, b2.segments[0].segment_id);
+        assert_eq!(
+            sink_calls.load(Ordering::SeqCst),
+            1,
+            "sink.push_batch MUST be called ONLY ONCE across failure + retry"
+        );
+        assert_eq!(
+            pushed_rows.load(Ordering::SeqCst),
+            2,
+            "ZERO duplicate events may be pushed to sink on retry"
+        );
+
+        // Verify the real catalog + object store contain EXACTLY 2 rows (ZERO duplicates!).
+        let active = catalog
+            .list_active_segments(&CatalogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(
+            active.iter().map(|s| s.row_count).sum::<u64>(),
+            2,
+            "catalog must hold EXACTLY 2 committed events (zero duplicates)"
+        );
+        assert_eq!(flusher.pending_retry_count(), 0);
+        assert_eq!(flusher.pending_rows(), 0);
+
+        // 3. Replaying the already-committed batch is a clean noop with zero extra writes.
+        let r3 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-p23-1")
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let b3: WalIngestBatchResponse = r3.json().await.unwrap();
+        assert!(b3.committed);
+        assert_eq!(b3.acked_seqs, vec![101]);
+        assert_eq!(b3.events_committed, 0);
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            catalog
+                .list_active_segments(&CatalogFilter::default())
+                .await
+                .unwrap()
+                .iter()
+                .map(|s| s.row_count)
+                .sum::<u64>(),
+            2
+        );
+
+        srv.abort();
+    }
+
+    /// P2-3 regression Test 2: Concurrent background flusher drains `MultiVmIngestFlusher` right
+    /// between `push_batch` and `flush_ready(true)` (AND out-of-band retry recovery between a
+    /// `503` attempt and the WAL retry). Both cases MUST return `200 OK` with the real committed
+    /// segment receipt — NO false `503 wal_flush_unverified` and ZERO duplicates!
+    #[tokio::test]
+    async fn wal_ingest_batch_background_flusher_race_returns_200_with_real_receipt_zero_dupes() {
+        use crate::storage::{
+            CatalogFilter, InMemorySegmentCatalog, MultiVmFlusherConfig, MultiVmIngestFlusher,
+            ObjectStore, SegmentCatalog,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fail_puts = Arc::new(AtomicBool::new(false));
+        let store = Arc::new(FailInjectingObjectStore::new(Arc::clone(&fail_puts)));
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        catalog.ensure_schema().await.unwrap();
+
+        let mut fcfg = MultiVmFlusherConfig::new("enclave-p23-bg", tmp.path().join("wal"));
+        fcfg.uri_base = "r2://test-bucket/enclaves/enc-p23-bg".to_string();
+        fcfg.wal_enabled = false;
+        fcfg.flush_rows = 1; // Make background `flush_ready(false)` drain immediately!
+        fcfg.max_upload_retries = 1;
+        fcfg.retry_backoff_ms = 0;
+        let flusher = Arc::new(
+            MultiVmIngestFlusher::open(
+                fcfg,
+                Arc::clone(&store) as Arc<dyn ObjectStore>,
+                Arc::clone(&catalog) as Arc<dyn SegmentCatalog>,
+            )
+            .unwrap(),
+        );
+
+        let sink_calls = Arc::new(AtomicUsize::new(0));
+        let simulate_bg_race = Arc::new(AtomicBool::new(true));
+        let sink_calls_cl = Arc::clone(&sink_calls);
+        let bg_race_cl = Arc::clone(&simulate_bg_race);
+        let sink_flusher = Arc::clone(&flusher);
+        let rt_handle = tokio::runtime::Handle::current();
+        let fallible_sink: FallibleIngestSink = Arc::new(move |batch| {
+            sink_calls_cl.fetch_add(1, Ordering::SeqCst);
+            sink_flusher.ingest_batch(batch)?;
+            if bg_race_cl.load(Ordering::SeqCst) {
+                // Simulate the background flusher winning the race right after `ingest_batch`
+                // and BEFORE `handle_internal_wal_ingest_batch` calls `flush_ready(true)`!
+                let bg_rep = rt_handle.block_on(sink_flusher.flush_ready(false))?;
+                assert_eq!(
+                    bg_rep.segments_flushed, 1,
+                    "simulated background flusher must drain the pushed bucket first"
+                );
+            }
+            Ok(())
+        });
+        let flush_flusher = Arc::clone(&flusher);
+        let wal_flush_handler: WalFlushNowHandler = Arc::new(move || {
+            let f = Arc::clone(&flush_flusher);
+            Box::pin(async move { f.flush_ready(true).await.map_err(|e| format!("{e:#}")) })
+        });
+        let probe_flusher = Arc::clone(&flusher);
+        let wal_commit_gen_probe: WalCommitGenProbe =
+            Arc::new(move || probe_flusher.commit_generation());
+
+        let reg = Arc::new(ParserRegistry::new());
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("ctrl-p23-bg".to_string()),
+            allow_unauthenticated_internal: false,
+            fallible_sink: Some(fallible_sink),
+            wal_flush_handler: Some(wal_flush_handler),
+            wal_commit_gen_probe: Some(wal_commit_gen_probe),
+            wal_enclave_id: Some("enc-p23-bg".to_string()),
+            wal_cold_tier_prefix: Some("enclaves/enc-p23-bg".to_string()),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(reg, None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/internal/wal/ingest-batch");
+
+        // Scenario A: Background flusher drains immediately between `push_batch` and `flush_ready(true)`.
+        let batch_a_events = format!(
+            "{}\n{}",
+            sample_direct_ocsf_event(1007, "bg-race-1"),
+            sample_direct_ocsf_event(1007, "bg-race-2"),
+        );
+        let r_a = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-p23-bg")
+            .json(&serde_json::json!({
+                "enclave_id": "enc-p23-bg",
+                "batches": [{
+                    "seq": 201,
+                    "batch_id": "bg-race-batch-a",
+                    "endpoint": "/v1/direct-ocsf",
+                    "payload_base64": b64(batch_a_events.as_bytes()),
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_a.status(),
+            StatusCode::OK,
+            "background flusher draining before flush_ready(true) must NOT return false 503 wal_flush_unverified"
+        );
+        let b_a: WalIngestBatchResponse = r_a.json().await.unwrap();
+        assert!(b_a.committed);
+        assert_eq!(b_a.acked_seqs, vec![201]);
+        assert_eq!(b_a.events_committed, 2);
+        assert!(b_a.r2_key.starts_with("enclaves/enc-p23-bg/segments/"));
+        assert!(crate::storage::validate_sha256_hex(&b_a.sha256).is_ok());
+        assert_eq!(b_a.segments.len(), 1);
+        assert_eq!(b_a.segment_id, b_a.segments[0].segment_id);
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 1);
+
+        let active_a = catalog
+            .list_active_segments(&CatalogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(active_a.len(), 1);
+        assert_eq!(active_a[0].segment_id, b_a.segment_id);
+        assert_eq!(active_a[0].row_count, 2);
+
+        // Scenario B: Initial flush fails (`503`), THEN background flusher drains `retry_queue`
+        // out-of-band before the WAL client retries. Retry must return `200 OK` with the real
+        // receipt, ZERO sink re-push, and ZERO duplicate rows!
+        simulate_bg_race.store(false, Ordering::SeqCst);
+        fail_puts.store(true, Ordering::SeqCst);
+        let batch_b_events = format!(
+            "{}\n{}\n{}",
+            sample_direct_ocsf_event(3002, "bg-retry-1"),
+            sample_direct_ocsf_event(3002, "bg-retry-2"),
+            sample_direct_ocsf_event(3002, "bg-retry-3"),
+        );
+        let req_b = serde_json::json!({
+            "enclave_id": "enc-p23-bg",
+            "batches": [{
+                "seq": 202,
+                "batch_id": "bg-race-batch-b",
+                "endpoint": "/v1/direct-ocsf",
+                "payload_base64": b64(batch_b_events.as_bytes()),
+            }]
+        });
+
+        let r_b1 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-p23-bg")
+            .json(&req_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_b1.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(flusher.pending_retry_count(), 1);
+
+        // R2 recovers and the background flusher drains `retry_queue` BEFORE the WAL client retries.
+        fail_puts.store(false, Ordering::SeqCst);
+        let bg_retry_rep = flusher.flush_ready(false).await.unwrap();
+        assert_eq!(bg_retry_rep.segments_flushed, 1);
+        assert_eq!(bg_retry_rep.retries_succeeded, 1);
+        assert_eq!(flusher.pending_retry_count(), 0);
+        assert_eq!(flusher.pending_rows(), 0);
+        let bg_seg_id = bg_retry_rep.flushed_segments[0].segment_id.clone();
+
+        // Now WAL client retries `bg-race-batch-b`: must return `200 OK` with `bg_seg_id`,
+        // ZERO extra sink pushes, and ZERO duplicate events!
+        let r_b2 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-p23-bg")
+            .json(&req_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_b2.status(), StatusCode::OK);
+        let b_b2: WalIngestBatchResponse = r_b2.json().await.unwrap();
+        assert!(b_b2.committed);
+        assert_eq!(b_b2.acked_seqs, vec![202]);
+        assert_eq!(b_b2.events_committed, 3);
+        assert_eq!(b_b2.segment_id, bg_seg_id);
+        assert!(b_b2.r2_key.starts_with("enclaves/enc-p23-bg/segments/"));
+        assert_eq!(
+            sink_calls.load(Ordering::SeqCst),
+            2,
+            "out-of-band background retry recovery must NOT re-push batch to sink"
+        );
+
+        let active_all = catalog
+            .list_active_segments(&CatalogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(active_all.len(), 2);
+        assert_eq!(
+            active_all.iter().map(|s| s.row_count).sum::<u64>(),
+            5,
+            "catalog must hold EXACTLY 2 + 3 = 5 committed rows (zero duplicates)"
+        );
+
+        srv.abort();
+    }
+
+    /// P2-3 regression Test 3: Same `batch_id` with a different payload digest MUST return
+    /// `409 Conflict` in BOTH `PendingCommit` (after a failed flush) AND `Committed` states!
+    #[tokio::test]
+    async fn wal_ingest_batch_payload_conflict_returns_409_in_pending_and_committed_states() {
+        let reg = Arc::new(ParserRegistry::new());
+        let fail_flush = Arc::new(AtomicBool::new(true));
+        let fail_flush_cl = Arc::clone(&fail_flush);
+        let sink_calls = Arc::new(AtomicUsize::new(0));
+        let sink_calls_cl = Arc::clone(&sink_calls);
+        let fallible_sink: FallibleIngestSink = Arc::new(move |_batch| {
+            sink_calls_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let flush_handler: WalFlushNowHandler = Arc::new(move || {
+            let fail = fail_flush_cl.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err("transient R2 outage".to_string())
+                } else {
+                    Ok(crate::storage::MultiVmFlushReport {
+                        segments_flushed: 1,
+                        rows_flushed: 1,
+                        bytes_uploaded: 512,
+                        flushed_segment_ids: vec!["seg-conflict-ok".to_string()],
+                        flushed_segments: vec![dummy_flushed_receipt(
+                            "seg-conflict-ok",
+                            "segments/node=n1/day=2026-11-15/seg_conflict_c1007.seg",
+                            1,
+                        )],
+                        commit_generation: 1,
+                        ..Default::default()
+                    })
+                }
+            })
+        });
+
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("ctrl-p23-409".to_string()),
+            allow_unauthenticated_internal: false,
+            fallible_sink: Some(fallible_sink),
+            wal_flush_handler: Some(flush_handler),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(reg, None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/internal/wal/ingest-batch");
+        let payload_a = b64(sample_direct_ocsf_event(1007, "payload-alpha").as_bytes());
+        let payload_b = b64(sample_direct_ocsf_event(1007, "payload-beta-tampered").as_bytes());
+
+        // 1. Push batch_id with payload_a while flush fails -> enters PendingCommit (503).
+        let r1 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-p23-409")
+            .json(&serde_json::json!({
+                "enclave_id": "enc-409",
+                "batches": [{
+                    "seq": 1,
+                    "batch_id": "conflict-batch-1",
+                    "endpoint": "/v1/direct-ocsf",
+                    "payload_base64": payload_a,
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Sending the SAME batch_id with DIFFERENT payload while PendingCommit -> 409 Conflict!
+        let r2 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-p23-409")
+            .json(&serde_json::json!({
+                "enclave_id": "enc-409",
+                "batches": [{
+                    "seq": 1,
+                    "batch_id": "conflict-batch-1",
+                    "endpoint": "/v1/direct-ocsf",
+                    "payload_base64": payload_b,
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::CONFLICT);
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Flush recovers; retrying with ORIGINAL payload_a commits cleanly (200 OK, still 1 push).
+        fail_flush.store(false, Ordering::SeqCst);
+        let r3 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-p23-409")
+            .json(&serde_json::json!({
+                "enclave_id": "enc-409",
+                "batches": [{
+                    "seq": 1,
+                    "batch_id": "conflict-batch-1",
+                    "endpoint": "/v1/direct-ocsf",
+                    "payload_base64": payload_a,
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Sending the SAME batch_id with DIFFERENT payload while Committed -> 409 Conflict!
+        let r4 = client
+            .post(&url)
+            .header("Authorization", "Bearer ctrl-p23-409")
+            .json(&serde_json::json!({
+                "enclave_id": "enc-409",
+                "batches": [{
+                    "seq": 2,
+                    "batch_id": "conflict-batch-1",
+                    "endpoint": "/v1/direct-ocsf",
+                    "payload_base64": payload_b,
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::CONFLICT);
+        assert_eq!(sink_calls.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+    }
+
+    /// P2-3 concurrency regression Test 4: Concurrent retry arriving while the first request's
+    /// flush is still in-flight MUST wait on `wal_flush_mutex` instead of re-ingesting, so sink
+    /// receives the batch ONLY ONCE and both callers observe a clean 200 OK with ZERO duplicates.
+    #[tokio::test]
+    async fn wal_ingest_batch_concurrent_retry_waits_for_inflight_flush_zero_dupes() {
+        let reg = Arc::new(ParserRegistry::new());
+        let sink_calls = Arc::new(AtomicUsize::new(0));
+        let sink_calls_cl = Arc::clone(&sink_calls);
+        let flush_entered = Arc::new(tokio::sync::Notify::new());
+        let flush_release = Arc::new(tokio::sync::Notify::new());
+        let flush_entered_cl = Arc::clone(&flush_entered);
+        let flush_release_cl = Arc::clone(&flush_release);
+        let flush_calls = Arc::new(AtomicUsize::new(0));
+        let flush_calls_cl = Arc::clone(&flush_calls);
+
+        let fallible_sink: FallibleIngestSink = Arc::new(move |_batch| {
+            sink_calls_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let flush_handler: WalFlushNowHandler = Arc::new(move || {
+            let entered = Arc::clone(&flush_entered_cl);
+            let release = Arc::clone(&flush_release_cl);
+            let fc = Arc::clone(&flush_calls_cl);
+            Box::pin(async move {
+                fc.fetch_add(1, Ordering::SeqCst);
+                entered.notify_one();
+                release.notified().await;
+                Ok(crate::storage::MultiVmFlushReport {
+                    segments_flushed: 1,
+                    rows_flushed: 1,
+                    bytes_uploaded: 512,
+                    flushed_segment_ids: vec!["seg-concurrent-1".to_string()],
+                    flushed_segments: vec![dummy_flushed_receipt(
+                        "seg-concurrent-1",
+                        "segments/node=n1/day=2026-11-15/seg_conc_c1007.seg",
+                        1,
+                    )],
+                    commit_generation: 1,
+                    ..Default::default()
+                })
+            })
+        });
+
+        let cfg = IngestServerConfig {
+            internal_control_token: Some("ctrl-p23-conc".to_string()),
+            allow_unauthenticated_internal: false,
+            fallible_sink: Some(fallible_sink),
+            wal_flush_handler: Some(flush_handler),
+            ..IngestServerConfig::for_unauthenticated_tests()
+        };
+        let app = build_router_with_config(reg, None, cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/internal/wal/ingest-batch");
+        let req_body = serde_json::json!({
+            "enclave_id": "enc-conc",
+            "batches": [{
+                "seq": 55,
+                "batch_id": "conc-batch-55",
+                "endpoint": "/v1/direct-ocsf",
+                "payload_base64": b64(sample_direct_ocsf_event(1007, "conc-ev").as_bytes()),
+            }]
+        });
+
+        let c1 = client.clone();
+        let u1 = url.clone();
+        let body1 = req_body.clone();
+        let task1 = tokio::spawn(async move {
+            c1.post(&u1)
+                .header("Authorization", "Bearer ctrl-p23-conc")
+                .json(&body1)
+                .send()
+                .await
+                .unwrap()
+        });
+
+        // Wait until request 1 has pushed to sink and entered `wal_flush_handler`.
+        flush_entered.notified().await;
+
+        // Fire concurrent overlapping retry with the exact same batch_id.
+        let c2 = client.clone();
+        let u2 = url.clone();
+        let body2 = req_body.clone();
+        let task2 = tokio::spawn(async move {
+            c2.post(&u2)
+                .header("Authorization", "Bearer ctrl-p23-conc")
+                .json(&body2)
+                .send()
+                .await
+                .unwrap()
+        });
+
+        // Give request 2 a moment to queue on `wal_flush_mutex`, then release flush 1.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        flush_release.notify_one();
+
+        let resp1 = task1.await.unwrap();
+        let resp2 = task2.await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(resp2.status(), StatusCode::OK);
+
+        let b1: WalIngestBatchResponse = resp1.json().await.unwrap();
+        let b2: WalIngestBatchResponse = resp2.json().await.unwrap();
+        assert!(b1.committed && b2.committed);
+        assert_eq!(b1.acked_seqs, vec![55]);
+        assert_eq!(b2.acked_seqs, vec![55]);
+        assert_eq!(b1.events_committed + b2.events_committed, 1);
+        assert_eq!(
+            sink_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent overlapping retry must NOT double-push into sink"
+        );
+        assert_eq!(
+            flush_calls.load(Ordering::SeqCst),
+            1,
+            "second concurrent request should observe Committed state without re-flushing"
+        );
 
         srv.abort();
     }

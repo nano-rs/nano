@@ -96,7 +96,11 @@ pub async fn get_asset_dossier(
     );
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(mut cached) = cache.get_cached::<AssetDossier>(&cache_key).await {
+            if let Some(mut cached) = cache
+                .get_cached::<AssetDossier>(&cache_key)
+                .await
+                .filter(should_cache_asset_dossier)
+            {
                 crate::redact_gdpr_serde_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("asset_dossier_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
@@ -123,16 +127,18 @@ pub async fn get_asset_dossier(
         record_search_query("asset_dossier_nano_ocsf", duration_ms, result.is_ok());
         let mut response = result?;
         crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
-        if let Some(cache) = state.result_cache.as_ref() {
-            let cache = cache.clone();
-            let resp = response.clone();
-            let ttl_secs = super::search::nano_search_cache_ttl_secs(
-                request.time_range.end,
-                chrono::Utc::now(),
-            );
-            tokio::spawn(async move {
-                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
-            });
+        if should_cache_asset_dossier(&response) {
+            if let Some(cache) = state.result_cache.as_ref() {
+                let cache = cache.clone();
+                let resp = response.clone();
+                let ttl_secs = super::search::nano_search_cache_ttl_secs(
+                    request.time_range.end,
+                    chrono::Utc::now(),
+                );
+                tokio::spawn(async move {
+                    cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+                });
+            }
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
@@ -160,13 +166,53 @@ pub async fn get_asset_dossier(
     })?;
     crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
 
-    if let Some(cache) = state.result_cache.as_ref() {
-        let cache = cache.clone();
-        let resp = response.clone();
-        tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
-        });
+    if should_cache_asset_dossier(&response) {
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
     }
 
     Ok((crate::cache::cache_status_headers(false, None), Json(response)))
+}
+
+/// Never cache an empty asset dossier (zero observed telemetry in the window).
+pub(crate) fn should_cache_asset_dossier(resp: &AssetDossier) -> bool {
+    resp.identity.first_seen_in_range.is_some()
+        || resp.identity.last_seen_in_range.is_some()
+        || !resp.identity.log_sources.is_empty()
+        || !resp.timeline.points.is_empty()
+        || resp.processes.unique > 0
+        || !resp.processes.top.is_empty()
+        || resp.network.total_conns > 0
+        || resp.auth.success > 0
+        || resp.auth.failure > 0
+        || !resp.auth.recent.is_empty()
+        || resp.files.writes > 0
+        || !resp.files.recent.is_empty()
+        || resp.dns.queries > 0
+        || !resp.dns.top.is_empty()
+}
+
+#[cfg(test)]
+mod asset_dossier_cache_guard_tests {
+    use super::should_cache_asset_dossier;
+    use nanosiem_core::search::AssetDossier;
+
+    #[test]
+    fn skips_empty_asset_dossier() {
+        let empty = AssetDossier::default();
+        assert!(!should_cache_asset_dossier(&empty));
+
+        let mut with_activity = AssetDossier::default();
+        with_activity.network.total_conns = 1;
+        assert!(should_cache_asset_dossier(&with_activity));
+
+        let mut with_seen = AssetDossier::default();
+        with_seen.identity.first_seen_in_range = Some("2026-12-20T00:00:00Z".to_string());
+        assert!(should_cache_asset_dossier(&with_seen));
+    }
 }

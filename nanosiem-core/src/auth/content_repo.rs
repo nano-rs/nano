@@ -132,6 +132,12 @@ impl TargetEffect {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetGrants {
     granted: BTreeSet<TargetEffect>,
+    /// Authoritative caller explicit tenant (`AuthContext::explicit_tenant_id()`),
+    /// carried so content-repository imports enforce the exact same detection-rule
+    /// tenant-tag rules as direct rule CRUD.
+    caller_tenant: Option<String>,
+    /// True ONLY for unscoped `settings:system` principals or `TargetGrants::system()`.
+    can_manage_rule_tenant_tags: bool,
 }
 
 impl TargetGrants {
@@ -146,6 +152,8 @@ impl TargetGrants {
     pub fn system() -> Self {
         Self {
             granted: TargetEffect::ALL.into_iter().collect(),
+            caller_tenant: None,
+            can_manage_rule_tenant_tags: true,
         }
     }
 
@@ -153,7 +161,34 @@ impl TargetGrants {
     pub fn from_effects(effects: impl IntoIterator<Item = TargetEffect>) -> Self {
         Self {
             granted: effects.into_iter().collect(),
+            caller_tenant: None,
+            can_manage_rule_tenant_tags: false,
         }
+    }
+
+    /// Attach the caller's explicit tenant scope (`AuthContext::explicit_tenant_id()`).
+    #[must_use]
+    pub fn with_caller_tenant(mut self, tenant: Option<String>) -> Self {
+        self.caller_tenant = tenant;
+        self
+    }
+
+    /// Mark whether this principal is an unscoped `settings:system` administrator
+    /// authorized to manage reserved `tenant:*` / `tenant=*` rule tags.
+    #[must_use]
+    pub fn with_rule_tenant_tag_authority(mut self, allowed: bool) -> Self {
+        self.can_manage_rule_tenant_tags = allowed;
+        self
+    }
+
+    /// The caller's explicit tenant scope, if any.
+    pub fn caller_tenant(&self) -> Option<&str> {
+        self.caller_tenant.as_deref()
+    }
+
+    /// Whether this principal may manage reserved `tenant:*` / `tenant=*` tags on rules.
+    pub fn can_manage_rule_tenant_tags(&self) -> bool {
+        self.can_manage_rule_tenant_tags && self.caller_tenant.is_none()
     }
 
     /// True when this principal may cause `effect`.

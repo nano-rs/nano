@@ -167,9 +167,20 @@ parser_vrl: |
       if first_match != null {
           cond = to_string(get(first_match, ["conditionType"]) ?? "") ?? ""
           if cond != "" { fw.category = cond }
-          fw.match_details = [encode_json(first_match)]
           loc = to_string(get(first_match, ["location"]) ?? "") ?? ""
           if loc != "" { fw.match_location = loc }
+      }
+
+      webacl = to_string(p.webaclId) ?? ""
+      cloud_obj = { "provider": "AWS" }
+      if webacl != "" {
+          wm, wmerr = parse_regex(webacl, r'^arn:aws[^:]*:wafv2:(?P<region>[^:]*):(?P<acct>\d+):')
+          if wmerr == null {
+              wreg = string(wm.region) ?? ""
+              wacct = string(wm.acct) ?? ""
+              if wreg != "" { cloud_obj.region = wreg }
+              if wacct != "" { cloud_obj.account = { "uid": wacct } }
+          }
       }
 
       ocsf = {
@@ -199,7 +210,7 @@ parser_vrl: |
               "log_provider": "AWS WAF",
               "product": { "name": "AWS WAF", "vendor_name": "Amazon" }
           },
-          "cloud": { "provider": "AWS" },
+          "cloud": cloud_obj,
           "src_endpoint": src_endpoint,
           "http_request": http_request
       }
@@ -208,8 +219,8 @@ parser_vrl: |
       if length(keys(fw)) > 0 { ocsf.firewall_rule = fw }
 
       unmapped = {}
-      webacl = to_string(p.webaclId) ?? ""
       if webacl != "" { unmapped.web_acl_id = webacl }
+      if length(match_details) > 0 { unmapped.terminating_rule_match_details = match_details }
       if waf_action != "" { unmapped.waf_action = waf_action }
       src_name = to_string(p.httpSourceName) ?? ""
       if src_name != "" { unmapped.http_source_name = src_name }

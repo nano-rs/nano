@@ -250,7 +250,27 @@ pub(crate) fn rewrite_spl_escaped_double_quote(
     if !raw_inner.contains("\\\"") || raw_inner.contains('\'') {
         return None;
     }
-    let inner = raw_inner.replace("\\\"", "\"");
+    // Single-quoted strings are verbatim (no `\\` -> `\`), so unescape SPL `\"` and `\\`
+    // in one pass to preserve SPL double-quoted string semantics during recovery.
+    let mut inner = String::with_capacity(raw_inner.len());
+    let mut chars = raw_inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek().copied() {
+                Some('"') => {
+                    chars.next();
+                    inner.push('"');
+                }
+                Some('\\') => {
+                    chars.next();
+                    inner.push('\\');
+                }
+                _ => inner.push('\\'),
+            }
+        } else {
+            inner.push(c);
+        }
+    }
     let replacement = format!("'{inner}'");
 
     let mut rewritten = String::with_capacity(input.len());

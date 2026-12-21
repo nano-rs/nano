@@ -124,3 +124,42 @@ it('opens with the calendar expanded by default on desktop', () => {
   const toggle = screen.getByTitle('Hide calendar');
   expect(toggle.getAttribute('aria-pressed')).toBe('true');
 });
+
+it('preserves seconds on blur and commits :59 on To-time HH:MM input (RC3 P1-4)', () => {
+  const onChange = vi.fn();
+  render(
+    <DateTimeRangePicker
+      value={custom('2026-09-25T09:15:12Z', '2026-09-25T10:30:45Z')}
+      onChange={onChange}
+      variant="search"
+    />,
+  );
+  fireEvent.click(screen.getByTestId('time-range-trigger'));
+
+  const fromTime = screen.getByTestId('time-from-time') as HTMLInputElement;
+  const toTime = screen.getByTestId('time-to-time') as HTMLInputElement;
+  expect(fromTime.value).toBe('09:15:12');
+  expect(toTime.value).toBe('10:30:45');
+
+  // Focus + blur without editing must preserve exact seconds.
+  fireEvent.blur(fromTime);
+  fireEvent.blur(toTime);
+  expect(fromTime.value).toBe('09:15:12');
+  expect(toTime.value).toBe('10:30:45');
+
+  // Entering HH:MM without seconds on To commits :59 (inclusive end of minute).
+  fireEvent.change(toTime, { target: { value: '18:00' } });
+  fireEvent.blur(toTime);
+  expect(toTime.value).toBe('18:00:59');
+
+  // Entering HH:MM without seconds on From commits :00.
+  fireEvent.change(fromTime, { target: { value: '06:00' } });
+  fireEvent.blur(fromTime);
+  expect(fromTime.value).toBe('06:00:00');
+
+  fireEvent.click(screen.getByTestId('time-range-apply'));
+  expect(onChange).toHaveBeenCalledOnce();
+  const applied = onChange.mock.calls[0][0] as TimeRangeValue;
+  expect(applied.start!.toISOString()).toBe('2026-09-25T06:00:00.000Z');
+  expect(applied.end!.toISOString()).toBe('2026-09-25T18:00:59.999Z');
+});

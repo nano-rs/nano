@@ -2226,12 +2226,13 @@
       ],
       "launchers": [
         "menu:components/layout/AppLayout.tsx:user-menu",
+        "menuitem:components/layout/AppLayout.tsx:user-menu-appearance-toggle",
         "menuitem:components/layout/AppLayout.tsx:User Settings",
         "menuitem:components/layout/AppLayout.tsx:Docs",
         "menuitem:components/layout/AppLayout.tsx:API",
         "menuitem:components/layout/AppLayout.tsx:Sign out"
       ],
-      "note": "NAN-5864: User Settings, Docs, API (/swagger-ui/), the version line, Sign out; no Theme submenu (NAN-5858)."
+      "note": "NAN-5864: Light/Dark mode toggle + theme swatches, User Settings, Docs, API (/swagger-ui/), the version line, Sign out."
     },
     "action:shell.help-menu": {
       "tests": [
@@ -2417,6 +2418,56 @@
         "banner:components/LicenseBanner.tsx:LicenseBanner"
       ],
       "edition": "enterprise"
+    },
+    "action:mssp.command-plane-queue-and-pivot": {
+      "tests": [
+        "tests/mssp/test_mssp_puppeteer_ui.py::test_mssp_login_provision_pods_and_queue_ui"
+      ],
+      "edition": "enterprise",
+      "note": "VITE_EDITION=mssp Command Plane mandatory TOTP auth gate, unified pod-scoped detections/cases queue, and step-up MFA enclave pivot dialog."
+    },
+    "action:mssp.enclave-lifecycle-and-exit": {
+      "tests": [
+        "tests/mssp/test_mssp_puppeteer_ui.py::test_mssp_login_provision_pods_and_queue_ui",
+        "tests/mssp/test_mssp_puppeteer_ui.py::test_mssp_packs_sweeps_license_and_three_stage_exit_ui"
+      ],
+      "edition": "enterprise",
+      "note": "Customer enclave provisioning wizard (one-time nit_<slug>_* ingest key), quota/pause sheet, and 3-stage freeze/export/offboard exit with Ed25519 Certificate of Destruction."
+    },
+    "action:mssp.pods-and-users": {
+      "tests": [
+        "tests/mssp/test_mssp_puppeteer_ui.py::test_mssp_login_provision_pods_and_queue_ui"
+      ],
+      "edition": "enterprise",
+      "note": "MSSP staff account management and analyst pod carving with per-enclave role ceilings."
+    },
+    "action:mssp.content-packs-and-sweeps": {
+      "tests": [
+        "tests/mssp/test_mssp_puppeteer_ui.py::test_mssp_packs_sweeps_license_and_three_stage_exit_ui"
+      ],
+      "edition": "enterprise",
+      "note": "Signed 7-artifact fleet content packs, Ring 0->1->2 canary rollouts, 1-click rollback, and cross-customer counts-only IOC sweeps."
+    },
+    "action:mssp.license-pool-and-health": {
+      "tests": [
+        "tests/mssp/test_mssp_puppeteer_ui.py::test_mssp_packs_sweeps_license_and_three_stage_exit_ui"
+      ],
+      "edition": "enterprise",
+      "note": "Parent Sovereign C05 MSSP license pool dashboard, fleet health heartbeats, and immutable control-plane audit log."
+    },
+    "action:mssp.enclave-banner-and-kill-switch": {
+      "tests": [
+        "tests/mssp/test_mssp_puppeteer_ui.py::test_side_by_side_enclave_browser_isolation_and_kill_switch"
+      ],
+      "edition": "enterprise",
+      "note": "Hardened /t/<slug> browser isolation, pinned EnclaveContextBanner with hard-reload return, and Customer Admin MSSP Access Sessions live kill-switch."
+    },
+    "action:mssp.enclave-upgrades-rollback-and-janitor": {
+      "tests": [
+        "tests/mssp/test_mssp_puppeteer_ui.py::test_mssp_packs_sweeps_license_and_three_stage_exit_ui"
+      ],
+      "edition": "enterprise",
+      "note": "Signed enclave release catalog, single/batch/ring/fleet rolling upgrades with manual-action & irreversibility notices, timed rollback windows, and old-image disk janitor."
     }
   }
 }

@@ -156,15 +156,19 @@ impl RiskModifier {
     where
         F: Fn(f64, f64) -> bool,
     {
-        let target: f64 = match value.parse() {
+        let target: f64 = match value.trim().parse() {
             Ok(v) => v,
             Err(_) => return false,
         };
 
         events.iter().any(|event| {
             Self::get_field_value(event, field)
-                .and_then(|v| Self::value_to_f64(&v))
-                .map(|v| compare(v, target))
+                .map(|v| match v {
+                    Value::Array(items) => items
+                        .iter()
+                        .any(|item| Self::value_to_f64(item).is_some_and(|n| compare(n, target))),
+                    other => Self::value_to_f64(&other).is_some_and(|n| compare(n, target)),
+                })
                 .unwrap_or(false)
         })
     }
@@ -193,56 +197,68 @@ impl RiskModifier {
         })
     }
 
-    /// Evaluate contains against events
+    /// Evaluate contains against events (supports strings, numbers, bools, and arrays; ASCII CI).
     fn evaluate_contains(events: &[Value], field: &str, value: &str) -> bool {
-        let value = value.trim_matches('"').trim_matches('\'');
+        let needle_lower = value.trim_matches('"').trim_matches('\'').to_ascii_lowercase();
         events.iter().any(|event| {
             Self::get_field_value(event, field)
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .map(|s| s.contains(value))
+                .map(|v| Self::value_contains(&v, &needle_lower))
                 .unwrap_or(false)
         })
     }
 
-    /// Get a field value from an event, supporting nested fields with dot notation
-    fn get_field_value(event: &Value, field: &str) -> Option<Value> {
-        let parts: Vec<&str> = field.split('.').collect();
-        let mut current = event;
-
-        for part in parts {
-            match current.get(part) {
-                Some(v) => current = v,
-                None => return None,
-            }
+    fn value_contains(json_value: &Value, needle_lower: &str) -> bool {
+        match json_value {
+            Value::String(s) => s.to_ascii_lowercase().contains(needle_lower),
+            Value::Number(n) => n.to_string().to_ascii_lowercase().contains(needle_lower),
+            Value::Bool(b) => (if *b { "true" } else { "false" }).contains(needle_lower),
+            Value::Array(items) => items
+                .iter()
+                .any(|item| Self::value_contains(item, needle_lower)),
+            _ => false,
         }
+    }
 
-        Some(current.clone())
+    /// Get a field value from an event, supporting flat dotted keys, nested objects,
+    /// JSON-encoded string containers, arrays, and bare vendor `unmapped.*` fallback.
+    fn get_field_value(event: &Value, field: &str) -> Option<Value> {
+        crate::search::post_processing::helpers::resolve_nested_value(event, field)
+            .map(|v| v.into_owned())
     }
 
     /// Convert a JSON value to f64 for numeric comparison
     fn value_to_f64(value: &Value) -> Option<f64> {
         match value {
             Value::Number(n) => n.as_f64(),
-            Value::String(s) => s.parse().ok(),
+            Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
             _ => None,
         }
     }
 
-    /// Check if a JSON value equals a string value
+    /// Check if a JSON value equals a string value (ASCII case-insensitive for strings/bools;
+    /// any-element match for arrays so `!=` automatically gets negated-existential semantics).
     fn value_equals(json_value: &Value, str_value: &str) -> bool {
         match json_value {
-            Value::String(s) => s == str_value,
+            Value::String(s) => s.eq_ignore_ascii_case(str_value),
             Value::Number(n) => {
-                if let Ok(target) = str_value.parse::<f64>() {
-                    n.as_f64()
-                        .map(|v| (v - target).abs() < f64::EPSILON)
-                        .unwrap_or(false)
-                } else {
-                    n.to_string() == str_value
+                if let Ok(target) = str_value.trim().parse::<f64>() {
+                    if target.is_finite() {
+                        return n
+                            .as_f64()
+                            .map(|v| (v - target).abs() < f64::EPSILON)
+                            .unwrap_or(false);
+                    }
                 }
+                n.to_string().eq_ignore_ascii_case(str_value)
             }
-            Value::Bool(b) => str_value == "true" && *b || str_value == "false" && !*b,
-            Value::Null => str_value == "null",
+            Value::Bool(b) => {
+                (str_value.eq_ignore_ascii_case("true") && *b)
+                    || (str_value.eq_ignore_ascii_case("false") && !*b)
+            }
+            Value::Null => str_value.eq_ignore_ascii_case("null"),
+            Value::Array(items) => items
+                .iter()
+                .any(|item| Self::value_equals(item, str_value)),
             _ => false,
         }
     }
@@ -264,5 +280,40 @@ mod tests {
         assert_eq!(f("metadata.count > 5").as_deref(), Some("metadata.count"));
         // No operator → None.
         assert_eq!(f("just_a_field"), None);
+    }
+
+    #[test]
+    fn regression_p1_6_risk_modifier_flat_dotted_json_strings_arrays_and_ci() {
+        // 1. Flat dotted OCSF key (`dst_endpoint.port = 3389`)
+        let flat_row = serde_json::json!({
+            "dst_endpoint.port": 3389,
+            "status": "Failure",
+            "unmapped": {
+                "authorization_info": "[{\"granted\":true,\"permission\":\"compute.firewalls.delete\",\"code\":403},{\"granted\":false,\"permission\":\"storage.buckets.get\",\"code\":200}]",
+                "user_groups": "[\"system:masters\",\"ops\"]"
+            }
+        });
+        let events = vec![flat_row];
+
+        let mk = |cond: &str| RiskModifier {
+            condition: cond.to_string(),
+            score: 15,
+        };
+        assert!(mk("dst_endpoint.port = 3389").evaluate(&events));
+        assert!(mk("dst_endpoint.port >= 3000").evaluate(&events));
+        assert!(mk("dst_endpoint.port contains 338").evaluate(&events));
+        // Case-insensitive scalar equality & contains
+        assert!(mk("status = failure").evaluate(&events));
+        assert!(mk("status contains FAIL").evaluate(&events));
+        // JSON-encoded strings & arrays (positive any-element, negative negated-existential)
+        assert!(mk("unmapped.user_groups = system:masters").evaluate(&events));
+        assert!(!mk("unmapped.user_groups != system:masters").evaluate(&events));
+        assert!(mk("unmapped.user_groups != unknown_group").evaluate(&events));
+        assert!(mk("authorization_info.granted = TRUE").evaluate(&events));
+        assert!(!mk("authorization_info.granted != false").evaluate(&events));
+        assert!(mk("authorization_info.permission contains firewalls").evaluate(&events));
+        assert!(mk("authorization_info.code > 400").evaluate(&events));
+        // Audit D38 preserved: missing field still does NOT satisfy `!=`
+        assert!(!mk("nonexistent_field != foo").evaluate(&events));
     }
 }

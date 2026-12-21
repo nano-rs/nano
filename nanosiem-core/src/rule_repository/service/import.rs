@@ -264,6 +264,80 @@ pub(crate) fn validate_locked_import_update_target<'a>(
     Ok(prev)
 }
 
+/// Validate and canonicalize repository-imported rule tags on CREATE so external
+/// rule repositories can never smuggle reserved `tenant:*` / `tenant=*` tags
+/// (including whitespace-before-delimiter variants like `"tenant :victim"`) past
+/// caller tenant boundaries.
+pub(crate) fn reconcile_repo_import_tags_for_create(
+    tags: Option<Vec<String>>,
+    grants: &TargetGrants,
+) -> Result<Option<Vec<String>>, RuleRepositoryError> {
+    crate::auth::reconcile_rule_tags_for_create(
+        tags,
+        grants.caller_tenant(),
+        grants.can_manage_rule_tenant_tags(),
+    )
+    .map_err(|e| RuleRepositoryError::Forbidden(e.to_string()))
+}
+
+/// Validate and reconcile repository-imported rule tags on UPDATE.
+///
+/// - Enforces [`crate::auth::check_caller_can_mutate_rule_scope`] first so a
+///   tenant-scoped caller can ONLY update rules already pinned to its own tenant
+///   (rejecting BOTH foreign-pinned AND unpinned default-tenant rules with
+///   `Forbidden`), and an unscoped non-`settings:system` caller can ONLY update
+///   unpinned rules.
+/// - Any reserved `tenant:*` / `tenant=*` tag present in the upstream rule is
+///   validated via [`crate::auth::reconcile_rule_tags_for_update`] (rejecting
+///   foreign, spoofed, or malformed tags with `Forbidden`).
+/// - When the upstream rule carries NO reserved tenant tags (the normal curated
+///   feed case), any existing valid local tenant pin on the target rule is
+///   preserved so a repository sync can never silently strip tenant isolation
+///   (even when run by a platform admin / system sync).
+pub(crate) fn reconcile_repo_import_tags_for_update(
+    existing_tags: &[String],
+    upstream_tags: Option<Vec<String>>,
+    grants: &TargetGrants,
+) -> Result<Option<Vec<String>>, RuleRepositoryError> {
+    crate::auth::check_caller_can_mutate_rule_scope(
+        existing_tags,
+        grants.caller_tenant(),
+        grants.can_manage_rule_tenant_tags(),
+    )
+    .map_err(|e| RuleRepositoryError::Forbidden(e.to_string()))?;
+
+    let Some(mut incoming) = upstream_tags else {
+        return Ok(None);
+    };
+
+    let upstream_has_reserved = incoming
+        .iter()
+        .any(|t| crate::auth::is_reserved_tenant_tag(t));
+    if upstream_has_reserved {
+        return crate::auth::reconcile_rule_tags_for_update(
+            existing_tags,
+            Some(incoming),
+            grants.caller_tenant(),
+            grants.can_manage_rule_tenant_tags(),
+        )
+        .map_err(|e| RuleRepositoryError::Forbidden(e.to_string()));
+    }
+
+    let existing_scope = crate::auth::rule_tenant_scope_from_tags(existing_tags);
+    match existing_scope.as_deref() {
+        None => Ok(Some(incoming)),
+        Some(tid) if tid == crate::auth::INVALID_TENANT_SENTINEL => {
+            Err(RuleRepositoryError::Forbidden(
+                crate::auth::RuleTenantTagError::MalformedRuleTenantTag.to_string(),
+            ))
+        }
+        Some(existing_tid) => {
+            incoming.push(format!("tenant:{existing_tid}"));
+            Ok(Some(incoming))
+        }
+    }
+}
+
 /// Severity ordering, mirroring
 /// `nanosiem-api::handlers::detections::crud::severity_rank`.
 pub(crate) fn severity_rank(severity: Severity) -> u8 {
@@ -537,7 +611,7 @@ impl RuleRepositoryService {
             _ => Some(vec!["nano".to_string()]),
         };
 
-        let new_rule = NewDetectionRule {
+        let mut new_rule = NewDetectionRule {
             name,
             description,
             query,
@@ -683,6 +757,11 @@ impl RuleRepositoryService {
             detection_service
                 .validate_rule_query(&new_rule.query, previous_rule.dataset.as_deref())
                 .map_err(|e| RuleRepositoryError::ConversionFailed(e.to_string()))?;
+            let reconciled_tags = reconcile_repo_import_tags_for_update(
+                &previous_rule.tags,
+                new_rule.tags.clone(),
+                grants,
+            )?;
 
             // Update the existing active rule's query, severity, and metadata
             let update_res = sqlx::query(
@@ -704,7 +783,7 @@ impl RuleRepositoryService {
             .bind(new_rule.mitre_techniques.as_deref())
             .bind(&new_rule.schedule_cron)
             .bind(new_rule.lookback_minutes)
-            .bind(new_rule.tags.as_deref())
+            .bind(reconciled_tags.as_deref())
             .bind(path)
             .execute(&self.pg_pool)
             .await
@@ -761,6 +840,8 @@ impl RuleRepositoryService {
                 .ensure(TargetEffect::DetectionPromote)
                 .map_err(|effect| RuleRepositoryError::Forbidden(effect.permission().to_string()))?;
         }
+
+        new_rule.tags = reconcile_repo_import_tags_for_create(new_rule.tags, grants)?;
 
         // Create the detection rule. In zero-ClickHouse `nano/spool` mode
         // (`skip_materialized_views`), skip ClickHouse MV DDL for `RealTime`
@@ -1312,6 +1393,175 @@ mod version_sync_tests {
                 "class_uid=1007 | risk score=50 entity=actor.user.name",
             ),
             Err(RuleRepositoryError::ConversionFailed(_))
+        ));
+    }
+
+    #[test]
+    fn repo_import_rejects_reserved_tenant_tags_for_non_platform_callers_and_preserves_pins() {
+        let non_platform = TargetGrants::from_effects([
+            TargetEffect::DetectionCreate,
+            TargetEffect::DetectionEdit,
+        ]);
+        let acme_scoped = TargetGrants::from_effects([
+            TargetEffect::DetectionCreate,
+            TargetEffect::DetectionEdit,
+        ])
+        .with_caller_tenant(Some("acme".to_string()));
+        let bad_tenant_caller = TargetGrants::from_effects([
+            TargetEffect::DetectionCreate,
+            TargetEffect::DetectionEdit,
+        ])
+        .with_caller_tenant(Some(crate::auth::INVALID_TENANT_SENTINEL.to_string()));
+        let platform_admin = TargetGrants::system();
+
+        // 1. Non-platform callers CANNOT import rules carrying any reserved tenant tag
+        //    (including whitespace-before-delimiter variants like `"tenant :victim"`).
+        for spoof in [
+            "tenant:victim",
+            "tenant=victim",
+            "tenant :victim",
+            "tenant\t=victim",
+            "TENANT  :victim",
+            "tenant:",
+        ] {
+            let tags = Some(vec!["nano".to_string(), spoof.to_string()]);
+            assert!(
+                matches!(
+                    reconcile_repo_import_tags_for_create(tags.clone(), &non_platform),
+                    Err(RuleRepositoryError::Forbidden(_))
+                ),
+                "non-platform create must reject {spoof:?}"
+            );
+            assert!(
+                matches!(
+                    reconcile_repo_import_tags_for_update(&["nano".into()], tags.clone(), &non_platform),
+                    Err(RuleRepositoryError::Forbidden(_))
+                ),
+                "non-platform update must reject {spoof:?}"
+            );
+            assert!(
+                matches!(
+                    reconcile_repo_import_tags_for_create(tags.clone(), &acme_scoped),
+                    Err(RuleRepositoryError::Forbidden(_))
+                ),
+                "acme-scoped create must reject {spoof:?}"
+            );
+            assert!(
+                matches!(
+                    reconcile_repo_import_tags_for_update(
+                        &["nano".into(), "tenant:acme".into()],
+                        tags,
+                        &acme_scoped
+                    ),
+                    Err(RuleRepositoryError::Forbidden(_))
+                ),
+                "acme-scoped update must reject {spoof:?}"
+            );
+        }
+
+        // 2. Scoped author creating an untagged repo rule gets server-stamped with own tenant.
+        let created = reconcile_repo_import_tags_for_create(
+            Some(vec!["nano".into(), "windows".into()]),
+            &acme_scoped,
+        )
+        .expect("acme-scoped create of untagged repo rule must succeed")
+        .expect("tags present");
+        assert_eq!(
+            crate::auth::rule_tenant_scope_from_tags(&created).as_deref(),
+            Some("acme")
+        );
+
+        // 3. Upstream repo sync with NO tenant tags preserves existing local `tenant:acme` pin
+        //    for `acme`-scoped callers AND platform admin/system syncs, while rejecting unscoped
+        //    non-platform operators on tenant-pinned rules!
+        let existing_acme = vec!["nano".to_string(), "tenant:acme".to_string()];
+        let existing_unpinned = vec!["nano".to_string()];
+        let upstream_clean = Some(vec!["nano".to_string(), "updated".to_string()]);
+        for grants in [&acme_scoped, &platform_admin] {
+            let synced = reconcile_repo_import_tags_for_update(
+                &existing_acme,
+                upstream_clean.clone(),
+                grants,
+            )
+            .expect("clean upstream sync must preserve existing tenant pin")
+            .expect("tags present");
+            assert_eq!(
+                crate::auth::rule_tenant_scope_from_tags(&synced).as_deref(),
+                Some("acme")
+            );
+            assert!(synced.iter().any(|t| t == "updated"));
+        }
+        assert!(
+            matches!(
+                reconcile_repo_import_tags_for_update(
+                    &existing_acme,
+                    upstream_clean.clone(),
+                    &non_platform
+                ),
+                Err(RuleRepositoryError::Forbidden(_))
+            ),
+            "unscoped non-platform operator must NOT mutate tenant-pinned rule on repo sync"
+        );
+        // Unscoped non-platform operator CAN still sync an unpinned rule with clean tags.
+        let synced_unpinned = reconcile_repo_import_tags_for_update(
+            &existing_unpinned,
+            upstream_clean.clone(),
+            &non_platform,
+        )
+        .expect("unscoped non-platform operator may sync unpinned rule")
+        .unwrap();
+        assert_eq!(crate::auth::rule_tenant_scope_from_tags(&synced_unpinned), None);
+
+        // 4. Scoped `acme` caller cannot sync/update a rule pinned to `globex` OR an unpinned
+        //    default-tenant rule!
+        let existing_globex = vec!["nano".to_string(), "tenant:globex".to_string()];
+        assert!(matches!(
+            reconcile_repo_import_tags_for_update(&existing_globex, upstream_clean.clone(), &acme_scoped),
+            Err(RuleRepositoryError::Forbidden(_))
+        ));
+        assert!(
+            matches!(
+                reconcile_repo_import_tags_for_update(
+                    &existing_unpinned,
+                    upstream_clean.clone(),
+                    &acme_scoped
+                ),
+                Err(RuleRepositoryError::Forbidden(_))
+            ),
+            "acme-scoped caller must NOT overwrite unpinned default-tenant rule on repo sync"
+        );
+
+        // 5. Platform admin may import valid explicit tenant tags, but malformed/conflicting fail closed.
+        let admin_ok = reconcile_repo_import_tags_for_create(
+            Some(vec!["nano".into(), "tenant:acme".into()]),
+            &platform_admin,
+        )
+        .expect("platform admin valid tenant tag allowed")
+        .unwrap();
+        assert_eq!(
+            crate::auth::rule_tenant_scope_from_tags(&admin_ok).as_deref(),
+            Some("acme")
+        );
+        assert!(matches!(
+            reconcile_repo_import_tags_for_create(
+                Some(vec!["tenant:acme".into(), "tenant:globex".into()]),
+                &platform_admin
+            ),
+            Err(RuleRepositoryError::Forbidden(_))
+        ));
+        assert!(matches!(
+            reconcile_repo_import_tags_for_create(Some(vec!["tenant :".into()]), &platform_admin),
+            Err(RuleRepositoryError::Forbidden(_))
+        ));
+
+        // 6. Malformed/conflicting caller tenant always fails closed.
+        assert!(matches!(
+            reconcile_repo_import_tags_for_create(upstream_clean.clone(), &bad_tenant_caller),
+            Err(RuleRepositoryError::Forbidden(_))
+        ));
+        assert!(matches!(
+            reconcile_repo_import_tags_for_update(&existing_acme, upstream_clean, &bad_tenant_caller),
+            Err(RuleRepositoryError::Forbidden(_))
         ));
     }
 }

@@ -22,6 +22,7 @@ export interface RetroCompleteness {
   showBanner: boolean;
   isPartial: boolean;
   sourceUnavailable: boolean;
+  sourceEmpty: boolean;
   indicatorsTruncated: boolean;
   rowsTruncated: boolean;
   warnings: NormalizedRetroWarning[];
@@ -30,11 +31,14 @@ export interface RetroCompleteness {
 }
 
 const SOURCE_UNAVAILABLE_CODE = 'RETRO_INDICATOR_SOURCE_UNAVAILABLE';
+const SOURCE_EMPTY_CODE = 'RETRO_INDICATOR_SOURCE_EMPTY';
 const INDICATORS_TRUNCATED_CODE = 'RETRO_INDICATORS_TRUNCATED';
 const SCAN_TRUNCATED_CODE = 'RETRO_SCAN_TRUNCATED';
 
 const REASON_SOURCE_UNAVAILABLE =
   'Indicator feed/source unavailable — indicator set may be missing or incomplete; zero hits must not be treated as clean.';
+const REASON_SOURCE_EMPTY =
+  'No indicators were resolved for the requested feed or lookup — zero hits must not be treated as clean.';
 const REASON_INDICATORS_TRUNCATED =
   'Indicator cap reached — only a subset of indicators was hunted.';
 const REASON_ROWS_TRUNCATED =
@@ -72,6 +76,7 @@ export function getRetroCompleteness(data: RetroResponse | null | undefined): Re
       showBanner: false,
       isPartial: false,
       sourceUnavailable: false,
+      sourceEmpty: false,
       indicatorsTruncated: false,
       rowsTruncated: false,
       warnings: [],
@@ -89,6 +94,11 @@ export function getRetroCompleteness(data: RetroResponse | null | undefined): Re
       w.code === SOURCE_UNAVAILABLE_CODE ||
       w.message.toUpperCase().includes(SOURCE_UNAVAILABLE_CODE),
   );
+  const sourceEmpty = warnings.some(
+    (w) =>
+      w.code === SOURCE_EMPTY_CODE ||
+      w.message.toUpperCase().includes(SOURCE_EMPTY_CODE),
+  );
   const indicatorsTruncated =
     Boolean(data.indicators_truncated) ||
     warnings.some((w) => w.code === INDICATORS_TRUNCATED_CODE);
@@ -96,7 +106,7 @@ export function getRetroCompleteness(data: RetroResponse | null | undefined): Re
     Boolean(data.rows_truncated) ||
     warnings.some((w) => w.code === SCAN_TRUNCATED_CODE);
   const isPartial = Boolean(
-    data.partial || rowsTruncated || indicatorsTruncated || sourceUnavailable,
+    data.partial || rowsTruncated || indicatorsTruncated || sourceUnavailable || sourceEmpty,
   );
   const showBanner = Boolean(
     data.partial || data.rows_truncated || data.indicators_truncated || warnings.length > 0,
@@ -104,6 +114,7 @@ export function getRetroCompleteness(data: RetroResponse | null | undefined): Re
 
   const reasons: string[] = [];
   if (sourceUnavailable) reasons.push(REASON_SOURCE_UNAVAILABLE);
+  if (sourceEmpty) reasons.push(REASON_SOURCE_EMPTY);
   if (indicatorsTruncated) reasons.push(REASON_INDICATORS_TRUNCATED);
   if (rowsTruncated) reasons.push(REASON_ROWS_TRUNCATED);
   if (reasons.length === 0 && isPartial) reasons.push(REASON_PARTIAL_FALLBACK);
@@ -111,6 +122,8 @@ export function getRetroCompleteness(data: RetroResponse | null | undefined): Re
   let headline = 'Incomplete scan warning';
   if (sourceUnavailable) {
     headline = 'Incomplete scan — indicator source unavailable';
+  } else if (sourceEmpty) {
+    headline = 'Incomplete scan — no indicators resolved';
   } else if (rowsTruncated && indicatorsTruncated) {
     headline = 'Partial scan — indicator cap and 100k row scan budget reached';
   } else if (rowsTruncated) {
@@ -125,6 +138,7 @@ export function getRetroCompleteness(data: RetroResponse | null | undefined): Re
     showBanner,
     isPartial,
     sourceUnavailable,
+    sourceEmpty,
     indicatorsTruncated,
     rowsTruncated,
     warnings,

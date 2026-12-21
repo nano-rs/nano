@@ -83,10 +83,45 @@ pub fn totp_from_secret(secret_base32: &str, email: &str) -> Result<Totp, MfaErr
     build_totp(secret, email)
 }
 
+/// Verify a TOTP code against a base32 secret and return the matched 30-second
+/// RFC 6238 time step (`Some(step)`) when valid, or `None` when invalid.
+///
+/// Callers enforcing RFC 6238 replay prevention MUST atomically persist and
+/// monotonically advance `users.last_totp_step` with the returned step.
+pub fn verify_totp_step(
+    secret_base32: &str,
+    email: &str,
+    code: &str,
+) -> Result<Option<i64>, MfaError> {
+    let totp = totp_from_secret(secret_base32, email)?;
+    Ok(totp
+        .check_current(code)
+        .and_then(|step| i64::try_from(step).ok()))
+}
+
+/// Deterministic variant of [`verify_totp_step`] evaluated at an explicit Unix
+/// timestamp (in seconds), returning the matched 30-second time step.
+pub fn verify_totp_step_at(
+    secret_base32: &str,
+    email: &str,
+    code: &str,
+    unix_secs: u64,
+) -> Result<Option<i64>, MfaError> {
+    let totp = totp_from_secret(secret_base32, email)?;
+    Ok(totp
+        .check(code, unix_secs)
+        .and_then(|step| i64::try_from(step).ok()))
+}
+
+/// Returns `true` when `candidate_step` strictly advances `last_totp_step`
+/// (mirroring `WHERE last_totp_step IS NULL OR last_totp_step < $1`).
+pub fn is_fresh_totp_step(last_totp_step: Option<i64>, candidate_step: i64) -> bool {
+    last_totp_step.is_none_or(|prev| prev < candidate_step)
+}
+
 /// Verify a TOTP code against a base32 secret
 pub fn verify_totp(secret_base32: &str, email: &str, code: &str) -> Result<bool, MfaError> {
-    let totp = totp_from_secret(secret_base32, email)?;
-    Ok(totp.check_current(code).is_some())
+    Ok(verify_totp_step(secret_base32, email, code)?.is_some())
 }
 
 /// Generate 10 random 8-character alphanumeric backup codes
@@ -202,6 +237,77 @@ mod tests {
         let code = totp.generate_current().to_string();
         assert!(verify_totp(&secret, "test@example.com", &code).unwrap());
         assert!(!verify_totp(&secret, "test@example.com", "000000").unwrap());
+    }
+
+    #[test]
+    fn test_verify_totp_step_returns_matched_step_and_rejects_skew_window_replay() {
+        let (totp, secret) = generate_totp_secret("test@example.com").unwrap();
+        let base_time = 1_700_000_010u64; // step 56_666_667
+        let base_step = (base_time / 30) as i64;
+        let prev_code = totp.generate(base_time - 30).to_string();
+        let cur_code = totp.generate(base_time).to_string();
+        let next_code = totp.generate(base_time + 30).to_string();
+
+        // Exact, -1 skew, and +1 skew each report the code's OWN 30s time step.
+        assert_eq!(
+            verify_totp_step_at(&secret, "test@example.com", &cur_code, base_time).unwrap(),
+            Some(base_step)
+        );
+        assert_eq!(
+            verify_totp_step_at(&secret, "test@example.com", &cur_code, base_time + 30).unwrap(),
+            Some(base_step),
+            "replayed code 30s later still resolves to its original step"
+        );
+        assert_eq!(
+            verify_totp_step_at(&secret, "test@example.com", &prev_code, base_time).unwrap(),
+            Some(base_step - 1)
+        );
+        assert_eq!(
+            verify_totp_step_at(&secret, "test@example.com", &next_code, base_time).unwrap(),
+            Some(base_step + 1)
+        );
+        assert_eq!(
+            verify_totp_step_at(&secret, "test@example.com", "000000", base_time).unwrap(),
+            None
+        );
+
+        // Monotonic step check blocks replay within the 90s skew window and older codes.
+        let mut last_step: Option<i64> = None;
+        let s1 = verify_totp_step_at(&secret, "test@example.com", &cur_code, base_time)
+            .unwrap()
+            .expect("initial code valid");
+        assert!(is_fresh_totp_step(last_step, s1));
+        last_step = Some(s1);
+
+        // Same code at same time OR 30s later (still inside +/-1 skew window) is rejected.
+        let s_replay_now = verify_totp_step_at(&secret, "test@example.com", &cur_code, base_time)
+            .unwrap()
+            .expect("matches TOTP math");
+        assert!(
+            !is_fresh_totp_step(last_step, s_replay_now),
+            "immediate replay of same step must be rejected"
+        );
+        let s_replay_30s =
+            verify_totp_step_at(&secret, "test@example.com", &cur_code, base_time + 30)
+                .unwrap()
+                .expect("still in 90s skew window");
+        assert!(
+            !is_fresh_totp_step(last_step, s_replay_30s),
+            "skew-window replay 30s later must be rejected"
+        );
+        let s_older = verify_totp_step_at(&secret, "test@example.com", &prev_code, base_time)
+            .unwrap()
+            .expect("prev code matches -1 skew");
+        assert!(
+            !is_fresh_totp_step(last_step, s_older),
+            "older step must be rejected once a newer step was consumed"
+        );
+
+        // Next 30s code strictly advances last_step and succeeds.
+        let s_next = verify_totp_step_at(&secret, "test@example.com", &next_code, base_time + 30)
+            .unwrap()
+            .expect("next step code valid");
+        assert!(is_fresh_totp_step(last_step, s_next));
     }
 
     #[test]

@@ -18,6 +18,8 @@
  * probing there (old behaviour) rather than signing everyone out.
  */
 
+import { getEnclaveBasePath } from './enclave-isolation';
+
 export const SESSION_PRESENCE_COOKIE = 'nano_session';
 
 function readCookieJar(): string {
@@ -68,6 +70,11 @@ export function clearSessionPresenceCookie(): void {
     if (typeof document === 'undefined') return;
     const secure = window.location.protocol === 'https:' ? '; Secure' : '';
     document.cookie = `${SESSION_PRESENCE_COOKIE}=; SameSite=Strict; Path=/; Max-Age=0${secure}`;
+    const enclaveBase = getEnclaveBasePath();
+    if (enclaveBase) {
+      document.cookie = `${SESSION_PRESENCE_COOKIE}=; SameSite=Strict; Path=${enclaveBase}; Max-Age=0${secure}`;
+      document.cookie = `${SESSION_PRESENCE_COOKIE}=; SameSite=Strict; Path=${enclaveBase}/; Max-Age=0${secure}`;
+    }
   } catch {
     // cookie access blocked — nothing to clear
   }

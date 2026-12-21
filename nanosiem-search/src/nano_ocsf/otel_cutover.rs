@@ -1041,11 +1041,16 @@ impl NanoOcsfBackend {
         let cap = (SERVICE_ENTITY_CAP as usize).max(DEFAULT_SERVICE_ENTITY_CAP);
 
         let snap = self.refresh_metadata_snapshot();
-        let mut rbac = self.scope_set_to_rbac_for_snapshot(scope, &snap);
-        let effective_tenant = resolve_effective_otel_tenant(tenant_id, rbac.tenant_id.as_deref());
-        if tenant_id.is_some() {
-            rbac.tenant_id = Some(effective_tenant.clone());
-        }
+        let effective_tenant = resolve_effective_otel_tenant(tenant_id, self.tenant_filter());
+        let rbac = self.scope_set_to_rbac_for_snapshot_and_tenant(
+            scope,
+            &snap,
+            if tenant_id.is_some() {
+                Some(effective_tenant.as_str())
+            } else {
+                None
+            },
+        );
 
         // 1. Sync remote Multi-VM OTel segments (TTL-throttled) and resolve service's distinct
         //    hosts & IPs from OtelStore spans scoped to `effective_tenant` (W10-P1-8).

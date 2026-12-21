@@ -276,19 +276,47 @@ fn lookup_row_field(
     row: &serde_json::Map<String, serde_json::Value>,
     name: &str,
 ) -> Option<serde_json::Value> {
-    if let Some(v) = row.get(name) {
-        return Some(v.clone());
+    super::helpers::resolve_nested_value_from_map(row, name).map(|v| v.into_owned())
+}
+
+pub(super) fn eval_value_as_f64(v: &serde_json::Value) -> Option<f64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
+        _ => None,
     }
-    if !name.contains('.') {
-        return None;
+}
+
+pub(super) fn eval_values_equal(
+    left: &serde_json::Value,
+    right: &serde_json::Value,
+) -> bool {
+    match (left, right) {
+        (serde_json::Value::Array(items), other) if !other.is_array() => {
+            items.iter().any(|item| eval_values_equal(item, other))
+        }
+        (other, serde_json::Value::Array(items)) if !other.is_array() => {
+            items.iter().any(|item| eval_values_equal(other, item))
+        }
+        (serde_json::Value::Number(l), serde_json::Value::Number(r)) => {
+            match (l.as_f64(), r.as_f64()) {
+                (Some(lf), Some(rf)) => (lf - rf).abs() < f64::EPSILON,
+                _ => l == r,
+            }
+        }
+        (serde_json::Value::Number(n), serde_json::Value::String(s))
+        | (serde_json::Value::String(s), serde_json::Value::Number(n)) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .is_some_and(|sf| n.as_f64().is_some_and(|nf| (nf - sf).abs() < f64::EPSILON)),
+        (serde_json::Value::Bool(b), serde_json::Value::String(s))
+        | (serde_json::Value::String(s), serde_json::Value::Bool(b)) => {
+            s.eq_ignore_ascii_case(if *b { "true" } else { "false" })
+        }
+        _ => left == right,
     }
-    let mut parts = name.split('.');
-    let first = parts.next()?;
-    let mut cur = row.get(first)?;
-    for part in parts {
-        cur = cur.as_object()?.get(part)?;
-    }
-    Some(cur.clone())
 }
 
 fn evaluate_eval_expression_unguarded(
@@ -484,32 +512,29 @@ fn apply_binary_op_with_budget(
             out.push_str(&r);
             Some(serde_json::Value::String(out))
         }
-        // Numbers compare by value (matching `condition.rs`): JSON integer `2` equals nPL literal `2.0`.
+        // Numbers compare by value, with symmetric bool/string, numeric/string, and array coercion.
         BinaryOperator::Eq | BinaryOperator::Ne => {
-            let equal = match (left_val.as_f64(), right_val.as_f64()) {
-                (Some(l), Some(r)) => l == r,
-                _ => left_val == right_val,
-            };
+            let equal = eval_values_equal(&left_val, &right_val);
             Some(serde_json::json!(equal == matches!(op, BinaryOperator::Eq)))
         }
         BinaryOperator::Gt => {
-            let l = left_val.as_f64()?;
-            let r = right_val.as_f64()?;
+            let l = eval_value_as_f64(&left_val)?;
+            let r = eval_value_as_f64(&right_val)?;
             Some(serde_json::json!(l > r))
         }
         BinaryOperator::Lt => {
-            let l = left_val.as_f64()?;
-            let r = right_val.as_f64()?;
+            let l = eval_value_as_f64(&left_val)?;
+            let r = eval_value_as_f64(&right_val)?;
             Some(serde_json::json!(l < r))
         }
         BinaryOperator::Gte => {
-            let l = left_val.as_f64()?;
-            let r = right_val.as_f64()?;
+            let l = eval_value_as_f64(&left_val)?;
+            let r = eval_value_as_f64(&right_val)?;
             Some(serde_json::json!(l >= r))
         }
         BinaryOperator::Lte => {
-            let l = left_val.as_f64()?;
-            let r = right_val.as_f64()?;
+            let l = eval_value_as_f64(&left_val)?;
+            let r = eval_value_as_f64(&right_val)?;
             Some(serde_json::json!(l <= r))
         }
         BinaryOperator::And => {

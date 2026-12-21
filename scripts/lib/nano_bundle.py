@@ -1166,6 +1166,12 @@ _IMAGE_ROLES: dict[str, frozenset[str]] = {
     # mirrors; no Compose role runs them, so a role-selected host skips them.
     "clickhouse-operator": frozenset(),
     "rclone": frozenset(),
+    # Self-hosted MSSP images (enterprise-only): carried in customer GAR and
+    # air-gapped registry mirrors; standard single/multi-node Compose roles skip them.
+    "mssp-control-plane": frozenset(),
+    "mssp-ingest-edge": frozenset(),
+    "mssp-ui": frozenset(),
+    "enclave-web": frozenset(),
 }
 
 

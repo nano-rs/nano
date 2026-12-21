@@ -139,32 +139,112 @@ pub(crate) fn quoted_string(input: &str) -> ParseResult<'_, String> {
     alt((double_quoted_string, single_quoted_string)).parse(input)
 }
 
+/// Returns `true` iff `s` contains at least one backslash and every contiguous
+/// run of backslashes has even length (indicating the string was produced by
+/// backslash-doubling such as `nplQuotedBody`/`npl_quoted_literal`/`sql_to_npl`,
+/// rather than pasted verbatim as a raw Windows/UNC path like `\\fileserver\share\a.dll`).
+pub(crate) fn has_only_even_backslash_runs(s: &str) -> bool {
+    let mut run = 0usize;
+    let mut saw_any = false;
+    for b in s.bytes() {
+        if b == b'\\' {
+            run += 1;
+            saw_any = true;
+        } else {
+            if run % 2 == 1 {
+                return false;
+            }
+            run = 0;
+        }
+    }
+    saw_any && run.is_multiple_of(2)
+}
+
+/// Parse a strictly verbatim single-quoted string without collapsing `\\` -> `\`.
+/// Used inside `raw_quoted_string` (`=~ '...'`, `!~ '...'`, `| regex '...'`) and
+/// `spl_double_layer_quoted_string` (`| rex '...'`) so regex literal-backslash escapes
+/// reach the regex engine intact.
+fn raw_single_quoted_string(input: &str) -> ParseResult<'_, String> {
+    delimited(
+        char('\''),
+        map(take_while(|c: char| c != '\''), |s: &str| s.to_string()),
+        char('\''),
+    )
+    .parse(input)
+}
+
+/// Parse a raw quoted string (double or single quotes) without collapsing `\\` -> `\`.
+/// Used for regex RHS (`=~ "..."`, `!~ "..."`, `| regex "..."`) where `\\` is a regex
+/// literal-backslash escape and must reach the regex engine intact.
+pub(crate) fn raw_quoted_string(input: &str) -> ParseResult<'_, String> {
+    alt((
+        delimited(
+            char('"'),
+            map(take_while(|c: char| c != '"'), |s: &str| s.to_string()),
+            char('"'),
+        ),
+        raw_single_quoted_string,
+    ))
+    .parse(input)
+}
+
+/// Parse a quoted string with Splunk-compatible double-layer escaping for `| rex "..."`:
+/// double-quoted patterns collapse `\\` -> `\` unconditionally before regex compilation,
+/// while single-quoted patterns remain strictly verbatim.
+pub(crate) fn spl_double_layer_quoted_string(input: &str) -> ParseResult<'_, String> {
+    alt((
+        delimited(
+            char('"'),
+            map(take_while(|c: char| c != '"'), |s: &str| {
+                s.replace("\\\\", "\\")
+            }),
+            char('"'),
+        ),
+        raw_single_quoted_string,
+    ))
+    .parse(input)
+}
+
 /// Parse double-quoted string. The closing `"` always terminates — a backslash
 /// is a literal character and does NOT escape the quote. This is what a SIEM
 /// wants: Windows paths like `"C:\Windows\System32\"` (note the trailing `\`)
 /// parse correctly instead of the `\"` being read as an escaped quote that
-/// leaves the string unterminated (NAN-1157). `\\` still collapses to `\` for
-/// back-compat, and regex escapes (`\.` `\d` `\w`) pass through untouched. To
-/// match a literal `"`, use a single-quoted string.
+/// leaves the string unterminated (NAN-1157). `\\` collapses to `\` ONLY when
+/// every backslash run in the literal is even-length (preserving back-compat
+/// with backslash-doubling serializers like `nplQuotedBody` and `"\\\\fileserver\\share"`),
+/// while raw analyst-pasted UNC paths (`"\\fileserver\share\payload.dll"`) stay intact.
+/// To match a literal `"`, use a single-quoted string.
 fn double_quoted_string(input: &str) -> ParseResult<'_, String> {
     delimited(
         char('"'),
         map(take_while(|c: char| c != '"'), |s: &str| {
-            s.replace("\\\\", "\\")
+            if has_only_even_backslash_runs(s) || s.contains("\\\\\\\\") {
+                s.replace("\\\\", "\\")
+            } else {
+                s.to_string()
+            }
         }),
         char('"'),
     )
     .parse(input)
 }
 
-/// Parse single-quoted string. The closing `'` always terminates (backslash is
-/// literal, never an escape) — mirror of `double_quoted_string`. `\\` collapses
-/// to `\`; to match a literal `'`, use a double-quoted string. NAN-1157.
+/// Parse single-quoted string — mirrors `double_quoted_string`: the closing `'`
+/// always terminates (backslash is literal, never an escape), and `\\` collapses
+/// to `\` ONLY when every backslash run is even-length (preserving exact round-trip
+/// compatibility with backslash-doubling callers such as web `nplLiteral` and SOAR
+/// `soar/flow/search.rs`, while keeping raw Windows paths `'C:\Windows\cmd.exe'`
+/// and raw UNC paths `'\\fileserver\share\a.dll'` verbatim). Regex RHS uses
+/// `raw_single_quoted_string` instead so `\\` always reaches regex engines intact.
 fn single_quoted_string(input: &str) -> ParseResult<'_, String> {
     delimited(
         char('\''),
         map(take_while(|c: char| c != '\''), |s: &str| {
-            s.replace("\\\\", "\\")
+            if has_only_even_backslash_runs(s) || s.contains("\\\\\\\\") {
+                s.replace("\\\\", "\\")
+            } else {
+                s.to_string()
+            }
         }),
         char('\''),
     )

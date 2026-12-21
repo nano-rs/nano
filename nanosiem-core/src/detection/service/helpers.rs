@@ -844,18 +844,25 @@ impl DetectionService {
 
         match entity_field {
             Some(field) => {
-                // Specific field: group by that field only
+                // Specific field: group by that field only (one group per distinct element when
+                // the field resolves to an array such as a primitive JSON array or multi-element
+                // array-of-objects leaf).
                 for event in events.iter().filter(|e| !is_marker(e)) {
-                    // NAN-5271 C: a UDM-named field on an OCSF row (or vice
-                    // versa) resolves through its entity concept.
-                    let entity = Self::get_string_field_from_event(event, field)
-                        .or_else(|| {
-                            crate::schema::entities::event_entity(event, Some(field))
-                                .map(|(v, _)| v)
-                        })
-                        .unwrap_or_else(|| "unknown".to_string());
-                    let key = (entity, field.to_string());
-                    grouped.entry(key).or_default().push(event.clone());
+                    let entities = Self::get_string_fields_from_event(event, field);
+                    if !entities.is_empty() {
+                        for entity in entities {
+                            let key = (entity, field.to_string());
+                            grouped.entry(key).or_default().push(event.clone());
+                        }
+                    } else {
+                        // NAN-5271 C: a UDM-named field on an OCSF row (or vice
+                        // versa) resolves through its entity concept.
+                        let entity = crate::schema::entities::event_entity(event, Some(field))
+                            .map(|(v, _)| v)
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let key = (entity, field.to_string());
+                        grouped.entry(key).or_default().push(event.clone());
+                    }
                 }
             }
             None => {
@@ -943,25 +950,39 @@ impl DetectionService {
     /// (`src_endpoint.ip`, `user.name`, …) now resolve via the flat lookup
     /// instead of collapsing every event into the `unknown` group (NAN-1241).
     fn get_string_field_from_event(event: &serde_json::Value, field: &str) -> Option<String> {
-        // 1. Flat key: the dotted column name as-is (OCSF + single-segment UDM).
-        if let Some(v) = event.get(field) {
-            return Self::value_to_string(v);
-        }
+        crate::search::post_processing::helpers::resolve_nested_value(event, field)
+            .and_then(|v| Self::value_to_string(v.as_ref()))
+    }
 
-        // 2. Fall back to nested-path walk (UDM `metadata.*` legacy paths).
-        let parts: Vec<&str> = field.split('.').collect();
-        let mut current = event;
-        for part in parts {
-            match current.get(part) {
-                Some(v) => current = v,
-                None => return None,
+    fn get_string_fields_from_event(event: &serde_json::Value, field: &str) -> Vec<String> {
+        let Some(val) =
+            crate::search::post_processing::helpers::resolve_nested_value(event, field)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        match val.as_ref() {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(s) = Self::value_to_string(item) {
+                        if seen.insert(s.clone()) {
+                            out.push(s);
+                        }
+                    }
+                }
+            }
+            other => {
+                if let Some(s) = Self::value_to_string(other) {
+                    out.push(s);
+                }
             }
         }
-        Self::value_to_string(current)
+        out
     }
 
     /// Coerce a JSON leaf to a non-empty string, treating empty strings as
-    /// missing (shared by flat + nested resolution above).
+    /// missing (shared by flat + nested + JSON-string + array resolution above).
     fn value_to_string(current: &serde_json::Value) -> Option<String> {
         match current {
             serde_json::Value::String(s) => {
@@ -974,6 +995,7 @@ impl DetectionService {
             }
             serde_json::Value::Number(n) => Some(n.to_string()),
             serde_json::Value::Bool(b) => Some(b.to_string()),
+            serde_json::Value::Array(items) => items.iter().find_map(Self::value_to_string),
             _ => None,
         }
     }
@@ -1650,5 +1672,27 @@ mod matched_events_tests {
             .unwrap()
             .insert("_nano_detected_at".to_string(), json!("2026-07-05T12:00:00Z"));
         assert_eq!(matched_event_id(&raw), matched_event_id(&injected));
+    }
+
+    #[test]
+    fn regression_p1_7_detection_service_entity_resolution_json_string_and_array() {
+        let ev = json!({
+            "unmapped": {
+                "req": "{\"principal_subject\":\"alice@corp.io\"}",
+                "user_groups": "[\"system:masters\",\"ops\"]"
+            }
+        });
+        assert_eq!(
+            DetectionService::get_string_field_from_event(&ev, "req.principal_subject").as_deref(),
+            Some("alice@corp.io")
+        );
+        assert_eq!(
+            DetectionService::get_string_field_from_event(&ev, "unmapped.user_groups").as_deref(),
+            Some("system:masters")
+        );
+        assert_eq!(
+            DetectionService::get_string_fields_from_event(&ev, "unmapped.user_groups"),
+            vec!["system:masters".to_string(), "ops".to_string()]
+        );
     }
 }

@@ -103,12 +103,28 @@ impl Aggregation {
     /// its column names (`stats dc(src_ip) by x | where dc > 5`). A field-less
     /// `count` keeps `count`. An exact repeat gets a numeric suffix.
     pub fn disambiguate_default_aliases(aggregations: &mut [Aggregation]) {
+        Self::disambiguate_default_aliases_against(aggregations, &[]);
+    }
+
+    /// Disambiguate un-aliased aggregation output names both against duplicate
+    /// aggregations (NAN-4279) and against `reserved_names` such as `GROUP BY`
+    /// columns (Empirical RC-10: `stats count by count` must not overwrite the
+    /// group-by column `count` with the implicit `count` aggregate).
+    pub fn disambiguate_default_aliases_against(
+        aggregations: &mut [Aggregation],
+        reserved_names: &[String],
+    ) {
         use std::collections::{HashMap, HashSet};
         let mut uses: HashMap<String, usize> = HashMap::new();
         for agg in aggregations.iter() {
             *uses.entry(agg.output_alias()).or_default() += 1;
         }
-        if uses.values().all(|&n| n == 1) {
+        let reserved: HashSet<&str> = reserved_names.iter().map(String::as_str).collect();
+        let any_dup = uses.values().any(|&n| n > 1);
+        let any_reserved_collision = aggregations
+            .iter()
+            .any(|agg| agg.alias.is_none() && reserved.contains(agg.output_alias().as_str()));
+        if !any_dup && !any_reserved_collision {
             return;
         }
         let mut taken: HashSet<String> = aggregations
@@ -116,12 +132,20 @@ impl Aggregation {
             .filter(|agg| agg.alias.is_some())
             .map(Aggregation::output_alias)
             .collect();
+        for r in reserved_names {
+            taken.insert(r.clone());
+        }
         let renamed: Vec<bool> = aggregations
             .iter()
             .map(|agg| {
-                agg.alias.is_none()
-                    && uses[&agg.output_alias()] > 1
-                    && (agg.field.is_some() || agg.field_expr.is_some() || agg.condition.is_some())
+                if agg.alias.is_some() {
+                    return false;
+                }
+                let out = agg.output_alias();
+                let collides_reserved = reserved.contains(out.as_str());
+                let collides_dup = uses[&out] > 1
+                    && (agg.field.is_some() || agg.field_expr.is_some() || agg.condition.is_some());
+                collides_reserved || collides_dup
             })
             .collect();
         // Names that stay as they are are reserved first, so a rename can

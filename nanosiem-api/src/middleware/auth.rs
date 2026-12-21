@@ -225,9 +225,12 @@ pub struct AuthState {
     pub user_status_resolver: Option<UserStatusResolver>,
     /// Mythos f010 review: resolves an API key OWNER's `tenant:<id>` role
     /// claims on `nanosiem-api` (mirroring `nanosiem-search`) so API keys run
-    /// in their owner's tenant instead of falling back to the deployment default.
+    /// in their owner's tenant scope instead of falling back to the deployment default.
     /// `None` in minimal test setups.
     pub owner_tenant_claims: Option<Arc<dyn ApiOwnerTenantClaimStore>>,
+    /// Opt-in MSSP enclave adapter runtime (`enterprise` feature only; `None` by default).
+    #[cfg(feature = "enterprise")]
+    pub mssp_enclave: Option<Arc<nanosiem_enterprise::mssp_enclave::MsspEnclaveRuntime>>,
 }
 
 /// Boxed future returned by [`ApiOwnerTenantClaimStore`].
@@ -273,38 +276,13 @@ impl ApiOwnerTenantClaimStore for PgApiOwnerTenantClaims {
     }
 }
 
+#[cfg(test)]
 const INVALID_API_TENANT_ROLE: &str = "tenant:__invalid_tenant__";
 
 /// Pure tenant claim derivation for API key owners (fail-closed on conflicting
 /// or malformed `tenant:<id>` claims; `None` when the owner is unscoped).
 fn api_owner_tenant_role(owner_roles: &[String]) -> Option<String> {
-    let mut tenants: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for role in owner_roles {
-        let trimmed = role.trim();
-        if !trimmed
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("tenant:"))
-        {
-            continue;
-        }
-        let tenant = trimmed[7..].trim();
-        let valid = !tenant.is_empty()
-            && tenant != "."
-            && tenant != ".."
-            && tenant.len() <= 64
-            && tenant
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-        if !valid {
-            return Some(INVALID_API_TENANT_ROLE.to_string());
-        }
-        tenants.insert(tenant.to_string());
-    }
-    match tenants.len() {
-        0 => None,
-        1 => tenants.into_iter().next().map(|t| format!("tenant:{t}")),
-        _ => Some(INVALID_API_TENANT_ROLE.to_string()),
-    }
+    nanosiem_core::auth::explicit_tenant_from_roles(owner_roles).map(|t| format!("tenant:{t}"))
 }
 
 /// Mythos f010 review: attach the API-key owner's `tenant:<id>` role claim,
@@ -356,6 +334,8 @@ impl AuthState {
             source_scope_resolver: None,
             user_status_resolver: None,
             owner_tenant_claims: None,
+            #[cfg(feature = "enterprise")]
+            mssp_enclave: None,
         }
     }
 
@@ -373,6 +353,8 @@ impl AuthState {
             source_scope_resolver: None,
             user_status_resolver: None,
             owner_tenant_claims: None,
+            #[cfg(feature = "enterprise")]
+            mssp_enclave: None,
         }
     }
 
@@ -389,6 +371,8 @@ impl AuthState {
             source_scope_resolver: None,
             user_status_resolver: None,
             owner_tenant_claims: None,
+            #[cfg(feature = "enterprise")]
+            mssp_enclave: None,
         }
     }
 
@@ -416,6 +400,130 @@ impl AuthState {
     pub fn with_owner_tenant_claims(mut self, store: Arc<dyn ApiOwnerTenantClaimStore>) -> Self {
         self.owner_tenant_claims = Some(store);
         self
+    }
+
+    /// Attach the opt-in MSSP enclave runtime so exchanged MSSP analyst tokens are validated
+    /// against the PG-backed `mssp_enclave_sessions` / `mssp_enclave_revoked_jtis` tables.
+    #[cfg(feature = "enterprise")]
+    pub fn with_mssp_enclave(
+        mut self,
+        runtime: Option<Arc<nanosiem_enterprise::mssp_enclave::MsspEnclaveRuntime>>,
+    ) -> Self {
+        self.mssp_enclave = runtime;
+        self
+    }
+}
+
+/// Resolve the task-local NanoStore/GDPR tenant identifier for an authenticated request:
+/// active MSSP enclave `enclave_id` (unconditional single-customer pinning) ->
+/// explicit `tenant:<id>` role claim -> deployment default env.
+fn resolve_request_gdpr_tenant(auth_state: &AuthState, explicit: Option<String>) -> String {
+    #[cfg(feature = "enterprise")]
+    if let Some(ref rt) = auth_state.mssp_enclave {
+        return rt.config.enclave_id.to_string();
+    }
+    #[cfg(not(feature = "enterprise"))]
+    let _ = auth_state;
+    if let Some(tenant) = explicit {
+        return tenant;
+    }
+    nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id()
+}
+
+/// Validates an MSSP enclave-adapter JWT (`mssp:soc_analyst` or `mssp:enclave_admin`) against
+/// the live enclave session & revocation registry and stamps its least-privilege permissions.
+///
+/// Fast-path returns `Ok(false)` immediately when no `mssp:*` role is present (zero overhead
+/// on standard Open and Enterprise deployments). Fails closed (`401`) when an `mssp:*` role is
+/// presented on a deployment with the enclave adapter disabled or after revocation/expiry.
+async fn resolve_mssp_enclave_jwt(
+    auth_state: &AuthState,
+    claims: &mut nanosiem_core::auth::TokenClaims,
+) -> Result<bool, Response> {
+    if !nanosiem_core::auth::has_mssp_role(&claims.roles) {
+        return Ok(false);
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    {
+        let _ = auth_state;
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(AuthErrorResponse::unauthorized(
+                "MSSP enclave session is not enabled on this deployment",
+            )),
+        )
+            .into_response());
+    }
+
+    #[cfg(feature = "enterprise")]
+    {
+        let Some(ref rt) = auth_state.mssp_enclave else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(AuthErrorResponse::unauthorized(
+                    "MSSP enclave session is not enabled on this deployment",
+                )),
+            )
+                .into_response());
+        };
+        let has_analyst = claims
+            .roles
+            .iter()
+            .any(|r| r == nanosiem_core::auth::MSSP_ROLE_SOC_ANALYST);
+        let has_admin = claims
+            .roles
+            .iter()
+            .any(|r| r == nanosiem_core::auth::MSSP_ROLE_ENCLAVE_ADMIN);
+        if has_analyst == has_admin {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(AuthErrorResponse::unauthorized(
+                    "Invalid or conflicting MSSP grant role claims",
+                )),
+            )
+                .into_response());
+        }
+        let Some(grant_id) = claims.sid else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(AuthErrorResponse::unauthorized(
+                    "MSSP enclave session token missing grant sid",
+                )),
+            )
+                .into_response());
+        };
+        let expected_role = if has_admin {
+            "enclave_admin"
+        } else {
+            "soc_analyst"
+        };
+        match rt
+            .sessions
+            .validate_active_enclave_session(grant_id, claims.sub, expected_role, chrono::Utc::now())
+            .await
+        {
+            Ok(sess) => {
+                // Never allow an MSSP broker session to carry local `"admin"` role bypasses.
+                claims.roles.retain(|r| !r.eq_ignore_ascii_case("admin"));
+                claims.permissions = if sess.role_granted == "enclave_admin" {
+                    nanosiem_core::auth::mssp_enclave_admin_permissions()
+                } else {
+                    nanosiem_core::auth::mssp_soc_analyst_permissions()
+                };
+                Ok(true)
+            }
+            Err(nanosiem_enterprise::mssp_enclave::MsspEnclaveError::Storage(_)) => {
+                Err(revocation_unavailable_response())
+            }
+            Err(_) => Err((
+                StatusCode::UNAUTHORIZED,
+                Json(AuthErrorResponse::unauthorized(
+                    "MSSP enclave session is invalid, expired, or revoked",
+                )),
+            )
+                .into_response()),
+        }
     }
 }
 
@@ -597,21 +705,23 @@ pub async fn auth_middleware(
                     )
                         .into_response());
                 }
-                // F-32 + CP-10: reject disabled/locked/deleted users and pre-revocation
-                // tokens (fail-closed 503 on lookup error) and reuse the fetched
-                // `users.authz_generation` for downstream permission & source-scope checks.
-                let authz_generation =
-                    enforce_user_status(&auth_state, claims.sub, claims.iat).await?;
-                // Resolve permissions server-side (not stored in JWT)
-                if let Some(ref resolver) = auth_state.permission_resolver {
-                    claims.permissions = resolver
-                        .resolve_with_roles_and_generation(
-                            claims.sub,
-                            &claims.roles,
-                            authz_generation,
-                        )
-                        .await;
-                }
+                // Opt-in MSSP enclave broker sessions validate against `mssp_enclave_sessions`
+                // + `mssp_enclave_revoked_jtis` instead of the customer's local `users` table.
+                let authz_generation = if resolve_mssp_enclave_jwt(&auth_state, &mut claims).await? {
+                    None
+                } else {
+                    // F-32 + CP-10: reject disabled/locked/deleted users and pre-revocation
+                    // tokens (fail-closed 503 on lookup error) and reuse the fetched
+                    // `users.authz_generation` for downstream permission & source-scope checks.
+                    let gen = enforce_user_status(&auth_state, claims.sub, claims.iat).await?;
+                    // Resolve permissions server-side (not stored in JWT)
+                    if let Some(ref resolver) = auth_state.permission_resolver {
+                        claims.permissions = resolver
+                            .resolve_with_roles_and_generation(claims.sub, &claims.roles, gen)
+                            .await;
+                    }
+                    gen
+                };
                 // Resolve the caller's source-scope deny set (fail-closed 503).
                 let scope = resolve_source_scope(
                     &auth_state,
@@ -623,9 +733,8 @@ pub async fn auth_middleware(
                 .await?;
                 let mut auth_context = AuthContext::from_jwt(claims.clone());
                 auth_context.denied_sources = scope;
-                let req_tenant = auth_context
-                    .explicit_tenant_id()
-                    .unwrap_or_else(nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id);
+                let req_tenant =
+                    resolve_request_gdpr_tenant(&auth_state, auth_context.explicit_tenant_id());
                 request.extensions_mut().insert(auth_context);
                 request.extensions_mut().insert(claims);
                 return Ok(
@@ -684,9 +793,8 @@ pub async fn auth_middleware(
                     )
                     .await?;
                     auth_context.denied_sources = scope;
-                    let req_tenant = auth_context
-                        .explicit_tenant_id()
-                        .unwrap_or_else(nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id);
+                    let req_tenant =
+                        resolve_request_gdpr_tenant(&auth_state, auth_context.explicit_tenant_id());
                     request.extensions_mut().insert(auth_context);
                     request.extensions_mut().insert(claims);
                     return Ok(
@@ -764,21 +872,23 @@ pub async fn auth_middleware(
                     )
                         .into_response());
                 }
-                // F-32 + CP-10: reject disabled/locked/deleted users and pre-revocation
-                // tokens (fail-closed 503 on lookup error) and reuse the fetched
-                // `users.authz_generation` for downstream permission & source-scope checks.
-                let authz_generation =
-                    enforce_user_status(&auth_state, claims.sub, claims.iat).await?;
-                // Resolve permissions server-side (not stored in JWT)
-                if let Some(ref resolver) = auth_state.permission_resolver {
-                    claims.permissions = resolver
-                        .resolve_with_roles_and_generation(
-                            claims.sub,
-                            &claims.roles,
-                            authz_generation,
-                        )
-                        .await;
-                }
+                // Opt-in MSSP enclave broker sessions validate against `mssp_enclave_sessions`
+                // + `mssp_enclave_revoked_jtis` instead of the customer's local `users` table.
+                let authz_generation = if resolve_mssp_enclave_jwt(&auth_state, &mut claims).await? {
+                    None
+                } else {
+                    // F-32 + CP-10: reject disabled/locked/deleted users and pre-revocation
+                    // tokens (fail-closed 503 on lookup error) and reuse the fetched
+                    // `users.authz_generation` for downstream permission & source-scope checks.
+                    let gen = enforce_user_status(&auth_state, claims.sub, claims.iat).await?;
+                    // Resolve permissions server-side (not stored in JWT)
+                    if let Some(ref resolver) = auth_state.permission_resolver {
+                        claims.permissions = resolver
+                            .resolve_with_roles_and_generation(claims.sub, &claims.roles, gen)
+                            .await;
+                    }
+                    gen
+                };
                 // Resolve the caller's source-scope deny set (fail-closed 503).
                 let scope = resolve_source_scope(
                     &auth_state,
@@ -790,9 +900,8 @@ pub async fn auth_middleware(
                 .await?;
                 let mut auth_context = AuthContext::from_jwt(claims.clone());
                 auth_context.denied_sources = scope;
-                let req_tenant = auth_context
-                    .explicit_tenant_id()
-                    .unwrap_or_else(nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id);
+                let req_tenant =
+                    resolve_request_gdpr_tenant(&auth_state, auth_context.explicit_tenant_id());
                 request.extensions_mut().insert(auth_context);
                 request.extensions_mut().insert(claims);
                 return Ok(
@@ -854,15 +963,30 @@ pub async fn optional_auth_middleware(
         if matches!(validated, Err(nanosiem_core::auth::TokenError::RevocationUnavailable)) {
             return revocation_unavailable_response();
         }
-        if let Ok(mut claims) = validated
-        {
-            // Resolve permissions server-side (not stored in JWT)
-            if let Some(ref resolver) = auth_state.permission_resolver {
-                claims.permissions = resolver.resolve_with_roles(claims.sub, &claims.roles).await;
+        if let Ok(mut claims) = validated {
+            match resolve_mssp_enclave_jwt(&auth_state, &mut claims).await {
+                Ok(true) => {
+                    let auth_context = AuthContext::from_jwt(claims.clone());
+                    request.extensions_mut().insert(auth_context);
+                    request.extensions_mut().insert(claims);
+                }
+                Ok(false) => {
+                    // Resolve permissions server-side (not stored in JWT)
+                    if let Some(ref resolver) = auth_state.permission_resolver {
+                        claims.permissions =
+                            resolver.resolve_with_roles(claims.sub, &claims.roles).await;
+                    }
+                    let auth_context = AuthContext::from_jwt(claims.clone());
+                    request.extensions_mut().insert(auth_context);
+                    request.extensions_mut().insert(claims);
+                }
+                Err(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
+                    return resp;
+                }
+                Err(_) => {
+                    // Invalid or revoked MSSP session on an optional-auth endpoint: leave anonymous.
+                }
             }
-            let auth_context = AuthContext::from_jwt(claims.clone());
-            request.extensions_mut().insert(auth_context);
-            request.extensions_mut().insert(claims);
         }
     }
     // Try API key if JWT not present
@@ -898,11 +1022,11 @@ pub async fn optional_auth_middleware(
 
     // Bind the authenticated caller's tenant task-locally (or deployment default)
     // so downstream SearchService / GDPR executors never drop to an unscoped scan.
-    let req_tenant = request
+    let explicit_tenant = request
         .extensions()
         .get::<AuthContext>()
-        .and_then(|ctx| ctx.explicit_tenant_id())
-        .unwrap_or_else(nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id);
+        .and_then(|ctx| ctx.explicit_tenant_id());
+    let req_tenant = resolve_request_gdpr_tenant(&auth_state, explicit_tenant);
     nanosiem_core::search::external_executor::with_gdpr_tenant(req_tenant, next.run(request)).await
 }
 

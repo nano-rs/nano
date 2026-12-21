@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  computeZoomedTimeRange,
+  extractRowEventTimestamp,
   formatTimeWindow,
   formatTimeWindowLabel,
   presetShortLabel,
   readTimeRangeParams,
+  resolveClickToFilterTimeRange,
   toApiTimeRange,
   trailingWindowTitle,
   writeTimeRangeParams,
@@ -124,5 +127,104 @@ describe('URL round-trip', () => {
       .toEqual({ type: 'preset', preset: 'Last 7 days' });
     expect(urlTimeRange({ type: 'custom', start: new Date(range.start), end: new Date(range.end) }, range))
       .toEqual({ type: 'custom', start: new Date(range.start), end: new Date(range.end) });
+  });
+});
+
+describe('RC3 P1-4: click-to-filter window pinning and timeline zoom', () => {
+  it('pins a relative preset to the active runScope bounds so inspected events cannot slide out', () => {
+    const activeRun = {
+      start: '2026-10-15T10:00:00.000Z',
+      end: '2026-10-15T10:15:00.000Z',
+    };
+    const clickedEventTs = new Date('2026-10-15T10:01:00.000Z');
+    const pinned = resolveClickToFilterTimeRange(
+      { type: 'preset', preset: 'Last 15 minutes' },
+      activeRun,
+      clickedEventTs,
+      123456,
+    );
+    expect(pinned.type).toBe('custom');
+    expect(pinned.start?.toISOString()).toBe('2026-10-15T10:00:00.000Z');
+    expect(pinned.end?.toISOString()).toBe('2026-10-15T10:15:00.000Z');
+  });
+
+  it('expands start or end when the clicked event timestamp falls outside the active window', () => {
+    const activeRun = {
+      start: '2026-10-15T10:05:00.000Z',
+      end: '2026-10-15T10:15:00.000Z',
+    };
+    const earlier = resolveClickToFilterTimeRange(
+      { type: 'custom', start: new Date(activeRun.start), end: new Date(activeRun.end) },
+      activeRun,
+      new Date('2026-10-15T10:02:00.000Z'),
+      123456,
+    );
+    expect(earlier.start?.toISOString()).toBe('2026-10-15T10:02:00.000Z');
+    expect(earlier.end?.toISOString()).toBe('2026-10-15T10:15:00.000Z');
+
+    const atEnd = resolveClickToFilterTimeRange(
+      { type: 'custom', start: new Date(activeRun.start), end: new Date(activeRun.end) },
+      activeRun,
+      new Date('2026-10-15T10:15:00.000Z'),
+      123456,
+    );
+    expect(atEnd.end?.toISOString()).toBe('2026-10-15T10:15:01.000Z');
+  });
+
+  it('computes zoom-in and zoom-out from the active range instead of a hardcoded 24h window', () => {
+    const nowMs = Date.parse('2026-10-15T12:00:00.000Z');
+    // Active 15-minute preset window -> zoom in halves to 7.5m (not 12h!).
+    const active15m = {
+      start: '2026-10-15T11:45:00.000Z',
+      end: '2026-10-15T12:00:00.000Z',
+    };
+    const zoomedIn = computeZoomedTimeRange('in', active15m, nowMs);
+    expect(zoomedIn?.type).toBe('custom');
+    expect(zoomedIn!.end!.getTime() - zoomedIn!.start!.getTime()).toBe(7.5 * 60 * 1000);
+
+    // Active 7-day window -> zoom out doubles toward 14d (clamped at now).
+    const active7d = {
+      start: '2026-10-08T12:00:00.000Z',
+      end: '2026-10-15T12:00:00.000Z',
+    };
+    const zoomedOut = computeZoomedTimeRange('out', active7d, nowMs);
+    expect(zoomedOut?.type).toBe('custom');
+    expect(zoomedOut!.start!.toISOString()).toBe('2026-10-05T00:00:00.000Z');
+    expect(zoomedOut!.end!.toISOString()).toBe('2026-10-15T12:00:00.000Z');
+  });
+
+  it('extractRowEventTimestamp returns undefined for timeless `| fields` rows and never widens historical windows to now', () => {
+    // Projection row like `| fields user.name` carries no timestamp/time column.
+    expect(extractRowEventTimestamp({ 'user.name': 'alice' })).toBeUndefined();
+    expect(extractRowEventTimestamp({ timestamp: '' })).toBeUndefined();
+    expect(extractRowEventTimestamp({ timestamp: 'not-a-date' })).toBeUndefined();
+    expect(extractRowEventTimestamp({ time: 0 })).toBeUndefined();
+    expect(extractRowEventTimestamp({ time: 5 })).toBeUndefined();
+    expect(extractRowEventTimestamp({ time: '5' })).toBeUndefined();
+    expect(extractRowEventTimestamp({ timestamp: '1970-01-01T00:00:00.000Z' })).toBeUndefined();
+
+    // Valid ISO / naive UTC / epoch seconds / epoch ms timestamps parse accurately.
+    expect(extractRowEventTimestamp({ timestamp: '2026-11-01 09:30:00.000' })?.toISOString())
+      .toBe('2026-11-01T09:30:00.000Z');
+    expect(extractRowEventTimestamp({ timestamp: 1_790_000_000 })?.toISOString())
+      .toBe('2026-09-21T14:13:20.000Z');
+    expect(extractRowEventTimestamp({ time: Date.parse('2026-11-01T09:45:00.000Z') })?.toISOString())
+      .toBe('2026-11-01T09:45:00.000Z');
+
+    // Clicking a value on a timeless row in a Nov 1 custom window keeps that exact 1h window.
+    const historical: TimeRangeValue = {
+      type: 'custom',
+      start: new Date('2026-11-01T09:00:00.000Z'),
+      end: new Date('2026-11-01T10:00:00.000Z'),
+    };
+    const resolved = resolveClickToFilterTimeRange(
+      historical,
+      { start: historical.start!.toISOString(), end: historical.end!.toISOString() },
+      extractRowEventTimestamp({ 'user.name': 'alice' }),
+      Date.parse('2026-12-20T15:18:00.000Z'),
+    );
+    expect(resolved).toBe(historical);
+    expect(resolved.start?.toISOString()).toBe('2026-11-01T09:00:00.000Z');
+    expect(resolved.end?.toISOString()).toBe('2026-11-01T10:00:00.000Z');
   });
 });

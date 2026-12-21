@@ -38,7 +38,13 @@ product: "Windows"
 parser_vrl: |
   # Windows Event Log native XML -> OCSF 1.10.0. Emits the COMPLETE record on root.
   raw_log = string!(.message)
-  parsed, perr = parse_xml(raw_log)
+  xml_src = raw_log
+  trimmed_raw = strip_whitespace(raw_log)
+  if !starts_with(trimmed_raw, "<Event") && !starts_with(trimmed_raw, "<?xml") && !starts_with(trimmed_raw, "<event") {
+      xm, xmerr = parse_regex(raw_log, r'(?s)(?P<xml><[Ee]vent\b.*)$')
+      if xmerr == null { xml_src = string(xm.xml) ?? raw_log }
+  }
+  parsed, perr = parse_xml(xml_src)
 
   if perr != null || !is_object(parsed) {
       . = {
@@ -172,8 +178,11 @@ parser_vrl: |
           activity_name = "Launch"
           if eid == 4689 { activity_id = 2; activity_name = "Terminate" }
 
-          new_pid = parse_int(string(ed.NewProcessId) ?? "0") ?? 0
-          if new_pid == 0 { new_pid = parse_int(string(ed.ProcessId) ?? "0") ?? 0 }
+          raw_new_pid = get(ed, ["NewProcessId"]) ?? null
+          raw_proc_pid = get(ed, ["ProcessId"]) ?? null
+          new_pid = parse_int(to_string(raw_new_pid) ?? "0") ?? to_int(raw_new_pid) ?? 0
+          if new_pid == 0 { new_pid = parse_int(to_string(raw_proc_pid) ?? "0") ?? to_int(raw_proc_pid) ?? 0 }
+          parent_pid = parse_int(to_string(raw_proc_pid) ?? "0") ?? to_int(raw_proc_pid) ?? 0
 
           ocsf.class_uid = 1007
           ocsf.class_name = "Process Activity"
@@ -181,7 +190,7 @@ parser_vrl: |
           ocsf.category_name = "System Activity"
           ocsf.activity_id = activity_id
           ocsf.activity_name = activity_name
-          ocsf.process = {
+          proc_obj = {
               "name": proc_name,
               "cmd_line": string(ed.CommandLine) ?? "",
               "pid": new_pid,
@@ -189,12 +198,15 @@ parser_vrl: |
           }
           actor = { "user": actor_user }
           if eid == 4688 {
-              actor = set!(actor, ["process"], {
+              parent_proc = {
                   "name": parent_name,
-                  "pid": parse_int(string(ed.ProcessId) ?? "0") ?? 0,
+                  "pid": parent_pid,
                   "file": { "name": parent_name, "path": ppn, "type_id": 1 }
-              })
+              }
+              proc_obj = set!(proc_obj, ["parent_process"], parent_proc)
+              actor = set!(actor, ["process"], parent_proc)
           }
+          ocsf.process = proc_obj
           ocsf.actor = actor
           ocsf.device = device
           ocsf.status_id = 1
@@ -306,9 +318,7 @@ parser_vrl: |
           if op == "%%1905" { activity_id = 2; activity_name = "Set" }
           if op == "%%1906" { activity_id = 4; activity_name = "Delete" }
 
-          full_path = key_path
-          if value_name != "" { full_path = key_path + "\\" + value_name }
-          new_value = string(ed.NewValue) ?? ""
+          new_value = to_string(get(ed, ["NewValue"]) ?? null) ?? ""
 
           ocsf.class_uid = 201002
           ocsf.class_name = "Registry Value Activity"
@@ -316,10 +326,11 @@ parser_vrl: |
           ocsf.category_name = "System Activity"
           ocsf.activity_id = activity_id
           ocsf.activity_name = activity_name
-          ocsf.reg_value = { "name": value_name, "path": full_path, "data": { "string": new_value } }
+          ocsf.reg_value = { "name": value_name, "path": key_path, "data": new_value }
+          reg_pid_raw = get(ed, ["ProcessId"]) ?? null
           ocsf.actor = {
               "user": actor_user,
-              "process": { "name": string(ed.ProcessName) ?? "", "pid": parse_int(string(ed.ProcessId) ?? "0") ?? 0 }
+              "process": { "name": string(ed.ProcessName) ?? "", "pid": parse_int(to_string(reg_pid_raw) ?? "0") ?? to_int(reg_pid_raw) ?? 0 }
           }
           ocsf.device = device
           ocsf.status_id = 1
@@ -424,6 +435,15 @@ parser_vrl: |
               status_str = "Failure"
               if severity_id < 3 { severity_id = 3; severity = "Medium" }
           }
+          auth_err = to_string(get(ed, ["Status"]) ?? null) ?? ""
+          if auth_err == "" { auth_err = to_string(get(ed, ["ResultCode"]) ?? null) ?? "" }
+          if auth_err == "" { auth_err = to_string(get(ed, ["ErrorCode"]) ?? null) ?? "" }
+          auth_err_l = downcase(strip_whitespace(auth_err))
+          if (eid == 4768 || eid == 4769 || eid == 4776) && auth_err_l != "" && auth_err_l != "0" && auth_err_l != "0x0" && auth_err_l != "0x00" && auth_err_l != "0x00000000" {
+              status_id = 2
+              status_str = "Failure"
+              if severity_id < 3 { severity_id = 3; severity = "Medium" }
+          }
 
           uname = tgt_user
           udom = tgt_domain
@@ -460,12 +480,14 @@ parser_vrl: |
 
           ip = string(ed.IpAddress) ?? ""
           if ip == "" { ip = string(ed.ClientAddress) ?? "" }
-          ip = replace(ip, "::ffff:", "")
+          ip = replace(downcase(ip), "::ffff:", "")
           ws = string(ed.WorkstationName) ?? ""
           if ip != "" || ws != "" {
-              port = parse_int(string(ed.IpPort) ?? "0") ?? 0
-              if port == 0 { port = parse_int(string(ed.ClientPort) ?? "0") ?? 0 }
-              ocsf.src_endpoint = { "ip": downcase(ip), "port": port, "hostname": downcase(ws) }
+              raw_ip_port = get(ed, ["IpPort"]) ?? null
+              raw_cli_port = get(ed, ["ClientPort"]) ?? null
+              port = parse_int(to_string(raw_ip_port) ?? "0") ?? to_int(raw_ip_port) ?? 0
+              if port == 0 { port = parse_int(to_string(raw_cli_port) ?? "0") ?? to_int(raw_cli_port) ?? 0 }
+              ocsf.src_endpoint = { "ip": ip, "port": port, "hostname": downcase(ws) }
           }
           # 3002 requires at_least_one(service, dst_endpoint): the logon TARGET
           # is the reporting machine.
@@ -495,11 +517,13 @@ parser_vrl: |
           }
 
           if status_id == 2 {
-              ocsf.status_code = string(ed.Status) ?? ""
+              ocsf.status_code = auth_err
               ocsf.status_detail = string(ed.FailureReason) ?? ""
               sub = string(ed.SubStatus) ?? ""
               if sub != "" { um = set!(um, ["sub_status"], sub) }
           }
+          tet = to_string(get(ed, ["TicketEncryptionType"]) ?? null) ?? ""
+          if tet != "" { um = set!(um, ["ticket_encryption_type"], tet) }
           svc_name = string(ed.ServiceName) ?? ""
           if svc_name != "" { um = set!(um, ["service_name"], svc_name) }
       } else if eid == 4672 {

@@ -107,6 +107,33 @@ pub(crate) fn npl_quoted_literal(s: &str) -> String {
     out
 }
 
+/// Serialize a `| rex` pattern (extract or sed) matching `spl_double_layer_quoted_string`:
+/// double-quoted patterns double backslashes (which the parser collapses back to `\`), while
+/// single-quoted patterns (`'"name":"(?<v>\w+)"'`, `'s/"\d+"/X/'`) preserve backslashes
+/// strictly verbatim so `parse(pretty_print(q))` is lossless for JSON/quoted `rex` patterns.
+pub(crate) fn npl_rex_quoted_literal(s: &str) -> String {
+    let delimiter = if !s.contains('"') {
+        '"'
+    } else if !s.contains('\'') {
+        '\''
+    } else {
+        '"'
+    };
+
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(delimiter);
+    for c in s.chars() {
+        match c {
+            c if c == delimiter => {}
+            '\n' | '\r' => {}
+            '\\' if delimiter == '"' => out.push_str("\\\\"),
+            _ => out.push(c),
+        }
+    }
+    out.push(delimiter);
+    out
+}
+
 /// Canonical `dataset=` selector string for a cross-dataset subsearch (NAN-1562).
 /// Round-trips through [`Dataset::from_selector`].
 pub(crate) fn dataset_selector_str(

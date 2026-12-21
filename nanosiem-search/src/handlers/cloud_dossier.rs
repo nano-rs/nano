@@ -108,7 +108,11 @@ pub async fn get_cloud_dossier(
     );
     if !bypass {
         if let Some(cache) = state.result_cache.as_ref() {
-            if let Some(mut cached) = cache.get_cached::<CloudDossier>(&cache_key).await {
+            if let Some(mut cached) = cache
+                .get_cached::<CloudDossier>(&cache_key)
+                .await
+                .filter(should_cache_cloud_dossier)
+            {
                 crate::redact_gdpr_serde_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("cloud_dossier_cached", 0.0, true);
                 let age = cache.age_secs(&cache_key).await;
@@ -142,16 +146,18 @@ pub async fn get_cloud_dossier(
         record_search_query("cloud_dossier_nano_ocsf", duration_ms, result.is_ok());
         let mut response = result?;
         crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
-        if let Some(cache) = state.result_cache.as_ref() {
-            let cache = cache.clone();
-            let resp = response.clone();
-            let ttl_secs = super::search::nano_search_cache_ttl_secs(
-                request.time_range.end,
-                chrono::Utc::now(),
-            );
-            tokio::spawn(async move {
-                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
-            });
+        if should_cache_cloud_dossier(&response) {
+            if let Some(cache) = state.result_cache.as_ref() {
+                let cache = cache.clone();
+                let resp = response.clone();
+                let ttl_secs = super::search::nano_search_cache_ttl_secs(
+                    request.time_range.end,
+                    chrono::Utc::now(),
+                );
+                tokio::spawn(async move {
+                    cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+                });
+            }
         }
         return Ok((crate::cache::cache_status_headers(false, None), Json(response)));
     }
@@ -186,13 +192,42 @@ pub async fn get_cloud_dossier(
     })?;
     crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
 
-    if let Some(cache) = state.result_cache.as_ref() {
-        let cache = cache.clone();
-        let resp = response.clone();
-        tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
-        });
+    if should_cache_cloud_dossier(&response) {
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
     }
 
     Ok((crate::cache::cache_status_headers(false, None), Json(response)))
+}
+
+/// Never cache an empty cloud principal dossier (zero observed activity).
+pub(crate) fn should_cache_cloud_dossier(resp: &CloudDossier) -> bool {
+    resp.identity.first_seen.is_some()
+        || resp.identity.last_seen.is_some()
+        || !resp.stream.is_empty()
+        || !resp.top_actions.is_empty()
+        || !resp.top_resources.is_empty()
+        || !resp.regions.is_empty()
+        || !resp.timeline.points.is_empty()
+}
+
+#[cfg(test)]
+mod cloud_dossier_cache_guard_tests {
+    use super::should_cache_cloud_dossier;
+    use nanosiem_core::search::CloudDossier;
+
+    #[test]
+    fn skips_empty_cloud_dossier() {
+        let empty = CloudDossier::default();
+        assert!(!should_cache_cloud_dossier(&empty));
+
+        let mut populated = CloudDossier::default();
+        populated.identity.first_seen = Some("2026-12-20T00:00:00Z".to_string());
+        assert!(should_cache_cloud_dossier(&populated));
+    }
 }

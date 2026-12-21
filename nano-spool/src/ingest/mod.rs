@@ -92,12 +92,13 @@ pub use server::{
     IngestResponse, IngestServerConfig, IngestServerHandle, IngestSink, IngestStatsSnapshot,
     LivezResponse, MetricsProvider, ReadyzResponse, ReparseHandler, ReparseHttpRequest,
     RetentionPolicyUpdateRequest, RetentionRunHandler, RetentionRunHttpRequest,
-    RetentionUpdateHandler,
+    RetentionUpdateHandler, WalCommitGenProbe, WalFlushNowHandler, WalIngestBatchItem,
+    WalIngestBatchRequest, WalIngestBatchResponse,
     CONTROL_STATE_SUBDIR, DEFAULT_HTTP_REQUEST_TIMEOUT_SECS, DEFAULT_MAX_CONCURRENT_FORGE_JOBS,
     DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_INFLIGHT_BYTES, DEFAULT_MAX_RECORDS_PER_REQUEST,
     DYNAMIC_TOKENS_STATE_FILE, MAX_DYNAMIC_INGEST_TOKENS, MAX_FORGE_SAMPLE_BYTES,
-    MAX_FORGE_TOTAL_SAMPLE_BYTES, MAX_INTERNAL_CONTROL_BODY_BYTES, NANO_REPLAY_HEADER,
-    TIER0_RULES_STATE_FILE,
+    MAX_FORGE_TOTAL_SAMPLE_BYTES, MAX_INTERNAL_CONTROL_BODY_BYTES,
+    MAX_INTERNAL_WAL_INGEST_BODY_BYTES, NANO_REPLAY_HEADER, TIER0_RULES_STATE_FILE,
 };
 pub use syslog::{
     parse_syslog_message, resolve_syslog_tcp_framing, start_syslog_listeners,

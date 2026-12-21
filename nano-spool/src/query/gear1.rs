@@ -17,7 +17,8 @@ use crate::arrow::array::{Array, Int64Array};
 use crate::arrow::datatypes::{DataType, Field, Schema};
 use crate::arrow::record_batch::RecordBatch;
 use crate::query::compat::{
-    extract_json_values, json_value_to_canonical_string, CompatAdapter,
+    extract_json_leaf_strings, find_json_string_parent_col, json_value_to_canonical_string,
+    try_parse_json_container_str, try_parse_json_primitive_array_str, CompatAdapter,
     ResolvedField, ValueTransform,
 };
 use crate::query::filter_eval::{
@@ -64,8 +65,8 @@ use crate::query::npl::{with_gear1_max_groups_for_test, GEAR1_MAX_GROUPS};
 use crate::storage::dremel::{
     format_ipv4_buf, normalize_array_path, ArrayStructStripe, ColumnData, ColumnDtype,
     ColumnValues, PresenceBitmap, StripeBatch, COL_CLASS_UID, COL_EVENT_TIME_MS, COL_ID,
-    COL_INGEST_TIME_MS, COL_OCSF_VERSION, COL_SOURCE_TYPE, COL_SOURCE_TYPE_ID, PRIMITIVE_ELEM_LEAF,
-    UNMAPPED_TAIL_COLUMN, UNMAPPED_TAIL_SPILLED_ROOT_KEY,
+    COL_INGEST_TIME_MS, COL_JSON_META, COL_OCSF_VERSION, COL_SOURCE_TYPE, COL_SOURCE_TYPE_ID,
+    JTYPE_JSON, PRIMITIVE_ELEM_LEAF, UNMAPPED_TAIL_COLUMN, UNMAPPED_TAIL_SPILLED_ROOT_KEY,
 };
 use aho_corasick::AhoCorasick;
 use crate::storage::filter::StripeFilters;
@@ -3111,9 +3112,11 @@ impl QueryEngine {
         plan.validate_eval_functions()?;
         let compiled = CiCompiledFilter::compile(&plan.scan_filter)?;
 
-        // 1. Build packfile prune queries from the compiled pruning plan.
+        // 1. Build packfile prune queries from the packfile-safe pruning plan (no ExactValue or
+        //    AllTrigrams on `unmapped`/`ext`/bare-unmapped/dotted JSON-string-eligible fields).
+        let packfile_plan = compiled.packfile_pruning_plan();
         let prune_queries = pruning_plan_to_packfile_queries_with_class_set(
-            &compiled.pruning,
+            &packfile_plan,
             plan.class_uid_hint,
             plan.class_uid_set.as_ref(),
             plan.time_range_hint,
@@ -5918,12 +5921,23 @@ struct SegmentStripeView<'a> {
     /// `file.hashes[].value`, or primitive array `tags`) to `(norm_array_path, Option<child_col>)`
     /// when backed by a loaded Dremel `ArrayStructStripe` rather than a scalar column.
     array_leaf_map: HashMap<String, (String, Option<String>)>,
+    /// Mapping from logical field name (e.g. `authorization_info.granted`) to
+    /// `(parent_phys_col, child_sub_path)` when the producer stored the parent container as a
+    /// JSON-encoded string column (`unmapped.authorization_info = "[{\"granted\":true,...}]"`).
+    json_string_parent_map: HashMap<String, (String, String)>,
+    /// Mapping from logical field name (e.g. `firewall_rule.match_details.conditionType`) to
+    /// `(norm_array_path, child_sub_path)` when a primitive string array (`PRIMITIVE_ELEM_LEAF`)
+    /// holds JSON-encoded object strings (`[encode_json(first_match)]`).
+    array_json_string_leaf_map: HashMap<String, (String, String)>,
     /// True when `UNMAPPED_TAIL_COLUMN` was loaded into `batch`.
     has_unmapped_tail: bool,
     /// Single-row lazy JSON DOM cache `(row_idx, parsed_doc)` so resolving multiple fields out of
     /// `unmapped_tail` on the same row parses JSON at most once while bounding heap to O(1) per
     /// stripe instead of eagerly allocating up to 65,536 `serde_json::Value` DOM trees in RAM.
     unmapped_tail_row_cache: RefCell<Option<(usize, Option<Value>)>>,
+    /// Single-row lazy JSON DOM cache `(row_idx, parent_col_name, parsed_doc)` for JSON-encoded
+    /// parent string columns (e.g. `unmapped.authorization_info`).
+    json_parent_row_cache: RefCell<Option<(usize, String, Option<Value>)>>,
     /// Optional contiguous 2-allocation FSST `ByteViewColumn`s loaded for filter evaluation (`T2.2`).
     byte_views: Option<&'a HashMap<String, (PresenceBitmap, ByteViewColumn)>>,
     /// Optional precomputed parent-struct union `PresenceBitmap`s (`process.*` -> `process`, `T2.2`).
@@ -5945,8 +5959,12 @@ impl<'a> SegmentStripeView<'a> {
     ) -> Self {
         let mut resolved_cache = HashMap::new();
         let mut array_leaf_map = HashMap::new();
+        let mut json_string_parent_map = HashMap::new();
+        let mut array_json_string_leaf_map = HashMap::new();
         for field in logical_fields {
             let rf = CompatAdapter::resolve_field(&field, version, class_uid, single_source_type);
+            let direct_phys = batch.columns.contains_key(&field)
+                || rf.candidates.iter().any(|c| batch.columns.contains_key(&c.physical_path));
             if !arrays.is_empty() && !batch.columns.contains_key(&field) {
                 if let Some(target) = resolve_array_leaf_in_loaded(&field, arrays).or_else(|| {
                     rf.candidates
@@ -5954,6 +5972,30 @@ impl<'a> SegmentStripeView<'a> {
                         .find_map(|c| resolve_array_leaf_in_loaded(&c.physical_path, arrays))
                 }) {
                     array_leaf_map.insert(field.clone(), target);
+                } else if !direct_phys {
+                    if let Some(arr_json_target) =
+                        resolve_primitive_json_array_parent_in_loaded(&field, arrays).or_else(
+                            || {
+                                rf.candidates.iter().find_map(|c| {
+                                    resolve_primitive_json_array_parent_in_loaded(
+                                        &c.physical_path,
+                                        arrays,
+                                    )
+                                })
+                            },
+                        )
+                    {
+                        array_json_string_leaf_map.insert(field.clone(), arr_json_target);
+                    }
+                }
+            }
+            if !array_leaf_map.contains_key(&field)
+                && !array_json_string_leaf_map.contains_key(&field)
+            {
+                if let Some(parent_target) = rf.candidates.iter().find_map(|c| {
+                    find_json_string_parent_col(&c.physical_path, |p| batch.columns.contains_key(p))
+                }) {
+                    json_string_parent_map.insert(field.clone(), parent_target);
                 }
             }
             resolved_cache.insert(field, rf);
@@ -5969,8 +6011,11 @@ impl<'a> SegmentStripeView<'a> {
             single_source_type,
             resolved_cache,
             array_leaf_map,
+            json_string_parent_map,
+            array_json_string_leaf_map,
             has_unmapped_tail,
             unmapped_tail_row_cache: RefCell::new(None),
+            json_parent_row_cache: RefCell::new(None),
             byte_views: None,
             parent_presences: None,
             parent_contains: None,
@@ -5989,8 +6034,11 @@ impl<'a> SegmentStripeView<'a> {
             single_source_type: self.single_source_type,
             resolved_cache: self.resolved_cache.clone(),
             array_leaf_map: self.array_leaf_map.clone(),
+            json_string_parent_map: self.json_string_parent_map.clone(),
+            array_json_string_leaf_map: self.array_json_string_leaf_map.clone(),
             has_unmapped_tail: self.has_unmapped_tail,
             unmapped_tail_row_cache: RefCell::new(None),
+            json_parent_row_cache: RefCell::new(None),
             byte_views: self.byte_views,
             parent_presences: self.parent_presences,
             parent_contains: self.parent_contains,
@@ -6104,6 +6152,23 @@ impl<'a> SegmentStripeView<'a> {
     ) -> Self {
         if !byte_views.is_empty() {
             self.byte_views = Some(byte_views);
+            // Also register any JSON-encoded parent columns that were loaded as FSST `ByteViewColumn`s
+            // (keep parent mappings even when a direct physical column also exists for mixed-shape stripes).
+            for (field, rf) in &self.resolved_cache {
+                if !self.array_leaf_map.contains_key(field)
+                    && !self.array_json_string_leaf_map.contains_key(field)
+                    && !self.json_string_parent_map.contains_key(field)
+                {
+                    if let Some(parent_target) = rf.candidates.iter().find_map(|c| {
+                        find_json_string_parent_col(&c.physical_path, |p| {
+                            byte_views.contains_key(p)
+                        })
+                    }) {
+                        self.json_string_parent_map
+                            .insert(field.clone(), parent_target);
+                    }
+                }
+            }
         }
         self
     }
@@ -6142,7 +6207,10 @@ impl<'a> SegmentStripeView<'a> {
             return None;
         }
         let bvs = self.byte_views?;
-        if self.array_leaf_map.contains_key(field) {
+        if self.array_leaf_map.contains_key(field)
+            || self.json_string_parent_map.contains_key(field)
+            || self.array_json_string_leaf_map.contains_key(field)
+        {
             return None;
         }
         let rf = self.resolved_cache.get(field)?;
@@ -6198,9 +6266,189 @@ impl<'a> SegmentStripeView<'a> {
             .map(f)
     }
 
+    /// Lazily parse a JSON-encoded parent string column (`parent_col`) on `row_idx` using a
+    /// single-row cache so multi-predicate filters on the same JSON-encoded column parse at most
+    /// once per row.
+    fn with_json_parent_doc<R>(
+        &self,
+        parent_col: &str,
+        row_idx: usize,
+        f: impl FnOnce(&Value) -> R,
+    ) -> Option<R> {
+        {
+            let cache = self.json_parent_row_cache.borrow();
+            if let Some((cached_row, ref cached_col, ref doc_opt)) = *cache {
+                if cached_row == row_idx && cached_col == parent_col {
+                    return doc_opt.as_ref().map(f);
+                }
+            }
+        }
+        let raw_opt: Option<&str> = self
+            .batch
+            .column(parent_col)
+            .and_then(|c| c.as_str(row_idx))
+            .or_else(|| {
+                self.byte_views
+                    .and_then(|m| m.get(parent_col))
+                    .and_then(|(pres, bv)| pres.get(row_idx).then(|| bv.get(row_idx)))
+            });
+        let parsed = raw_opt.and_then(try_parse_json_container_str);
+        let mut cache = self.json_parent_row_cache.borrow_mut();
+        *cache = Some((row_idx, parent_col.to_string(), parsed));
+        cache
+            .as_ref()
+            .and_then(|(_, _, doc_opt)| doc_opt.as_ref())
+            .map(f)
+    }
+
+    /// Resolve all non-empty canonical leaf values for `field` on `row_idx` when `field` is backed
+    /// by a JSON-encoded parent string column, a primitive JSON-string array, an `unmapped.*`
+    /// primitive JSON array string, or `unmapped_tail` multi-valued leaves.
+    ///
+    /// Returns `Some((vals, optional_raw_str))` when multi-valued / JSON-string evaluation applies,
+    /// or `None` to fall through to normal scalar evaluation.
+    fn resolve_json_or_unmapped_multi_values(
+        &self,
+        field: &str,
+        row_idx: usize,
+    ) -> Option<(Vec<String>, Option<String>)> {
+        let rf_owned;
+        let rf = if let Some(cached) = self.resolved_cache.get(field) {
+            cached
+        } else {
+            rf_owned = CompatAdapter::resolve_field(
+                field,
+                self.version,
+                self.class_uid,
+                self.row_source_type(row_idx),
+            );
+            &rf_owned
+        };
+
+        // Check direct physical columns first so mixed-shape stripes (where both a shredded child
+        // column and a JSON-encoded parent column exist) use the row's direct value when present &
+        // non-empty, and fall back to the JSON-encoded parent column when the direct cell is
+        // null/empty (P0-5). Also expand `unmapped.*` / `ext.*` primitive JSON array strings!
+        let mut any_direct_present = false;
+        for cand in &rf.candidates {
+            let is_unmapped_cand = cand.may_be_in_unmapped_tail
+                || cand.physical_path == "unmapped"
+                || cand.physical_path.starts_with("ext.");
+            let raw_opt: Option<&str> = self
+                .batch
+                .column(&cand.physical_path)
+                .and_then(|c| c.is_present(row_idx).then(|| c.as_str(row_idx)).flatten())
+                .or_else(|| {
+                    self.byte_views
+                        .and_then(|m| m.get(&cand.physical_path))
+                        .and_then(|(pres, bv)| pres.get(row_idx).then(|| bv.get(row_idx)))
+                });
+            if let Some(s) = raw_opt {
+                if !s.is_empty() {
+                    any_direct_present = true;
+                    if is_unmapped_cand
+                        && s.as_bytes().first() == Some(&b'[')
+                        && s.as_bytes().last() == Some(&b']')
+                    {
+                        if let Some(elems) = try_parse_json_primitive_array_str(s) {
+                            let transformed: Vec<String> = elems
+                                .into_iter()
+                                .map(|e| cand.transform.apply(&e))
+                                .filter(|e| !e.is_empty())
+                                .collect();
+                            if !transformed.is_empty() {
+                                return Some((transformed, Some(s.to_string())));
+                            }
+                        }
+                    }
+                    break;
+                }
+            } else if self
+                .batch
+                .column(&cand.physical_path)
+                .is_some_and(|c| c.is_present(row_idx))
+            {
+                any_direct_present = true;
+                break;
+            }
+        }
+
+        if any_direct_present {
+            return None;
+        }
+
+        if let Some((parent_col, sub_path)) = self.json_string_parent_map.get(field) {
+            let expand = parent_col == "unmapped"
+                || parent_col.starts_with("unmapped.")
+                || parent_col == "ext"
+                || parent_col.starts_with("ext.");
+            let vals = self
+                .with_json_parent_doc(parent_col, row_idx, |doc| {
+                    extract_json_leaf_strings(doc, sub_path, expand)
+                })
+                .unwrap_or_default();
+            if !vals.is_empty() || !self.has_unmapped_tail {
+                return Some((vals, None));
+            }
+        }
+        if let Some((arr_path, sub_path)) = self.array_json_string_leaf_map.get(field) {
+            if let Some(arr) = self.arrays.get(arr_path) {
+                let range = arr.row_leaf_range(row_idx);
+                let mut vals = Vec::new();
+                for abs in range {
+                    if arr.is_present(PRIMITIVE_ELEM_LEAF, abs) {
+                        let raw = arr.get_value_as_string(PRIMITIVE_ELEM_LEAF, abs);
+                        if let Some(parsed) = try_parse_json_container_str(&raw) {
+                            vals.extend(extract_json_leaf_strings(&parsed, sub_path, false));
+                        }
+                    }
+                }
+                if !vals.is_empty() || !self.has_unmapped_tail {
+                    return Some((vals, None));
+                }
+            }
+        }
+
+        if self.has_unmapped_tail {
+            for cand in &rf.candidates {
+                let vals = self
+                    .with_unmapped_tail_doc(row_idx, |tail_doc| {
+                        let expand = cand.may_be_in_unmapped_tail
+                            || cand.physical_path == "unmapped"
+                            || cand.physical_path.starts_with("ext.");
+                        if let Some(suffix) = cand.physical_path.strip_prefix("unmapped.") {
+                            let mut v = extract_json_leaf_strings(tail_doc, suffix, expand);
+                            if v.is_empty() {
+                                v = extract_json_leaf_strings(tail_doc, &cand.physical_path, expand);
+                            }
+                            v
+                        } else if let Some(spilled) = tail_doc.get(UNMAPPED_TAIL_SPILLED_ROOT_KEY) {
+                            extract_json_leaf_strings(spilled, &cand.physical_path, expand)
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default();
+                if !vals.is_empty() {
+                    let transformed: Vec<String> = vals
+                        .into_iter()
+                        .map(|e| cand.transform.apply(&e))
+                        .filter(|e| !e.is_empty())
+                        .collect();
+                    if !transformed.is_empty() {
+                        return Some((transformed, None));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     #[inline]
     fn is_array_leaf_field(&self, field: &str) -> bool {
         self.array_leaf_map.contains_key(field)
+            || self.json_string_parent_map.contains_key(field)
+            || self.array_json_string_leaf_map.contains_key(field)
     }
 
     #[inline]
@@ -6278,6 +6526,13 @@ impl<'a> SegmentStripeView<'a> {
                     .unwrap_or_else(|| Value::Array(Vec::new()));
             }
         }
+        if let Some((vals, _)) = self.resolve_json_or_unmapped_multi_values(field, row_idx) {
+            return match vals.len() {
+                0 => Value::String(String::new()),
+                1 => Value::String(vals.into_iter().next().unwrap()),
+                _ => Value::Array(vals.into_iter().map(Value::String).collect()),
+            };
+        }
         Value::String(self.resolve_scalar_base(field, row_idx))
     }
 
@@ -6349,52 +6604,94 @@ impl<'a> SegmentStripeView<'a> {
     }
 
     fn lookup_physical(&self, phys: &str, row_idx: usize) -> Option<String> {
+        let mut saw_empty_direct = false;
         if let Some(col) = self.batch.column(phys) {
             if col.is_present(row_idx) {
-                return Some(col.value_as_string(row_idx));
+                let s = col.value_as_string(row_idx);
+                if !s.is_empty() {
+                    return Some(s);
+                }
+                saw_empty_direct = true;
             }
         }
         if let Some((pres, bv)) = self.byte_views.and_then(|m| m.get(phys)) {
             if pres.get(row_idx) {
-                return Some(bv.get(row_idx).to_string());
+                let s = bv.get(row_idx);
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+                saw_empty_direct = true;
+            }
+        }
+        if let Some((parent_col, sub_path)) = find_json_string_parent_col(phys, |p| {
+            self.batch.column(p).is_some()
+                || self.byte_views.is_some_and(|m| m.contains_key(p))
+        }) {
+            let expand = parent_col == "unmapped"
+                || parent_col.starts_with("unmapped.")
+                || parent_col == "ext"
+                || parent_col.starts_with("ext.");
+            if let Some(found) = self
+                .with_json_parent_doc(&parent_col, row_idx, |doc| {
+                    let vals = extract_json_leaf_strings(doc, &sub_path, expand);
+                    match vals.len() {
+                        0 => None,
+                        1 => Some(vals.into_iter().next().unwrap()),
+                        _ => serde_json::to_string(&vals).ok(),
+                    }
+                })
+                .flatten()
+            {
+                return Some(found);
+            }
+        }
+        if let Some((arr_path, sub_path)) =
+            resolve_primitive_json_array_parent_in_loaded(phys, self.arrays)
+        {
+            if let Some(arr) = self.arrays.get(&arr_path) {
+                let range = arr.row_leaf_range(row_idx);
+                let mut vals = Vec::new();
+                for abs in range {
+                    if arr.is_present(PRIMITIVE_ELEM_LEAF, abs) {
+                        let raw = arr.get_value_as_string(PRIMITIVE_ELEM_LEAF, abs);
+                        if let Some(parsed) = try_parse_json_container_str(&raw) {
+                            vals.extend(extract_json_leaf_strings(&parsed, &sub_path, false));
+                        }
+                    }
+                }
+                match vals.len() {
+                    0 => {}
+                    1 => return Some(vals.into_iter().next().unwrap()),
+                    _ => return serde_json::to_string(&vals).ok(),
+                }
             }
         }
         if let Some(found) = self
             .with_unmapped_tail_doc(row_idx, |tail_doc| {
+                let expand =
+                    phys == "unmapped" || phys.starts_with("unmapped.") || phys.starts_with("ext.");
                 let vals = if let Some(suffix) = phys.strip_prefix("unmapped.") {
-                    let mut v = extract_json_values(tail_doc, suffix);
+                    let mut v = extract_json_leaf_strings(tail_doc, suffix, expand);
                     if v.is_empty() {
-                        v = extract_json_values(tail_doc, phys);
+                        v = extract_json_leaf_strings(tail_doc, phys, expand);
                     }
                     v
                 } else if let Some(spilled) = tail_doc.get(UNMAPPED_TAIL_SPILLED_ROOT_KEY) {
-                    extract_json_values(spilled, phys)
+                    extract_json_leaf_strings(spilled, phys, expand)
                 } else {
                     Vec::new()
                 };
                 match vals.len() {
                     0 => None,
-                    1 => Some(json_value_to_canonical_string(vals[0])),
-                    _ => {
-                        let non_null: Vec<String> = vals
-                            .into_iter()
-                            .filter(|v| !v.is_null())
-                            .map(json_value_to_canonical_string)
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        match non_null.len() {
-                            0 => None,
-                            1 => Some(non_null.into_iter().next().unwrap()),
-                            _ => serde_json::to_string(&non_null).ok(),
-                        }
-                    }
+                    1 => Some(vals.into_iter().next().unwrap()),
+                    _ => serde_json::to_string(&vals).ok(),
                 }
             })
             .flatten()
         {
             return Some(found);
         }
-        None
+        saw_empty_direct.then(String::new)
     }
 
     fn resolve_scalar(&self, field: &str, row_idx: usize) -> String {
@@ -6532,6 +6829,9 @@ impl<'a> SegmentStripeView<'a> {
         if let Some(arr_s) = self.resolve_array_leaf_str_base(field, row_idx) {
             return Cow::Owned(arr_s);
         }
+        if !self.json_string_parent_map.contains_key(field)
+            && !self.array_json_string_leaf_map.contains_key(field)
+        {
         if let Some(rf) = self.resolved_cache.get(field) {
             if rf.candidates.len() == 1 {
                 let cand = &rf.candidates[0];
@@ -6579,6 +6879,7 @@ impl<'a> SegmentStripeView<'a> {
                 }
             }
         }
+        }
         Cow::Owned(self.resolve_scalar(field, row_idx))
     }
 
@@ -6593,7 +6894,10 @@ impl<'a> SegmentStripeView<'a> {
         if self.scratch_overrides_field(field) {
             return None;
         }
-        if self.array_leaf_map.contains_key(field) {
+        if self.array_leaf_map.contains_key(field)
+            || self.json_string_parent_map.contains_key(field)
+            || self.array_json_string_leaf_map.contains_key(field)
+        {
             return None;
         }
         if field == "source_type" || field == "_source_type" {
@@ -6697,7 +7001,10 @@ impl<'a> SegmentStripeView<'a> {
 
     #[inline]
     fn resolve_direct_nonpoly_column_base(&self, field: &str) -> Option<&ColumnData> {
-        if self.array_leaf_map.contains_key(field) {
+        if self.array_leaf_map.contains_key(field)
+            || self.json_string_parent_map.contains_key(field)
+            || self.array_json_string_leaf_map.contains_key(field)
+        {
             return None;
         }
         let sys_phys = match field {
@@ -6799,7 +7106,10 @@ impl<'a> SegmentStripeView<'a> {
     /// provably absent non-unmapped scalar column -> `""`).
     #[inline]
     fn resolve_constant_scalar(&self, field: &str) -> Option<&str> {
-        if self.scratch_overrides_field(field) {
+        if self.scratch_overrides_field(field)
+            || self.json_string_parent_map.contains_key(field)
+            || self.array_json_string_leaf_map.contains_key(field)
+        {
             return None;
         }
         if self
@@ -7094,6 +7404,106 @@ impl<'a> SegmentStripeView<'a> {
         }
         leaves
     }
+    /// Resolve an array container path (supporting Dremel arrays, bare `unmapped.*` arrays,
+    /// direct JSON-encoded array strings, arrays nested inside JSON-encoded parent objects, and
+    /// `unmapped_tail`) into a canonical JSON array string for Gear-2 post-where helper columns.
+    fn resolve_array_json_str(&self, array_path: &str, row_idx: usize) -> String {
+        let norm = normalize_array_path(array_path);
+        if let Some(a) = self.arrays.get(norm) {
+            if !a.row_leaf_range(row_idx).is_empty() {
+                return serde_json::to_string(&a.reconstruct_row(row_idx))
+                    .unwrap_or_else(|_| "[]".into());
+            }
+        }
+        if CompatAdapter::is_bare_unmapped_fallback_eligible(norm) {
+            let unmapped_key = format!("unmapped.{norm}");
+            if let Some(a) = self.arrays.get(&unmapped_key) {
+                if !a.row_leaf_range(row_idx).is_empty() {
+                    return serde_json::to_string(&a.reconstruct_row(row_idx))
+                        .unwrap_or_else(|_| "[]".into());
+                }
+            }
+            if let Some(s) = self.with_json_parent_doc(&unmapped_key, row_idx, |doc| {
+                doc.as_array()
+                    .filter(|items| !items.is_empty())
+                    .and_then(|items| serde_json::to_string(items).ok())
+            }).flatten() {
+                return s;
+            }
+            if let Some((parent, sub)) =
+                find_json_string_parent_col(&unmapped_key, |p| self.has_physical_col(p))
+            {
+                if let Some(s) = self
+                    .with_json_parent_doc(&parent, row_idx, |doc| {
+                        let elems =
+                            crate::query::compat::extract_array_elems_owned(doc, &sub, None);
+                        (!elems.is_empty())
+                            .then(|| serde_json::to_string(&elems).ok())
+                            .flatten()
+                    })
+                    .flatten()
+                {
+                    return s;
+                }
+            }
+        }
+        if let Some(s) = self
+            .with_json_parent_doc(norm, row_idx, |doc| {
+                doc.as_array()
+                    .filter(|items| !items.is_empty())
+                    .and_then(|items| serde_json::to_string(items).ok())
+            })
+            .flatten()
+        {
+            return s;
+        }
+        if let Some((parent, sub)) =
+            find_json_string_parent_col(norm, |p| self.has_physical_col(p))
+        {
+            if let Some(s) = self
+                .with_json_parent_doc(&parent, row_idx, |doc| {
+                    let elems = crate::query::compat::extract_array_elems_owned(doc, &sub, None);
+                    (!elems.is_empty())
+                        .then(|| serde_json::to_string(&elems).ok())
+                        .flatten()
+                })
+                .flatten()
+            {
+                return s;
+            }
+        }
+        if self.has_unmapped_tail {
+            if let Some(s) = self
+                .with_unmapped_tail_doc(row_idx, |tail_doc| {
+                    let elems = self.extract_array_elems_from_tail_doc(tail_doc, norm);
+                    (!elems.is_empty())
+                        .then(|| serde_json::to_string(&elems).ok())
+                        .flatten()
+                })
+                .flatten()
+            {
+                return s;
+            }
+        }
+        "[]".to_string()
+    }
+
+    fn extract_array_elems_from_tail_doc(&self, tail_doc: &Value, norm: &str) -> Vec<Value> {
+        let compat = Some((self.version, self.class_uid, self.single_source_type));
+        if let Some(sub) = norm.strip_prefix("unmapped.") {
+            return crate::query::compat::extract_array_elems_owned(tail_doc, sub, None);
+        }
+        if let Some(spilled) = tail_doc.get("__spilled_root__") {
+            let elems = crate::query::compat::extract_array_elems_owned(spilled, norm, compat);
+            if !elems.is_empty() {
+                return elems;
+            }
+        }
+        if CompatAdapter::is_bare_unmapped_fallback_eligible(norm) {
+            return crate::query::compat::extract_array_elems_owned(tail_doc, norm, None);
+        }
+        Vec::new()
+    }
 }
 
 fn collect_json_leaves(val: &Value, out: &mut Vec<String>) {
@@ -7127,10 +7537,65 @@ impl StripeColumnView for SegmentStripeView<'_> {
 
     fn array_len(&self, array_path: &str, row_idx: usize) -> usize {
         let norm = normalize_array_path(array_path);
-        self.arrays
-            .get(norm)
-            .map(|a| a.row_leaf_range(row_idx).len())
-            .unwrap_or(0)
+        if let Some(a) = self.arrays.get(norm) {
+            let len = a.row_leaf_range(row_idx).len();
+            if len > 0 {
+                return len;
+            }
+        }
+        if CompatAdapter::is_bare_unmapped_fallback_eligible(norm) {
+            let unmapped_key = format!("unmapped.{norm}");
+            if let Some(a) = self.arrays.get(&unmapped_key) {
+                let len = a.row_leaf_range(row_idx).len();
+                if len > 0 {
+                    return len;
+                }
+            }
+            if let Some(len) = self.with_json_parent_doc(&unmapped_key, row_idx, |doc| {
+                doc.as_array().map_or(0, Vec::len)
+            }) {
+                if len > 0 {
+                    return len;
+                }
+            }
+            if let Some((parent, sub)) =
+                find_json_string_parent_col(&unmapped_key, |p| self.has_physical_col(p))
+            {
+                if let Some(len) = self.with_json_parent_doc(&parent, row_idx, |doc| {
+                    crate::query::compat::extract_array_elems_owned(doc, &sub, None).len()
+                }) {
+                    if len > 0 {
+                        return len;
+                    }
+                }
+            }
+        }
+        if let Some(len) = self.with_json_parent_doc(norm, row_idx, |doc| {
+            doc.as_array().map_or(0, Vec::len)
+        }) {
+            if len > 0 {
+                return len;
+            }
+        }
+        if let Some((parent, sub)) =
+            find_json_string_parent_col(norm, |p| self.has_physical_col(p))
+        {
+            if let Some(len) = self.with_json_parent_doc(&parent, row_idx, |doc| {
+                crate::query::compat::extract_array_elems_owned(doc, &sub, None).len()
+            }) {
+                if len > 0 {
+                    return len;
+                }
+            }
+        }
+        if self.has_unmapped_tail {
+            if let Some(len) = self.with_unmapped_tail_doc(row_idx, |tail_doc| {
+                self.extract_array_elems_from_tail_doc(tail_doc, norm).len()
+            }) {
+                return len;
+            }
+        }
+        0
     }
 
     fn array_elem_value(
@@ -7141,20 +7606,104 @@ impl StripeColumnView for SegmentStripeView<'_> {
         sub_field: &str,
     ) -> String {
         let norm = normalize_array_path(array_path);
-        let Some(arr) = self.arrays.get(norm) else {
-            return String::new();
-        };
-        let range = arr.row_leaf_range(row_idx);
-        let abs = range.start + elem_idx;
-        if abs >= range.end {
-            return String::new();
+        let arr_opt = self
+            .arrays
+            .get(norm)
+            .filter(|a| !a.row_leaf_range(row_idx).is_empty())
+            .or_else(|| {
+                CompatAdapter::is_bare_unmapped_fallback_eligible(norm)
+                    .then(|| format!("unmapped.{norm}"))
+                    .and_then(|u| self.arrays.get(&u))
+                    .filter(|a| !a.row_leaf_range(row_idx).is_empty())
+            });
+        if let Some(arr) = arr_opt {
+            let range = arr.row_leaf_range(row_idx);
+            let abs = range.start + elem_idx;
+            if abs >= range.end {
+                return String::new();
+            }
+            if !sub_field.is_empty()
+                && !arr.columns.contains_key(sub_field)
+                && arr.columns.contains_key(PRIMITIVE_ELEM_LEAF)
+            {
+                let raw = arr.get_value_as_string(PRIMITIVE_ELEM_LEAF, abs);
+                if let Some(parsed) = try_parse_json_container_str(&raw) {
+                    let vals = extract_json_leaf_strings(&parsed, sub_field, false);
+                    return match vals.len() {
+                        0 => String::new(),
+                        1 => vals.into_iter().next().unwrap(),
+                        _ => serde_json::to_string(&vals).unwrap_or_default(),
+                    };
+                }
+                return String::new();
+            }
+            let child = if sub_field.is_empty() {
+                PRIMITIVE_ELEM_LEAF
+            } else {
+                sub_field
+            };
+            return arr.get_value_as_string(child, abs);
         }
-        let child = if sub_field.is_empty() {
-            PRIMITIVE_ELEM_LEAF
-        } else {
-            sub_field
+        let extract_elem = |elem: &Value| -> String {
+            if sub_field.is_empty() {
+                json_value_to_canonical_string(elem)
+            } else {
+                let vals = extract_json_leaf_strings(elem, sub_field, false);
+                match vals.len() {
+                    0 => String::new(),
+                    1 => vals.into_iter().next().unwrap(),
+                    _ => serde_json::to_string(&vals).unwrap_or_default(),
+                }
+            }
         };
-        arr.get_value_as_string(child, abs)
+        if CompatAdapter::is_bare_unmapped_fallback_eligible(norm) {
+            let unmapped_key = format!("unmapped.{norm}");
+            if let Some(Some(res)) = self.with_json_parent_doc(&unmapped_key, row_idx, |doc| {
+                doc.as_array()
+                    .filter(|items| !items.is_empty())
+                    .map(|items| items.get(elem_idx).map(extract_elem).unwrap_or_default())
+            }) {
+                return res;
+            }
+            if let Some((parent, sub)) =
+                find_json_string_parent_col(&unmapped_key, |p| self.has_physical_col(p))
+            {
+                if let Some(Some(res)) = self.with_json_parent_doc(&parent, row_idx, |doc| {
+                    let elems = crate::query::compat::extract_array_elems_owned(doc, &sub, None);
+                    (!elems.is_empty())
+                        .then(|| elems.get(elem_idx).map(extract_elem).unwrap_or_default())
+                }) {
+                    return res;
+                }
+            }
+        }
+        if let Some(Some(res)) = self.with_json_parent_doc(norm, row_idx, |doc| {
+            doc.as_array()
+                .filter(|items| !items.is_empty())
+                .map(|items| items.get(elem_idx).map(extract_elem).unwrap_or_default())
+        }) {
+            return res;
+        }
+        if let Some((parent, sub)) =
+            find_json_string_parent_col(norm, |p| self.has_physical_col(p))
+        {
+            if let Some(Some(res)) = self.with_json_parent_doc(&parent, row_idx, |doc| {
+                let elems = crate::query::compat::extract_array_elems_owned(doc, &sub, None);
+                (!elems.is_empty())
+                    .then(|| elems.get(elem_idx).map(extract_elem).unwrap_or_default())
+            }) {
+                return res;
+            }
+        }
+        if self.has_unmapped_tail {
+            if let Some(res) = self.with_unmapped_tail_doc(row_idx, |tail_doc| {
+                let elems = self.extract_array_elems_from_tail_doc(tail_doc, norm);
+                elems.get(elem_idx).map(extract_elem).unwrap_or_default()
+            }) {
+                return res;
+            }
+        }
+        String::new()
     }
 
     fn row_matches_keyword(&self, row_idx: usize, predicate: &dyn Fn(&str) -> bool) -> bool {
@@ -7174,8 +7723,25 @@ impl StripeColumnView for SegmentStripeView<'_> {
             if !col.is_present(row_idx) {
                 continue;
             }
+            if col_name == COL_JSON_META {
+                if let Some(raw) = col.as_str(row_idx) {
+                    if json_meta_cell_matches(raw, predicate) {
+                        return true;
+                    }
+                }
+                continue;
+            }
             if let Some(s) = col.as_str(row_idx) {
-                if predicate(s) {
+                let is_jtype_json = col
+                    .json_types
+                    .as_ref()
+                    .and_then(|jt| jt.get(row_idx).copied())
+                    == Some(JTYPE_JSON);
+                if if is_jtype_json {
+                    jtype_json_cell_matches(s, predicate)
+                } else {
+                    predicate(s)
+                } {
                     return true;
                 }
             } else if let Some(ips) = col.as_ipv4() {
@@ -7185,7 +7751,7 @@ impl StripeColumnView for SegmentStripeView<'_> {
                 {
                     return true;
                 }
-            } else if !col_name.starts_with('_') {
+            } else if !col_name.starts_with('_') || col_name == COL_ID {
                 let s = col.value_as_string(row_idx);
                 if predicate(&s) {
                     return true;
@@ -7201,13 +7767,30 @@ impl StripeColumnView for SegmentStripeView<'_> {
         }
         for arr in self.arrays.values() {
             let range = arr.row_leaf_range(row_idx);
-            for col in arr.columns.values() {
+            for (leaf_name, col) in &arr.columns {
                 for abs in range.clone() {
                     if !col.is_present(abs) {
                         continue;
                     }
+                    if leaf_name == COL_JSON_META {
+                        if let Some(raw) = col.as_str(abs) {
+                            if json_meta_cell_matches(raw, predicate) {
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(s) = col.as_str(abs) {
-                        if predicate(s) {
+                        let is_jtype_json = col
+                            .json_types
+                            .as_ref()
+                            .and_then(|jt| jt.get(abs).copied())
+                            == Some(JTYPE_JSON);
+                        if if is_jtype_json {
+                            jtype_json_cell_matches(s, predicate)
+                        } else {
+                            predicate(s)
+                        } {
                             return true;
                         }
                     } else if let Some(ips) = col.as_ipv4() {
@@ -7238,29 +7821,50 @@ impl StripeColumnView for SegmentStripeView<'_> {
         if self.scratch_overrides_field(field) {
             return None;
         }
-        let (arr_path, child_opt) = self.array_leaf_map.get(field)?;
-        let child = child_opt.as_deref()?;
-        let arr = self.arrays.get(arr_path)?;
-        let range = arr.row_leaf_range(row_idx);
-        if range.is_empty() {
+        if let Some((arr_path, child_opt)) = self.array_leaf_map.get(field) {
+            let child = child_opt.as_deref()?;
+            let arr = self.arrays.get(arr_path)?;
+            let range = arr.row_leaf_range(row_idx);
+            if range.is_empty() {
+                return Some(eval_compiled_op_ci_cidr(field, op, ""));
+            }
+            if matches!(op, CompiledOp::Neq(_)) {
+                for abs in range {
+                    let v = arr.get_value_as_string(child, abs);
+                    if !eval_compiled_op_ci_cidr(field, op, &v) {
+                        return Some(false);
+                    }
+                }
+                return Some(true);
+            }
+            for abs in range {
+                let v = arr.get_value_as_string(child, abs);
+                if eval_compiled_op_ci_cidr(field, op, &v) {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        let (vals, raw_opt) = self.resolve_json_or_unmapped_multi_values(field, row_idx)?;
+        if vals.is_empty() {
             return Some(eval_compiled_op_ci_cidr(field, op, ""));
         }
         if matches!(op, CompiledOp::Neq(_)) {
-            for abs in range {
-                let v = arr.get_value_as_string(child, abs);
-                if !eval_compiled_op_ci_cidr(field, op, &v) {
-                    return Some(false);
-                }
-            }
-            return Some(true);
+            let all_ok = vals
+                .iter()
+                .all(|v| eval_compiled_op_ci_cidr(field, op, v))
+                && raw_opt
+                    .as_deref()
+                    .is_none_or(|raw| eval_compiled_op_ci_cidr(field, op, raw));
+            return Some(all_ok);
         }
-        for abs in range {
-            let v = arr.get_value_as_string(child, abs);
-            if eval_compiled_op_ci_cidr(field, op, &v) {
-                return Some(true);
-            }
-        }
-        Some(false)
+        let any_ok = vals
+            .iter()
+            .any(|v| eval_compiled_op_ci_cidr(field, op, v))
+            || raw_opt
+                .as_deref()
+                .is_some_and(|raw| eval_compiled_op_ci_cidr(field, op, raw));
+        Some(any_ok)
     }
 
     #[inline]
@@ -7319,29 +7923,42 @@ impl CiStripeColumnView for SegmentStripeView<'_> {
                 }
             }
         }
-        let (arr_path, child_opt) = self.array_leaf_map.get(field)?;
-        let child = child_opt.as_deref()?;
-        let arr = self.arrays.get(arr_path)?;
-        let range = arr.row_leaf_range(row_idx);
-        if range.is_empty() {
+        if let Some((arr_path, child_opt)) = self.array_leaf_map.get(field) {
+            let child = child_opt.as_deref()?;
+            let arr = self.arrays.get(arr_path)?;
+            let range = arr.row_leaf_range(row_idx);
+            if range.is_empty() {
+                return Some(op.eval_str(""));
+            }
+            if op.is_negated_neq() {
+                for abs in range {
+                    let v = arr.get_value_as_string(child, abs);
+                    if !op.eval_str(&v) {
+                        return Some(false);
+                    }
+                }
+                return Some(true);
+            }
+            for abs in range {
+                let v = arr.get_value_as_string(child, abs);
+                if op.eval_str(&v) {
+                    return Some(true);
+                }
+            }
+            return Some(false);
+        }
+        let (vals, raw_opt) = self.resolve_json_or_unmapped_multi_values(field, row_idx)?;
+        if vals.is_empty() {
             return Some(op.eval_str(""));
         }
         if op.is_negated_neq() {
-            for abs in range {
-                let v = arr.get_value_as_string(child, abs);
-                if !op.eval_str(&v) {
-                    return Some(false);
-                }
-            }
-            return Some(true);
+            let all_ok = vals.iter().all(|v| op.eval_str(v))
+                && raw_opt.as_deref().is_none_or(|raw| op.eval_str(raw));
+            return Some(all_ok);
         }
-        for abs in range {
-            let v = arr.get_value_as_string(child, abs);
-            if op.eval_str(&v) {
-                return Some(true);
-            }
-        }
-        Some(false)
+        let any_ok = vals.iter().any(|v| op.eval_str(v))
+            || raw_opt.as_deref().is_some_and(|raw| op.eval_str(raw));
+        Some(any_ok)
     }
 
     #[inline]
@@ -7366,6 +7983,28 @@ fn json_any_string_leaf_matches(val: &Value, pred: &dyn Fn(&str) -> bool) -> boo
         Value::Number(n) => pred(&n.to_string()),
         Value::Array(arr) => arr.iter().any(|e| json_any_string_leaf_matches(e, pred)),
         Value::Object(map) => map.values().any(|v| json_any_string_leaf_matches(v, pred)),
+    }
+}
+
+#[inline]
+fn json_meta_cell_matches(raw: &str, pred: &dyn Fn(&str) -> bool) -> bool {
+    if raw.is_empty() || raw == "__null__" {
+        return false;
+    }
+    let json_slice = raw.strip_prefix("__json__").unwrap_or(raw);
+    if let Ok(doc) = serde_json::from_str::<Value>(json_slice) {
+        json_any_string_leaf_matches(&doc, pred)
+    } else {
+        pred(json_slice)
+    }
+}
+
+#[inline]
+fn jtype_json_cell_matches(raw: &str, pred: &dyn Fn(&str) -> bool) -> bool {
+    if let Ok(doc) = serde_json::from_str::<Value>(raw) {
+        json_any_string_leaf_matches(&doc, pred)
+    } else {
+        pred(raw)
     }
 }
 
@@ -7404,7 +8043,12 @@ fn probe_stripe_filters_tristate(
     cache_filters: bool,
     already_proven_true: bool,
 ) -> Result<StripeFilterProbeOutcome> {
-    if already_proven_true || compiled.inner.proven_true_stripe_zone_map(s_dir) {
+    let seg_may_spill = seg.may_have_spilled_root_columns();
+    if already_proven_true
+        || compiled
+            .inner
+            .proven_true_stripe_zone_map_for_segment(s_dir, seg_may_spill)
+    {
         return Ok(StripeFilterProbeOutcome::ProvenTrue);
     }
     if !task.check_fuse && !task.check_proven_true {
@@ -7415,7 +8059,6 @@ fn probe_stripe_filters_tristate(
         None => seg.read_stripe_filters_with_policy(s_dir.stripe_idx, cache_filters)?,
     };
     let ver = seg.trigram_index_version();
-    let seg_may_spill = seg.may_have_spilled_root_columns();
     if task.check_fuse
         && !eval_stripe_pruning_with_schema_for_segment(
             s_dir,
@@ -7456,7 +8099,12 @@ fn try_probe_stripe_filters_in_memory(
     wave_filters: &HashMap<(usize, u32), Arc<StripeFilters>>,
     already_proven_true: bool,
 ) -> Option<StripeFilterProbeOutcome> {
-    if already_proven_true || compiled.inner.proven_true_stripe_zone_map(s_dir) {
+    let seg_may_spill = seg.may_have_spilled_root_columns();
+    if already_proven_true
+        || compiled
+            .inner
+            .proven_true_stripe_zone_map_for_segment(s_dir, seg_may_spill)
+    {
         return Some(StripeFilterProbeOutcome::ProvenTrue);
     }
     if !task.check_fuse && !task.check_proven_true {
@@ -7467,7 +8115,6 @@ fn try_probe_stripe_filters_in_memory(
         .cloned()
         .or_else(|| seg.cached_stripe_filters(s_dir.stripe_idx))?;
     let ver = seg.trigram_index_version();
-    let seg_may_spill = seg.may_have_spilled_root_columns();
     if task.check_fuse
         && !eval_stripe_pruning_with_schema_for_segment(
             s_dir,
@@ -7703,7 +8350,9 @@ fn collect_stripe_tasks(
                 if !allow.contains(&s_dir.stripe_idx) {
                     continue;
                 }
-                if check_non_trivial_filter && !compiled.may_match_stripe_zone_map(s_dir) {
+                if check_non_trivial_filter
+                    && !compiled.may_match_stripe_zone_map_for_segment(s_dir, seg_may_spill)
+                {
                     stats.stripes_pruned_metadata += 1;
                     #[cfg(test)]
                     TEST_STRIPE_ZONE_MAP_PRUNED.fetch_add(1, Ordering::Relaxed);
@@ -7718,12 +8367,13 @@ fn collect_stripe_tasks(
                 }
                 if check_non_trivial_filter {
                     if !(seg_may_spill && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN))
-                        && !filter_may_match_stripe_schema(
+                        && !filter_may_match_stripe_schema_for_segment(
                             &compiled.root,
                             s_dir,
                             seg.ocsf_version(),
                             seg.class_uid(),
                             single_src,
+                            seg_may_spill,
                         )
                     {
                         stats.stripes_pruned_metadata += 1;
@@ -7731,7 +8381,7 @@ fn collect_stripe_tasks(
                     }
                     // `.seg` v2 0-I/O column zone-map & enum-bitmask pruning directly from
                     // `StripeDirectory` in RAM BEFORE fetching/decompressing `StripeFilters`!
-                    if !compiled.may_match_stripe_zone_map(s_dir) {
+                    if !compiled.may_match_stripe_zone_map_for_segment(s_dir, seg_may_spill) {
                         stats.stripes_pruned_metadata += 1;
                         #[cfg(test)]
                         TEST_STRIPE_ZONE_MAP_PRUNED.fetch_add(1, Ordering::Relaxed);
@@ -8443,7 +9093,15 @@ fn scan_segments_gear1_inner(
                     {
                         continue;
                     }
-                    row_map.insert(col.clone(), val);
+                    if plan.select_all_fields && col.contains("[]") {
+                        // Empirical RC-6: strip Dremel storage `[]` markers
+                        // (`evidences[].file.hashes` -> `evidences.file.hashes`) so raw `*`
+                        // rows emit queryable dotted column names instead of literal `[]`.
+                        let norm = col.replace("[].", ".").replace("[]", "");
+                        row_map.entry(norm).or_insert(val);
+                    } else {
+                        row_map.insert(col.clone(), val);
+                    }
                 }
 
                 // Apply Gear-1 pipe stages (`Where`, `Rename`, `Eval`, `Table`).
@@ -9049,15 +9707,35 @@ fn infer_arrow_col_specs<S: SegmentSchemaSummary>(
                         }
                     }
                 }
+                if rf.candidates.iter().any(|c| {
+                    find_json_string_parent_col(&c.physical_path, |prefix| {
+                        col_masks.contains_key(prefix)
+                            || seg
+                                .summary_array_leaf_dtype_masks()
+                                .contains_key(&format!("{prefix}.{PRIMITIVE_ELEM_LEAF}"))
+                    })
+                    .is_some()
+                }) {
+                    saw_str = true;
+                    saw_array_leaf = true;
+                }
                 if !matched_scalar
-                    && resolve_array_leaf_in_summary(col, seg.summary_array_leaf_dtype_masks())
+                    && (resolve_array_leaf_in_summary(col, seg.summary_array_leaf_dtype_masks())
+                        || rf.candidates.iter().any(|c| {
+                            resolve_array_leaf_in_summary(
+                                &c.physical_path,
+                                seg.summary_array_leaf_dtype_masks(),
+                            )
+                        }))
                 {
                     saw_array_leaf = true;
                 }
             }
 
             let saw_any_scalar = saw_str || saw_i64 || saw_u64 || saw_f64 || saw_bool;
-            if !saw_any_scalar && saw_array_leaf {
+            if (!saw_any_scalar && saw_array_leaf)
+                || (saw_array_leaf && saw_str && !saw_i64 && !saw_u64 && !saw_f64 && !saw_bool)
+            {
                 return ArrowColSpec {
                     name: col.clone(),
                     dtype: DataType::Utf8,
@@ -10141,10 +10819,58 @@ fn spawn_hot_arrow_stream_inner(
                 )?;
                 load_extra_array_leaves(seg, s_dir, &prod_logical_cols, &mut arrays)?;
 
+                let mut extra_post_where_scalar_cols: BTreeSet<String> = BTreeSet::new();
                 for arr_path in &prod_post_where_arrays {
                     let norm = normalize_array_path(arr_path).to_string();
-                    let loaded = seg.read_array_struct_stripe(s_dir.stripe_idx, &norm)?;
-                    arrays.insert(norm, loaded);
+                    if s_dir.arrays.contains_key(&norm) && !arrays.contains_key(&norm) {
+                        let loaded = seg.read_array_struct_stripe(s_dir.stripe_idx, &norm)?;
+                        arrays.insert(norm.clone(), loaded);
+                    }
+                    if s_dir.columns.contains_key(&norm) && !batch.columns.contains_key(&norm) {
+                        extra_post_where_scalar_cols.insert(norm.clone());
+                    }
+                    if let Some((parent, _)) =
+                        find_json_string_parent_col(&norm, |p| s_dir.columns.contains_key(p))
+                    {
+                        if !batch.columns.contains_key(&parent) {
+                            extra_post_where_scalar_cols.insert(parent);
+                        }
+                    }
+                    if CompatAdapter::is_bare_unmapped_fallback_eligible(&norm) {
+                        let u = format!("unmapped.{norm}");
+                        if s_dir.arrays.contains_key(&u) && !arrays.contains_key(&u) {
+                            let loaded = seg.read_array_struct_stripe(s_dir.stripe_idx, &u)?;
+                            arrays.insert(u.clone(), loaded);
+                        }
+                        if s_dir.columns.contains_key(&u) && !batch.columns.contains_key(&u) {
+                            extra_post_where_scalar_cols.insert(u.clone());
+                        }
+                        if let Some((parent, _)) =
+                            find_json_string_parent_col(&u, |p| s_dir.columns.contains_key(p))
+                        {
+                            if !batch.columns.contains_key(&parent) {
+                                extra_post_where_scalar_cols.insert(parent);
+                            }
+                        }
+                        if s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                            && !batch.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                        {
+                            extra_post_where_scalar_cols.insert(UNMAPPED_TAIL_COLUMN.to_string());
+                        }
+                    } else if (norm == "unmapped" || norm.starts_with("unmapped."))
+                        && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                        && !batch.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                    {
+                        extra_post_where_scalar_cols.insert(UNMAPPED_TAIL_COLUMN.to_string());
+                    }
+                }
+                if !extra_post_where_scalar_cols.is_empty() {
+                    let extra_refs: Vec<&str> =
+                        extra_post_where_scalar_cols.iter().map(|s| s.as_str()).collect();
+                    let extra = seg.read_stripe_columns(s_dir.stripe_idx, &extra_refs)?;
+                    for (k, v) in extra.columns {
+                        batch.columns.insert(k, v);
+                    }
                 }
                 if prod_post_where_needs_keyword {
                     let missing_text: Vec<&str> = s_dir
@@ -10261,17 +10987,9 @@ fn spawn_hot_arrow_stream_inner(
                         }
                     }
                     for arr_path in &prod_post_where_arrays {
-                        let norm = normalize_array_path(arr_path);
                         let mut vals = Vec::with_capacity(hits.len());
                         for &r in &hits {
-                            let s = arrays
-                                .get(norm)
-                                .map(|a| {
-                                    serde_json::to_string(&a.reconstruct_row(r as usize))
-                                        .unwrap_or_else(|_| "[]".into())
-                                })
-                                .unwrap_or_else(|| "[]".to_string());
-                            vals.push(s);
+                            vals.push(view.resolve_array_json_str(arr_path, r as usize));
                         }
                         col_bufs.push((array_json_col_name(arr_path), ColumnBuffer::Utf8(vals)));
                     }
@@ -10336,17 +11054,9 @@ fn spawn_hot_arrow_stream_inner(
                     }
 
                     for arr_path in &prod_post_where_arrays {
-                        let norm = normalize_array_path(arr_path);
                         let mut vals = Vec::with_capacity(hits.len());
                         for &r in &hits {
-                            let s = arrays
-                                .get(norm)
-                                .map(|a| {
-                                    serde_json::to_string(&a.reconstruct_row(r as usize))
-                                        .unwrap_or_else(|_| "[]".into())
-                                })
-                                .unwrap_or_else(|| "[]".to_string());
-                            vals.push(s);
+                            vals.push(view.resolve_array_json_str(arr_path, r as usize));
                         }
                         col_bufs.push((array_json_col_name(arr_path), ColumnBuffer::Utf8(vals)));
                     }
@@ -11249,6 +11959,7 @@ fn stream_segments_to_duckdb(
                 }
             }
         }
+        normalize_select_all_bracket_query_result(&mut res);
     }
     res.rows_scanned = stats.rows_evaluated;
     if let Some(prev_idx) = split_prev_idx {
@@ -11490,6 +12201,7 @@ fn stream_live_segments_to_duckdb(
                 }
             }
         }
+        normalize_select_all_bracket_query_result(&mut res);
     }
     res.rows_scanned = stats.rows_evaluated;
     if let Some(prev_idx) = split_prev_idx {
@@ -11573,7 +12285,7 @@ impl KeywordColumnMask {
     };
 
     fn for_single_needle(needle_lower: &str) -> Self {
-        if needle_lower.is_empty() {
+        if needle_lower.is_empty() || needle_lower.contains(['*', '?']) {
             return Self::ALL;
         }
         let bytes = needle_lower.as_bytes();
@@ -11649,12 +12361,16 @@ fn column_meta_may_match_keywords(
     mask: KeywordColumnMask,
     is_array_child: bool,
 ) -> bool {
-    if meta.is_polymorphic {
+    if meta.is_polymorphic || col_name == COL_JSON_META {
         return true;
     }
     // Mirror `SegmentStripeView::row_matches_keyword`: top-level `_`-prefixed columns are only
-    // matched via `as_str()` or `as_ipv4()`, never via `value_as_string()`.
-    if !is_array_child && col_name.starts_with('_') && meta.dtype != ColumnDtype::String {
+    // matched via `as_str()` or `as_ipv4()`, except `_id` (UUIDv8) which is surfaced as UI `id`.
+    if !is_array_child
+        && col_name.starts_with('_')
+        && col_name != COL_ID
+        && meta.dtype != ColumnDtype::String
+    {
         return false;
     }
     match meta.dtype {
@@ -11692,6 +12408,9 @@ enum KeywordMatcher<'a> {
         needle_lower: &'a str,
         ac: Option<&'a AhoCorasick>,
     },
+    Glob {
+        re: &'a regex::Regex,
+    },
     MultiOr {
         needles: Vec<&'a str>,
         ac: Option<AhoCorasick>,
@@ -11706,6 +12425,7 @@ impl<'a> KeywordMatcher<'a> {
                 Some(a) if s.is_ascii() => a.is_match(s),
                 _ => s.to_lowercase().contains(*needle_lower),
             },
+            Self::Glob { re } => re.is_match(s),
             Self::MultiOr { needles, ac } => match ac {
                 Some(a) if s.is_ascii() => a.is_match(s),
                 _ => {
@@ -11720,6 +12440,7 @@ impl<'a> KeywordMatcher<'a> {
     fn fast_ascii_ac(&self) -> Option<&AhoCorasick> {
         match self {
             Self::Single { ac, .. } => *ac,
+            Self::Glob { .. } => None,
             Self::MultiOr { ac, .. } => ac.as_ref(),
         }
     }
@@ -11758,6 +12479,60 @@ fn scan_column_data_for_keyword(
                         matched[r] = true;
                         any_hit = true;
                     }
+                }
+            }
+        }
+        if any_hit {
+            unmatched.retain(|&r| !matched[r as usize]);
+        }
+        return;
+    }
+
+    if col_name == COL_JSON_META {
+        let pred = |s: &str| matcher.is_match(s);
+        let fast_ac = matcher.fast_ascii_ac();
+        let mut any_hit = false;
+        for &r_u32 in unmatched.iter() {
+            let r = r_u32 as usize;
+            if let Some(raw) = col.as_str(r).filter(|s| !s.is_empty() && *s != "__null__") {
+                if let Some(ac_ref) = fast_ac {
+                    if raw.is_ascii()
+                        && !mask.may_match_float
+                        && !raw.contains('\\')
+                        && !ac_ref.is_match(raw)
+                    {
+                        continue;
+                    }
+                }
+                if json_meta_cell_matches(raw, &pred) {
+                    matched[r] = true;
+                    any_hit = true;
+                }
+            }
+        }
+        if any_hit {
+            unmatched.retain(|&r| !matched[r as usize]);
+        }
+        return;
+    }
+
+    if let Some(ref jt) = col.json_types {
+        let pred = |s: &str| matcher.is_match(s);
+        let mut any_hit = false;
+        for &r_u32 in unmatched.iter() {
+            let r = r_u32 as usize;
+            if !col.is_present(r) {
+                continue;
+            }
+            if let Some(s) = col.as_str(r) {
+                let hit = if jt.get(r).copied() == Some(JTYPE_JSON) {
+                    jtype_json_cell_matches(s, &pred)
+                } else {
+                    matcher.is_match(s)
+                };
+                if hit {
+                    matched[r] = true;
+                    any_hit = true;
                 }
             }
         }
@@ -11819,7 +12594,7 @@ fn scan_column_data_for_keyword(
         | ColumnValues::Float64(_)
         | ColumnValues::Bool(_)
         | ColumnValues::Fixed16(_) => {
-            if !is_array_child && col_name.starts_with('_') {
+            if !is_array_child && col_name.starts_with('_') && col_name != COL_ID {
                 return;
             }
             let eligible = match &col.values {
@@ -11888,11 +12663,58 @@ fn scan_array_struct_for_keyword(
         return;
     }
     let mut ip_buf = [0u8; 15];
-    for col in arr.columns.values() {
+    let pred = |s: &str| matcher.is_match(s);
+    for (leaf_name, col) in &arr.columns {
         if unmatched.is_empty() {
             break;
         }
         let mut any_hit = false;
+        if leaf_name == COL_JSON_META {
+            for &r_u32 in unmatched.iter() {
+                let r = r_u32 as usize;
+                for abs in arr.row_leaf_range(r) {
+                    if col.is_present(abs)
+                        && col
+                            .as_str(abs)
+                            .is_some_and(|raw| json_meta_cell_matches(raw, &pred))
+                    {
+                        matched[r] = true;
+                        any_hit = true;
+                        break;
+                    }
+                }
+            }
+            if any_hit {
+                unmatched.retain(|&r| !matched[r as usize]);
+            }
+            continue;
+        }
+        if let Some(ref jt) = col.json_types {
+            for &r_u32 in unmatched.iter() {
+                let r = r_u32 as usize;
+                for abs in arr.row_leaf_range(r) {
+                    if !col.is_present(abs) {
+                        continue;
+                    }
+                    if let Some(s) = col.as_str(abs) {
+                        let hit = if jt.get(abs).copied() == Some(JTYPE_JSON) {
+                            jtype_json_cell_matches(s, &pred)
+                        } else {
+                            matcher.is_match(s)
+                        };
+                        if hit {
+                            matched[r] = true;
+                            any_hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if any_hit {
+                unmatched.retain(|&r| !matched[r as usize]);
+            }
+            continue;
+        }
         match &col.values {
             ColumnValues::DictStrings { dict, codes } => {
                 let dict_hits: Vec<bool> = dict.iter().map(|s| matcher.is_match(s)).collect();
@@ -12082,7 +12904,7 @@ fn eval_keyword_matcher_stripe_streaming_with_loaded(
             }
             if name == "raw_data" || name == "message" || name == UNMAPPED_TAIL_COLUMN {
                 tier3_bulk_text.push(name);
-            } else if column_meta_is_pure_fsst_byte_view_eligible(meta) {
+            } else if name != COL_JSON_META && column_meta_is_pure_fsst_byte_view_eligible(meta) {
                 tier2_fsst_bv.push(name);
             } else {
                 tier1_typed_and_dict.push(name);
@@ -12222,6 +13044,7 @@ fn eval_keyword_stripe_streaming_with_loaded(
     s_dir: &StripeDirectory,
     needle_lower: &str,
     ac: Option<&AhoCorasick>,
+    glob_re: Option<&regex::Regex>,
     active_rows: Option<&[u32]>,
     preloaded_batch: Option<&StripeBatch>,
     preloaded_byte_views: Option<&HashMap<String, (PresenceBitmap, ByteViewColumn)>>,
@@ -12241,7 +13064,11 @@ fn eval_keyword_stripe_streaming_with_loaded(
             None => (0..row_count as u32).collect(),
         });
     }
-    let matcher = KeywordMatcher::Single { needle_lower, ac };
+    let matcher = if let Some(re) = glob_re {
+        KeywordMatcher::Glob { re }
+    } else {
+        KeywordMatcher::Single { needle_lower, ac }
+    };
     let mask = KeywordColumnMask::for_single_needle(needle_lower);
     eval_keyword_matcher_stripe_streaming_with_loaded(
         seg,
@@ -12272,10 +13099,14 @@ fn is_pure_keyword_expr(node: &CiFilterNode) -> bool {
 }
 
 /// Flatten a pure `Or` / `Keyword` subtree into its leaf `needle_lower` slices. Returns `false`
-/// if any non-`Keyword` / non-`Or` node is encountered.
+/// if any non-`Keyword` / non-`Or` node (or wildcard-glob `Keyword`) is encountered.
 fn collect_flat_or_keywords<'a>(node: &'a CiFilterNode, out: &mut Vec<&'a str>) -> bool {
     match node {
-        CiFilterNode::Keyword { needle_lower, .. } => {
+        CiFilterNode::Keyword {
+            needle_lower,
+            glob_re,
+            ..
+        } if glob_re.is_none() => {
             out.push(needle_lower.as_str());
             true
         }
@@ -12321,11 +13152,16 @@ fn eval_keyword_expr_stripe_streaming(
     };
 
     match node {
-        CiFilterNode::Keyword { needle_lower, ac } => eval_keyword_stripe_streaming_with_loaded(
+        CiFilterNode::Keyword {
+            needle_lower,
+            ac,
+            glob_re,
+        } => eval_keyword_stripe_streaming_with_loaded(
             seg,
             s_dir,
             needle_lower,
             ac.as_ref(),
+            glob_re.as_deref(),
             active_rows,
             preloaded_batch,
             preloaded_byte_views,
@@ -12401,6 +13237,7 @@ fn eval_keyword_expr_stripe_streaming(
                         s_dir,
                         needle,
                         ac.as_ref(),
+                        None,
                         active_rows,
                         preloaded_batch,
                         preloaded_byte_views,
@@ -12550,7 +13387,12 @@ fn load_filter_phase(
                 }
             }
         }
-        if needs_tail && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN) {
+        let needs_spilled_tail = seg.may_have_spilled_root_columns()
+            && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+            && filter_scalars
+                .iter()
+                .any(|f| !s_dir.columns.get(f).is_some_and(|m| m.null_count == Some(0)));
+        if (needs_tail || needs_spilled_tail) && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN) {
             phys_cols.insert(UNMAPPED_TAIL_COLUMN.to_string());
         }
         // If multi-source segment and any provenance field is queried, also load `_source_type`.
@@ -12564,22 +13406,59 @@ fn load_filter_phase(
         }
     }
 
-    let phys_refs: Vec<&str> = phys_cols.iter().map(|s| s.as_str()).collect();
-
     // Build list of `(normalized_array_path, Option<specific_child_cols>)` so non-keyword queries
     // read ONLY referenced array child leaf columns (e.g. ONLY `value`, skipping `algorithm`!).
     let array_reqs: Vec<(String, Option<Vec<String>>)> = if scan_all_text {
         let explicit_arrays = compiled.referenced_array_columns();
-        let mut explicit_norms: HashSet<String> = explicit_arrays
-            .keys()
-            .map(|p| normalize_array_path(p).to_string())
-            .collect();
+        let mut explicit_norms: HashSet<String> = HashSet::new();
+        for p in explicit_arrays.keys() {
+            let norm = normalize_array_path(p).to_string();
+            if s_dir.arrays.contains_key(&norm) {
+                explicit_norms.insert(norm.clone());
+            }
+            if s_dir.columns.contains_key(&norm) {
+                phys_cols.insert(norm.clone());
+            }
+            if let Some((parent, _)) =
+                find_json_string_parent_col(&norm, |c| s_dir.columns.contains_key(c))
+            {
+                phys_cols.insert(parent);
+            }
+            if CompatAdapter::is_bare_unmapped_fallback_eligible(&norm) {
+                let u = format!("unmapped.{norm}");
+                if s_dir.arrays.contains_key(&u) {
+                    explicit_norms.insert(u.clone());
+                }
+                if s_dir.columns.contains_key(&u) {
+                    phys_cols.insert(u.clone());
+                }
+                if let Some((parent, _)) =
+                    find_json_string_parent_col(&u, |c| s_dir.columns.contains_key(c))
+                {
+                    phys_cols.insert(parent);
+                }
+                if !s_dir.arrays.contains_key(&u)
+                    && !s_dir.columns.contains_key(&u)
+                    && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                {
+                    phys_cols.insert(UNMAPPED_TAIL_COLUMN.to_string());
+                }
+            } else if (norm == "unmapped"
+                || norm.starts_with("unmapped.")
+                || seg.may_have_spilled_root_columns())
+                && !s_dir.arrays.contains_key(&norm)
+                && !s_dir.columns.contains_key(&norm)
+                && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+            {
+                phys_cols.insert(UNMAPPED_TAIL_COLUMN.to_string());
+            }
+        }
         // Fable P1 #2: Also force-include dotted array-leaf Compare paths written WITHOUT `[]`
         // (e.g. `file.hashes.value="..."`, `answers.rdata="1.2.3.4"`, `answers.ttl<60`) even when
         // `column_meta_may_match_keywords` rejects that child's dtype/codec for the keyword!
         let mut forced_children: HashMap<String, HashSet<String>> = HashMap::new();
         for f in &filter_scalars {
-            if let Some((norm_arr, child_opt)) = resolve_array_leaf_in_stripe(f, s_dir) {
+            if let Some((norm_arr, child_opt)) = resolve_array_leaf_in_stripe_compat(f, seg, s_dir) {
                 match child_opt {
                     Some(child) => {
                         forced_children.entry(norm_arr).or_default().insert(child);
@@ -12619,22 +13498,78 @@ fn load_filter_phase(
         let mut by_norm: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
         for (raw_path, children) in compiled.referenced_array_columns() {
             let norm = normalize_array_path(&raw_path).to_string();
-            let entry = by_norm.entry(norm).or_insert_with(|| Some(BTreeSet::new()));
-            if let Some(set) = entry {
-                for c in children {
-                    if c.is_empty() {
-                        set.insert(PRIMITIVE_ELEM_LEAF.to_string());
-                    } else {
-                        set.insert(c);
+            if s_dir.columns.contains_key(&norm) {
+                phys_cols.insert(norm.clone());
+            }
+            if let Some((parent, _)) =
+                find_json_string_parent_col(&norm, |c| s_dir.columns.contains_key(c))
+            {
+                phys_cols.insert(parent);
+            }
+            let resolved_norm = if s_dir.arrays.contains_key(&norm) {
+                Some(norm.clone())
+            } else if CompatAdapter::is_bare_unmapped_fallback_eligible(&norm) {
+                let u = format!("unmapped.{norm}");
+                if s_dir.columns.contains_key(&u) {
+                    phys_cols.insert(u.clone());
+                }
+                if let Some((parent, _)) =
+                    find_json_string_parent_col(&u, |c| s_dir.columns.contains_key(c))
+                {
+                    phys_cols.insert(parent);
+                }
+                if s_dir.arrays.contains_key(&u) {
+                    Some(u)
+                } else {
+                    if !s_dir.columns.contains_key(&u)
+                        && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                    {
+                        phys_cols.insert(UNMAPPED_TAIL_COLUMN.to_string());
+                    }
+                    None
+                }
+            } else {
+                if !s_dir.columns.contains_key(&norm)
+                    && (norm == "unmapped"
+                        || norm.starts_with("unmapped.")
+                        || seg.may_have_spilled_root_columns())
+                    && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                {
+                    phys_cols.insert(UNMAPPED_TAIL_COLUMN.to_string());
+                }
+                None
+            };
+            if let Some(target_norm) = resolved_norm {
+                let has_prim_only = s_dir
+                    .arrays
+                    .get(&target_norm)
+                    .is_some_and(|d| d.columns.contains_key(PRIMITIVE_ELEM_LEAF));
+                let entry = by_norm
+                    .entry(target_norm.clone())
+                    .or_insert_with(|| Some(BTreeSet::new()));
+                if let Some(set) = entry {
+                    for c in children {
+                        if c.is_empty()
+                            || (has_prim_only
+                                && !s_dir
+                                    .arrays
+                                    .get(&target_norm)
+                                    .is_some_and(|d| d.columns.contains_key(&c)))
+                        {
+                            set.insert(PRIMITIVE_ELEM_LEAF.to_string());
+                        } else {
+                            set.insert(c);
+                        }
                     }
                 }
             }
         }
         // Also detect dotted array-leaf filter paths written WITHOUT `[]` (e.g.
         // `file.hashes.value="deadbeef"`, `process.file.hashes.value="..."`,
-        // `enrichments.data.detector="yara"`)!
+        // `enrichments.data.detector="yara"`, bare `unmapped.*` arrays, and primitive
+        // JSON-string arrays such as `firewall_rule.match_details.conditionType`)!
         for f in &filter_scalars {
-            if let Some((norm_arr, child_opt)) = resolve_array_leaf_in_stripe(f, s_dir) {
+            if let Some((norm_arr, child_opt)) = resolve_array_leaf_in_stripe_compat(f, seg, s_dir) {
                 match child_opt {
                     Some(child) => {
                         let entry = by_norm
@@ -12658,6 +13593,8 @@ fn load_filter_phase(
             })
             .collect()
     };
+
+    let phys_refs: Vec<&str> = phys_cols.iter().map(|s| s.as_str()).collect();
 
     // Fetch scalar columns and array columns concurrently on bounded QUERY_CPU_POOL (work-stealing
     // rayon::join never spawns extra OS threads when called nested!).
@@ -12758,7 +13695,12 @@ fn resolve_extra_projection_physical_cols(
             }
         }
     }
-    if needs_tail
+    let needs_spilled_tail = seg.may_have_spilled_root_columns()
+        && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+        && logical_cols
+            .iter()
+            .any(|f| !s_dir.columns.get(f).is_some_and(|m| m.null_count == Some(0)));
+    if (needs_tail || needs_spilled_tail)
         && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
         && !is_loaded(UNMAPPED_TAIL_COLUMN)
     {
@@ -12929,6 +13871,57 @@ fn resolve_array_leaf_in_summary(
     .is_some()
 }
 
+fn resolve_array_leaf_in_stripe_compat(
+    col: &str,
+    seg: &SegmentReader,
+    s_dir: &StripeDirectory,
+) -> Option<(String, Option<String>)> {
+    if s_dir.arrays.is_empty() || s_dir.columns.contains_key(col) {
+        return None;
+    }
+    if let Some(hit) = resolve_array_leaf_in_stripe(col, s_dir) {
+        return Some(hit);
+    }
+    let rf = CompatAdapter::resolve_field(col, seg.ocsf_version(), seg.class_uid(), None);
+    for cand in &rf.candidates {
+        if cand.physical_path != col {
+            if let Some(hit) = resolve_array_leaf_in_stripe(&cand.physical_path, s_dir) {
+                return Some(hit);
+            }
+        }
+    }
+    // Check primitive-element string arrays holding JSON-encoded objects
+    // (e.g. `firewall_rule.match_details = [encode_json(first_match)]`).
+    for cand_path in std::iter::once(col).chain(rf.candidates.iter().map(|c| c.physical_path.as_str()))
+    {
+        if let Some((parent_arr, _)) = find_json_string_parent_col(cand_path, |p| {
+            s_dir
+                .arrays
+                .get(p)
+                .is_some_and(|d| d.columns.contains_key(PRIMITIVE_ELEM_LEAF))
+        }) {
+            return Some((parent_arr, Some(PRIMITIVE_ELEM_LEAF.to_string())));
+        }
+    }
+    None
+}
+
+/// Detect when a loaded primitive-element array (holding JSON-encoded object strings like
+/// `firewall_rule.match_details = [encode_json(first_match)]`) is a dotted parent of `col`.
+fn resolve_primitive_json_array_parent_in_loaded(
+    col: &str,
+    arrays: &HashMap<String, ArrayStructStripe>,
+) -> Option<(String, String)> {
+    if arrays.is_empty() {
+        return None;
+    }
+    find_json_string_parent_col(col, |p| {
+        arrays
+            .get(p)
+            .is_some_and(|a| a.columns.contains_key(PRIMITIVE_ELEM_LEAF))
+    })
+}
+
 fn resolve_array_leaf_in_stripe(
     col: &str,
     s_dir: &StripeDirectory,
@@ -13054,7 +14047,7 @@ fn load_extra_array_leaves(
     // `None` = whole array needed; `Some(set)` = specific child columns needed.
     let mut needed: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
     for col in logical_cols {
-        if let Some((norm_arr, child_opt)) = resolve_array_leaf_in_stripe(col, s_dir) {
+        if let Some((norm_arr, child_opt)) = resolve_array_leaf_in_stripe_compat(col, seg, s_dir) {
             match child_opt {
                 Some(child) => {
                     let already_loaded = arrays
@@ -14080,7 +15073,7 @@ fn conjunct_is_expensive_in_stripe(
         return false;
     }
     for f in &scalars {
-        if resolve_array_leaf_in_stripe(f, s_dir).is_some() {
+        if resolve_array_leaf_in_stripe_compat(f, seg, s_dir).is_some() {
             return true;
         }
     }
@@ -14297,26 +15290,78 @@ fn load_and_eval_filter_tier(
 
     for cf in conjuncts {
         let ref_arrays = cf.referenced_array_columns();
-        if !ref_arrays.is_empty() && !s_dir.arrays.is_empty() {
+        if !ref_arrays.is_empty() {
             let mut by_norm: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut extra_scalar_cols: BTreeSet<String> = BTreeSet::new();
             for (raw_path, children) in ref_arrays {
                 let norm = normalize_array_path(&raw_path).to_string();
-                if !s_dir.arrays.contains_key(&norm) {
-                    continue;
-                }
-                let set = by_norm.entry(norm.clone()).or_default();
-                for c in children {
-                    let leaf = if c.is_empty() {
-                        PRIMITIVE_ELEM_LEAF.to_string()
+                let resolved_norm = if s_dir.arrays.contains_key(&norm) {
+                    Some(norm.clone())
+                } else if CompatAdapter::is_bare_unmapped_fallback_eligible(&norm) {
+                    let u = format!("unmapped.{norm}");
+                    if s_dir.arrays.contains_key(&u) {
+                        Some(u)
                     } else {
-                        c
-                    };
-                    let already_loaded = arrays
-                        .get(&norm)
-                        .is_some_and(|a| a.columns.contains_key(&leaf));
-                    if !already_loaded {
-                        set.insert(leaf);
+                        if s_dir.columns.contains_key(&u)
+                            && !batch.columns.contains_key(&u)
+                            && !byte_views.contains_key(&u)
+                        {
+                            extra_scalar_cols.insert(u);
+                        } else if s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                            && !batch.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                        {
+                            extra_scalar_cols.insert(UNMAPPED_TAIL_COLUMN.to_string());
+                        }
+                        None
                     }
+                } else {
+                    if s_dir.columns.contains_key(&norm)
+                        && !batch.columns.contains_key(&norm)
+                        && !byte_views.contains_key(&norm)
+                    {
+                        extra_scalar_cols.insert(norm.clone());
+                    } else if (norm == "unmapped"
+                        || norm.starts_with("unmapped.")
+                        || seg_may_spill)
+                        && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                        && !batch.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                    {
+                        extra_scalar_cols.insert(UNMAPPED_TAIL_COLUMN.to_string());
+                    }
+                    None
+                };
+                if let Some(target_norm) = resolved_norm {
+                    let has_prim_only = s_dir
+                        .arrays
+                        .get(&target_norm)
+                        .is_some_and(|d| d.columns.contains_key(PRIMITIVE_ELEM_LEAF));
+                    let set = by_norm.entry(target_norm.clone()).or_default();
+                    for c in children {
+                        let leaf = if c.is_empty()
+                            || (has_prim_only
+                                && !s_dir
+                                    .arrays
+                                    .get(&target_norm)
+                                    .is_some_and(|d| d.columns.contains_key(&c)))
+                        {
+                            PRIMITIVE_ELEM_LEAF.to_string()
+                        } else {
+                            c
+                        };
+                        let already_loaded = arrays
+                            .get(&target_norm)
+                            .is_some_and(|a| a.columns.contains_key(&leaf));
+                        if !already_loaded {
+                            set.insert(leaf);
+                        }
+                    }
+                }
+            }
+            if !extra_scalar_cols.is_empty() {
+                let refs: Vec<&str> = extra_scalar_cols.iter().map(String::as_str).collect();
+                let extra = seg.read_stripe_columns(s_dir.stripe_idx, &refs)?;
+                for (k, v) in extra.columns {
+                    batch.columns.insert(k, v);
                 }
             }
             for (norm_arr, children) in by_norm {
@@ -14674,6 +15719,9 @@ pub fn stripe_field_needs_full_row_eval(
     {
         if s_dir.columns.contains_key(p) {
             any_candidate_present = true;
+        }
+        if find_json_string_parent_col(p, |prefix| s_dir.columns.contains_key(prefix)).is_some() {
+            return true;
         }
         if (p == "unmapped" || p.starts_with("unmapped.")) && has_unmapped_tail {
             return true;
@@ -15409,7 +16457,14 @@ fn eval_stripe_filter_two_phase(
                             }
                         }
                     }
-                    if needs_tail && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN) {
+                    let needs_spilled_tail = seg.may_have_spilled_root_columns()
+                        && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                        && kw_scalars
+                            .iter()
+                            .any(|f| !s_dir.columns.get(f).is_some_and(|m| m.null_count == Some(0)));
+                    if (needs_tail || needs_spilled_tail)
+                        && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN)
+                    {
                         kw_phys_required.insert(UNMAPPED_TAIL_COLUMN.to_string());
                     }
                     if single_src.is_none()
@@ -15706,6 +16761,187 @@ pub fn eval_segment_constant_filter(
     }
 }
 
+fn array_container_may_exist_in_slices(
+    raw_arr: &str,
+    avail_scalars: &[String],
+    avail_arrays: &[String],
+    version: OcsfVersion,
+    class_uid: u32,
+    single_src: Option<&str>,
+) -> bool {
+    let norm = normalize_array_path(raw_arr);
+    let has_tail = avail_scalars.iter().any(|c| c == UNMAPPED_TAIL_COLUMN);
+    let has_json_meta = avail_scalars.iter().any(|c| c == COL_JSON_META);
+    if has_json_meta {
+        return true;
+    }
+    if has_tail {
+        let non_unmapped_scalars = avail_scalars
+            .iter()
+            .filter(|c| {
+                !c.starts_with('_')
+                    && c.as_str() != UNMAPPED_TAIL_COLUMN
+                    && c.as_str() != "unmapped"
+                    && !c.starts_with("unmapped.")
+            })
+            .count();
+        if non_unmapped_scalars.saturating_add(avail_arrays.len())
+            >= crate::storage::MAX_PROMOTED_NON_UNMAPPED_COLS.saturating_sub(32)
+        {
+            return true;
+        }
+    }
+    let check_name = |name: &str| -> bool {
+        if (name == "unmapped" || name.starts_with("unmapped.")) && has_tail {
+            return true;
+        }
+        if avail_scalars.iter().any(|c| c == name)
+            || find_json_string_parent_col(name, |prefix| avail_scalars.iter().any(|c| c == prefix))
+                .is_some()
+        {
+            return true;
+        }
+        let prefix = format!("{name}[]");
+        avail_arrays.iter().any(|a| {
+            a == name
+                || a.starts_with(&prefix)
+                || (a.contains("[]") && a.replace("[]", "") == name)
+        })
+    };
+    if check_name(norm) {
+        return true;
+    }
+    let resolved = CompatAdapter::resolve_field(norm, version, class_uid, single_src);
+    for cand in &resolved.candidates {
+        if check_name(&cand.physical_path) {
+            return true;
+        }
+    }
+    if CompatAdapter::is_bare_unmapped_fallback_eligible(norm) {
+        let u = format!("unmapped.{norm}");
+        if check_name(&u) {
+            return true;
+        }
+    }
+    false
+}
+
+fn array_container_may_exist_in_stripe_with_compat(
+    raw_arr: &str,
+    s_dir: &StripeDirectory,
+    version: OcsfVersion,
+    class_uid: u32,
+    single_src: Option<&str>,
+    seg_may_have_spilled_root: bool,
+) -> bool {
+    let norm = normalize_array_path(raw_arr);
+    let has_tail = s_dir
+        .columns
+        .get(UNMAPPED_TAIL_COLUMN)
+        .is_some_and(|m| m.null_count != Some(s_dir.row_count));
+    let has_json_meta = s_dir
+        .columns
+        .get(COL_JSON_META)
+        .is_some_and(|m| m.null_count != Some(s_dir.row_count));
+    if has_json_meta || (has_tail && seg_may_have_spilled_root) {
+        return true;
+    }
+    if has_tail {
+        let non_unmapped_scalars = s_dir
+            .columns
+            .keys()
+            .filter(|c| {
+                !c.starts_with('_')
+                    && c.as_str() != UNMAPPED_TAIL_COLUMN
+                    && c.as_str() != "unmapped"
+                    && !c.starts_with("unmapped.")
+            })
+            .count();
+        if non_unmapped_scalars.saturating_add(s_dir.arrays.len())
+            >= crate::storage::MAX_PROMOTED_NON_UNMAPPED_COLS.saturating_sub(32)
+        {
+            return true;
+        }
+    }
+    let check_name = |name: &str| -> bool {
+        if (name == "unmapped" || name.starts_with("unmapped.")) && has_tail {
+            return true;
+        }
+        if s_dir.columns.contains_key(name)
+            || s_dir.arrays.contains_key(name)
+            || find_json_string_parent_col(name, |prefix| s_dir.columns.contains_key(prefix))
+                .is_some()
+        {
+            return true;
+        }
+        let prefix = format!("{name}[]");
+        s_dir.arrays.keys().any(|a| {
+            a.starts_with(&prefix) || (a.contains("[]") && a.replace("[]", "") == name)
+        })
+    };
+    if check_name(norm) {
+        return true;
+    }
+    let resolved = CompatAdapter::resolve_field(norm, version, class_uid, single_src);
+    for cand in &resolved.candidates {
+        if check_name(&cand.physical_path) {
+            return true;
+        }
+    }
+    if CompatAdapter::is_bare_unmapped_fallback_eligible(norm) {
+        let u = format!("unmapped.{norm}");
+        if check_name(&u) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+fn array_container_may_exist_in_stripe(raw_arr: &str, s_dir: &StripeDirectory) -> bool {
+    array_container_may_exist_in_stripe_with_compat(
+        raw_arr,
+        s_dir,
+        OcsfVersion::V1_10,
+        0,
+        None,
+        false,
+    )
+}
+
+fn field_matches_any_array_path<'a>(
+    field: &str,
+    version: OcsfVersion,
+    class_uid: u32,
+    single_src: Option<&str>,
+    mut arr_paths: impl Iterator<Item = &'a str>,
+) -> bool {
+    let rf = CompatAdapter::resolve_field(field, version, class_uid, single_src);
+    arr_paths.any(|arr_path| {
+        let check_cand = |cand: &str| -> bool {
+            if cand == arr_path
+                || cand
+                    .strip_prefix(arr_path)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            {
+                return true;
+            }
+            if arr_path.contains("[]") {
+                let flat = arr_path.replace("[]", "");
+                if cand == flat
+                    || cand
+                        .strip_prefix(&flat)
+                        .is_some_and(|rest| rest.starts_with('.'))
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        check_cand(field) || rf.candidates.iter().any(|c| check_cand(&c.physical_path))
+    })
+}
+
 pub fn filter_may_match_schema_slices(
     node: &CiFilterNode,
     avail_scalars: &[String],
@@ -15742,20 +16978,14 @@ pub fn filter_may_match_schema_slices(
                     )
                 })
         }
-        CiFilterNode::ArrayElemMatch { array_path, .. } => {
-            let norm = normalize_array_path(array_path);
-            if norm.starts_with("unmapped.")
-                && avail_scalars.iter().any(|c| c == UNMAPPED_TAIL_COLUMN)
-            {
-                return true;
-            }
-            let norm_prefix = format!("{norm}[]");
-            avail_arrays.iter().any(|a| {
-                a == norm
-                    || a.starts_with(&norm_prefix)
-                    || (a.contains("[]") && a.replace("[]", "") == norm)
-            })
-        }
+        CiFilterNode::ArrayElemMatch { array_path, .. } => array_container_may_exist_in_slices(
+            array_path,
+            avail_scalars,
+            avail_arrays,
+            version,
+            class_uid,
+            single_src,
+        ),
         CiFilterNode::Compare { field, op } => {
             if op.eval_str("") {
                 return true;
@@ -15768,13 +16998,14 @@ pub fn filter_may_match_schema_slices(
                 return true;
             }
             if let Some((arr, _)) = split_array_bracket_path(field) {
-                let norm = normalize_array_path(arr);
-                let norm_prefix = format!("{norm}[]");
-                return avail_arrays.iter().any(|a| {
-                    a == norm
-                        || a.starts_with(&norm_prefix)
-                        || (a.contains("[]") && a.replace("[]", "") == norm)
-                });
+                return array_container_may_exist_in_slices(
+                    arr,
+                    avail_scalars,
+                    avail_arrays,
+                    version,
+                    class_uid,
+                    single_src,
+                );
             }
             let (phys, needs_tail) = CompatAdapter::physical_columns_for_slice(
                 std::slice::from_ref(field),
@@ -15787,40 +17018,35 @@ pub fn filter_may_match_schema_slices(
             if !phys.is_empty() || (needs_tail && has_tail) {
                 return true;
             }
-            let dotted_prefix = format!("{field}.");
-            let bracket_prefix = format!("{field}[]");
-            if avail_scalars.iter().any(|c| c.starts_with(&dotted_prefix))
-                || avail_arrays
-                    .iter()
-                    .any(|a| a.starts_with(&dotted_prefix) || a.starts_with(&bracket_prefix))
+            let resolved = CompatAdapter::resolve_field(field, version, class_uid, single_src);
+            for cand_path in resolved
+                .physical_paths()
+                .into_iter()
+                .chain(std::iter::once(field.as_str()))
             {
-                return true;
-            }
-            for arr_path in avail_arrays {
-                if field == arr_path
-                    || field
-                        .strip_prefix(arr_path.as_str())
-                        .is_some_and(|rest| rest.starts_with('.'))
+                let dotted_prefix = format!("{cand_path}.");
+                let bracket_prefix = format!("{cand_path}[]");
+                if avail_scalars.iter().any(|c| c.starts_with(&dotted_prefix))
+                    || avail_arrays
+                        .iter()
+                        .any(|a| a.starts_with(&dotted_prefix) || a.starts_with(&bracket_prefix))
                 {
                     return true;
                 }
-                if arr_path.contains("[]") {
-                    let flat = arr_path.replace("[]", "");
-                    if field == &flat
-                        || field
-                            .strip_prefix(&flat)
-                            .is_some_and(|rest| rest.starts_with('.'))
-                    {
-                        return true;
-                    }
-                }
             }
-            false
+            field_matches_any_array_path(
+                field,
+                version,
+                class_uid,
+                single_src,
+                avail_arrays.iter().map(String::as_str),
+            )
         }
     }
 }
 
 /// Zero-clone stripe-level missing-column check over `StripeDirectory` `BTreeMap`s (`CP-8`).
+#[cfg(test)]
 fn filter_may_match_stripe_schema(
     node: &CiFilterNode,
     s_dir: &StripeDirectory,
@@ -15828,32 +17054,54 @@ fn filter_may_match_stripe_schema(
     class_uid: u32,
     single_src: Option<&str>,
 ) -> bool {
+    filter_may_match_stripe_schema_for_segment(node, s_dir, version, class_uid, single_src, false)
+}
+
+fn filter_may_match_stripe_schema_for_segment(
+    node: &CiFilterNode,
+    s_dir: &StripeDirectory,
+    version: OcsfVersion,
+    class_uid: u32,
+    single_src: Option<&str>,
+    seg_may_have_spilled_root: bool,
+) -> bool {
     if let Some(definite) = eval_segment_constant_filter(node, class_uid, single_src) {
         return definite;
     }
     match node {
         CiFilterNode::True | CiFilterNode::Keyword { .. } | CiFilterNode::Not(_) => true,
-        CiFilterNode::And(children) => children
-            .iter()
-            .all(|c| filter_may_match_stripe_schema(c, s_dir, version, class_uid, single_src)),
+        CiFilterNode::And(children) => children.iter().all(|c| {
+            filter_may_match_stripe_schema_for_segment(
+                c,
+                s_dir,
+                version,
+                class_uid,
+                single_src,
+                seg_may_have_spilled_root,
+            )
+        }),
         CiFilterNode::Or(children) => {
             children.is_empty()
                 || children.iter().any(|c| {
-                    filter_may_match_stripe_schema(c, s_dir, version, class_uid, single_src)
+                    filter_may_match_stripe_schema_for_segment(
+                        c,
+                        s_dir,
+                        version,
+                        class_uid,
+                        single_src,
+                        seg_may_have_spilled_root,
+                    )
                 })
         }
         CiFilterNode::ArrayElemMatch { array_path, .. } => {
-            let norm = normalize_array_path(array_path);
-            if norm.starts_with("unmapped.") && s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN) {
-                return true;
-            }
-            if s_dir.arrays.contains_key(norm) {
-                return true;
-            }
-            let norm_prefix = format!("{norm}[]");
-            s_dir.arrays.keys().any(|a| {
-                a.starts_with(&norm_prefix) || (a.contains("[]") && a.replace("[]", "") == norm)
-            })
+            array_container_may_exist_in_stripe_with_compat(
+                array_path,
+                s_dir,
+                version,
+                class_uid,
+                single_src,
+                seg_may_have_spilled_root,
+            )
         }
         CiFilterNode::Compare { field, op } => {
             if op.eval_str("") {
@@ -15862,20 +17110,22 @@ fn filter_may_match_stripe_schema(
             if system_col_for_logical(field).is_some() || field == "metadata.uid" {
                 return true;
             }
-            let has_tail = s_dir.columns.contains_key(UNMAPPED_TAIL_COLUMN);
-            if field.starts_with("unmapped.") && has_tail {
+            let has_tail = s_dir
+                .columns
+                .get(UNMAPPED_TAIL_COLUMN)
+                .is_some_and(|m| m.null_count != Some(s_dir.row_count));
+            if (field.starts_with("unmapped.") || seg_may_have_spilled_root) && has_tail {
                 return true;
             }
             if let Some((arr, _)) = split_array_bracket_path(field) {
-                let norm = normalize_array_path(arr);
-                if s_dir.arrays.contains_key(norm) {
-                    return true;
-                }
-                let norm_prefix = format!("{norm}[]");
-                return s_dir.arrays.keys().any(|a| {
-                    a.starts_with(&norm_prefix)
-                        || (a.contains("[]") && a.replace("[]", "") == norm)
-                });
+                return array_container_may_exist_in_stripe_with_compat(
+                    arr,
+                    s_dir,
+                    version,
+                    class_uid,
+                    single_src,
+                    seg_may_have_spilled_root,
+                );
             }
             let (phys, needs_tail) = CompatAdapter::physical_columns_for_stripe_map(
                 std::slice::from_ref(field),
@@ -15888,41 +17138,35 @@ fn filter_may_match_stripe_schema(
             if !phys.is_empty() || (needs_tail && has_tail) {
                 return true;
             }
-            let dotted_prefix = format!("{field}.");
-            let bracket_prefix = format!("{field}[]");
-            // O(log N) prefix probe via BTreeMap range!
-            if s_dir
-                .columns
-                .range(dotted_prefix.clone()..)
-                .next()
-                .is_some_and(|(k, _)| k.starts_with(&dotted_prefix))
-                || s_dir
-                    .arrays
-                    .keys()
-                    .any(|a| a.starts_with(&dotted_prefix) || a.starts_with(&bracket_prefix))
+            let resolved = CompatAdapter::resolve_field(field, version, class_uid, single_src);
+            for cand_path in resolved
+                .physical_paths()
+                .into_iter()
+                .chain(std::iter::once(field.as_str()))
             {
-                return true;
-            }
-            for arr_path in s_dir.arrays.keys() {
-                if field == arr_path
-                    || field
-                        .strip_prefix(arr_path.as_str())
-                        .is_some_and(|rest| rest.starts_with('.'))
+                let dotted_prefix = format!("{cand_path}.");
+                let bracket_prefix = format!("{cand_path}[]");
+                // O(log N) prefix probe via BTreeMap range!
+                if s_dir
+                    .columns
+                    .range(dotted_prefix.clone()..)
+                    .next()
+                    .is_some_and(|(k, _)| k.starts_with(&dotted_prefix))
+                    || s_dir
+                        .arrays
+                        .keys()
+                        .any(|a| a.starts_with(&dotted_prefix) || a.starts_with(&bracket_prefix))
                 {
                     return true;
                 }
-                if arr_path.contains("[]") {
-                    let flat = arr_path.replace("[]", "");
-                    if field == &flat
-                        || field
-                            .strip_prefix(&flat)
-                            .is_some_and(|rest| rest.starts_with('.'))
-                    {
-                        return true;
-                    }
-                }
             }
-            false
+            field_matches_any_array_path(
+                field,
+                version,
+                class_uid,
+                single_src,
+                s_dir.arrays.keys().map(String::as_str),
+            )
         }
     }
 }
@@ -16005,14 +17249,21 @@ fn filter_may_match_schema(
             }
             // Carbon-13 P0-3: object-root filters (e.g. `user CONTAINS "alice"`) match any
             // nested scalar or array child under `<field>.*` / `<field>[]*`.
-            let dotted_prefix = format!("{field}.");
-            let bracket_prefix = format!("{field}[]");
-            if avail_scalars.iter().any(|c| c.starts_with(&dotted_prefix))
-                || avail_arrays
-                    .iter()
-                    .any(|a| a.starts_with(&dotted_prefix) || a.starts_with(&bracket_prefix))
+            let resolved = CompatAdapter::resolve_field(field, version, class_uid, single_src);
+            for cand_path in resolved
+                .physical_paths()
+                .into_iter()
+                .chain(std::iter::once(field.as_str()))
             {
-                return true;
+                let dotted_prefix = format!("{cand_path}.");
+                let bracket_prefix = format!("{cand_path}[]");
+                if avail_scalars.iter().any(|c| c.starts_with(&dotted_prefix))
+                    || avail_arrays
+                        .iter()
+                        .any(|a| a.starts_with(&dotted_prefix) || a.starts_with(&bracket_prefix))
+                {
+                    return true;
+                }
             }
             // Check Dremel array paths (exact, dotted prefix, or bracket-stripped nested match).
             for arr_path in avail_arrays {
@@ -18589,6 +19840,111 @@ fn expand_select_all_logical_cols<S: SegmentSchemaSummary>(
         out.insert("event_time_ms".to_string());
     }
     out.into_iter().collect()
+}
+
+/// Empirical RC-6: strip Dremel storage `[]` markers (`evidences[].file.hashes` ->
+/// `evidences.file.hashes`) from `select_all_fields` columnar output so raw `*` rows emit
+/// queryable dotted keys instead of literal `[]`. Runs after Pass-2 hydration & post-stages so
+/// physical array-stripe lookups continue to match `s_dir.arrays`.
+fn normalize_select_all_bracket_columns_table(table: &mut ColumnarResultTable) {
+    if !table.columns.iter().any(|c| c.contains("[]")) {
+        return;
+    }
+    let mut new_columns: Vec<String> = Vec::with_capacity(table.columns.len());
+    let mut name_to_dst: HashMap<String, usize> = HashMap::with_capacity(table.columns.len());
+    let mut src_to_dst: Vec<usize> = Vec::with_capacity(table.columns.len());
+    for col in &table.columns {
+        let norm = if col.contains("[]") {
+            col.replace("[].", ".").replace("[]", "")
+        } else {
+            col.clone()
+        };
+        let dst = if let Some(&existing) = name_to_dst.get(&norm) {
+            existing
+        } else {
+            let idx = new_columns.len();
+            name_to_dst.insert(norm.clone(), idx);
+            new_columns.push(norm);
+            idx
+        };
+        src_to_dst.push(dst);
+    }
+    if new_columns.len() == table.columns.len() {
+        table.columns = new_columns;
+        return;
+    }
+    let new_width = new_columns.len();
+    table.columns = new_columns;
+    for row in &mut table.rows {
+        let old_row = std::mem::replace(row, vec![TypedCell::Absent; new_width]);
+        for (src_idx, cell) in old_row.into_iter().enumerate() {
+            let Some(&dst) = src_to_dst.get(src_idx) else {
+                continue;
+            };
+            let existing_empty = matches!(
+                row[dst],
+                TypedCell::Absent | TypedCell::Null | TypedCell::JsonNull
+            ) || matches!(&row[dst], TypedCell::Str(s) if s.is_empty());
+            let incoming_empty = matches!(
+                cell,
+                TypedCell::Absent | TypedCell::Null | TypedCell::JsonNull
+            ) || matches!(&cell, TypedCell::Str(s) if s.is_empty());
+            if existing_empty && (!incoming_empty || matches!(row[dst], TypedCell::Absent)) {
+                row[dst] = cell;
+            }
+        }
+    }
+}
+
+/// Empirical RC-6: strip Dremel storage `[]` markers (`evidences[].file.hashes` ->
+/// `evidences.file.hashes`) from `select_all_fields` `QueryResult` columns and row maps.
+pub(crate) fn normalize_select_all_bracket_query_result(res: &mut QueryResult) {
+    let cols_have_brackets = res.columns.iter().any(|c| c.contains("[]"));
+    let rows_have_brackets = res
+        .rows
+        .iter()
+        .any(|r| r.keys().any(|k| k.contains("[]")));
+    if !cols_have_brackets && !rows_have_brackets {
+        return;
+    }
+    if cols_have_brackets {
+        let mut seen: HashSet<String> = HashSet::with_capacity(res.columns.len());
+        let mut deduped: Vec<String> = Vec::with_capacity(res.columns.len());
+        for c in std::mem::take(&mut res.columns) {
+            let norm = if c.contains("[]") {
+                c.replace("[].", ".").replace("[]", "")
+            } else {
+                c
+            };
+            if seen.insert(norm.clone()) {
+                deduped.push(norm);
+            }
+        }
+        res.columns = deduped;
+    }
+    if rows_have_brackets {
+        for row in &mut res.rows {
+            let bracket_keys: Vec<String> = row
+                .keys()
+                .filter(|k| k.contains("[]"))
+                .cloned()
+                .collect();
+            for bk in bracket_keys {
+                if let Some(val) = row.remove(&bk) {
+                    let norm = bk.replace("[].", ".").replace("[]", "");
+                    let existing_empty = match row.get(&norm) {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(s)) => s.is_empty(),
+                        Some(Value::Array(items)) => items.is_empty(),
+                        _ => false,
+                    };
+                    if existing_empty {
+                        row.insert(norm, val);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn compile_agg_filters(aggs: &[AggSpec]) -> Result<Vec<Option<CiCompiledFilter>>> {
@@ -27244,7 +28600,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
         out_rows.truncate(effective_limit);
     }
     let tenant_id = rbac.tenant_id.as_deref().unwrap_or("default");
-    let Some((table, post_truncated)) = apply_post_agg_stages_columnar(
+    let Some((mut table, post_truncated)) = apply_post_agg_stages_columnar(
         logical_cols,
         out_rows,
         trailing,
@@ -27255,6 +28611,9 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
     else {
         return Ok(Gear1AggOutcome::EscalateToGear2);
     };
+    if plan.select_all_fields {
+        normalize_select_all_bracket_columns_table(&mut table);
+    }
     Ok(Gear1AggOutcome::Completed(ColumnarQueryResult {
         table,
         gear: ExecutionGear::Gear1PureRust,
@@ -30482,7 +31841,7 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
     };
 
     let tenant_id = rbac.tenant_id.as_deref().unwrap_or("default");
-    let Some((table, post_truncated)) = apply_post_agg_stages_columnar(
+    let Some((mut table, post_truncated)) = apply_post_agg_stages_columnar(
         logical_cols,
         top_rows,
         &trailing_stages,
@@ -30493,6 +31852,9 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
     else {
         return Ok(Gear1AggOutcome::EscalateToGear2);
     };
+    if plan.select_all_fields {
+        normalize_select_all_bracket_columns_table(&mut table);
+    }
 
     Ok(Gear1AggOutcome::Completed(ColumnarQueryResult {
         table,
@@ -31469,7 +32831,7 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
     stats.rows_matched += p2_rows_matched;
 
     let tenant_id = rbac.tenant_id.as_deref().unwrap_or("default");
-    let Some((table, post_truncated)) = apply_post_agg_stages_columnar(
+    let Some((mut table, post_truncated)) = apply_post_agg_stages_columnar(
         joined_cols,
         buffered_rows,
         after_leading_wheres,
@@ -31480,6 +32842,9 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
     else {
         return Ok(Gear1AggOutcome::EscalateToGear2);
     };
+    if plan.select_all_fields {
+        normalize_select_all_bracket_columns_table(&mut table);
+    }
     Ok(Gear1AggOutcome::Completed(ColumnarQueryResult {
         table,
         gear: ExecutionGear::Gear1PureRust,
@@ -51141,5 +52506,509 @@ mod tests {
         let (cu_res, _) = engine.execute_plan(&col_unmapped, &[Arc::clone(&seg)], &rbac).unwrap();
         assert_eq!(cb_res.rows[0]["count"].as_u64(), Some(0));
         assert_eq!(cu_res.rows[0]["count"].as_u64(), Some(12));
+    }
+
+    #[test]
+    fn test_unmapped_json_encoded_strings_and_arrays_end_to_end() {
+        let base_ts = 1_750_000_000_000i64;
+        let auth_true_both = serde_json::json!([
+            {
+                "granted": true,
+                "permission": "compute.firewalls.delete",
+                "resourceAttributes": { "service": "compute.googleapis.com" }
+            },
+            {
+                "granted": true,
+                "permission": "compute.networks.updatePolicy",
+                "resourceAttributes": { "service": "compute.googleapis.com" }
+            }
+        ])
+        .to_string();
+        let auth_mixed = serde_json::json!([
+            { "granted": true, "permission": "iam.roles.get" },
+            { "granted": false, "permission": "iam.roles.update" }
+        ])
+        .to_string();
+        let auth_false_only = serde_json::json!([
+            { "granted": false, "permission": "storage.buckets.delete" }
+        ])
+        .to_string();
+        let waf_match = serde_json::json!({
+            "conditionType": "SQL_INJECTION",
+            "location": "BODY"
+        })
+        .to_string();
+
+        let mut records = Vec::new();
+        // 80 rows so `unmapped.authorization_info` & `unmapped.user_groups` are shredded as
+        // physical columns (>= 64 rows), plus 1 sparse row spilling `rare_auth_blob` to
+        // `unmapped_tail` and native Dremel `unmapped.items` array.
+        for i in 0..80usize {
+            let (auth_str, groups_str) = if i < 50 {
+                (
+                    auth_true_both.as_str(),
+                    "[\"system:masters\",\"system:authenticated\"]",
+                )
+            } else if i < 65 {
+                (auth_mixed.as_str(), "[\"developers\",\"authenticated\"]")
+            } else {
+                (auth_false_only.as_str(), "[\"viewers\"]")
+            };
+            let mut unmapped = serde_json::json!({
+                "authorization_info": auth_str,
+                "user_groups": groups_str,
+                "items": [
+                    { "granted": i < 50, "tag": if i < 50 { "prod" } else { "dev" } },
+                    { "granted": false, "tag": "audit" }
+                ]
+            });
+            if i == 0 {
+                // Sparse keys (<1% and <64 rows) guaranteed to spill into `unmapped_tail`.
+                unmapped["rare_auth_blob"] = serde_json::Value::String(auth_true_both.clone());
+                unmapped["rare_native_auth"] = serde_json::json!([
+                    { "granted": true, "permission": "tail.perm.alpha" },
+                    { "granted": true, "permission": "tail.perm.beta" }
+                ]);
+            }
+            let payload = serde_json::json!({
+                "class_uid": 6003,
+                "status": "Success",
+                "metadata": { "log_source": "gcp_audit" },
+                "firewall_rule": {
+                    "match_details": if i < 10 { vec![waf_match.clone()] } else { vec![] }
+                },
+                "unmapped": unmapped
+            });
+            records.push(OcsfRecord {
+                id: crate::types::mint_uuidv8(base_ts + i as i64 * 1000, 6003, 1, i as u64 + 1),
+                event_time_ms: base_ts + i as i64 * 1000,
+                ingest_time_ms: base_ts + i as i64 * 1000 + 5,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type: "gcp_audit".into(),
+                source_type_id: 7,
+                payload,
+                wire_bytes: 256,
+                matched_rule_ids: Vec::new(),
+            });
+        }
+
+        let (seg_bytes, meta) = crate::storage::writer::SegmentWriter::write_to_vec(
+            records.clone(),
+            crate::storage::writer::WriterConfig {
+                segment_id: "gcp_unmapped_json_strings".into(),
+                tenant_id: "t1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(meta.row_count, 80);
+
+        let seg = Arc::new(
+            SegmentReader::open_header(Arc::new(crate::storage::MemoryByteReader::new(seg_bytes)))
+                .unwrap(),
+        );
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let rbac = RbacScope::default();
+
+        // Verify hot Gear-1 AND Live JSON `eval_ci_json` match with 0% drift across EVERY query!
+        for (query, expected) in [
+            // Exact bug Dan hit: bare & prefixed JSON-encoded boolean array-of-objects
+            (r#"authorization_info.granted = "true" | stats count"#, 65u64),
+            (
+                r#"unmapped.authorization_info.granted = "true" | stats count"#,
+                65u64,
+            ),
+            (
+                r#"authorization_info.granted = "false" | stats count"#,
+                30u64,
+            ),
+            // Negated multi-valued: `!= "false"` matches ONLY rows where NO element is false (50 rows!)
+            (
+                r#"authorization_info.granted != "false" | stats count"#,
+                50u64,
+            ),
+            (
+                r#"authorization_info.granted != "true" | stats count"#,
+                15u64,
+            ),
+            // String & deeply nested child inside JSON-encoded array-of-objects
+            (
+                r#"authorization_info.permission = "compute.firewalls.delete" | stats count"#,
+                50u64,
+            ),
+            (
+                r#"authorization_info.resourceAttributes.service = "compute.googleapis.com" | stats count"#,
+                50u64,
+            ),
+            // Explicit bracket syntax & same-element elem(...) on JSON-encoded array string
+            (
+                r#"authorization_info[].granted = "true" | stats count"#,
+                65u64,
+            ),
+            (
+                r#"elem(authorization_info, granted="true" AND permission="iam.roles.update") | stats count"#,
+                0u64,
+            ),
+            (
+                r#"elem(authorization_info, granted="false" AND permission="iam.roles.update") | stats count"#,
+                15u64,
+            ),
+            // Sparse `unmapped_tail` JSON-encoded string AND multi-element native array
+            (r#"rare_auth_blob.granted = "true" | stats count"#, 1u64),
+            (
+                r#"unmapped.rare_auth_blob.permission = "compute.firewalls.delete" | stats count"#,
+                1u64,
+            ),
+            (r#"rare_native_auth.granted = "true" | stats count"#, 1u64),
+            (
+                r#"rare_native_auth.permission = "tail.perm.beta" | stats count"#,
+                1u64,
+            ),
+            // Primitive JSON-encoded array string (`kubernetes_audit` / `duo` / `cloudflare`)
+            (r#"user_groups = "system:masters" | stats count"#, 50u64),
+            (
+                r#"unmapped.user_groups = "system:masters" | stats count"#,
+                50u64,
+            ),
+            (r#"user_groups != "system:masters" | stats count"#, 30u64),
+            // Bare unmapped shredded Dremel array leaf (`unmapped.items`)
+            (r#"items.granted = "true" | stats count"#, 50u64),
+            (r#"unmapped.items.tag = "prod" | stats count"#, 50u64),
+            // AWS WAF array of JSON-encoded strings (`firewall_rule.match_details = [encode_json(...)]`)
+            (
+                r#"firewall_rule.match_details.conditionType = "SQL_INJECTION" | stats count"#,
+                10u64,
+            ),
+        ] {
+            let plan = parse_and_optimize(query).unwrap();
+            let (res, _) = engine.execute_plan(&plan, &[Arc::clone(&seg)], &rbac).unwrap();
+            let got = res
+                .rows
+                .first()
+                .and_then(|r| r["count"].as_u64())
+                .unwrap_or(0);
+            assert_eq!(got, expected, "Gear-1 hot segment count mismatch for `{query}`");
+
+            // Cross-verify against Live Buffer `CiCompiledFilter::eval_json_with_compat`!
+            let ci = CiCompiledFilter::compile(&plan.scan_filter).unwrap();
+            let json_hits = records
+                .iter()
+                .filter(|r| {
+                    ci.eval_json_with_compat(
+                        &r.payload,
+                        r.ocsf_version,
+                        r.class_uid,
+                        Some(&r.source_type),
+                    )
+                })
+                .count() as u64;
+            assert_eq!(
+                json_hits, expected,
+                "Live JSON eval_ci_json mismatch for `{query}`"
+            );
+        }
+
+        // Also verify raw search rows (non-stats) + `| table` projection work cleanly!
+        let raw_plan =
+            parse_and_optimize(r#"authorization_info.granted = "true" | head 5"#).unwrap();
+        let (raw_res, _) = engine
+            .execute_plan(&raw_plan, &[Arc::clone(&seg)], &rbac)
+            .unwrap();
+        assert_eq!(raw_res.rows.len(), 5);
+
+        let tbl_plan = parse_and_optimize(
+            r#"authorization_info.permission = "compute.firewalls.delete" | table authorization_info.granted, authorization_info.permission | head 2"#,
+        )
+        .unwrap();
+        let (tbl_res, _) = engine
+            .execute_plan(&tbl_plan, &[Arc::clone(&seg)], &rbac)
+            .unwrap();
+        assert_eq!(tbl_res.rows.len(), 2);
+        assert_eq!(
+            tbl_res.rows[0]["authorization_info.granted"],
+            serde_json::json!(["true", "true"])
+        );
+    }
+
+    #[test]
+    fn regression_p0_5_p1_9_p1_11_mixed_shape_nested_json_array_and_post_where_elem() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir.path().join("mixed_nested_post_where.seg");
+        let base_ms = 1_765_000_000_000i64;
+        let mk = |idx: u64, payload: serde_json::Value| OcsfRecord {
+            id: mint_uuidv8(base_ms + idx as i64 * 1000, 6003, 1, idx + 1),
+            event_time_ms: base_ms + idx as i64 * 1000,
+            ingest_time_ms: base_ms + idx as i64 * 1000 + 5,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "gcp_audit".to_string(),
+            wire_bytes: 256,
+            payload,
+            matched_rule_ids: Vec::new(),
+        };
+
+        // Same stripe holds:
+        // - Row 0 (native nested `unmapped.req.user`) + `unmapped.properties` JSON string w/ nested array
+        // - Row 1 (JSON-encoded string `unmapped.req = "{\"user\":\"bob\"}"`) + `unmapped.authorization_info` JSON array string
+        // - Row 2 (decoy row with different user / granted=false)
+        let records = vec![
+            mk(
+                0,
+                serde_json::json!({
+                    "class_uid": 6003,
+                    "api": { "operation": "UpdateRole" },
+                    "unmapped": {
+                        "req": { "user": "bob" },
+                        "properties": "{\"targetResources\":[{\"type\":\"User\",\"name\":\"alice\"}]}",
+                        "authorization_info": "[{\"granted\":true,\"permission\":\"compute.firewalls.delete\"}]"
+                    }
+                }),
+            ),
+            mk(
+                1,
+                serde_json::json!({
+                    "class_uid": 6003,
+                    "api": { "operation": "DeleteFirewall" },
+                    "unmapped": {
+                        "req": "{\"user\":\"bob\"}",
+                        "authorization_info": "[{\"granted\":true,\"permission\":\"iam.roles.update\"},{\"granted\":false,\"permission\":\"storage.buckets.get\"}]"
+                    }
+                }),
+            ),
+            mk(
+                2,
+                serde_json::json!({
+                    "class_uid": 6003,
+                    "api": { "operation": "ReadBucket" },
+                    "unmapped": {
+                        "req": "{\"user\":\"carol\"}",
+                        "authorization_info": "[{\"granted\":false,\"permission\":\"storage.buckets.get\"}]"
+                    }
+                }),
+            ),
+        ];
+
+        SegmentWriter::write_to_file(
+            &seg_path,
+            records,
+            WriterConfig {
+                segment_id: "seg_mixed_p05_p19_p111".into(),
+                tenant_id: "default".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seg = Arc::new(SegmentReader::open_local(&seg_path).unwrap());
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let rbac = RbacScope::unrestricted();
+
+        // P0-5: mixed-shape stripe MUST match BOTH native (`req.user`) and JSON-string (`req`) rows!
+        let plan_eq = parse_and_optimize(r#"unmapped.req.user = "bob" | stats count"#).unwrap();
+        let (res_eq, _) = engine.execute_plan(&plan_eq, &[Arc::clone(&seg)], &rbac).unwrap();
+        assert_eq!(
+            res_eq.rows[0]["count"],
+            serde_json::json!(2),
+            "P0-5 mixed-shape stripe must return both native and JSON-string rows"
+        );
+        let plan_neq = parse_and_optimize(r#"unmapped.req.user != "bob" | stats count"#).unwrap();
+        let (res_neq, _) = engine.execute_plan(&plan_neq, &[Arc::clone(&seg)], &rbac).unwrap();
+        assert_eq!(
+            res_neq.rows[0]["count"],
+            serde_json::json!(1),
+            "P0-5 mixed-shape stripe != must exclude JSON-string bob row"
+        );
+
+        // P1-11: `elem()` on an array nested inside a JSON-encoded parent object in hot Gear-1!
+        let s_dir = &seg.footer().stripes[0];
+        assert!(
+            array_container_may_exist_in_stripe("unmapped.properties.targetResources", s_dir),
+            "P1-11 array_container_may_exist_in_stripe must keep stripe with JSON-string parent"
+        );
+        let plan_elem = parse_and_optimize(
+            r#"elem(unmapped.properties.targetResources, type="User") | stats count"#,
+        )
+        .unwrap();
+        let (res_elem, _) = engine
+            .execute_plan(&plan_elem, &[Arc::clone(&seg)], &rbac)
+            .unwrap();
+        assert_eq!(
+            res_elem.rows[0]["count"],
+            serde_json::json!(1),
+            "P1-11 hot Gear-1 elem() inside JSON-encoded parent object must match"
+        );
+
+        // P1-9: Post-pipeline `| where elem(...)` over JSON-encoded array string in Gear-2!
+        let plan_post_elem = parse_and_optimize(
+            r#"class_uid=6003 | eval tag = "ok" | where elem(unmapped.authorization_info, granted="true", permission="compute.firewalls.delete") | stats count"#,
+        )
+        .unwrap();
+        let (res_post_elem, _) = engine
+            .execute_plan(&plan_post_elem, &[Arc::clone(&seg)], &rbac)
+            .unwrap();
+        assert_eq!(
+            res_post_elem.rows[0]["count"],
+            serde_json::json!(1),
+            "P1-9 post-where elem() over JSON-encoded array string must match"
+        );
+    }
+
+    #[test]
+    fn rc3_ws2_gear1_spilled_root_pruning_json_escaped_keyword_wildcard_and_id_keyword() {
+        use crate::storage::{write_segment_atomic_with_sidecar, SegmentReader, WriterConfig};
+        use crate::types::{mint_uuidv8, OcsfRecord, OcsfVersion, RbacScope};
+        use crate::query::gear2_duckdb::DuckDbConfig;
+        use crate::query::npl::parse_and_optimize;
+        use crate::query::QueryEngine;
+        use serde_json::{json, Map, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir.path().join("rc3_ws2_gear1.seg");
+        let base_ts = 1_770_000_000_000i64;
+        let id_target = mint_uuidv8(base_ts, 1007, 1, 77);
+        let id_target_str = uuid::Uuid::from_bytes(id_target).to_string();
+
+        // Build stripe 0 with >512 distinct non-unmapped columns so root columns spill into
+        // `unmapped_tail` on stripe 1, while keeping stripe 1 itself small (NOT near cap!)
+        // to test `seg.may_have_spilled_root_columns()` propagation across stripes!
+        let mut recs = Vec::new();
+        let mut wide_obj = Map::new();
+        wide_obj.insert("class_uid".into(), json!(1007));
+        wide_obj.insert("status_id".into(), json!(1));
+        for k in 0..540usize {
+            wide_obj.insert(format!("custom_root_{k}"), json!(format!("v{k}")));
+        }
+        wide_obj.insert(
+            "process".into(),
+            json!({
+                "name": "PowerShell_ISE.exe",
+                "cmd_line": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -enc AAAA"
+            }),
+        );
+        // JSON-encoded object inside unmapped containing Windows backslashes (serialized as `\\` in JSON!)
+        // plus control character `\x01` in another field.
+        wide_obj.insert(
+            "unmapped".into(),
+            json!({
+                "nested_win": { "exe": r"C:\Windows\System32\rundll32.exe" },
+                "ctrl_field": "prefix\x01suffix"
+            }),
+        );
+        recs.push(OcsfRecord {
+            id: id_target,
+            event_time_ms: base_ts,
+            ingest_time_ms: base_ts,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "windows_sysmon".into(),
+            wire_bytes: 4096,
+            payload: Value::Object(wide_obj),
+            matched_rule_ids: Vec::new(),
+        });
+
+        // Stripe 1: small row whose `status_id` / `spilled_code` / `evidences` live in spilled root.
+        recs.push(OcsfRecord {
+            id: mint_uuidv8(base_ts + 1_000, 1007, 1, 78),
+            event_time_ms: base_ts + 1_000,
+            ingest_time_ms: base_ts + 1_000,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "windows_sysmon".into(),
+            wire_bytes: 512,
+            payload: json!({
+                "class_uid": 1007,
+                "status_id": 2,
+                "late_spilled_num": 999,
+                "late_spilled_arr": [
+                    { "tag": "spilled_hit" }
+                ],
+                "process": { "name": "cmdXexe" }
+            }),
+            matched_rule_ids: Vec::new(),
+        });
+
+        let (_meta, _) = write_segment_atomic_with_sidecar(
+            &seg_path,
+            recs,
+            WriterConfig {
+                segment_id: "rc3-ws2-g1".into(),
+                tenant_id: "default".into(),
+                stripe_rows: 1, // Force 2 distinct stripes!
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+
+        let seg = Arc::new(SegmentReader::open_local(&seg_path).unwrap());
+        assert!(
+            seg.may_have_spilled_root_columns(),
+            "segment with 540+ root columns must set may_have_spilled_root_columns() = true"
+        );
+        let engine = QueryEngine::new(DuckDbConfig::default());
+        let rbac = RbacScope::unrestricted();
+
+        // 1. Spilled root numeric column in stripe 1 must NOT be falsely pruned by zone maps!
+        let p_spilled = parse_and_optimize("late_spilled_num=999 | stats count").unwrap();
+        let (r_spilled, _) = engine.execute_plan(&p_spilled, &[Arc::clone(&seg)], &rbac).unwrap();
+        assert_eq!(
+            r_spilled.rows[0]["count"],
+            json!(1),
+            "spilled root column in stripe 1 must match without false zone-map pruning"
+        );
+
+        // 2. Spilled root array container in stripe 1 must NOT be falsely pruned!
+        let p_spilled_arr =
+            parse_and_optimize(r#"elem(late_spilled_arr, tag="spilled_hit") | stats count"#)
+                .unwrap();
+        let (r_spilled_arr, _) = engine
+            .execute_plan(&p_spilled_arr, &[Arc::clone(&seg)], &rbac)
+            .unwrap();
+        assert_eq!(
+            r_spilled_arr.rows[0]["count"],
+            json!(1),
+            "spilled root array container in stripe 1 must match"
+        );
+
+        // 3. Keyword search matches Windows backslashes stored JSON-escaped in `COL_JSON_META`!
+        let p_bs = parse_and_optimize(r#""C:\Windows\System32\rundll32.exe" | stats count"#).unwrap();
+        let (r_bs, _) = engine.execute_plan(&p_bs, &[Arc::clone(&seg)], &rbac).unwrap();
+        assert_eq!(
+            r_bs.rows[0]["count"],
+            json!(1),
+            "Gear-1 keyword search must decode JSON-escaped backslashes in COL_JSON_META"
+        );
+
+        // 4. Bare UUIDv8 keyword search matches `COL_ID`!
+        let p_id = parse_and_optimize(&format!(r#""{id_target_str}" | stats count"#)).unwrap();
+        let (r_id, _) = engine.execute_plan(&p_id, &[Arc::clone(&seg)], &rbac).unwrap();
+        assert_eq!(
+            r_id.rows[0]["count"],
+            json!(1),
+            "Gear-1 keyword search must match _id (UUIDv8)"
+        );
+
+        // 5. Bare interior wildcard keywords (`powershell*.exe`, `cmd?exe`) match in Gear-1!
+        for (kw, expected_cnt) in [("powershell*.exe", 1), ("cmd?exe", 1)] {
+            let p_wc = parse_and_optimize(&format!("{kw} | stats count")).unwrap();
+            let (r_wc, _) = engine.execute_plan(&p_wc, &[Arc::clone(&seg)], &rbac).unwrap();
+            assert_eq!(
+                r_wc.rows[0]["count"],
+                json!(expected_cnt),
+                "Gear-1 bare wildcard keyword `{kw}` must match"
+            );
+        }
+
+        // 6. Control char `< 0x20` (`\x01`) inside JSON-encoded cell matches accurately!
+        let p_ctrl = parse_and_optimize("unmapped.ctrl_field=\"prefix\x01suffix\" | stats count")
+            .unwrap();
+        let (r_ctrl, _) = engine.execute_plan(&p_ctrl, &[Arc::clone(&seg)], &rbac).unwrap();
+        assert_eq!(
+            r_ctrl.rows[0]["count"],
+            json!(1),
+            "op_has_json_escaped_control_chars must guard < 0x20 control bytes"
+        );
     }
 }

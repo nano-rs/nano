@@ -76,6 +76,7 @@ pub async fn retro(
             if let Some(mut cached) = cache
                 .get_cached::<nanosiem_core::search::RetroResponse>(&cache_key)
                 .await
+                .filter(should_cache_retro_response)
             {
                 crate::redact_gdpr_serde_for_tenant(&mut cached, caller_tenant.as_deref()).await;
                 record_search_query("retro_cached", 0.0, true);
@@ -94,12 +95,16 @@ pub async fn retro(
         record_search_query("retro_nano_ocsf", duration_ms, result.is_ok());
         let mut response = result?;
         crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
-        if let (Some(cache), Some(Some(ttl_secs))) = (state.result_cache.as_ref(), nano_cache_ttl) {
-            let cache = cache.clone();
-            let resp = response.clone();
-            tokio::spawn(async move {
-                cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
-            });
+        if should_cache_retro_response(&response) {
+            if let (Some(cache), Some(Some(ttl_secs))) =
+                (state.result_cache.as_ref(), nano_cache_ttl)
+            {
+                let cache = cache.clone();
+                let resp = response.clone();
+                tokio::spawn(async move {
+                    cache.set_cached_with_ttl(&cache_key, &resp, ttl_secs).await;
+                });
+            }
         }
         return Ok((cache_status_headers(false, None), Json(response)));
     }
@@ -110,12 +115,14 @@ pub async fn retro(
 
     let mut response = result?;
     crate::redact_gdpr_serde_for_tenant(&mut response, caller_tenant.as_deref()).await;
-    if let Some(cache) = state.result_cache.as_ref() {
-        let cache = cache.clone();
-        let resp = response.clone();
-        tokio::spawn(async move {
-            cache.set_cached(&cache_key, &resp).await;
-        });
+    if should_cache_retro_response(&response) {
+        if let Some(cache) = state.result_cache.as_ref() {
+            let cache = cache.clone();
+            let resp = response.clone();
+            tokio::spawn(async move {
+                cache.set_cached(&cache_key, &resp).await;
+            });
+        }
     }
 
     Ok((cache_status_headers(false, None), Json(response)))
@@ -144,4 +151,166 @@ fn retro_cache_key(
         ],
         scope,
     )
+}
+
+/// Never cache empty ("0 hits") or partial/degraded retro-hunt rollups in Valkey.
+pub(crate) fn should_cache_retro_response(resp: &nanosiem_core::search::RetroResponse) -> bool {
+    if resp.partial == Some(true)
+        || resp.rows_truncated == Some(true)
+        || resp.indicators_truncated == Some(true)
+        || crate::cache::response_has_uncacheable_warnings(resp.warnings.as_deref())
+    {
+        return false;
+    }
+    match resp.submode.as_str() {
+        "summary" => resp.indicator.as_ref().is_some_and(|i| i.hits > 0),
+        // `total_indicators` counts indicators *searched*, not matched hits —
+        // require at least one hit row so a 500-IOC hunt with 0 hits is never cached.
+        "list" => resp
+            .rows
+            .as_ref()
+            .is_some_and(|r| r.iter().any(|row| row.hits > 0)),
+        "pivot" => resp.pivot_rows.as_ref().is_some_and(|r| !r.is_empty()),
+        _ => {
+            resp.indicator.as_ref().is_some_and(|i| i.hits > 0)
+                || resp
+                    .rows
+                    .as_ref()
+                    .is_some_and(|r| r.iter().any(|row| row.hits > 0))
+                || resp.pivot_rows.as_ref().is_some_and(|r| !r.is_empty())
+        }
+    }
+}
+
+#[cfg(test)]
+mod retro_cache_guard_tests {
+    use super::should_cache_retro_response;
+    use nanosiem_core::search::{
+        QueryWarningOutput, RetroIndicatorSummary, RetroListRow, RetroPivotRow, RetroResponse,
+    };
+
+    fn base_summary(hits: u64) -> RetroResponse {
+        RetroResponse {
+            submode: "summary".to_string(),
+            axis: "indicator".to_string(),
+            total_hosts: 10,
+            generated_sql: None,
+            indicator: Some(RetroIndicatorSummary {
+                value: "1.2.3.4".to_string(),
+                indicator_type: "ip".to_string(),
+                source: "query".to_string(),
+                campaign: None,
+                confidence: 0,
+                hits,
+                first_seen: None,
+                last_seen: None,
+                matched_fields: vec![],
+                distinct_hosts: if hits > 0 { 1 } else { 0 },
+                total_hosts: 10,
+                verdict: "rare".to_string(),
+                top_entities: vec![],
+            }),
+            total_indicators: None,
+            rows: None,
+            no_hits: None,
+            no_hits_total: None,
+            pivot_rows: None,
+            offset: None,
+            limit: None,
+            has_more: None,
+            indicators_truncated: None,
+            rows_truncated: None,
+            partial: None,
+            warnings: None,
+        }
+    }
+
+    #[test]
+    fn skips_empty_and_degraded_retro_responses() {
+        assert!(!should_cache_retro_response(&base_summary(0)));
+        assert!(should_cache_retro_response(&base_summary(3)));
+
+        let mut partial = base_summary(3);
+        partial.partial = Some(true);
+        assert!(!should_cache_retro_response(&partial));
+
+        let mut truncated = base_summary(3);
+        truncated.rows_truncated = Some(true);
+        assert!(!should_cache_retro_response(&truncated));
+
+        let mut ind_trunc = base_summary(3);
+        ind_trunc.indicators_truncated = Some(true);
+        assert!(!should_cache_retro_response(&ind_trunc));
+
+        let mut degraded_warn = base_summary(3);
+        degraded_warn.warnings = Some(vec![QueryWarningOutput {
+            code: "RETRO_INDICATOR_SOURCE_UNAVAILABLE".to_string(),
+            severity: "warning".to_string(),
+            message: "feed unavailable".to_string(),
+            suggestion: None,
+            impact: None,
+        }]);
+        assert!(!should_cache_retro_response(&degraded_warn));
+
+        let mut list_empty = base_summary(0);
+        list_empty.submode = "list".to_string();
+        list_empty.indicator = None;
+        list_empty.rows = Some(vec![]);
+        list_empty.total_indicators = Some(0);
+        assert!(!should_cache_retro_response(&list_empty));
+
+        // On ClickHouse, `total_indicators` is the number of IOCs searched, not hits.
+        // A 500-indicator hunt with zero hits (`rows: []`) must NOT be cached.
+        let mut list_500_searched_zero_hits = list_empty.clone();
+        list_500_searched_zero_hits.total_indicators = Some(500);
+        assert!(!should_cache_retro_response(&list_500_searched_zero_hits));
+
+        let mut list_zero_hit_row = list_500_searched_zero_hits.clone();
+        list_zero_hit_row.rows = Some(vec![RetroListRow {
+            value: "benign.test".to_string(),
+            indicator_type: "domain".to_string(),
+            hits: 0,
+            hosts: 0,
+            total_hosts: 10,
+            first_seen: None,
+            last_seen: None,
+            field: "query.hostname".to_string(),
+            verdict: "rare".to_string(),
+        }]);
+        assert!(!should_cache_retro_response(&list_zero_hit_row));
+
+        let mut list_hit = list_empty.clone();
+        list_hit.rows = Some(vec![RetroListRow {
+            value: "evil.test".to_string(),
+            indicator_type: "domain".to_string(),
+            hits: 1,
+            hosts: 1,
+            total_hosts: 10,
+            first_seen: None,
+            last_seen: None,
+            field: "query.hostname".to_string(),
+            verdict: "rare".to_string(),
+        }]);
+        list_hit.total_indicators = Some(500);
+        assert!(should_cache_retro_response(&list_hit));
+
+        let mut pivot_empty = base_summary(0);
+        pivot_empty.submode = "pivot".to_string();
+        pivot_empty.indicator = None;
+        pivot_empty.pivot_rows = Some(vec![]);
+        assert!(!should_cache_retro_response(&pivot_empty));
+
+        let mut pivot_hit = pivot_empty.clone();
+        pivot_hit.pivot_rows = Some(vec![RetroPivotRow {
+            id: "host-1".to_string(),
+            name: "host-1".to_string(),
+            sub: None,
+            iocs: 1,
+            indicators: vec!["1.2.3.4".to_string()],
+            first_seen: None,
+            last_seen: None,
+            worst_verdict: "rare".to_string(),
+        }]);
+        assert!(should_cache_retro_response(&pivot_hit));
+    }
 }

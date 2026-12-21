@@ -400,26 +400,12 @@ impl ScoreCalculator {
     ///   resolve via the flat lookup instead of collapsing to `unknown`
     ///   (NAN-1241).
     fn get_string_field(event: &Value, field: &str) -> Option<String> {
-        // 1. Flat key: the dotted column name as-is (OCSF + single-segment UDM).
-        if let Some(v) = event.get(field) {
-            return Self::value_to_string(v);
-        }
-
-        // 2. Fall back to nested-path walk (UDM `metadata.*` legacy paths, or
-        //    any genuinely nested ext/metadata access).
-        let parts: Vec<&str> = field.split('.').collect();
-        let mut current = event;
-        for part in parts {
-            match current.get(part) {
-                Some(v) => current = v,
-                None => return None,
-            }
-        }
-        Self::value_to_string(current)
+        crate::search::post_processing::helpers::resolve_nested_value(event, field)
+            .and_then(|v| Self::value_to_string(v.as_ref()))
     }
 
     /// Coerce a JSON leaf to a non-empty string, treating empty strings as
-    /// missing (shared by flat + nested resolution above).
+    /// missing (shared by flat + nested + JSON-string + array resolution above).
     fn value_to_string(current: &Value) -> Option<String> {
         match current {
             Value::String(s) => {
@@ -432,6 +418,7 @@ impl ScoreCalculator {
             }
             Value::Number(n) => Some(n.to_string()),
             Value::Bool(b) => Some(b.to_string()),
+            Value::Array(items) => items.iter().find_map(Self::value_to_string),
             _ => None,
         }
     }
@@ -536,5 +523,30 @@ mod f07_f08_tests {
                 "expected absent for {absent}"
             );
         }
+    }
+
+    #[test]
+    fn regression_p1_7_score_calculator_extract_entity_json_string_and_array() {
+        let calc = ScoreCalculator::new();
+        let ev = json!({
+            "unmapped": {
+                "req": "{\"principal_subject\":\"svc-ci@proj.iam.gserviceaccount.com\"}",
+                "user_groups": "[\"system:masters\",\"ops\"]"
+            }
+        });
+        assert_eq!(
+            calc.extract_entity(Some("req.principal_subject"), std::slice::from_ref(&ev)),
+            (
+                "svc-ci@proj.iam.gserviceaccount.com".to_string(),
+                Some("req.principal_subject".to_string())
+            )
+        );
+        assert_eq!(
+            calc.extract_entity(Some("unmapped.user_groups"), std::slice::from_ref(&ev)),
+            (
+                "system:masters".to_string(),
+                Some("unmapped.user_groups".to_string())
+            )
+        );
     }
 }

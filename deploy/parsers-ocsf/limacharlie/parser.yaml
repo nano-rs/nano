@@ -156,7 +156,11 @@ parser_vrl: |
               # process, not a launch.
               activity_id = 99; activity_name = "Other"
           }
-          ocsf.process = subject_process
+          proc_out = subject_process
+          if event_type == "NEW_PROCESS" && (parent_name != "" || parent_path != "" || parent_pid != 0 || parent_atom != "") {
+              proc_out.parent_process = parent_process
+          }
+          ocsf.process = proc_out
           ocsf.actor = { "process": parent_process, "user": { "name": user_name } }
           ocsf.device = device
       } else if event_type == "SENSITIVE_PROCESS_ACCESS" {

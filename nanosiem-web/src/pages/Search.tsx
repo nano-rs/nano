@@ -19,6 +19,7 @@ import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
 import { formatTimelineLabel, parseUTCTimestamp } from '@/lib/date-utils';
 import { injectBeforeFirstPipe, isClickHouseDefault, stripComments } from '@/lib/utils';
 import { copyText } from '@/lib/clipboard';
+import { enclaveStorageKey, getEnclaveSlug } from '@/lib/enclave-isolation';
 import { searchTimingBreakdown, type SearchTimingBreakdown } from '@/lib/search-timing';
 import { safeRandomUUID } from '@/lib/uuid';
 import { consumeSearchAutoRun, isOutsideArrival, isSearchAutoRunGranted, rememberTabSearch, tabAlreadyRan } from '@/lib/search-auto-run';
@@ -87,8 +88,8 @@ import { setAutocompleteDataset } from '@/lib/query-autocomplete';
 import { useMelodJob } from '@/enterprise/hooks/use-melod-job';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSearchHistory } from '@/hooks/useSearchHistory';
-import { resolveRunTimeRange, urlTimeRange, type SearchRunScope } from './search-run-scope';
-import { formatTimeWindow, formatTimeWindowLabel, isTimeRangePreset, readTimeRangeParams, savedSearchTimeRange, savedSearchTimeRangeValue, writeTimeRangeParams } from '@/lib/time-range';
+import { resolveRunTimeRange, sameTimeRangeValue, urlTimeRange, type SearchRunScope } from './search-run-scope';
+import { computeZoomedTimeRange, extractRowEventTimestamp, formatTimeWindow, formatTimeWindowLabel, isTimeRangePreset, readTimeRangeParams, resolveClickToFilterTimeRange, savedSearchTimeRange, savedSearchTimeRangeValue, writeTimeRangeParams } from '@/lib/time-range';
 import { parseTimestampAsUTC } from '@/lib/parse-timestamp-utc';
 import { useScrollContainer } from '@/contexts/ScrollContainerContext';
 import { buildSearchTimeline } from './search-timeline';
@@ -147,10 +148,20 @@ import { SearchDemoHint } from '@/components/DemoHints';
 import { MigrationProgressBanner } from '@/components/search/MigrationProgressBanner';
 import { SearchStatsBar } from '@/components/search/SearchStatsBar';
 import { AddToDashboardDialog } from '@/components/dashboard';
-import { nplQuotedBody } from '@/lib/npl-quote';
+import { nplExactEquals, nplExactNotEquals } from '@/lib/npl-quote';
 // NAN-2209: shared with SearchResults so both group-by entry points and the
 // query-rewrite paths split the pipeline identically (regex-aware).
-import { getBaseSearch, getPipeCommands, buildGroupByQuery, nplFilterFieldRef } from '@/lib/npl-pipeline';
+import { appendBaseSearchFilter, endsWithLineComment, getBaseSearch, getPipeCommands, buildGroupByQuery, nplFilterFieldRef } from '@/lib/npl-pipeline';
+import {
+  buildSearchCacheKey,
+  clearSearchResultCache,
+  deleteSearchResultCache,
+  getSearchResultCache,
+  setSearchResultCache,
+  type CachedSearchResult,
+} from '@/lib/search-result-cache';
+
+export { clearSearchResultCache };
 import { vendorFieldQueryName } from '@/lib/vendor-fields';
 import { Checkbox } from '@/components/ui/checkbox';
 import { resultRowKeyFields, resultRowSource } from '@/lib/result-row-source';
@@ -160,8 +171,20 @@ import { EnterpriseTerm } from '@/enterprise/components/glossary/EnterpriseTerm'
 interface SearchResult {
   id: string;
   timestamp: Date;
+  hasEventTimestamp?: boolean;
   source: string;
   fields: Record<string, unknown>;
+}
+
+function mapRowToSearchResult(r: Record<string, unknown>, id: string): SearchResult {
+  const explicitTs = extractRowEventTimestamp(r);
+  return {
+    id,
+    timestamp: explicitTs ?? parseUTCTimestamp(r?.timestamp as string),
+    hasEventTimestamp: explicitTs !== undefined,
+    source: resultRowSource(r),
+    fields: (r && typeof r === 'object') ? r : {},
+  };
 }
 
 // Live tail interval presets
@@ -178,31 +201,8 @@ const TAIL_INTERVALS = [
 // `checkIfAggregateQuery` lives in `./search-aggregate-query` for unit testing.
 
 // --- Client-side search result cache for back-navigation ---
-// Module-level cache survives component unmount/remount during navigation
-
-interface CachedSearchResult {
-  results: SearchResult[];
-  histogramData: Array<{ time: string; count: number }>;
-  serverFieldStats: Array<{ name: string; count: number; top_values: [string, number][]; cardinality?: number }> | null;
-  // Whether serverFieldStats were computed over a reduced column set (so restore
-  // can re-offer "Show all fields" / NAN-1503 auto-fetch). Null until stats land.
-  fieldStatsReduced: boolean | null;
-  // NAN-5485: how the cached server stats fall short (sampled/partial).
-  fieldStatsGap?: FieldStatsGap | null;
-  totalCount: number;
-  executionTimeMs: number | null;
-  timing?: SearchTimingBreakdown | null;
-  displayType: import('@/lib/api/types').DisplayType | undefined;
-  columnOrder: string[] | undefined;
-  generatedSql: string | null;
-  costScore: number | null;
-  executedQuery: string;
-  isAggregateQuery: boolean;
-  peakRowsScanned: number;
-  cachedAt: number;
-}
-
-const searchResultCache = new Map<string, CachedSearchResult>();
+// Backing Map & guards live in `@/lib/search-result-cache` so SessionQueryCacheGuard
+// can clear it synchronously on logout/user-switch without eagerly pulling Search.tsx.
 
 /** NAN-5485: how a field-stats response falls short, or null when complete. */
 function fieldStatsGapOf(resp: { sampled?: boolean; rows_examined?: number | null; partial?: boolean; partial_reason?: string | null }): FieldStatsGap | null {
@@ -210,7 +210,6 @@ function fieldStatsGapOf(resp: { sampled?: boolean; rows_examined?: number | nul
   if (resp.partial) return { partialReason: resp.partial_reason ?? 'partial' };
   return null;
 }
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 function buildCacheKey(
   query: string,
@@ -220,11 +219,15 @@ function buildCacheKey(
   // spans/metrics/risk) must not share a cache entry, or switching datasets
   // silently serves results from the wrong table.
   dataset: import('@/lib/api/types').SearchDataset = 'logs',
+  prevalenceMax: number = 100,
+  userId?: string | null,
+  enclaveSlug?: string | null,
 ): string {
-  const timeKey = timeRange.type === 'custom' && timeRange.start && timeRange.end
-    ? `${timeRange.start.toISOString()}_${timeRange.end.toISOString()}`
-    : timeRange.preset;
-  return `${mode}:${dataset}:${query}:${timeKey}`;
+  return buildSearchCacheKey(query, timeRange, mode, dataset, {
+    prevalenceMax,
+    userId,
+    enclaveSlug: enclaveSlug !== undefined ? enclaveSlug : getEnclaveSlug(),
+  });
 }
 
 // Helper function to flatten nested objects (like metadata) into underscore-notation fields
@@ -574,6 +577,8 @@ export function Search() {
 
   // Prevalence filter state (0-100, lower = rarer, 100 = show all)
   const [prevalenceMax, setPrevalenceMax] = useState(urlPrevalence);
+  const prevalenceMaxRef = useRef(prevalenceMax);
+  prevalenceMaxRef.current = prevalenceMax;
 
   // UI state
   const [expandedFields, setExpandedFields] = useState<Set<string>>(new Set());
@@ -588,6 +593,8 @@ export function Search() {
 
   // Permission checks - Requirements: 5.3
   const { user, hasPermission, isAuthenticated } = useAuth();
+  const userIdRef = useRef(user?.id ?? '');
+  userIdRef.current = user?.id ?? '';
 
   // Active search jobs indicator — drives the badge on the More (...) chip.
   // NAN-2046: the async-job endpoints require search:execute (NAN-2032). A session
@@ -609,7 +616,7 @@ export function Search() {
   const [showBaseFields, setShowBaseFields] = useState(false);
   const [timelineCollapsed, setTimelineCollapsed] = useState(false);
   const [chartType, setChartType] = useState<'bar' | 'line' | 'area'>(() => {
-    const saved = localStorage.getItem('nanosiem-chart-type');
+    const saved = localStorage.getItem(enclaveStorageKey('nanosiem-chart-type'));
     return saved === 'bar' || saved === 'line' || saved === 'area' ? saved : 'bar';
   });
   const [baseFieldStats, setBaseFieldStats] = useState<FieldStat[]>([]);
@@ -1084,7 +1091,7 @@ export function Search() {
           // NAN-1509: persist field stats + reduced flag to the cache entry
           // so a cached restore keeps the teaser/auto-fetch behavior.
           // NAN-5485: and how they fall short, so back-navigation says so too.
-          const cached = cacheKey ? searchResultCache.get(cacheKey) : undefined;
+          const cached = cacheKey ? getSearchResultCache<SearchResult>(cacheKey) : undefined;
           if (cached) {
             cached.serverFieldStats = fieldStatsResponse.fields;
             cached.fieldStatsReduced = !fsSmall;
@@ -1103,10 +1110,10 @@ export function Search() {
   const { data: savedSearches, refetch: refetchSaved } = useSavedSearches();
   const { data: sharedSearches } = useSharedSearches();
 
-  // Read pinned search IDs from localStorage (synced with SearchHub)
+  // Read pinned search IDs from localStorage (synced with SearchHub, scoped per enclave)
   const [pinnedSearchIds, setPinnedSearchIds] = useState<string[]>(() => {
     try {
-      const stored = localStorage.getItem('nanosiem_pinned_searches');
+      const stored = localStorage.getItem(enclaveStorageKey('nanosiem_pinned_searches'));
       return stored ? JSON.parse(stored) : [];
     } catch {
       return [];
@@ -1115,8 +1122,9 @@ export function Search() {
 
   // Listen for localStorage changes from SearchHub
   useEffect(() => {
+    const scopedPinnedKey = enclaveStorageKey('nanosiem_pinned_searches');
     const handleStorageChange = (e: StorageEvent) => {
-      if (e.key === 'nanosiem_pinned_searches') {
+      if (e.key === scopedPinnedKey) {
         try {
           setPinnedSearchIds(e.newValue ? JSON.parse(e.newValue) : []);
         } catch {
@@ -1137,7 +1145,7 @@ export function Search() {
   const aiLoading = buildQueryJob.loading;
   const { data: melodStatus } = useMelodStatus();
   const [aiSessionId, setAiSessionId] = useState<string | undefined>(
-    () => sessionStorage.getItem('melod-session-search') ?? undefined
+    () => sessionStorage.getItem(enclaveStorageKey('melod-session-search')) ?? undefined
   );
   const { mutate: storeQueryExplanation } = useStoreQueryExplanation();
   const { mutate: getQueryExplanation } = useGetQueryExplanation();
@@ -1443,12 +1451,7 @@ export function Search() {
     const effectiveDataset = jobDataset ?? dataset;
     const results: SearchResult[] = (response.results || [])
       .filter((r: unknown) => r != null && typeof r === 'object')
-      .map((r: Record<string, unknown>, i: number) => ({
-        id: `result-${i}`,
-        timestamp: parseUTCTimestamp(r?.timestamp as string),
-        source: resultRowSource(r),
-        fields: (r && typeof r === 'object') ? r : {},
-      }));
+      .map((r: Record<string, unknown>, i: number) => mapRowToSearchResult(r, `result-${i}`));
 
     // NAN-5703 review: a job's first page is a new result set (callers attach
     // the job continuation AFTER this).
@@ -1470,9 +1473,16 @@ export function Search() {
     // Always update histogram (even if empty) to clear stale data from previous searches
     setHistogramData(histData);
 
-    // Cache async results for back-navigation
-    const cacheKey = buildCacheKey(currentQuery, currentTimeRange, currentMode, effectiveDataset);
-    const cacheEntry: CachedSearchResult = {
+    // Cache non-empty async results for back-navigation
+    const cacheKey = buildCacheKey(
+      currentQuery,
+      currentTimeRange,
+      currentMode,
+      effectiveDataset,
+      prevalenceMaxRef.current,
+      userIdRef.current,
+    );
+    const cacheEntry: CachedSearchResult<SearchResult> = {
       results,
       histogramData: histData,
       serverFieldStats: null,
@@ -1489,12 +1499,10 @@ export function Search() {
       peakRowsScanned: 0,
       cachedAt: Date.now(),
     };
-    searchResultCache.set(cacheKey, cacheEntry);
-    if (searchResultCache.size > 10) {
-      const now = Date.now();
-      for (const [k, v] of searchResultCache) {
-        if (now - v.cachedAt > CACHE_TTL_MS) searchResultCache.delete(k);
-      }
+    if (response.warnings && response.warnings.length > 0) {
+      deleteSearchResultCache(cacheKey);
+    } else {
+      setSearchResultCache(cacheKey, cacheEntry);
     }
 
     // Handle query warnings
@@ -1690,6 +1698,9 @@ export function Search() {
     let rowBatch: SearchResult[] = [];
     let rafPending = false;
     let cumulativeRows = 0;
+    const streamPrevalenceMax = prevalenceMaxRef.current;
+    const streamUserId = userIdRef.current;
+    const streamEnclaveSlug = getEnclaveSlug();
     // Tracked locally so `onCompleted` can persist the peak with the cache
     // entry without racing React's async state flush.
     let streamedPeakRowsScanned = 0;
@@ -1704,6 +1715,7 @@ export function Search() {
       columnOrder: string[] | undefined;
       generatedSql: string | null;
       costScore: number | null;
+      hasWarnings: boolean;
     } = {
       histogramData: [],
       totalCount: 0,
@@ -1713,6 +1725,7 @@ export function Search() {
       columnOrder: undefined,
       generatedSql: null,
       costScore: null,
+      hasWarnings: false,
     };
 
     const flushRows = () => {
@@ -1748,12 +1761,7 @@ export function Search() {
       onRows: (data) => {
         const newRows = (data.rows || [])
           .filter((r: unknown) => r != null && typeof r === 'object')
-          .map((r: Record<string, unknown>, i: number) => ({
-            id: `result-${cumulativeRows + i}`,
-            timestamp: parseUTCTimestamp(r?.timestamp as string),
-            source: resultRowSource(r),
-            fields: r,
-          }));
+          .map((r: Record<string, unknown>, i: number) => mapRowToSearchResult(r, `result-${cumulativeRows + i}`));
         cumulativeRows += newRows.length;
         rowBatch.push(...newRows);
 
@@ -1788,6 +1796,7 @@ export function Search() {
           columnOrder: data.column_order,
           generatedSql: data.generated_sql ?? null,
           costScore: data.cost_score ?? null,
+          hasWarnings: !!(data.warnings && data.warnings.length > 0),
         };
         // Handle warnings
         if (data.warnings && data.warnings.length > 0) {
@@ -1817,12 +1826,20 @@ export function Search() {
         sseControllerRef.current = null;
         queryClient.invalidateQueries({ queryKey: ['search-jobs'] });
 
-        // Cache results — keyed on the dataset the REQUEST ran against (not
-        // the live selector state, which the user may have flipped mid-stream).
-        const cacheKey = buildCacheKey(currentQuery, currentTimeRange, currentMode, request.dataset);
+        // Cache non-empty results — keyed on the dataset, rarity, user, and enclave
+        // the REQUEST ran against (not live state that may flip mid-stream).
+        const cacheKey = buildCacheKey(
+          currentQuery,
+          currentTimeRange,
+          currentMode,
+          request.dataset,
+          streamPrevalenceMax,
+          streamUserId,
+          streamEnclaveSlug,
+        );
         // We need to read the final searchResults via a callback since state may not have flushed yet
         setSearchResults(finalResults => {
-          const cacheEntry: CachedSearchResult = {
+          const cacheEntry: CachedSearchResult<SearchResult> = {
             results: finalResults,
             histogramData: streamedMetadata.histogramData,
             serverFieldStats: null,
@@ -1839,7 +1856,11 @@ export function Search() {
             peakRowsScanned: streamedPeakRowsScanned,
             cachedAt: Date.now(),
           };
-          searchResultCache.set(cacheKey, cacheEntry);
+          if (streamedMetadata.hasWarnings) {
+            deleteSearchResultCache(cacheKey);
+          } else {
+            setSearchResultCache(cacheKey, cacheEntry);
+          }
           return finalResults; // Return unchanged
         });
 
@@ -2046,8 +2067,9 @@ export function Search() {
       // starts from an empty chart so it never shows the previous search's
       // buckets; NAN-3273: a re-run of the same search (only the window moved)
       // keeps showing the last timeline until the replacement lands.
+      const activePrevalenceMax = prevalenceMaxRef.current;
       const runIdentity = searchTimelineIdentity({
-        query: currentQuery, mode: currentMode, dataset: currentDataset, prevalenceMax,
+        query: currentQuery, mode: currentMode, dataset: currentDataset, prevalenceMax: activePrevalenceMax,
       });
       const onScreenIdentity = executedQueryRef.current.trim() === currentQuery.trim()
         ? timelineIdentityRef.current
@@ -2061,7 +2083,7 @@ export function Search() {
       setHistogramData(PENDING_TIMELINE);
       // Only push to history if not restoring from back/forward navigation
       if (!isRestoringFromHistory.current) {
-        updateUrl(currentQuery, currentMode, urlTimeRange(currentTimeRange, runTimeRange), undefined, true, prevalenceMax, currentDataset);
+        updateUrl(currentQuery, currentMode, urlTimeRange(currentTimeRange, runTimeRange), undefined, true, activePrevalenceMax, currentDataset);
       }
       isRestoringFromHistory.current = false; // Reset the flag
       addToSearchHistory({ query: currentQuery, queryMode: currentMode, timeRange: currentTimeRange });
@@ -2098,8 +2120,9 @@ export function Search() {
       // `prevalence_min`, so appending to the end breaks with UNKNOWN_IDENTIFIER
       // in later stages. Rarity is always an event-level filter, so it belongs
       // right after the search expression.
-      if (prevalenceMax < 100 && currentMode === 'piped') {
-        cleanQuery = injectBeforeFirstPipe(cleanQuery, ` | where prevalence_min <= ${prevalenceMax}`);
+      const activePrevalenceMax = prevalenceMaxRef.current;
+      if (activePrevalenceMax < 100 && currentMode === 'piped') {
+        cleanQuery = injectBeforeFirstPipe(cleanQuery, ` | where prevalence_min <= ${activePrevalenceMax}`);
       }
 
       // Use SSE streaming for initial piped searches (live results as ClickHouse returns them)
@@ -2132,12 +2155,7 @@ export function Search() {
 
       const results: SearchResult[] = (response.results || [])
         .filter((r: unknown) => r != null && typeof r === 'object')
-        .map((r: Record<string, unknown>, i: number) => ({
-          id: `result-${offset + i}`,
-          timestamp: parseUTCTimestamp(r?.timestamp as string),
-          source: resultRowSource(r),
-          fields: (r && typeof r === 'object') ? r : {},
-        }));
+        .map((r: Record<string, unknown>, i: number) => mapRowToSearchResult(r, `result-${offset + i}`));
       
       if (append) {
         setSearchResults(prev => [...prev, ...results]);
@@ -2251,10 +2269,19 @@ export function Search() {
         setHistogramData(histData);
       }
 
-      // Cache results for back-navigation (use local vars, not state which is async)
-      const cacheKey = !append ? buildCacheKey(currentQuery, currentTimeRange, currentMode, currentDataset) : null;
+      // Cache non-empty results for back-navigation (use local vars, not state which is async)
+      const cacheKey = !append
+        ? buildCacheKey(
+            currentQuery,
+            currentTimeRange,
+            currentMode,
+            currentDataset,
+            activePrevalenceMax,
+            userIdRef.current,
+          )
+        : null;
       if (cacheKey) {
-        const cacheEntry: CachedSearchResult = {
+        const cacheEntry: CachedSearchResult<SearchResult> = {
           results,
           histogramData: histData,
           serverFieldStats: null,
@@ -2271,13 +2298,10 @@ export function Search() {
           peakRowsScanned: 0,
           cachedAt: Date.now(),
         };
-        searchResultCache.set(cacheKey, cacheEntry);
-        // Evict expired entries if cache grows too large
-        if (searchResultCache.size > 10) {
-          const now = Date.now();
-          for (const [k, v] of searchResultCache) {
-            if (now - v.cachedAt > CACHE_TTL_MS) searchResultCache.delete(k);
-          }
+        if (response.warnings && response.warnings.length > 0) {
+          deleteSearchResultCache(cacheKey);
+        } else {
+          setSearchResultCache(cacheKey, cacheEntry);
         }
       }
 
@@ -2576,14 +2600,18 @@ export function Search() {
       // NAN-2557: superseded while awaiting.
       if (tailEpochRef.current !== epoch) return;
 
-      const mapped: SearchResult[] = polled.rows.map((r, i) => ({
-        // Not `result-N`: tail ids must not collide with the offset-derived
-        // ids of the paged set they sit in front of.
-        id: `tail-${nowMs}-${i}`,
-        timestamp: tailRowTimestamp(r),
-        source: tailRowSource(r),
-        fields: r,
-      }));
+      const mapped: SearchResult[] = polled.rows.map((r, i) => {
+        const ts = tailRowTimestamp(r);
+        return {
+          // Not `result-N`: tail ids must not collide with the offset-derived
+          // ids of the paged set they sit in front of.
+          id: `tail-${nowMs}-${i}`,
+          timestamp: ts,
+          hasEventTimestamp: !Number.isNaN(ts.getTime()) && ts.getTime() > 0,
+          source: tailRowSource(r),
+          fields: r,
+        };
+      });
       const fresh = selectTailRows(mapped, tailSeenKeysRef.current);
       // An incomplete catch-up keeps the cursor so the next tick re-pages the
       // same span (the dedupe drops what is already shown). A page cap moves
@@ -2675,12 +2703,7 @@ export function Search() {
   const jobRowsToResults = useCallback((rows: Record<string, unknown>[], startIndex: number): SearchResult[] =>
     rows
       .filter((r: unknown) => r != null && typeof r === 'object')
-      .map((r: Record<string, unknown>, i: number) => ({
-        id: `result-${startIndex + i}`,
-        timestamp: parseUTCTimestamp(r?.timestamp as string),
-        source: resultRowSource(r),
-        fields: r,
-      })), []);
+      .map((r: Record<string, unknown>, i: number) => mapRowToSearchResult(r, `result-${startIndex + i}`)), []);
 
   const loadMore = useCallback(() => {
     if (isSearching || searchResults.length >= totalCount) return;
@@ -2816,12 +2839,7 @@ export function Search() {
 
       const results: SearchResult[] = (response.results || [])
         .filter((r: unknown) => r != null && typeof r === 'object')
-        .map((r: Record<string, unknown>, i: number) => ({
-          id: `result-${offset + i}`,
-          timestamp: parseUTCTimestamp(r?.timestamp as string),
-          source: resultRowSource(r),
-          fields: (r && typeof r === 'object') ? r : {},
-        }));
+        .map((r: Record<string, unknown>, i: number) => mapRowToSearchResult(r, `result-${offset + i}`));
 
       // The server returned only rows [offset, offset + limit): the view
       // tells the table where this slice starts or page 2+ renders blank.
@@ -2931,7 +2949,7 @@ export function Search() {
       }));
       if (result.session_id) {
         setAiSessionId(result.session_id);
-        sessionStorage.setItem('melod-session-search', result.session_id);
+        sessionStorage.setItem(enclaveStorageKey('melod-session-search'), result.session_id);
       }
       if (result.query) {
         // Mark that AI is setting the query (so onQueryChange doesn't clear AI state)
@@ -3097,7 +3115,7 @@ export function Search() {
   }, [query, queryMode, timeRange, handleSearch]);
 
   // Add filter to query
-  const addToQuery = useCallback((field: string, value: string, exclude: boolean = false) => {
+  const addToQuery = useCallback((field: string, value: string, exclude: boolean = false, eventTimestamp?: Date) => {
     // Check if this is an enriched field (starts with _)
     // These fields are computed at query time and must be filtered with | where
     const isEnrichedField = field.startsWith('_');
@@ -3111,15 +3129,35 @@ export function Search() {
     if (isEnrichedField) {
       // For enriched fields, append a | where clause at the end
       const op = exclude ? '!=' : '=';
-      const formattedValue = isNumeric ? value : `"${nplQuotedBody(value)}"`;
-      const whereClause = `| where ${safeField} ${op} ${formattedValue}`;
-      newQuery = query ? `${query} ${whereClause}` : `* ${whereClause}`;
+      let predicate: string;
+      if (isNumeric) {
+        predicate = `${safeField} ${op} ${value}`;
+      } else if (exclude) {
+        const excluded = nplExactNotEquals(safeField, value);
+        if (excluded === null) {
+          toast.warning('Cannot exclude this value safely: multiline or mixed-quote values over 1024 bytes exceed the exact-match limit.');
+          return;
+        }
+        predicate = excluded;
+      } else {
+        predicate = nplExactEquals(safeField, value);
+      }
+      const whereClause = `| where ${predicate}`;
+      const sep = query && endsWithLineComment(query) ? '\n' : ' ';
+      newQuery = query ? `${query}${sep}${whereClause}` : `* ${whereClause}`;
     } else {
-      // For regular fields, add to the search clause BEFORE pipe commands
-      const op = exclude ? '!=' : '=';
-      // NAN-2184: double backslashes and strip `"` — nPL has no `\"` escape.
-      const escapedValue = nplQuotedBody(value);
-      const newFilter = `${safeField}${op}"${escapedValue}"`;
+      // For regular fields, add an exact filter BEFORE pipe commands.
+      let newFilter: string;
+      if (exclude) {
+        const excluded = nplExactNotEquals(safeField, value);
+        if (excluded === null) {
+          toast.warning('Cannot exclude this value safely: multiline or mixed-quote values over 1024 bytes exceed the exact-match limit.');
+          return;
+        }
+        newFilter = excluded;
+      } else {
+        newFilter = nplExactEquals(safeField, value);
+      }
 
       if (!query) {
         newQuery = newFilter;
@@ -3128,16 +3166,38 @@ export function Search() {
         const baseSearch = getBaseSearch(query);
         const pipeCommands = getPipeCommands(query);
 
-        // Add filter to base search, then re-append pipe commands
-        const newBaseSearch = baseSearch ? `${baseSearch} ${newFilter}` : newFilter;
+        // Wrap baseSearch in (...) when it carries top-level unquoted OR so
+        // the new filter ANDs with the whole disjunction rather than only one arm.
+        const newBaseSearch = appendBaseSearchFilter(baseSearch, newFilter);
         newQuery = pipeCommands ? `${newBaseSearch} ${pipeCommands}` : newBaseSearch;
       }
     }
 
+    // RC3 P1-4: pin active relative run bounds (only when runScopeRef matches
+    // the current picker range) and expand to include the clicked row's explicit
+    // timestamp if needed so the inspected event cannot slide off the left edge.
+    const activeRunRange =
+      runScopeRef.current && sameTimeRangeValue(runScopeRef.current.timeRange, timeRange)
+        ? runScopeRef.current.range
+        : null;
+    const effectiveTimeRange = resolveClickToFilterTimeRange(
+      timeRange,
+      activeRunRange,
+      eventTimestamp,
+    );
+    if (effectiveTimeRange !== timeRange) {
+      prevTimeRangeRef.current = effectiveTimeRange;
+      setTimeRange(effectiveTimeRange);
+      if (tailActive && !tailFollowsRange(effectiveTimeRange, Date.now(), tailInterval)) {
+        setTailActive(false);
+        setTailStoppedForRange(true);
+      }
+    }
+
     setQuery(newQuery);
-    // Pass newQuery directly to handleSearch since setState is async
-    handleSearch(1, false, newQuery, queryMode, timeRange);
-  }, [query, queryMode, timeRange, handleSearch]);
+    // Pass newQuery & effectiveTimeRange directly to handleSearch since setState is async
+    handleSearch(1, false, newQuery, queryMode, effectiveTimeRange);
+  }, [query, queryMode, timeRange, tailActive, tailInterval, handleSearch]);
 
   // Drilldown from stats results - builds a new query from the grouping field values
   const handleDrilldown = useCallback((filters: Record<string, unknown>) => {
@@ -3190,10 +3250,8 @@ export function Search() {
       .filter(([field, value]) => value !== null && value !== undefined && !excludeFromDrilldown.has(field))
       .map(([field, value]) => {
         const strValue = typeof value === 'string' ? value : String(value);
-        // NAN-2184: double backslashes and strip `"` — nPL has no `\"` escape.
-        const escapedValue = nplQuotedBody(strValue);
         const queryField = vendorFieldQueryName(field, { knownSchemaFields, isOcsf });
-        return `${nplFilterFieldRef(queryField)}="${escapedValue}"`;
+        return nplExactEquals(nplFilterFieldRef(queryField), strValue);
       });
 
     // Add identity clause if present (from asset view drilldown)
@@ -3219,7 +3277,7 @@ export function Search() {
         new RegExp(`(^|[\\s(])${escapeRegExp(clause)}($|[\\s)])`).test(newQuery);
       const newClauses = filterClauses.filter((c) => !baseHasClause(c));
       if (newClauses.length > 0) {
-        newQuery = newQuery ? `${newQuery} ${newClauses.join(' ')}` : newClauses.join(' ');
+        newQuery = appendBaseSearchFilter(newQuery, newClauses.join(' '));
       }
     }
     
@@ -3228,22 +3286,36 @@ export function Search() {
     // AND bind only to the last term — otherwise the drill returns the same set.
     if (rawClause) {
       const base = newQuery.trim();
-      newQuery = base ? `(${base}) AND ${rawClause}` : rawClause;
+      if (!base) {
+        newQuery = rawClause;
+      } else {
+        newQuery = endsWithLineComment(base)
+          ? `(${base}\n) AND ${rawClause}`
+          : `(${base}) AND ${rawClause}`;
+      }
     }
 
     // Append table command if present (from asset view "Search as table")
     if (tableCommand) {
-      newQuery = `${newQuery} ${tableCommand}`;
+      const sep = endsWithLineComment(newQuery) ? '\n' : ' ';
+      newQuery = `${newQuery}${sep}${tableCommand}`;
     }
 
     // Update query and force re-search
     setQuery(newQuery);
     setQueryMode('piped');
     // Narrow the time picker to the bucket window when drilling from the
-    // timeline (NAN-1050). The user sees their narrowed range and can widen
-    // back out from the time picker.
-    if (overrideTimeRange) {
-      setTimeRange(overrideTimeRange);
+    // timeline (NAN-1050), or pin the active relative run window so drilled
+    // rows don't drift out of a rolling preset (RC3 P1-4).
+    const activeDrillRunRange =
+      runScopeRef.current && sameTimeRangeValue(runScopeRef.current.timeRange, timeRange)
+        ? runScopeRef.current.range
+        : null;
+    const effectiveDrillRange =
+      overrideTimeRange ?? resolveClickToFilterTimeRange(timeRange, activeDrillRunRange);
+    if (effectiveDrillRange !== timeRange) {
+      prevTimeRangeRef.current = effectiveDrillRange;
+      setTimeRange(effectiveDrillRange);
     }
     const isAggregate = checkIfAggregateQuery(newQuery);
     setIsAggregateQuery(isAggregate);
@@ -3266,10 +3338,10 @@ export function Search() {
         setIsSearching(true);
         // Don't clear histogram here - keep showing previous data while loading
 
-        // Effective range for this drilldown — the override wins over the
-        // (just-updated) state because React state updates are async and we
-        // need the bucket window in this synchronous closure.
-        const effectiveTimeRange = overrideTimeRange ?? timeRange;
+        // Effective range for this drilldown — the override/pinned range wins over
+        // the (just-updated) state because React state updates are async and we
+        // need the exact window in this synchronous closure.
+        const effectiveTimeRange = effectiveDrillRange;
 
         // NAN-3299: resolve the window once; the URL carries the same bounds.
         const drilldownTimeRange = beginRunScope(effectiveTimeRange);
@@ -3297,12 +3369,7 @@ export function Search() {
           
           const results: SearchResult[] = (response.results || [])
             .filter((r: unknown) => r != null && typeof r === 'object')
-            .map((r: Record<string, unknown>, i: number) => ({
-              id: `result-${i}`,
-              timestamp: parseUTCTimestamp(r?.timestamp as string),
-              source: resultRowSource(r),
-              fields: (r && typeof r === 'object') ? r : {},
-            }));
+            .map((r: Record<string, unknown>, i: number) => mapRowToSearchResult(r, `result-${i}`));
           
           setSearchResults(results);
           // NAN-6140: row expansion / Rarity follow the dataset these rows came from.
@@ -3369,7 +3436,7 @@ export function Search() {
   schemaFieldsRef.current = schemaFields;
   const handleTimelineToggleCollapsed = useCallback(() => setTimelineCollapsed(c => !c), []);
   const handleTimelineChartTypeChange = useCallback((type: 'bar' | 'line' | 'area') => {
-    localStorage.setItem('nanosiem-chart-type', type);
+    localStorage.setItem(enclaveStorageKey('nanosiem-chart-type'), type);
     setChartType(type);
   }, []);
   const handleTimelineArtifactFilter = useCallback(
@@ -3409,28 +3476,21 @@ export function Search() {
     });
   }, []);
 
-  // Timeline zoom functions
+  // Timeline zoom functions — compute from the active runScopeRef / resolved
+  // timeRange instead of falling back to a hardcoded 24h window (RC3 P1-4).
   const handleZoomIn = useCallback(() => {
-    const currentStart = timeRange.type === 'custom' && timeRange.start ? timeRange.start.getTime() : Date.now() - 24 * 60 * 60 * 1000;
-    const currentEnd = timeRange.type === 'custom' && timeRange.end ? timeRange.end.getTime() : Date.now();
-    const duration = currentEnd - currentStart;
-    const center = currentStart + duration / 2;
-    const newDuration = duration / 2;
-    setTimeRange({ type: 'custom', start: new Date(center - newDuration / 2), end: new Date(center + newDuration / 2) });
+    const activeBounds = resolveRunTimeRange(runScopeRef.current, timeRange);
+    const zoomed = computeZoomedTimeRange('in', activeBounds);
+    if (!zoomed) return;
+    setTimeRange(zoomed);
     setShortUrlId(null);
   }, [timeRange]);
 
   const handleZoomOut = useCallback(() => {
-    const currentStart = timeRange.type === 'custom' && timeRange.start ? timeRange.start.getTime() : Date.now() - 24 * 60 * 60 * 1000;
-    const currentEnd = timeRange.type === 'custom' && timeRange.end ? timeRange.end.getTime() : Date.now();
-    const duration = currentEnd - currentStart;
-    const center = currentStart + duration / 2;
-    const newDuration = duration * 2;
-    setTimeRange({
-      type: 'custom',
-      start: new Date(Math.max(center - newDuration / 2, Date.now() - 365 * 24 * 60 * 60 * 1000)),
-      end: new Date(Math.min(center + newDuration / 2, Date.now()))
-    });
+    const activeBounds = resolveRunTimeRange(runScopeRef.current, timeRange);
+    const zoomed = computeZoomedTimeRange('out', activeBounds);
+    if (!zoomed) return;
+    setTimeRange(zoomed);
     setShortUrlId(null);
   }, [timeRange]);
 
@@ -3965,6 +4025,12 @@ export function Search() {
     const historyTimeRange: TimeRangeValue = readTimeRangeParams(searchParams)
       ?? { type: 'preset', preset: 'Last hour' };
     
+    const rawUrlPrevalence = searchParams.get('prevalence');
+    const parsedUrlPrevalence = rawUrlPrevalence ? parseInt(rawUrlPrevalence, 10) : 100;
+    const historyPrevalenceMax = Number.isFinite(parsedUrlPrevalence)
+      ? Math.max(0, Math.min(100, parsedUrlPrevalence))
+      : 100;
+
     // Normalize mode (only 'sql' selects SQL; everything else normalizes to 'piped')
     const normalizedMode = parseQueryMode(currentUrlMode);
     
@@ -3973,9 +4039,10 @@ export function Search() {
     const modeChanged = normalizedMode !== queryMode;
     const timeChanged = JSON.stringify(historyTimeRange) !== JSON.stringify(timeRange);
     const datasetChanged = urlDataset !== dataset;
+    const prevalenceChanged = historyPrevalenceMax !== prevalenceMax;
 
     // Always restore state from URL if there's a meaningful change, regardless of hasSearched
-    if (queryChanged || modeChanged || timeChanged || datasetChanged) {
+    if (queryChanged || modeChanged || timeChanged || datasetChanged || prevalenceChanged) {
       // URL changed from back/forward - restore state and re-search
       // Set flag BEFORE updating state to prevent timeRange effect from also triggering
       isRestoringFromHistory.current = true;
@@ -3985,6 +4052,9 @@ export function Search() {
       setQueryMode(normalizedMode);
       setTimeRange(historyTimeRange);
       setDataset(urlDataset);
+      prevPrevalenceRef.current = historyPrevalenceMax;
+      prevalenceMaxRef.current = historyPrevalenceMax;
+      setPrevalenceMax(historyPrevalenceMax);
       
       // Show fields panel if there's a query
       if (currentUrlQuery.trim()) {
@@ -4017,13 +4087,23 @@ export function Search() {
         }, 50);
       } else if (currentUrlQuery.trim() && currentUrlMode !== 'natural') {
         // If there's a query in the URL, check cache first, then fall back to search
-        const cacheKey = buildCacheKey(currentUrlQuery, historyTimeRange, normalizedMode, urlDataset);
+        const cacheKey = buildCacheKey(
+          currentUrlQuery,
+          historyTimeRange,
+          normalizedMode,
+          urlDataset,
+          historyPrevalenceMax,
+          userIdRef.current,
+        );
         // NAN-3884: a relative range in the URL (`time=Last 7 days`) means
         // "re-resolve against now", so back-nav re-runs it, as it did when
         // the URL always carried fixed bounds. Only a fixed window restores
         // from cache.
-        const cached = historyTimeRange.type === 'custom' ? searchResultCache.get(cacheKey) : undefined;
-        if (cached && (Date.now() - cached.cachedAt) < CACHE_TTL_MS) {
+        const cached =
+          historyTimeRange.type === 'custom'
+            ? getSearchResultCache<SearchResult>(cacheKey)
+            : undefined;
+        if (cached) {
           // NAN-3884: the restored rows' window is this URL's, so the meta row
           // and later pages read these bounds, not the previous run's.
           const restoredScope: SearchRunScope = { timeRange: historyTimeRange, range: toApiTimeRange(historyTimeRange) };
@@ -4062,7 +4142,6 @@ export function Search() {
           // Cache miss or expired — re-fetch. Pass the URL dataset explicitly:
           // the setDataset above hasn't re-rendered into the handleSearch
           // closure this timeout captured (NAN-1825).
-          if (cached) searchResultCache.delete(cacheKey);
           setTimeout(() => {
             handleSearch(1, false, currentUrlQuery, normalizedMode, historyTimeRange, true, urlDataset); // NAN-1602: URL-restore miss (passive) → use cache + badge
           }, 50);
@@ -4095,7 +4174,7 @@ export function Search() {
         }, 50);
       }
     }
-  }, [searchParams, query, queryMode, timeRange, dataset, handleSearch]);
+  }, [searchParams, query, queryMode, timeRange, dataset, prevalenceMax, handleSearch]);
 
   useEffect(() => {
     // Trigger search when time range changes (both custom and preset)

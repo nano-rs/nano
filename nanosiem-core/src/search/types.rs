@@ -1600,7 +1600,7 @@ pub struct RetroResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial: Option<bool>,
     /// Structured warnings (e.g. `RETRO_INDICATOR_SOURCE_UNAVAILABLE`,
-    /// `RETRO_INDICATORS_TRUNCATED`, `RETRO_SCAN_TRUNCATED`).
+    /// `RETRO_INDICATOR_SOURCE_EMPTY`, `RETRO_INDICATORS_TRUNCATED`, `RETRO_SCAN_TRUNCATED`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<QueryWarningOutput>>,
 }

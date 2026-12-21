@@ -24,6 +24,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { enclaveStorageKey } from '@/lib/enclave-isolation';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -3285,7 +3286,7 @@ function LogSourceAiPanel({
   const [fetchingSamples, setFetchingSamples] = useState(false);
   const [autoSampleCount, setAutoSampleCount] = useState(0);
   const autoSamplesRef = useRef<{ parserId: string; sourceType: string; samples: string[] } | null>(null);
-  const storageKey = `melod-session-${mode}-${parserId}`;
+  const storageKey = enclaveStorageKey(`melod-session-${mode}-${parserId}`);
   const [sessionId, setSessionId] = useState<string | undefined>(
     () => localStorage.getItem(storageKey) ?? undefined,
   );
