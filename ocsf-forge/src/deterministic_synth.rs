@@ -19517,4 +19517,71 @@ mod tests {
             "metadata.event_code must pick top-level type over actor.type: {o_auth}"
         );
     }
+
+    #[test]
+    fn linux_auditd_nested_msg_kv_passes_all_five_gates_and_maps_acct_and_addr() {
+        let samples = vec![
+            r#"type=USER_AUTH msg=audit(1797897001.112:41001): pid=1482 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_t:s0-s0:c0.c1023 msg='op=PAM:authentication grantors=? acct="root" exe="/usr/sbin/sshd" hostname=185.220.101.47 addr=185.220.101.47 terminal=ssh res=failed'"#.to_string(),
+            r#"type=USER_AUTH msg=audit(1797897015.442:41002): pid=1489 uid=0 auid=4294967295 ses=4294967295 subj=system_u:system_r:sshd_t:s0-s0:c0.c1023 msg='op=PAM:authentication grantors=pam_unix acct="deploy" exe="/usr/sbin/sshd" hostname=10.20.4.55 addr=10.20.4.55 terminal=ssh res=success' UID="root" AUID="unset""#.to_string(),
+            r#"type=USER_LOGIN msg=audit(1797897016.204:41003): pid=1489 uid=0 auid=1000 ses=14 msg='op=login acct="deploy" exe="/usr/sbin/sshd" hostname=10.20.4.55 addr=10.20.4.55 terminal=/dev/pts/0 res=success'"#.to_string(),
+            r#"type=USER_ACCT msg=audit(1797897015.610:41004): pid=1489 uid=0 auid=4294967295 ses=4294967295 msg='op=PAM:accounting grantors=pam_unix acct="deploy" exe="/usr/sbin/sshd" hostname=10.20.4.55 addr=10.20.4.55 terminal=ssh res=success'"#.to_string(),
+            r#"type=USER_AUTH msg=audit(1797897022.881:41005): pid=1512 uid=0 auid=4294967295 ses=4294967295 msg='op=PAM:authentication grantors=? acct="admin" exe="/usr/sbin/sshd" hostname=198.51.100.24 addr=198.51.100.24 terminal=ssh res=failed'"#.to_string(),
+        ];
+        let profile = crate::profiler::profile_samples(&samples);
+        let ir = synthesize_ir_deterministic(&profile, Some("linux_audit"), None, &[])
+            .expect("synth linux auditd IR");
+        let vrl = compile_ir_to_vrl(&ir).expect("compile linux auditd IR");
+        let rep = crate::verifier::verify_parser(&profile, &ir, &vrl, &samples);
+        assert!(
+            rep.passed,
+            "Linux auditd nested msg='...' must pass all 5 Gates (errors: {:?})",
+            rep.errors
+        );
+        let prog = CompiledVrl::compile(&vrl);
+        let failed = prog.run(&samples[0]);
+        let enriched = prog.run(&samples[1]);
+        assert_eq!(failed["class_uid"], 3002, "USER_AUTH -> Authentication (3002): {failed}");
+        assert_eq!(
+            failed["user"]["name"].as_str().or_else(|| failed["actor"]["user"]["name"].as_str()),
+            Some("root"),
+            "nested msg='... acct=\"root\" ...' must map to user.name: {failed}"
+        );
+        assert_eq!(
+            failed["src_endpoint"]["ip"].as_str(),
+            Some("185.220.101.47"),
+            "nested msg='... addr=185.220.101.47 ...' must map to src_endpoint.ip: {failed}"
+        );
+        assert_eq!(
+            enriched["user"]["name"].as_str().or_else(|| enriched["actor"]["user"]["name"].as_str()),
+            Some("deploy"),
+            "ENRICHED auditd record must still unwrap nested acct=\"deploy\": {enriched}"
+        );
+        assert_eq!(
+            enriched["src_endpoint"]["ip"].as_str(),
+            Some("10.20.4.55"),
+            "ENRICHED auditd record must map addr=10.20.4.55: {enriched}"
+        );
+
+        // Mixed real-world Linux auditd stream (USER_AUTH + USER_LOGIN + USER_CMD + ADD_USER + SYSCALL + EXECVE + PATH)
+        let mixed_samples = vec![
+            samples[0].clone(),
+            samples[1].clone(),
+            samples[2].clone(),
+            r#"type=USER_CMD msg=audit(1797897125.712:41010): pid=3812 uid=1000 auid=1000 ses=14 subj=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 msg='cwd="/home/deploy" cmd=2F7573722F62696E2F636174202F6574632F736861646F77 exe="/usr/bin/sudo" terminal=pts0 res=success'"#.to_string(),
+            r#"type=ADD_USER msg=audit(1797897210.445:41016): pid=3905 uid=0 auid=1000 ses=14 msg='op=add-user id=1099 acct="backdoor" exe="/usr/sbin/useradd" hostname=web-prod-01 addr=? terminal=pts/0 res=success'"#.to_string(),
+            r#"type=SYSCALL msg=audit(1797897125.701:41009): arch=c000003e syscall=59 success=yes exit=0 a0=55b2c1a0f120 a1=55b2c1a0f150 a2=55b2c1a0f190 a3=8 items=2 ppid=3810 pid=3812 auid=1000 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=pts0 ses=14 comm="sudo" exe="/usr/bin/sudo" key="priv_esc""#.to_string(),
+            r#"type=EXECVE msg=audit(1797897125.701:41009): argc=2 a0="cat" a1="/etc/shadow""#.to_string(),
+            r#"type=PATH msg=audit(1797897125.701:41009): item=0 name="/etc/shadow" inode=262148 dev=fc:01 mode=0100640 ouid=0 ogid=42 rdev=00:00 nametype=NORMAL"#.to_string(),
+        ];
+        let mixed_profile = crate::profiler::profile_samples(&mixed_samples);
+        let mixed_ir = synthesize_ir_deterministic(&mixed_profile, Some("linux_audit"), None, &[])
+            .expect("synth mixed linux auditd IR");
+        let mixed_vrl = compile_ir_to_vrl(&mixed_ir).expect("compile mixed linux auditd IR");
+        let mixed_rep = crate::verifier::verify_parser(&mixed_profile, &mixed_ir, &mixed_vrl, &mixed_samples);
+        assert!(
+            mixed_rep.passed,
+            "Mixed Linux auditd batch must pass all 5 Gates (errors: {:?})",
+            mixed_rep.errors
+        );
+    }
 }

@@ -2334,17 +2334,6 @@ impl RegistrySnapshot {
                 aliases.push(stem_lc);
             }
         }
-        // Common log-blaster aliases
-        if name_key == "apache_ocsf" {
-            for extra in ["apache_http_server", "apache_combined"] {
-                if !aliases.iter().any(|a| a == extra) {
-                    aliases.push(extra.to_string());
-                }
-            }
-        } else if name_key == "windows_sysmon_ocsf" && !aliases.iter().any(|a| a == "sysmon") {
-            aliases.push("sysmon".to_string());
-        }
-
         for alias in aliases {
             let bucket = self.by_match.entry(alias).or_default();
             if let Some(existing) = bucket
@@ -4466,20 +4455,12 @@ impl ParserRegistry {
 
         // 2. Route via direct-OCSF pipeline override, explicit source_hint (tenant-isolated),
         //    or 3. Auto-fingerprint / promoted binding (checking tenant pipelines FIRST!).
-        let mut matched_via_hint = false;
         let (direct_ocsf_seed, parser): (Option<Map<String, JsonValue>>, Option<&Arc<CompiledParser>>) =
             if let Some((pipe, seed_obj)) = direct_ocsf_override {
-                matched_via_hint = true;
                 (Some(seed_obj), Some(pipe))
             } else {
                 let p = clean_hint
-                    .and_then(|hint| {
-                        let found = snap.resolve_hint_for_tenant(tenant_id, hint, &effective_raw);
-                        if found.is_some() {
-                            matched_via_hint = true;
-                        }
-                        found
-                    })
+                    .and_then(|hint| snap.resolve_hint_for_tenant(tenant_id, hint, &effective_raw))
                     .or_else(|| {
                         if let Some(cls) = classify_raw(&effective_raw) {
                             let cls_key = cls.parser_name.to_ascii_lowercase();
@@ -4620,21 +4601,8 @@ impl ParserRegistry {
         // directly into redacted pipeline-failure quarantine without running VRL or falling open.
         if compiled.info.pipeline_load_failed {
             self.vrl_error_events.fetch_add(1, Ordering::Relaxed);
-            let custom_hint = (!matched_via_hint)
-                .then_some(clean_hint)
-                .flatten()
-                .filter(|h| !is_generic_source_hint(h));
-            let canonical = canonical_log_source_slug(
-                &compiled.info.name,
-                &compiled.info.match_values,
-                None,
-                custom_hint,
-            );
-            let stid = if let Some(hint) = custom_hint {
-                snap.resolve_pinned_id_readonly(&hint.to_ascii_lowercase())
-            } else {
-                compiled.info.source_type_id
-            };
+            let (canonical, stid) =
+                resolve_canonical_source_identity(&snap, compiled, clean_hint, None);
             return PipelineParseOutcome::Record(self.emit_pipeline_failure_quarantine(
                 Some(canonical.as_str()),
                 stid,
@@ -4663,21 +4631,8 @@ impl ParserRegistry {
         let breaker_now_ms = monotonic_ms();
         if slow_threshold.is_some() && compiled.vrl_guard.is_open(breaker_now_ms) {
             self.vrl_breaker_skipped_events.fetch_add(1, Ordering::Relaxed);
-            let custom_hint = (!matched_via_hint)
-                .then_some(clean_hint)
-                .flatten()
-                .filter(|h| !is_generic_source_hint(h));
-            let canonical = canonical_log_source_slug(
-                &compiled.info.name,
-                &compiled.info.match_values,
-                None,
-                custom_hint,
-            );
-            let stid = if let Some(hint) = custom_hint {
-                snap.resolve_pinned_id_readonly(&hint.to_ascii_lowercase())
-            } else {
-                compiled.info.source_type_id
-            };
+            let (canonical, stid) =
+                resolve_canonical_source_identity(&snap, compiled, clean_hint, None);
             if compiled.info.is_pipeline {
                 return PipelineParseOutcome::Record(self.emit_pipeline_failure_quarantine(
                     Some(canonical.as_str()),
@@ -4747,21 +4702,8 @@ impl ParserRegistry {
             }
             Ok(payload) if !payload.is_object() => {
                 self.vrl_error_events.fetch_add(1, Ordering::Relaxed);
-                let custom_hint = (!matched_via_hint)
-                    .then_some(clean_hint)
-                    .flatten()
-                    .filter(|h| !is_generic_source_hint(h));
-                let err_canonical = canonical_log_source_slug(
-                    &compiled.info.name,
-                    &compiled.info.match_values,
-                    None,
-                    custom_hint,
-                );
-                let err_stid = if let Some(hint) = custom_hint {
-                    snap.resolve_pinned_id_readonly(&hint.to_ascii_lowercase())
-                } else {
-                    compiled.info.source_type_id
-                };
+                let (err_canonical, err_stid) =
+                    resolve_canonical_source_identity(&snap, compiled, clean_hint, None);
                 if compiled.info.is_pipeline {
                     return PipelineParseOutcome::Record(self.emit_pipeline_failure_quarantine(
                         Some(err_canonical.as_str()),
@@ -4853,30 +4795,21 @@ impl ParserRegistry {
                     self.enforce_clock_skew(&mut payload, raw_event_time_ms, ingest_time_ms, policy);
                 let ocsf_version = extract_ocsf_version(&payload, compiled.ocsf_version);
                 // Unify `record.source_type` and `payload["metadata"]["log_source"]` onto a
-                // single canonical log source slug (zero `_ocsf` divergence!), while preserving
-                // custom non-generic caller hints (`e81101b1d5`) and deterministic RBAC IDs.
-                let custom_hint = (!matched_via_hint)
-                    .then_some(clean_hint)
-                    .flatten()
-                    .filter(|h| !is_generic_source_hint(h));
+                // single canonical log source slug (zero `_ocsf` divergence!), while always
+                // preserving explicit non-generic caller route keys (including multi-alias
+                // built-in hints like `okta_system_log` or `zeek_dns`) and deterministic RBAC IDs.
                 let vrl_log_source = payload
                     .get("metadata")
                     .and_then(|m| m.get("log_source"))
                     .and_then(JsonValue::as_str)
                     .map(str::to_owned);
-                let canonical_slug = canonical_log_source_slug(
-                    &compiled.info.name,
-                    &compiled.info.match_values,
+                let (record_source_type, record_source_type_id) = resolve_canonical_source_identity(
+                    &snap,
+                    compiled,
+                    clean_hint,
                     vrl_log_source.as_deref(),
-                    custom_hint,
                 );
-                set_metadata_log_source(&mut payload, &canonical_slug);
-                let record_source_type_id = if let Some(hint) = custom_hint {
-                    snap.resolve_pinned_id_readonly(&hint.to_ascii_lowercase())
-                } else {
-                    compiled.info.source_type_id
-                };
-                let record_source_type = canonical_slug;
+                set_metadata_log_source(&mut payload, &record_source_type);
 
                 let id = mint_uuidv8(event_time_ms, class_uid, shard_id, next_rand62());
                 unify_metadata_uid(&mut payload, &id, &effective_raw, direct_ocsf_seed.is_none());
@@ -4897,21 +4830,8 @@ impl ParserRegistry {
             }
             Err(err) => {
                 self.vrl_error_events.fetch_add(1, Ordering::Relaxed);
-                let custom_hint = (!matched_via_hint)
-                    .then_some(clean_hint)
-                    .flatten()
-                    .filter(|h| !is_generic_source_hint(h));
-                let err_canonical = canonical_log_source_slug(
-                    &compiled.info.name,
-                    &compiled.info.match_values,
-                    None,
-                    custom_hint,
-                );
-                let err_stid = if let Some(hint) = custom_hint {
-                    snap.resolve_pinned_id_readonly(&hint.to_ascii_lowercase())
-                } else {
-                    compiled.info.source_type_id
-                };
+                let (err_canonical, err_stid) =
+                    resolve_canonical_source_identity(&snap, compiled, clean_hint, None);
                 // P1-1: For tenant pipelines, NEVER write unredacted raw content, parsed JSON
                 // fields, VRL error messages (which may echo event values), or drift/quarantine
                 // samples when a pipeline fails (protects opt-in redact/mask pipelines).
@@ -5528,6 +5448,10 @@ impl ParserRegistry {
                     if !p.info.parser_revision.is_empty() {
                         out.insert(stid, p.info.parser_revision.clone());
                     }
+                }
+            } else if let Some(p) = snap.resolve_hint_for_tenant(eff_tid, &rec.source_type, "") {
+                if !p.info.parser_revision.is_empty() {
+                    out.insert(stid, p.info.parser_revision.clone());
                 }
             }
         }
@@ -6807,7 +6731,9 @@ pub fn canonical_log_source_slug(
 ) -> String {
     let parser_trimmed = parser_name.trim();
 
-    // 1. Non-generic custom explicit hint (existing `e81101b1d5` rule).
+    // 1. Non-generic custom explicit hint (preserving custom route keys & multi-alias
+    //    match_values like `okta_system_log` / `zeek_dns`, while normalizing legacy
+    //    `*_ocsf` parser names like `windows_sysmon_ocsf` -> `windows_sysmon`).
     if let Some(hint) = explicit_hint.map(str::trim).filter(|h| !h.is_empty()) {
         if !is_generic_source_hint(hint) {
             if hint.eq_ignore_ascii_case(parser_trimmed) {
@@ -6819,6 +6745,7 @@ pub fn canonical_log_source_slug(
                     {
                         return matched.to_string();
                     }
+                    return stripped.to_string();
                 }
             }
             return hint.to_string();
@@ -6863,6 +6790,34 @@ pub fn canonical_log_source_slug(
     strip_ocsf_suffix_ci(parser_trimmed)
         .unwrap_or(parser_trimmed)
         .to_string()
+}
+
+/// Resolve `(canonical_source_type, source_type_id)` for a record handled by `compiled`.
+///
+/// Preserves explicit non-generic caller route keys (e.g. `"sysmon"`, `"okta_system_log"`,
+/// `"zeek_dns"`) so connect-status, Search (`metadata.log_source`), and source-scoped RBAC
+/// never lose events behind a built-in parser's primary slug, while still normalizing
+/// literal legacy `*_ocsf` parser names (e.g. `"windows_sysmon_ocsf"` -> `"windows_sysmon"`).
+fn resolve_canonical_source_identity(
+    snap: &RegistrySnapshot,
+    compiled: &CompiledParser,
+    clean_hint: Option<&str>,
+    vrl_log_source: Option<&str>,
+) -> (String, u16) {
+    let explicit_hint = clean_hint.filter(|h| !is_generic_source_hint(h));
+    let canonical_slug = canonical_log_source_slug(
+        &compiled.info.name,
+        &compiled.info.match_values,
+        vrl_log_source,
+        explicit_hint,
+    );
+    let source_type_id = match explicit_hint {
+        Some(_) if !canonical_slug.eq_ignore_ascii_case(compiled.info.primary_source_type()) => {
+            snap.resolve_pinned_id_readonly(&canonical_slug.to_ascii_lowercase())
+        }
+        _ => compiled.info.source_type_id,
+    };
+    (canonical_slug, source_type_id)
 }
 
 fn set_metadata_log_source(payload: &mut JsonValue, log_source: &str) {
@@ -8217,5 +8172,141 @@ parser_vrl: |
         assert_eq!(rec.payload["unmapped"]["tenant_tag"], "prod-us");
         assert_eq!(rec.payload["unmapped"]["result"], "ok");
         assert!(rec.payload.get("tenant_tag").is_none());
+    }
+
+    #[test]
+    fn explicit_route_keys_and_aliases_are_preserved_and_log_blaster_shims_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysmon_dir = tmp.path().join("windows_sysmon");
+        let apache_dir = tmp.path().join("apache");
+        let okta_dir = tmp.path().join("okta");
+        std::fs::create_dir_all(&sysmon_dir).unwrap();
+        std::fs::create_dir_all(&apache_dir).unwrap();
+        std::fs::create_dir_all(&okta_dir).unwrap();
+
+        std::fs::write(
+            sysmon_dir.join("parser.yaml"),
+            r#"
+name: windows_sysmon_ocsf
+ocsf_version: "1.10.0"
+match_values:
+  - windows_sysmon
+parser_vrl: |
+  p = parse_json!(.message)
+  . = {
+    "class_uid": 1007,
+    "category_uid": 1,
+    "activity_id": 1,
+    "type_uid": 100701,
+    "time": 1797900000000,
+    "message": to_string(p.event_id) ?? "sysmon",
+    "metadata": { "version": "1.10.0", "log_source": "windows_sysmon" }
+  }
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            apache_dir.join("parser.yaml"),
+            r#"
+name: apache_ocsf
+ocsf_version: "1.10.0"
+match_values:
+  - apache_access
+parser_vrl: |
+  . = {
+    "class_uid": 4002,
+    "category_uid": 4,
+    "activity_id": 1,
+    "type_uid": 400201,
+    "time": 1797900000000,
+    "metadata": { "version": "1.10.0", "log_source": "apache_access" }
+  }
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            okta_dir.join("parser.yaml"),
+            r#"
+name: okta_ocsf
+ocsf_version: "1.10.0"
+match_values:
+  - okta
+  - okta_system_log
+parser_vrl: |
+  p = parse_json!(.message)
+  . = {
+    "class_uid": 3002,
+    "category_uid": 3,
+    "activity_id": 1,
+    "type_uid": 300201,
+    "time": 1797900000000,
+    "message": to_string(p.eventType) ?? "okta",
+    "metadata": { "version": "1.10.0", "log_source": "okta" }
+  }
+"#,
+        )
+        .unwrap();
+
+        let (reg, rep) = ParserRegistry::load_from_dir(tmp.path()).unwrap();
+        assert_eq!(rep.compiled_ok, 3);
+        let now_ms = 1_797_900_000_000i64;
+
+        // 1. Removed log-blaster shims MUST NOT bind by alias on non-matching payloads.
+        for removed in ["sysmon", "apache_http_server", "apache_combined"] {
+            assert!(
+                reg.get_parser_info(removed).is_none(),
+                "log-blaster shim `{removed}` must not be registered in parser registry"
+            );
+            let rec = reg.parse_raw(Some(removed), r#"{"message":"hello from curl"}"#, now_ms, 0);
+            assert_eq!(
+                rec.class_uid, 0,
+                "unrecognized payload with hint `{removed}` must quarantine (class 0), not hijack built-in parser"
+            );
+            assert_eq!(rec.source_type, removed);
+            assert_eq!(rec.payload["metadata"]["log_source"].as_str(), Some(removed));
+        }
+
+        // 2. Real Sysmon JSON sent under custom route key `sysmon` auto-fingerprints to
+        //    `windows_sysmon_ocsf` while preserving `source_type = "sysmon"` & `metadata.log_source = "sysmon"`.
+        let sysmon_json = r#"{"channel":"Microsoft-Windows-Sysmon/Operational","provider_name":"Microsoft-Windows-Sysmon","event_id":1,"event_data":{"Image":"C:\\Windows\\System32\\cmd.exe","ProcessGuid":"{1234}"}}"#;
+        let rec_sysmon = reg.parse_raw(Some("sysmon"), sysmon_json, now_ms, 0);
+        assert_eq!(rec_sysmon.class_uid, 1007);
+        assert_eq!(rec_sysmon.source_type, "sysmon");
+        assert_eq!(rec_sysmon.payload["metadata"]["log_source"].as_str(), Some("sysmon"));
+
+        // 3. Multi-alias built-in parser (`okta_ocsf` with `match_values: [okta, okta_system_log]`)
+        //    MUST preserve caller's bound `okta_system_log` route key instead of clobbering it to `okta`.
+        let rec_okta_alias = reg.parse_raw(
+            Some("okta_system_log"),
+            r#"{"eventType":"user.session.start"}"#,
+            now_ms,
+            0,
+        );
+        assert_eq!(rec_okta_alias.class_uid, 3002);
+        assert_eq!(rec_okta_alias.source_type, "okta_system_log");
+        assert_eq!(
+            rec_okta_alias.payload["metadata"]["log_source"].as_str(),
+            Some("okta_system_log")
+        );
+        let okta_info = reg.get_parser_info("okta_ocsf").unwrap();
+        let rev_map = reg.parser_revisions_for_records("default", std::slice::from_ref(&rec_okta_alias));
+        assert_eq!(
+            rev_map.get(&rec_okta_alias.source_type_id),
+            Some(&okta_info.parser_revision),
+            "alias-routed record must still stamp parser_revision in SegmentFooter"
+        );
+
+        // 4. Legacy `*_ocsf` parser name hint STILL normalizes to canonical primary slug + pinned ID.
+        let rec_okta_legacy = reg.parse_raw(
+            Some("okta_ocsf"),
+            r#"{"eventType":"user.session.start"}"#,
+            now_ms,
+            0,
+        );
+        assert_eq!(rec_okta_legacy.source_type, "okta");
+        assert_eq!(rec_okta_legacy.payload["metadata"]["log_source"].as_str(), Some("okta"));
+        assert_eq!(rec_okta_legacy.source_type_id, okta_info.source_type_id);
     }
 }

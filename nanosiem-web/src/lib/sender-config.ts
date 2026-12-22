@@ -28,6 +28,7 @@
  */
 
 import type { IngestEndpoint } from '@/lib/api/types';
+import { normalizeDefaultPortUrl } from '@/lib/hosted-ingest';
 
 export interface SenderTemplate {
   id: string;
@@ -89,21 +90,23 @@ export function senderValuesFromEndpoint(
   > & { direct_ocsf_url?: string },
   credential: { token: string; label: string },
 ): SenderTemplateValues {
-  const normalizedHecUrl = endpoint.hec_url.replace(/\/+$/, '');
-  const normalizedNanoHttpsUrl = endpoint.nano_https_url.replace(/\/+$/, '');
+  const normalizedHecUrl = normalizeDefaultPortUrl(endpoint.hec_url).replace(/\/+$/, '');
+  const normalizedHecEventUrl = normalizeDefaultPortUrl(endpoint.hec_event_url);
+  const normalizedNanoHttpsUrl = normalizeDefaultPortUrl(endpoint.nano_https_url).replace(/\/+$/, '');
   const fallbackDirectOcsf = `${normalizedNanoHttpsUrl.replace(/\/ingest$/, '')}/v1/direct-ocsf`;
-  const normalizedDirectOcsf = (endpoint.direct_ocsf_url || fallbackDirectOcsf).replace(/\/+$/, '');
+  const normalizedDirectOcsf = normalizeDefaultPortUrl(endpoint.direct_ocsf_url || fallbackDirectOcsf).replace(/\/+$/, '');
+  const normalizedOtlpLogsUrl = normalizeDefaultPortUrl(endpoint.otlp_logs_url);
   return {
     hostname: endpoint.hostname,
     hec_url: normalizedHecUrl,
-    hec_event_url: endpoint.hec_event_url,
-    hec_port: urlPort(endpoint.hec_url),
+    hec_event_url: normalizedHecEventUrl,
+    hec_port: urlPort(normalizedHecUrl),
     hec_tls: normalizedHecUrl.startsWith('https:') ? 'On' : 'Off',
     nano_https_url: normalizedNanoHttpsUrl,
     direct_ocsf_url: normalizedDirectOcsf,
-    base_port: urlPort(endpoint.nano_https_url),
-    base_tls: endpoint.nano_https_url.startsWith('https:') ? 'On' : 'Off',
-    otlp_logs_url: endpoint.otlp_logs_url,
+    base_port: urlPort(normalizedNanoHttpsUrl),
+    base_tls: normalizedNanoHttpsUrl.startsWith('https:') ? 'On' : 'Off',
+    otlp_logs_url: normalizedOtlpLogsUrl,
     token: credential.token,
     label: credential.label,
   };

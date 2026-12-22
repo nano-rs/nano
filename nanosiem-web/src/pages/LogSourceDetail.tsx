@@ -1481,7 +1481,7 @@ function DraftBanner({
 function TabNav({ active, onChange }: { active: TabId; onChange: (id: TabId) => void }) {
   const tabs: Array<{ id: TabId; label: string }> = [
     { id: 'overview', label: 'Overview' },
-    { id: 'forge', label: 'OCSF Forge' },
+    { id: 'forge', label: 'etch' },
     { id: 'vrl', label: 'VRL editor' },
     { id: 'config', label: 'Configuration' },
     { id: 'extension', label: 'Extension' },

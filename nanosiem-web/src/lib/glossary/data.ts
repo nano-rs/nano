@@ -45,7 +45,7 @@ export const DATA_GLOSSARY = {
   },
   vector: {
     term: 'Ingest pipeline',
-    short: 'The native nanostore ingest pipeline receives logs over HEC, HTTP, OTLP, or Syslog, runs OCSF parsers, and stores events.',
+    short: 'The native spool ingest pipeline receives logs over HEC, HTTP, OTLP, or Syslog, runs OCSF parsers, and stores events.',
   },
   'source-draft': {
     term: 'Draft',

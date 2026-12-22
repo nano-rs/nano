@@ -2260,8 +2260,10 @@ impl IngestControlPlaneSyncer {
                         Ok(res) => {
                             // Deterministic 5-Gate / missing-golden / collision / VRL-compile
                             // rejection: defer to explicit LKG lookup so warm and fresh replicas
-                            // converge identically without wedging `/readyz`!
-                            tracing::error!(
+                            // converge identically without wedging `/readyz`! Logged at `warn`
+                            // because customer-authored parser validation failures are expected
+                            // user data states rather than infrastructure errors.
+                            tracing::warn!(
                                 tenant_id = %tenant_id,
                                 parser = %canonical_name,
                                 revision,

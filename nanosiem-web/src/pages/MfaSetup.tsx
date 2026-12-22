@@ -58,7 +58,7 @@ const SHELL_PROPS = {
 const STEPS: { id: Step; label: string; eyebrow: string }[] = [
   { id: 'scan', label: 'Pair authenticator', eyebrow: '01' },
   { id: 'verify', label: 'Verify code', eyebrow: '02' },
-  { id: 'backup', label: 'Save backup codes', eyebrow: '03' },
+  { id: 'backup', label: 'Backup codes', eyebrow: '03' },
 ];
 
 export function MfaSetup() {

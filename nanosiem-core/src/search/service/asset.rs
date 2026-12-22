@@ -2578,7 +2578,15 @@ impl SearchService {
             return Ok(Vec::new());
         }
 
-        let futs = tasks.into_iter().map(|(dim_field, col, query)| {
+        // Execute per-column baseline scans sequentially within one entity call instead of
+        // unbounded `join_all`. When multiple Shadow Investigations run concurrently on a
+        // constrained `nano-jobs` container (e.g. 4 GiB -> `QueryLane::Background` capacity=2),
+        // fanning out 6-8 simultaneous queries per entity starts all 30s admission timers at t=0
+        // and trips `Query lane 'background' saturated` rejections (`NANO-SERVER-1N`).
+        // Sequential per-call execution keeps total multi-investigation throughput identical
+        // while bounding queued waiters to at most 1 per active investigation.
+        let mut outcomes = Vec::with_capacity(tasks.len());
+        for (dim_field, col, query) in tasks {
             let req = SearchRequest {
                 query,
                 time_range: TimeRangeInput::new(start, end),
@@ -2594,12 +2602,9 @@ impl SearchService {
                 priority: Some("background".to_string()),
                 dataset: None,
             };
-            async move {
-                let res = external.execute_search(req, scope).await;
-                (dim_field, col, res)
-            }
-        });
-        let outcomes = futures::future::join_all(futs).await;
+            let res = external.execute_search(req, scope).await;
+            outcomes.push((dim_field, col, res));
+        }
 
         // Merge across multi-column OCSF dimensions (e.g. `user.name` + `actor.user.name`),
         // summing counts and keeping the earliest `first_seen` per `(dimension, value)`.
@@ -3807,11 +3812,14 @@ mod spool_baseline_external_executor_tests {
     use chrono::{TimeZone, Utc};
     use serde_json::json;
     use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
     struct RecordingSpoolExecutor {
         recorded: Mutex<Vec<(String, BTreeSet<String>)>>,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
     }
 
     #[async_trait]
@@ -3821,6 +3829,9 @@ mod spool_baseline_external_executor_tests {
             request: SearchRequest,
             scope: &ScopeSet,
         ) -> Result<SearchResponse, SearchError> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            tokio::task::yield_now().await;
             self.recorded.lock().unwrap().push((
                 request.query.clone(),
                 scope.deny_set().clone(),
@@ -3855,6 +3866,7 @@ mod spool_baseline_external_executor_tests {
                 vec![]
             };
 
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
             Ok(SearchResponse {
                 total_count: results.len() as u64,
                 results,
@@ -4005,6 +4017,11 @@ mod spool_baseline_external_executor_tests {
         assert_eq!(
             procs[1].first_seen,
             Utc.with_ymd_and_hms(2026, 7, 4, 8, 0, 0).unwrap()
+        );
+        assert_eq!(
+            exec.max_in_flight.load(Ordering::SeqCst),
+            1,
+            "entity_dimension_firsts must serialize per-column external scans to avoid QueryLane::Background stampede"
         );
     }
 

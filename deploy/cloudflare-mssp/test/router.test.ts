@@ -1195,4 +1195,284 @@ describe("Cloudflare Edge Router security invariants (backed by REAL EnclaveRegi
       /lacks jurisdiction\(\)/,
     );
   });
+
+  it("canonicalizes bare /t/<slug> -> 308 /t/<slug>/, serves /enclave-assets/* without waking sleeping containers, and enforces 8h first-signup keep-alive grace", async () => {
+    const { env, realContainers } = makeFakeEnv();
+    const waitPromises: Promise<unknown>[] = [];
+    const mockCtx = {
+      waitUntil: (p: Promise<unknown>) => {
+        waitPromises.push(p);
+      },
+      passThroughOnException: () => {},
+    } as unknown as ExecutionContext;
+
+    // 1. Register brand-new hobby (scale-to-zero) enclave with mock ctx -> auto-triggers warm-up & 8h grace
+    const putResp = await handleWorkerFetch(
+      new Request("https://cloud.nano.test/internal/cf-driver/enclaves/acme", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${DRIVER_SECRET}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          enclave_id: ACME_ID,
+          slug: "acme",
+          status: "active",
+          plan_tier: "hobby",
+          ingest_paused: false,
+          eps_cap: 30,
+          bytes_per_sec_cap: 100_000,
+          r2_bucket: "nano-cf-mssp-dev-acme",
+          r2_endpoint: "https://acct.r2.cloudflarestorage.com",
+          r2_prefix: `enclaves/${ACME_ID}`,
+          r2_upload_mode: "direct",
+          r2_bridge_token_sha256: await sha256Hex("bridge-secret"),
+          container_instance_type: "standard-1",
+          sleep_policy: { scale_to_zero: true, sleep_after_secs: 300, keep_alive: false },
+          console_access: { mode: "ip_allowlist", allowed_cidrs: ["198.51.100.10/32"] },
+          active_credentials: [],
+        }),
+      }),
+      env,
+      mockCtx,
+    );
+    expect(putResp.status).toBe(200);
+    expect(waitPromises.length).toBe(1);
+    await Promise.all(waitPromises);
+
+    // Verify status exposes first_boot_ready=true (after warm completed) + 8h initial_keep_alive_until_ms
+    const stResp = await handleWorkerFetch(
+      new Request("https://cloud.nano.test/internal/cf-driver/enclaves/acme/status", {
+        headers: { authorization: `Bearer ${DRIVER_SECRET}` },
+      }),
+      env,
+    );
+    expect(stResp.status).toBe(200);
+    const stBody = (await stResp.json()) as {
+      container: {
+        first_boot_ready: boolean;
+        keep_alive: boolean;
+        initial_keep_alive_until_ms: number | null;
+        state: string;
+      };
+    };
+    expect(stBody.container.first_boot_ready).toBe(true);
+    expect(stBody.container.keep_alive).toBe(true);
+    expect(stBody.container.initial_keep_alive_until_ms).toBeGreaterThan(Date.now() + 7 * 3600 * 1000);
+
+    // 2. During the 8h grace window, onActivityExpired() MUST keep the container running (NOT sleep!)
+    const ctr = realContainers.get(`std1:enclave:${ACME_ID}`)!;
+    await ctr.onActivityExpired();
+    expect((ctr as unknown as { running: boolean }).running).toBe(true);
+
+    // 3. Bare /t/acme redirects 308 -> /t/acme/ for allowed IP, and blocks unauthorized IP with 403
+    const blockedBare = await handleWorkerFetch(
+      new Request("https://cloud.nano.test/t/acme", {
+        headers: { "cf-connecting-ip": "203.0.113.99" },
+      }),
+      env,
+    );
+    expect(blockedBare.status).toBe(403);
+
+    const okBare = await handleWorkerFetch(
+      new Request("https://cloud.nano.test/t/acme?foo=1", {
+        headers: { "cf-connecting-ip": "198.51.100.10" },
+      }),
+      env,
+    );
+    expect(okBare.status).toBe(308);
+    expect(okBare.headers.get("location")).toBe("/t/acme/?foo=1");
+
+    // 4. Static SPA assets (/enclave-assets/*) proxy cleanly while awake and reject path traversal
+    const assetOk = await handleWorkerFetch(
+      new Request("https://cloud.nano.test/enclave-assets/assets/index-abc.js", {
+        headers: { referer: "https://cloud.nano.test/t/acme/setup" },
+      }),
+      env,
+    );
+    expect(assetOk.status).toBe(200);
+    expect(await assetOk.json()).toMatchObject({
+      proxied: true,
+      path: "/enclave-assets/assets/index-abc.js",
+    });
+
+    const assetTraversal = await handleWorkerFetch(
+      new Request("https://cloud.nano.test/enclave-assets/..%2f__internal/export-config"),
+      env,
+    );
+    expect(assetTraversal.status).toBe(404);
+
+    // 5. After forcing sleep, /enclave-assets/* MUST NOT wake a sleeping container ($0 scanner wake)
+    await handleWorkerFetch(
+      new Request("https://cloud.nano.test/internal/cf-driver/enclaves/acme/sleep", {
+        method: "POST",
+        headers: { authorization: `Bearer ${DRIVER_SECRET}` },
+      }),
+      env,
+    );
+    expect((ctr as unknown as { running: boolean }).running).toBe(false);
+    const assetWhileSleeping = await handleWorkerFetch(
+      new Request("https://cloud.nano.test/enclave-assets/assets/index-abc.js"),
+      env,
+    );
+    expect(assetWhileSleeping.status).toBe(503);
+    expect((ctr as unknown as { running: boolean }).running).toBe(false);
+
+    // 6. First-boot vs waking HTML copy differs accurately
+    const initHtml = renderWakingEnclaveHtml("acme-sec", 2, true);
+    expect(initHtml).toContain("Initializing your enclave...");
+    expect(initHtml).toContain("stays live for 8 hours");
+    expect(initHtml).toContain("nano hosted / enclave / acme-sec");
+    const wakeHtml = renderWakingEnclaveHtml("acme-sec", 2, false);
+    expect(wakeHtml).toContain("Waking your enclave...");
+    expect(wakeHtml).toContain("scaled to zero while idle");
+  });
+
+  it("supports subdomain ingest without X-Customer-Id, /t/<slug>/ingest, and zero-trust in-app token sync", async () => {
+    const { env } = makeFakeEnv();
+    env.EDGE_PUBLIC_URL = "https://cloud.nano.test";
+    const edgeToken = "nit_acme_edgesecret001";
+    const appToken = "ns_ing_appsecret001";
+    const directOcsfToken = "ns_ing_directocsf001";
+    const syncControlToken = "ctrl-acme-secret-999";
+
+    const putResp = await handleWorkerFetch(
+      new Request("https://cloud.nano.test/internal/cf-driver/enclaves/acme", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${DRIVER_SECRET}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          enclave_id: ACME_ID,
+          slug: "acme",
+          status: "active",
+          plan_tier: "hobby",
+          ingest_paused: false,
+          eps_cap: 100,
+          bytes_per_sec_cap: 500_000,
+          r2_bucket: "nano-cf-mssp-dev-acme",
+          r2_endpoint: "https://acct.r2.cloudflarestorage.com",
+          r2_prefix: `enclaves/${ACME_ID}`,
+          r2_upload_mode: "direct",
+          r2_bridge_token_sha256: await sha256Hex("bridge-secret"),
+          container_instance_type: "standard-1",
+          internal_control_token: syncControlToken,
+          active_credentials: [
+            {
+              id: "01945000-0000-7000-8000-000000000099",
+              token_sha256: await sha256Hex(edgeToken),
+            },
+          ],
+        }),
+      }),
+      env,
+    );
+    expect(putResp.status).toBe(200);
+
+    // 1. Subdomain ingest works WITHOUT X-Customer-Id using edge nit_* token.
+    const subResp = await handleWorkerFetch(
+      new Request("https://acme.cloud.nano.test/ingest", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${edgeToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ msg: "from subdomain" }),
+      }),
+      env,
+    );
+    expect(subResp.status).toBe(202);
+
+    // 2. Path-scoped /t/acme/ingest works WITHOUT X-Customer-Id.
+    const pathResp = await handleWorkerFetch(
+      new Request("https://cloud.nano.test/t/acme/ingest", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${edgeToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ msg: "from /t/acme/ingest" }),
+      }),
+      env,
+    );
+    expect(pathResp.status).toBe(202);
+
+    // 3. In-app ns_ing_* token is rejected BEFORE sync.
+    const beforeSync = await handleWorkerFetch(
+      new Request("https://acme.cloud.nano.test/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ msg: "too early" }),
+      }),
+      env,
+    );
+    expect(beforeSync.status).toBe(403);
+
+    // 4. Zero-trust token sync rejects wrong control token with 403.
+    const badSync = await handleWorkerFetch(
+      new Request(`https://cloud.nano.test/internal/enclave-sync/${ACME_ID}/ingest-tokens`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer wrong-control-token",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ tokens: [] }),
+      }),
+      env,
+    );
+    expect(badSync.status).toBe(403);
+
+    // 5. Valid per-enclave control token syncs hashed ns_ing_* tokens (no plaintext).
+    const okSync = await handleWorkerFetch(
+      new Request(`https://cloud.nano.test/internal/enclave-sync/${ACME_ID}/ingest-tokens`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${syncControlToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          tokens: [
+            {
+              token_hash: await sha256Hex(appToken),
+              source_type: "okta_system_log",
+              ingest_mode: "raw",
+            },
+            {
+              token_hash: await sha256Hex(directOcsfToken),
+              source_type: "crowdstrike_fdr",
+              ingest_mode: "direct_ocsf",
+            },
+          ],
+        }),
+      }),
+      env,
+    );
+    expect(okSync.status).toBe(200);
+
+    // 6. Synced app token now authenticates at subdomain /ingest without X-Customer-Id.
+    const afterSync = await handleWorkerFetch(
+      new Request("https://acme.cloud.nano.test/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${appToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ eventType: "user.session.start" }),
+      }),
+      env,
+    );
+    expect(afterSync.status).toBe(202);
+
+    // 7. direct_ocsf token is refused on /ingest (403) and accepted on /v1/direct-ocsf (202).
+    const wrongEndpoint = await handleWorkerFetch(
+      new Request("https://acme.cloud.nano.test/ingest", {
+        method: "POST",
+        headers: { authorization: `Bearer ${directOcsfToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ class_uid: 3002 }),
+      }),
+      env,
+    );
+    expect(wrongEndpoint.status).toBe(403);
+    const rightEndpoint = await handleWorkerFetch(
+      new Request("https://acme.cloud.nano.test/v1/direct-ocsf", {
+        method: "POST",
+        headers: { authorization: `Bearer ${directOcsfToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ class_uid: 3002 }),
+      }),
+      env,
+    );
+    expect(rightEndpoint.status).toBe(202);
+  });
 });

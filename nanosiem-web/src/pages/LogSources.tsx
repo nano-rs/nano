@@ -506,7 +506,7 @@ export function LogSources() {
           title="Deploy Log Source"
           description={
             logSourceToAction
-              ? `Deploy "${logSourceToAction.name}"? nanostore ingest will start processing this source immediately.`
+              ? `Deploy "${logSourceToAction.name}"? spool ingest will start processing this source immediately.`
               : ''
           }
           confirmLabel="Deploy"

@@ -4955,8 +4955,8 @@ mod tests {
         let recs = collected.lock().unwrap();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].class_uid, 4002);
-        assert_eq!(recs[0].source_type, "apache_access");
-        assert_eq!(recs[0].payload["metadata"]["log_source"], "apache_access");
+        assert_eq!(recs[0].source_type, "apache");
+        assert_eq!(recs[0].payload["metadata"]["log_source"], "apache");
         assert_eq!(recs[0].payload["metadata"]["forwarded_via"], "vector_native");
         assert!(recs[0].payload["unmapped"].get("claimed_source_type").is_none());
 

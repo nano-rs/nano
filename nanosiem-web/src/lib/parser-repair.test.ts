@@ -3,14 +3,20 @@
 /** NAN-6109: the bounded pivt repair loop. The AI is a scripted mock. */
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('@/lib/api', () => ({ api: {} }));
+const mockApi = vi.hoisted(() => ({
+  validateLogSourceVrl: vi.fn(),
+  testLogSourceVrl: vi.fn(),
+}));
+vi.mock('@/lib/api', () => ({ api: mockApi }));
 
 import {
   MAX_REPAIR_ATTEMPTS,
   buildRepairMessage,
+  checkParserVrl,
   parserCheckPasses,
   parserCheckProblems,
   runParserRepair,
+  testParserVrl,
   type ParserCheck,
 } from './parser-repair';
 import type { MelodEditParserResponse } from '@/lib/api';
@@ -135,5 +141,63 @@ describe('runParserRepair', () => {
     const result = await runParserRepair({ vrl: BROKEN, check: failing(), sampleCount: 1, askPivt, checkParser: vi.fn(), onApply, signal: controller.signal });
     expect(result.status).toBe('cancelled');
     expect(onApply).not.toHaveBeenCalled();
+  });
+});
+
+describe('testParserVrl and checkParserVrl serialization', () => {
+  it('runs validation before sample tests and executes samples sequentially (never tripping 1-per-user 429)', async () => {
+    const order: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    mockApi.validateLogSourceVrl.mockImplementationOnce(async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      order.push('validate:start');
+      await new Promise((r) => setTimeout(r, 15));
+      order.push('validate:end');
+      inFlight--;
+      return { valid: true, errors: [], diagnostics: [] };
+    });
+
+    mockApi.testLogSourceVrl.mockImplementation(async (_vrl: string, sample: string) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      order.push(`test:${sample}:start`);
+      await new Promise((r) => setTimeout(r, 10));
+      order.push(`test:${sample}:end`);
+      inFlight--;
+      return { success: true, extracted_field_count: 5, output: { class_uid: 1007 } };
+    });
+
+    const check = await checkParserVrl('.class_uid = 1007', ['s1', 's2', 's3']);
+    expect(maxInFlight).toBe(1);
+    expect(order).toEqual([
+      'validate:start',
+      'validate:end',
+      'test:s1:start',
+      'test:s1:end',
+      'test:s2:start',
+      'test:s2:end',
+      'test:s3:start',
+      'test:s3:end',
+    ]);
+    expect(check.tests.map((t) => t.status)).toEqual(['pass', 'pass', 'pass']);
+  });
+
+  it('retries once when a sample hits a transient HTTP 429 from another tab', async () => {
+    vi.useFakeTimers();
+    try {
+      mockApi.testLogSourceVrl
+        .mockRejectedValueOnce(Object.assign(new Error('Too many requests: per-user limit of 1 concurrent requests reached'), { status: 429 }))
+        .mockResolvedValueOnce({ success: true, extracted_field_count: 3, output: { class_uid: 1007 } });
+
+      const pending = testParserVrl('.class_uid = 1007', ['s1']);
+      await vi.advanceTimersByTimeAsync(1600);
+      const results = await pending;
+      expect(results).toEqual([{ name: 'sample 1', status: 'pass', extracted: 3, error: undefined }]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

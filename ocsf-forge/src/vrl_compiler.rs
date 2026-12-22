@@ -2947,7 +2947,21 @@ fn emit_lenient_kv_parse(cg: &mut Codegen<'_>, framing: &FramingSpec) {
     cg.line("_aid = get!(_aud, [\"audit_id\"])");
     cg.line("if is_string(_aid) && string!(_aid) != \"\" { _kv_extra.audit_id = string!(_aid) }");
     cg.line("_ar = get!(_aud, [\"rest\"])");
-    cg.line("if is_string(_ar) && string!(_ar) != \"\" { _kv_work = string!(_ar) }");
+    cg.line("if is_string(_ar) && string!(_ar) != \"\" {");
+    cg.push_indent();
+    cg.line("_kv_work = string!(_ar)");
+    // Linux auditd USER_AUTH / USER_LOGIN / USER_CMD / ADD_USER / SERVICE_* records wrap nested
+    // KV attributes inside `msg='op=... acct="root" addr=1.2.3.4 res=failed'`. Unwrap the inner
+    // KV pairs BEFORE the generic `='...'` -> `="..."` normalization (which would otherwise break
+    // inner double quotes and drop `acct`, `addr`, `exe`, `res`, etc.).
+    cg.line(r#"_amsg, _amsg_err = parse_regex(_kv_work, r'(?P<before>.*?)(?:^|\s)msg=\x27(?P<inner>[^\x27]*)\x27(?P<after>.*)$')"#);
+    cg.line("if _amsg_err == null && contains(string!(_amsg.inner), \"=\") {");
+    cg.push_indent();
+    cg.line("_kv_work = strip_whitespace(string!(_amsg.before) + \" \" + string!(_amsg.inner) + \" \" + string!(_amsg.after))");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
     cg.pop_indent();
     cg.line("} else {");
     cg.push_indent();
@@ -5874,7 +5888,7 @@ fn compile_ir_to_vrl_inner(
     let mut cg = Codegen::new(contract);
     cg.branch_markers = branch_markers;
     cg.line(&format!(
-        "# Deterministically compiled by ocsf-forge from OcsfParserIr: {} (OCSF {})",
+        "# Deterministically compiled by etch from OcsfParserIr: {} (OCSF {})",
         ir.parser_name.replace('\n', " "),
         ir.ocsf_version.replace('\n', " ")
     ));

@@ -3,6 +3,7 @@
 import { AlertTriangle } from 'lucide-react';
 import type { IngestEndpoint } from '@/lib/api/types';
 import { INGEST_BASE_URL_ENV, isDevServerOrigin } from '@/lib/ingest-endpoint-origin';
+import { normalizeDefaultPortUrl } from '@/lib/hosted-ingest';
 import { cn } from '@/lib/utils';
 import { CopyButton } from './CopyButton';
 import { Term } from '@/components/ui/term';
@@ -31,13 +32,13 @@ export function IngestEndpointCard({
 }) {
   const rows: Array<{ key: string; protocol?: string; label: string; value: string; title?: string }> = [
     { key: 'host', label: 'host', value: endpoint.hostname },
-    { key: 'hec', protocol: 'hec', label: 'HEC', value: endpoint.hec_event_url, title: 'Native nanostore HEC listener (authenticates the token itself)' },
-    { key: 'nano_https', protocol: 'nano_https', label: 'HTTP JSON', value: endpoint.nano_https_url },
+    { key: 'hec', protocol: 'hec', label: 'HEC', value: normalizeDefaultPortUrl(endpoint.hec_event_url), title: 'Native spool HEC listener (authenticates the token itself)' },
+    { key: 'nano_https', protocol: 'nano_https', label: 'HTTP JSON', value: normalizeDefaultPortUrl(endpoint.nano_https_url) },
     {
       key: 'otlp_http',
       protocol: 'otlp_http',
       label: signal === 'metric' ? 'OTLP metrics' : signal === 'trace' ? 'OTLP traces' : 'OTLP logs',
-      value: signal === 'metric' ? endpoint.otlp_metrics_url : signal === 'trace' ? endpoint.otlp_traces_url : endpoint.otlp_logs_url,
+      value: normalizeDefaultPortUrl(signal === 'metric' ? endpoint.otlp_metrics_url : signal === 'trace' ? endpoint.otlp_traces_url : endpoint.otlp_logs_url),
     },
   ];
   const devServer = isDevServerOrigin(endpoint.base_url);

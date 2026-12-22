@@ -22,6 +22,12 @@ function messageOf(err: unknown): string {
   return err instanceof Error && err.message ? err.message : 'The request failed.';
 }
 
+function ensureSentence(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return 'The request failed.';
+  return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
 export function describeIngestCredentialError(err: unknown): IngestCredentialProblem {
   const status = statusOf(err);
   const message = messageOf(err);
@@ -39,11 +45,11 @@ export function describeIngestCredentialError(err: unknown): IngestCredentialPro
     case 404:
       return { title: 'Source not found', detail: 'The source was deleted. Go back to step 1 and pick it again.', terminal: true };
     case 409:
-      return { title: 'Name already used', detail: `${message} Pick another token name.`, terminal: true };
+      return { title: 'Name already used', detail: `${ensureSentence(message)} Pick another token name.`, terminal: true };
     case 503:
       return {
         title: 'Token delivery is not configured',
-        detail: `${message} Configure token delivery to nanostore ingest before issuing named tokens.`,
+        detail: `${ensureSentence(message)} Configure token delivery to spool ingest before issuing named tokens.`,
         terminal: true,
       };
     default:

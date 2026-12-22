@@ -65,6 +65,14 @@ export interface EnclaveIngestCredential {
   cert_san_uri?: string | null;
 }
 
+/** In-app ingest token synced from `nanosiem-api` (`POST /internal/ingest/tokens`, SHA-256 hash only). */
+export interface EnclaveAppIngestCredential {
+  id: string;
+  token_sha256: string;
+  source_type?: string | null;
+  ingest_mode?: string | null;
+}
+
 /** Public-safe routing entry stored in EnclaveRegistryDO (zero secrets!). */
 export interface EnclaveRouteRecord {
   enclave_id: string;
@@ -85,6 +93,7 @@ export interface EnclaveRouteRecord {
   sleep_policy: EnclaveSleepPolicy;
   console_access: EnclaveConsoleAccessPolicy;
   active_credentials: EnclaveIngestCredential[];
+  app_credentials?: EnclaveAppIngestCredential[];
   api_image?: string;
   spool_image?: string;
   updated_at: string;
@@ -303,6 +312,9 @@ export interface WalStatusSnapshot {
   next_retry_at_ms: number | null;
   last_r2_key: string | null;
   last_error: string | null;
+  container_awake: boolean;
+  container_awake_until_ms: number | null;
+  effective_flush_interval_secs: number;
   sleep_policy: EnclaveSleepPolicy;
 }
 
@@ -315,6 +327,8 @@ export interface ContainerStatusSnapshot {
   keep_alive: boolean;
   sleep_after_secs: number;
   wake_count: number;
+  first_boot_ready: boolean;
+  initial_keep_alive_until_ms: number | null;
   last_wake_ms: number | null;
   last_activity_ms: number | null;
   last_console_activity_ms: number | null;
@@ -352,6 +366,16 @@ export interface CloudflareWorkerEnv {
    * Must be omitted when `DO_JURISDICTION` is set.
    */
   DO_LOCATION_HINT?: string;
+  /** Optional cell identifier (e.g. `prod-us-east-01`) attached to container env & Sentry tags. */
+  CELL_ID?: string;
+  /** Optional Sentry.io DSN Worker secret forwarded into enclave containers & Worker 5xx hooks (never persisted in DO SQLite). */
+  SENTRY_DSN?: string;
+  /** Optional Sentry environment override (defaults to `hosted-${CELL_ID}` or `hosted`). */
+  SENTRY_ENVIRONMENT?: string;
+  /** Optional Sentry release tag forwarded into enclave containers (e.g. `2.7.1`). */
+  SENTRY_RELEASE?: string;
+  /** Explicit opt-in (`"true"`) required to forward `SENTRY_DSN` on restricted residency jurisdictions (`eu`, `fedramp`). */
+  SENTRY_ALLOW_RESTRICTED_JURISDICTION?: string;
   /**
    * Optional hard Durable Object data-residency jurisdiction (`eu` or `fedramp`). When set,
    * every DO namespace is scoped via `ns.jurisdiction(DO_JURISDICTION)` and every `/internal/cf-driver/*`

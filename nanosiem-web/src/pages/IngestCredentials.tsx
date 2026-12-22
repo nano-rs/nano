@@ -20,6 +20,7 @@ import { Button } from '@/components/ui/button';
 import { InfoTip } from '@/components/ui/info-tip';
 import { IngestTokensPanel } from '@/components/add-data/IngestTokensPanel';
 import { VectorMtlsPanel } from '@/components/add-data/VectorMtlsPanel';
+import { isHostedHttpsOnlyIngest } from '@/lib/hosted-ingest';
 import { LogSourcesPageHeader, LogSourcesPageShell } from '@/components/add-data/LogSourcesPageShell';
 import { CLOUD_CREDENTIAL_PROVIDERS, CredentialsManager } from '@/components/credentials/CredentialsManager';
 import { CONNECTOR_CREDENTIAL_PROVIDERS } from '@/components/credentials/connector-credentials';
@@ -264,7 +265,7 @@ export function IngestCredentials() {
                   )}
                 </TabsPrimitive.Trigger>
               )}
-              {canTokens && (
+              {canTokens && !isHostedHttpsOnlyIngest() && (
                 <TabsPrimitive.Trigger
                   value="vector-mtls"
                   data-testid="credentials-tab-vector-mtls"
@@ -314,7 +315,7 @@ export function IngestCredentials() {
               <IngestTokensPanel />
             </TabsPrimitive.Content>
           )}
-          {canTokens && (
+          {canTokens && !isHostedHttpsOnlyIngest() && (
             <TabsPrimitive.Content value="vector-mtls" className="focus-visible:outline-none">
               <VectorMtlsPanel />
             </TabsPrimitive.Content>

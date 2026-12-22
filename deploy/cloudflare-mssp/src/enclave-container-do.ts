@@ -1,9 +1,14 @@
 import { Container } from "@cloudflare/containers";
 import {
+  INTERNAL_DO_SECRET_HEADER,
+  constantTimeEqual,
   isValidContainerInstanceType,
   normalizeSleepPolicy,
+  sha256Hex,
   verifyInternalDoSecret,
 } from "./auth.js";
+import { getRegionalDoStub } from "./do-placement.js";
+import { resolveHostedSentryEnv } from "./sentry.js";
 import type {
   CloudflareWorkerEnv,
   ContainerInstanceType,
@@ -19,6 +24,18 @@ import { renderWakingEnclaveHtml } from "./waking-page.js";
  * instead of renewing the full 5m–15m interactive sleep window on every flush.
  */
 export const POST_WAL_FLUSH_GRACE_SECS = 15;
+/**
+ * First-signup warm window (8 hours): brand-new enclaves stay live for 8 hours after
+ * provisioning so onboarding, log source setup, and initial queries never hit a cold wake.
+ * After 8 hours, normal tier scale-to-zero (`sleep_after_secs`) resumes automatically.
+ */
+export const FIRST_SIGNUP_KEEP_ALIVE_SECS = 8 * 60 * 60;
+/** Extended port-readiness timeout (5 minutes) for first-boot Postgres schema migrations. */
+export const FIRST_BOOT_PORT_READY_TIMEOUT_MS = 300_000;
+/** Standard port-readiness timeout (60 seconds) for subsequent scale-to-zero wakes. */
+export const WARM_PORT_READY_TIMEOUT_MS = 60_000;
+/** Minimum interval between steady-state awake lease refreshes sent to EnclaveWalDO. */
+const WAL_AWAKE_NOTIFY_THROTTLE_MS = 30_000;
 
 /**
  * Per-enclave Cloudflare Container Durable Object (`idFromName("enclave:" + enclave_id)`).
@@ -44,9 +61,12 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
   private readonly cfgSql: SqlStorage;
   private tableInitialized = false;
   private wakeCount = 0;
+  private firstBootReady = false;
+  private initialKeepAliveUntilMs: number | null = null;
   private lastWakeMs: number | null = null;
   private lastActivityMs: number | null = null;
   private lastConsoleActivityMs: number | null = null;
+  private lastWalAwakeNotifyMs = 0;
   private runtimeState: "sleeping" | "waking" | "awake" | "shredded" = "sleeping";
   private wakePromise: Promise<number> | null = null;
 
@@ -54,15 +74,20 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
     super(ctx, env);
     this.cfgSql = ctx.storage.sql;
     this.ensureConfigTable();
-    const cfg = this.loadConfig();
-    if (cfg) {
-      this.applySleepPolicyFields(cfg.sleep_policy, false);
-    }
     this.wakeCount = Number(this.getMeta("wake_count") ?? "0") || 0;
+    const rawFirstBootReady = this.getMeta("first_boot_ready");
+    this.firstBootReady =
+      rawFirstBootReady === "1" || (rawFirstBootReady === null && this.wakeCount > 0);
+    const rawInitialUntil = this.getMeta("initial_keep_alive_until_ms");
+    this.initialKeepAliveUntilMs = rawInitialUntil ? Number(rawInitialUntil) || null : null;
     const lastWake = this.getMeta("last_wake_ms");
     this.lastWakeMs = lastWake ? Number(lastWake) : null;
     const lastConsole = this.getMeta("last_console_activity_ms");
     this.lastConsoleActivityMs = lastConsole ? Number(lastConsole) : null;
+    const cfg = this.loadConfig();
+    if (cfg) {
+      this.applySleepPolicyFields(cfg.sleep_policy, false);
+    }
   }
 
   private ensureConfigTable(): void {
@@ -113,8 +138,62 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
     return nowMs - this.lastConsoleActivityMs < windowMs;
   }
 
-  private applySleepPolicyFields(policy: EnclaveSleepPolicy, forBackgroundWalFlush: boolean): void {
+  private isInInitialKeepAliveGrace(nowMs = Date.now()): boolean {
+    return this.initialKeepAliveUntilMs !== null && nowMs < this.initialKeepAliveUntilMs;
+  }
+
+  private computeWalAwakeUntilMs(policy: EnclaveSleepPolicy, nowMs = Date.now()): number {
     if (policy.keep_alive || !policy.scale_to_zero) {
+      return nowMs + 10 * 60 * 1000;
+    }
+    if (this.isInInitialKeepAliveGrace(nowMs) && this.initialKeepAliveUntilMs !== null) {
+      return this.initialKeepAliveUntilMs;
+    }
+    return nowMs + Math.max(30, policy.sleep_after_secs) * 1000;
+  }
+
+  /**
+   * Notifies this enclave's `EnclaveWalDO` whether the container is currently awake for
+   * interactive console use / post-signup warm window so incoming logs fast-flush every 5s
+   * while awake and revert to the tier's sleep-friendly batching cadence while asleep.
+   */
+  private notifyWalContainerState(
+    cfg: PersistedContainerConfig | null,
+    awake: boolean,
+    flushPending: boolean,
+    force = false,
+  ): void {
+    if (!cfg || !this.env.ENCLAVE_WAL) return;
+    const now = Date.now();
+    if (awake && !flushPending && !force && now - this.lastWalAwakeNotifyMs < WAL_AWAKE_NOTIFY_THROTTLE_MS) {
+      return;
+    }
+    this.lastWalAwakeNotifyMs = awake ? now : 0;
+    const awakeUntilMs = awake ? this.computeWalAwakeUntilMs(cfg.sleep_policy, now) : 0;
+    const internalSecret = this.env.CF_EDGE_DRIVER_TOKEN?.trim() ?? "";
+    const stub = getRegionalDoStub(this.env.ENCLAVE_WAL, `wal:${cfg.enclave_id}`, this.env);
+    this.ctx.waitUntil(
+      stub
+        .fetch("https://wal.internal/__internal/container-state", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-nano-enclave-id": cfg.enclave_id,
+            [INTERNAL_DO_SECRET_HEADER]: internalSecret,
+          },
+          body: JSON.stringify({
+            enclave_id: cfg.enclave_id,
+            awake,
+            awake_until_ms: awakeUntilMs,
+            flush_pending: flushPending,
+          }),
+        })
+        .catch(() => {}),
+    );
+  }
+
+  private applySleepPolicyFields(policy: EnclaveSleepPolicy, forBackgroundWalFlush: boolean): void {
+    if (policy.keep_alive || !policy.scale_to_zero || this.isInInitialKeepAliveGrace()) {
       // Keep warm: check every 10m and renew in onActivityExpired instead of stopping.
       this.sleepAfter = 600;
       return;
@@ -134,17 +213,23 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
   override async onStop(): Promise<void> {
     if (this.runtimeState !== "shredded") {
       this.runtimeState = "sleeping";
+      this.notifyWalContainerState(this.loadConfig(), false, false, true);
     }
   }
 
   override async onActivityExpired(): Promise<void> {
     const cfg = this.loadConfig();
-    if (cfg && (cfg.sleep_policy.keep_alive || !cfg.sleep_policy.scale_to_zero)) {
+    if (
+      cfg &&
+      (cfg.sleep_policy.keep_alive || !cfg.sleep_policy.scale_to_zero || this.isInInitialKeepAliveGrace())
+    ) {
       this.renewActivityTimeout();
+      this.notifyWalContainerState(cfg, true, false, true);
       return;
     }
     await this.stop("SIGTERM");
     this.runtimeState = "sleeping";
+    this.notifyWalContainerState(cfg, false, false, true);
   }
 
   private buildContainerEnvVars(cfg: PersistedContainerConfig): Record<string, string> {
@@ -156,9 +241,13 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
       LOOKUP_STORAGE_BACKEND: "postgres",
       NANO_SCHEMA_PROFILE: "ocsf",
       NANO_OCSF_DATA_DIR: "/tmp/nano-spool-data",
-      PG_MAX_CONNECTIONS: "5",
-      DATABASE_MAX_CONNECTIONS: "5",
-      NANO_CATALOG_MAX_CONNECTIONS: "4",
+      PG_MAX_CONNECTIONS: "8",
+      PG_MIN_CONNECTIONS: "0",
+      DATABASE_MAX_CONNECTIONS: "8",
+      PG_IDLE_TIMEOUT: "60",
+      DATABASE_IDLE_TIMEOUT: "60",
+      NANO_CATALOG_MAX_CONNECTIONS: "2",
+      NANO_SHARED_STATE_MAX_CONNECTIONS: "1",
       NANO_ENCLAVE_ID: cfg.enclave_id,
       NANO_TENANT_ID: cfg.enclave_id,
       NANO_ENCLAVE_SLUG: cfg.slug,
@@ -248,14 +337,52 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
       envVars.NANO_PARENT_LICENSE_JSON = cfg.parent_license_json;
       envVars.NANO_PARENT_LICENSE_FILE = "/tmp/nano-secrets/parent-license.c05.json";
     }
-    if (cfg.edge_public_url && cfg.r2_bridge_token_plaintext) {
-      envVars.NANO_R2_UPLOAD_BRIDGE_URL = `${cfg.edge_public_url.replace(/\/$/, "")}/internal/r2-upload/${cfg.enclave_id}`;
-      envVars.NANO_R2_UPLOAD_BRIDGE_TOKEN = cfg.r2_bridge_token_plaintext;
+    const rawEdgePublicUrl = cfg.edge_public_url?.trim() || this.env.EDGE_PUBLIC_URL?.trim() || "";
+    if (rawEdgePublicUrl) {
+      const trimmedEdge = rawEdgePublicUrl.replace(/\/+$/, "");
+      try {
+        const edgeUrl = new URL(trimmedEdge);
+        const edgeOrigin = `${edgeUrl.protocol}//${edgeUrl.host}`;
+        envVars.BASE_URL = `${edgeOrigin}/t/${cfg.slug}`;
+        envVars.NANO_INGEST_PUBLIC_BASE_URL = `${edgeUrl.protocol}//${cfg.slug}.${edgeUrl.host}`;
+        envVars.NANO_INGEST_HEC_SCHEME = edgeUrl.protocol === "http:" ? "http" : "https";
+        envVars.NANO_INGEST_HEC_PORT = edgeUrl.protocol === "http:" ? "80" : "443";
+        envVars.NANO_HOSTED_INGEST_MODE = "https_edge";
+        envVars.NANO_EDGE_TOKEN_SYNC_URL = `${edgeOrigin}/internal/enclave-sync/${cfg.enclave_id}/ingest-tokens`;
+      } catch {
+        // Ignore malformed edge_public_url override.
+      }
+      if (cfg.r2_bridge_token_plaintext) {
+        envVars.NANO_R2_UPLOAD_BRIDGE_URL = `${trimmedEdge}/internal/r2-upload/${cfg.enclave_id}`;
+        envVars.NANO_R2_UPLOAD_BRIDGE_TOKEN = cfg.r2_bridge_token_plaintext;
+      }
+    }
+    const cellId = this.env.CELL_ID?.trim() || "";
+    if (cellId) {
+      envVars.NANO_CELL_ID = cellId;
+    }
+    const sentryEnv = resolveHostedSentryEnv(this.env);
+    if (sentryEnv) {
+      envVars.SENTRY_DSN = sentryEnv.dsn;
+      envVars.SENTRY_ENVIRONMENT = sentryEnv.environment;
+      if (sentryEnv.release) {
+        envVars.SENTRY_RELEASE = sentryEnv.release;
+      }
     }
     return envVars;
   }
 
   private async isContainerRunning(): Promise<boolean> {
+    // Check Cloudflare's live runtime container handle first: `@cloudflare/containers`'s
+    // `getState()` reads a persisted KV status that can lag behind `ctx.container.running`
+    // after `stop("SIGTERM")` or platform eviction, which otherwise deadlocks wake recovery.
+    const runtimeContainer = (this.ctx as unknown as { container?: { running?: boolean } }).container;
+    if (runtimeContainer && runtimeContainer.running === false) {
+      if (this.runtimeState !== "shredded") {
+        this.runtimeState = "sleeping";
+      }
+      return false;
+    }
     try {
       const state = await this.getState();
       const running = state.status === "running" || state.status === "healthy";
@@ -270,12 +397,69 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
     }
   }
 
+  private async computeEnvVarsHash(envVars: Record<string, string>): Promise<string> {
+    const canonical = JSON.stringify(
+      Object.keys(envVars)
+        .sort()
+        .map((k) => [k, envVars[k]]),
+    );
+    return sha256Hex(canonical);
+  }
+
+  private async isRunningEnvStale(cfg: PersistedContainerConfig): Promise<boolean> {
+    const applied = this.getMeta("last_applied_env_hash");
+    const desired = await this.computeEnvVarsHash(this.buildContainerEnvVars(cfg));
+    return applied !== desired;
+  }
+
+  private async waitForContainerStopped(timeoutMs = 15_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const state = await this.getState();
+        if (
+          state.status !== "running" &&
+          state.status !== "healthy" &&
+          state.status !== "stopping"
+        ) {
+          return;
+        }
+      } catch {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    // Graceful SIGTERM did not finish within budget; force-destroy so the next
+    // startAndWaitForPorts cannot race against the dying container's open port.
+    try {
+      await this.destroy();
+    } catch {
+      // Container may already have exited right before destroy().
+    }
+    const destroyDeadline = Date.now() + 3_000;
+    while (Date.now() < destroyDeadline) {
+      try {
+        const state = await this.getState();
+        if (state.status !== "running" && state.status !== "healthy") {
+          return;
+        }
+      } catch {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+
   private async ensureAwake(
     cfg: PersistedContainerConfig,
     forBackgroundWalFlush: boolean,
   ): Promise<number> {
     this.applySleepPolicyFields(cfg.sleep_policy, forBackgroundWalFlush);
-    if (await this.isContainerRunning()) {
+    const desiredEnvVars = this.buildContainerEnvVars(cfg);
+    const desiredEnvHash = await this.computeEnvVarsHash(desiredEnvVars);
+    const alreadyRunning = await this.isContainerRunning();
+    const appliedEnvHash = this.getMeta("last_applied_env_hash");
+    if (alreadyRunning && appliedEnvHash === desiredEnvHash) {
       this.lastActivityMs = Date.now();
       this.renewActivityTimeout();
       return 0;
@@ -287,25 +471,49 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
     const startedAt = Date.now();
     const walPort = cfg.wal_flush_port ?? this.defaultPort;
     const waitPort = forBackgroundWalFlush ? walPort : this.defaultPort;
+    const portReadyTimeoutMS = this.firstBootReady
+      ? WARM_PORT_READY_TIMEOUT_MS
+      : FIRST_BOOT_PORT_READY_TIMEOUT_MS;
     this.wakePromise = (async () => {
       try {
+        if (alreadyRunning) {
+          // Worker rollout or /__internal/configure changed container env vars (e.g. public
+          // ingest URL, edge token sync mirror, or PG pool sizing) while the VM was already
+          // awake — stop cleanly AND wait for the VM to actually exit before starting the
+          // replacement, otherwise `startAndWaitForPorts` probes the dying container's open
+          // port in ~25ms right before nginx exits, leaving port 8080 dead.
+          try {
+            await this.stop("SIGTERM");
+          } catch {
+            // Container may have already stopped during rollout; proceed to verify stopped.
+          }
+          await this.waitForContainerStopped();
+        }
         await this.startAndWaitForPorts(
           waitPort,
-          { portReadyTimeoutMS: 60_000, waitInterval: 250 },
+          { portReadyTimeoutMS, waitInterval: 250 },
           {
-            envVars: this.buildContainerEnvVars(cfg),
+            envVars: desiredEnvVars,
             enableInternet: true,
           },
         );
         const wakeMs = Math.max(1, Date.now() - startedAt);
         this.runtimeState = "awake";
         this.wakeCount += 1;
+        this.firstBootReady = true;
         this.lastWakeMs = wakeMs;
         this.lastActivityMs = Date.now();
         this.setMeta("wake_count", String(this.wakeCount));
+        this.setMeta("first_boot_ready", "1");
         this.setMeta("last_wake_ms", String(wakeMs));
+        this.setMeta("last_applied_env_hash", desiredEnvHash);
         this.applySleepPolicyFields(cfg.sleep_policy, forBackgroundWalFlush);
         this.renewActivityTimeout();
+        if (!forBackgroundWalFlush) {
+          // Container just woke for interactive console use or first-signup warm window:
+          // immediately drain any WAL batches queued while asleep and enable 5s fast-flush.
+          this.notifyWalContainerState(cfg, true, true, true);
+        }
         return wakeMs;
       } catch (err) {
         this.runtimeState = "sleeping";
@@ -334,6 +542,7 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
         const body = (await request.json()) as Partial<PersistedContainerConfig> & {
           enclave_id: string;
           slug: string;
+          initial_keep_alive_secs?: number;
         };
         const existing = this.loadConfig();
         if (existing && existing.enclave_id !== body.enclave_id) {
@@ -386,11 +595,53 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
           edge_public_url: body.edge_public_url ?? existing?.edge_public_url,
         };
         this.setMeta("config_json", JSON.stringify(merged));
+        if (!existing) {
+          this.firstBootReady = false;
+          this.setMeta("first_boot_ready", "0");
+          const graceSecs =
+            typeof body.initial_keep_alive_secs === "number" &&
+            Number.isFinite(body.initial_keep_alive_secs)
+              ? Math.max(0, Math.floor(body.initial_keep_alive_secs))
+              : FIRST_SIGNUP_KEEP_ALIVE_SECS;
+          this.initialKeepAliveUntilMs = graceSecs > 0 ? Date.now() + graceSecs * 1000 : null;
+          if (this.initialKeepAliveUntilMs !== null) {
+            this.setMeta("initial_keep_alive_until_ms", String(this.initialKeepAliveUntilMs));
+          }
+        } else if (
+          typeof body.initial_keep_alive_secs === "number" &&
+          Number.isFinite(body.initial_keep_alive_secs)
+        ) {
+          const graceSecs = Math.max(0, Math.floor(body.initial_keep_alive_secs));
+          this.initialKeepAliveUntilMs = graceSecs > 0 ? Date.now() + graceSecs * 1000 : null;
+          this.setMeta(
+            "initial_keep_alive_until_ms",
+            this.initialKeepAliveUntilMs !== null ? String(this.initialKeepAliveUntilMs) : "",
+          );
+        }
         this.applySleepPolicyFields(sleepPolicy, false);
         if (this.runtimeState === "shredded") {
           this.runtimeState = "sleeping";
         }
         return Response.json({ ok: true, status: await this.buildStatusSnapshot(merged) });
+      }
+
+      if (request.method === "POST" && path === "/__internal/warm") {
+        const cfg = this.loadConfig();
+        if (!cfg || this.runtimeState === "shredded") {
+          return Response.json({ error: "enclave container not configured" }, { status: 404 });
+        }
+        const alreadyRunning = await this.isContainerRunning();
+        const envStale = alreadyRunning && (await this.isRunningEnvStale(cfg));
+        if (!alreadyRunning || envStale) {
+          this.ctx.waitUntil(this.ensureAwake(cfg, false).catch(() => {}));
+        } else {
+          this.notifyWalContainerState(cfg, true, true, true);
+        }
+        return Response.json({
+          warming: true,
+          env_refresh: envStale,
+          status: await this.buildStatusSnapshot(cfg),
+        });
       }
 
       if (request.method === "GET" && path === "/__internal/export-config") {
@@ -409,6 +660,26 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
         return Response.json(await this.buildStatusSnapshot(cfg));
       }
 
+      if (request.method === "POST" && path === "/__internal/verify-sync-token") {
+        const cfg = this.loadConfig();
+        if (!cfg || this.runtimeState === "shredded" || !cfg.internal_control_token) {
+          return Response.json({ valid: false }, { status: 403 });
+        }
+        const body = (await request.json().catch(() => null)) as {
+          enclave_id?: string;
+          token?: string;
+        } | null;
+        if (!body || body.enclave_id !== cfg.enclave_id || typeof body.token !== "string" || !body.token.trim()) {
+          return Response.json({ valid: false }, { status: 403 });
+        }
+        const [a, b] = await Promise.all([
+          sha256Hex(body.token.trim()),
+          sha256Hex(cfg.internal_control_token.trim()),
+        ]);
+        const valid = constantTimeEqual(a, b);
+        return Response.json({ valid }, { status: valid ? 200 : 403 });
+      }
+
       if (request.method === "POST" && path === "/__internal/sleep") {
         try {
           await this.stop("SIGTERM");
@@ -416,6 +687,7 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
           // Already stopped.
         }
         this.runtimeState = "sleeping";
+        this.notifyWalContainerState(this.loadConfig(), false, false, true);
         return Response.json({ ok: true, state: this.runtimeState });
       }
 
@@ -528,25 +800,37 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
       isControlPlaneRpc;
 
     const alreadyRunning = await this.isContainerRunning();
-    if (!alreadyRunning && !isSyncWake) {
+    const envStale = alreadyRunning && (await this.isRunningEnvStale(cfg));
+    if ((!alreadyRunning || envStale) && !isSyncWake) {
+      if (request.headers.get("x-nano-no-wake") === "true") {
+        return Response.json(
+          {
+            code: "enclave_sleeping",
+            message: `Enclave '${cfg.slug}' is sleeping; refusing wake for non-waking request`,
+          },
+          { status: 503, headers: { "cache-control": "no-store", "x-nano-enclave-state": "sleeping" } },
+        );
+      }
       // Trigger non-blocking container boot and serve smooth "Waking your enclave..." UX.
       this.ctx.waitUntil(this.ensureAwake(cfg, false).catch(() => {}));
       const accept = request.headers.get("accept") ?? "";
       if (request.method === "GET" && accept.includes("text/html")) {
-        return new Response(renderWakingEnclaveHtml(cfg.slug, 2), {
+        return new Response(renderWakingEnclaveHtml(cfg.slug, 2, !this.firstBootReady), {
           status: 503,
           headers: {
             "content-type": "text/html; charset=utf-8",
             "cache-control": "no-store",
             "retry-after": "2",
-            "x-nano-enclave-state": "waking",
+            "x-nano-enclave-state": this.firstBootReady ? "waking" : "initializing",
           },
         });
       }
       return Response.json(
         {
-          code: "enclave_waking",
-          message: `Enclave '${cfg.slug}' is waking from scale-to-zero; retry shortly`,
+          code: this.firstBootReady ? "enclave_waking" : "enclave_initializing",
+          message: this.firstBootReady
+            ? `Enclave '${cfg.slug}' is waking from scale-to-zero; retry shortly`
+            : `Enclave '${cfg.slug}' is completing first-time initialization; retry shortly`,
           enclave_slug: cfg.slug,
           retry_after_secs: 2,
         },
@@ -555,7 +839,7 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
           headers: {
             "cache-control": "no-store",
             "retry-after": "2",
-            "x-nano-enclave-state": "waking",
+            "x-nano-enclave-state": this.firstBootReady ? "waking" : "initializing",
           },
         },
       );
@@ -567,37 +851,121 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
       this.lastConsoleActivityMs = now;
       this.setMeta("last_console_activity_ms", String(now));
     }
-    const wakeMs = await this.ensureAwake(cfg, false);
-    const forwardUrl = new URL(request.url);
-    forwardUrl.protocol = "http:";
-    forwardUrl.hostname = "container";
-    forwardUrl.port = String(this.defaultPort);
-    const proxiedReq = new Request(forwardUrl.toString(), request);
-    const resp = await this.containerFetch(proxiedReq, this.defaultPort);
-    this.lastActivityMs = Date.now();
-    this.applySleepPolicyFields(cfg.sleep_policy, false);
-    this.renewActivityTimeout();
-    const outHeaders = new Headers(resp.headers);
-    outHeaders.set("x-nano-enclave-state", "awake");
-    if (wakeMs > 0) {
-      outHeaders.set("x-nano-wake-ms", String(wakeMs));
+    try {
+      const wakeMs = await this.ensureAwake(cfg, false);
+      const forwardUrl = new URL(request.url);
+      forwardUrl.protocol = "http:";
+      forwardUrl.hostname = "container";
+      forwardUrl.port = String(this.defaultPort);
+      const proxiedReq = new Request(forwardUrl.toString(), request);
+      const resp = await this.containerFetch(proxiedReq, this.defaultPort);
+      // During a Cloudflare Containers rolling image swap or scale-to-zero race, the runtime
+      // can tear down the VM right between `getState()` and `containerFetch()`, returning a
+      // plain-text 500 `"The container is not running..."` or `"The container is not listening..."`.
+      // Convert that into a clean waking 503 instead of surfacing a raw 500.
+      if (
+        resp.status === 500 &&
+        !resp.headers.has("x-request-id") &&
+        (resp.headers.get("content-type") ?? "").startsWith("text/plain")
+      ) {
+        const bodyText = await resp.clone().text().catch(() => "");
+        if (/not running|consider calling start|not listening/i.test(bodyText)) {
+          this.runtimeState = "sleeping";
+          if (isControlPlaneRpc) {
+            return Response.json(
+              {
+                code: "enclave_waking",
+                message: bodyText || `Enclave '${cfg.slug}' container is restarting or stopped`,
+                enclave_slug: cfg.slug,
+              },
+              {
+                status: 503,
+                headers: {
+                  "cache-control": "no-store",
+                  "x-nano-enclave-state": "waking",
+                },
+              },
+            );
+          }
+          throw new Error(bodyText || "container not running during rollout");
+        }
+      }
+      this.lastActivityMs = Date.now();
+      this.applySleepPolicyFields(cfg.sleep_policy, false);
+      this.renewActivityTimeout();
+      if (!isControlPlaneRpc) {
+        const firstSyncAfterRestart = this.lastWalAwakeNotifyMs === 0;
+        this.notifyWalContainerState(cfg, true, wakeMs > 0 || firstSyncAfterRestart, firstSyncAfterRestart);
+      }
+      const outHeaders = new Headers(resp.headers);
+      outHeaders.set("x-nano-enclave-state", "awake");
+      if (wakeMs > 0) {
+        outHeaders.set("x-nano-wake-ms", String(wakeMs));
+      }
+      return new Response(resp.body, { status: resp.status, headers: outHeaders });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isControlPlaneRpc && /not listening|not running|consider calling start|failed to start container|port .* ready/i.test(msg)) {
+        const accept = request.headers.get("accept") ?? "";
+        if (!this.wakePromise) {
+          const bgWake = this.ensureAwake(cfg, false).catch(() => {});
+          this.ctx.waitUntil(bgWake);
+        }
+        if (request.method === "GET" && accept.includes("text/html")) {
+          return new Response(renderWakingEnclaveHtml(cfg.slug, 4, !this.firstBootReady), {
+            status: 503,
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              "cache-control": "no-store",
+              "retry-after": "4",
+              "x-nano-enclave-state": this.firstBootReady ? "waking" : "initializing",
+            },
+          });
+        }
+        return Response.json(
+          {
+            code: this.firstBootReady ? "enclave_waking" : "enclave_initializing",
+            message: `Enclave '${cfg.slug}' is initializing; retry shortly`,
+            enclave_slug: cfg.slug,
+            retry_after_secs: 4,
+          },
+          {
+            status: 503,
+            headers: {
+              "cache-control": "no-store",
+              "retry-after": "4",
+              "x-nano-enclave-state": this.firstBootReady ? "waking" : "initializing",
+            },
+          },
+        );
+      }
+      throw err;
     }
-    return new Response(resp.body, { status: resp.status, headers: outHeaders });
   }
 
   private async buildStatusSnapshot(
     cfg: PersistedContainerConfig,
   ): Promise<ContainerStatusSnapshot> {
-    await this.isContainerRunning();
+    const running = await this.isContainerRunning();
+    const rawFirstBootReady = this.getMeta("first_boot_ready");
+    const ready =
+      this.firstBootReady ||
+      (rawFirstBootReady === null && (running || this.wakeCount > 0));
+    if (ready && !this.firstBootReady) {
+      this.firstBootReady = true;
+      this.setMeta("first_boot_ready", "1");
+    }
     return {
       configured: true,
       enclave_id: cfg.enclave_id,
       slug: cfg.slug,
       instance_type: cfg.container_instance_type ?? this.containerClassInstanceType,
       state: this.runtimeState,
-      keep_alive: cfg.sleep_policy.keep_alive,
+      keep_alive: cfg.sleep_policy.keep_alive || this.isInInitialKeepAliveGrace(),
       sleep_after_secs: cfg.sleep_policy.sleep_after_secs,
       wake_count: this.wakeCount,
+      first_boot_ready: ready,
+      initial_keep_alive_until_ms: this.initialKeepAliveUntilMs,
       last_wake_ms: this.lastWakeMs,
       last_activity_ms: this.lastActivityMs,
       last_console_activity_ms: this.lastConsoleActivityMs,

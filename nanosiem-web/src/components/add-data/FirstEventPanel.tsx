@@ -610,7 +610,7 @@ export function FirstEventPanel({
         return { ...s, label: isCloudPull ? 'Cloud pull active' : 'Source ready' };
       }
       if (s.key === 'received' && isCloudPull) {
-        return { ...s, label: 'First pulled batch accepted by nanostore' };
+        return { ...s, label: 'First pulled batch accepted by spool' };
       }
       return s;
     });
@@ -1190,7 +1190,7 @@ export function FirstEventPanel({
     : aiUpgrading && synthResult
       ? `${headerPrefix} · instant preview ready`
       : forgeRunning
-        ? `${headerPrefix} · auto-parsing with ocsf-forge`
+        ? `${headerPrefix} · auto-parsing with etch`
         : synthResult && isDeterministicNoAi
           ? `${headerPrefix} · deterministic draft ready`
           : synthResult
@@ -1325,7 +1325,7 @@ export function FirstEventPanel({
               <RowStatusIcon state={row4State} />
               <div className="flex items-center gap-2 min-w-0">
                 <span className={cn('text-[12px] truncate', row4State === 'pending' ? 'text-muted-foreground' : 'text-foreground')}>
-                  Auto-parsing with ocsf-forge
+                  Auto-parsing with etch
                 </span>
                 {forgeRunning && !aiUpgrading && !synthResult ? (
                   <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground truncate">
@@ -1708,7 +1708,7 @@ export function FirstEventPanel({
                         ? pivtBusyTip
                         : !activeVerification?.passed
                           ? 'All 5 OCSF verification gates must pass before promoting'
-                          : 'Promote this verified parser live into nanostore'
+                          : 'Promote this verified parser live into spool'
                     }
                   >
                     <Button

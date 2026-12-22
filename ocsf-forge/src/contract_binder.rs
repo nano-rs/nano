@@ -2103,6 +2103,13 @@ fn cross_standard_ocsf_targets(key: &str) -> Option<&'static [&'static str]> {
         "target_name" => Some(&["dst_endpoint.name", "resources.name"]),
         "sec_token_id" => Some(&["session.uid"]),
         "client_proto_ver" => Some(&["connection_info.protocol_ver"]),
+        // Linux auditd nested `msg='...'` & core record vocabulary
+        "acct" => Some(&["user.name", "actor.user.name"]),
+        "addr" => Some(&["src_endpoint.ip", "dst_endpoint.ip", "device.ip"]),
+        "ses" => Some(&["session.uid", "actor.session.uid"]),
+        "terminal" => Some(&["session.terminal", "actor.session.terminal"]),
+        "cwd" => Some(&["process.file.parent_folder", "file.parent_folder"]),
+        "res" => Some(&["status", "status_detail"]),
         _ => None,
     }
 }

@@ -30,10 +30,18 @@ use uuid::Uuid;
 
 /// Environment variable that enables opt-in Sentry Envelope v7 telemetry.
 pub const ENV_SENTRY_DSN: &str = "SENTRY_DSN";
+/// Secondary environment variable fallback for Sentry DSN.
+pub const ENV_NANO_SENTRY_DSN: &str = "NANO_SENTRY_DSN";
 /// Environment variable overriding the Sentry `environment` tag.
 pub const ENV_SENTRY_ENVIRONMENT: &str = "SENTRY_ENVIRONMENT";
 /// Environment variable overriding the Sentry `release` tag.
 pub const ENV_SENTRY_RELEASE: &str = "SENTRY_RELEASE";
+/// Optional hosted enclave slug attached as a Sentry tag (`enclave_slug`) and `server_name`.
+pub const ENV_NANO_ENCLAVE_SLUG: &str = "NANO_ENCLAVE_SLUG";
+/// Optional hosted plan tier attached as a Sentry tag (`plan_tier`).
+pub const ENV_NANO_PLAN_TIER: &str = "NANO_PLAN_TIER";
+/// Optional hosted cell identifier attached as a Sentry tag (`cell_id`).
+pub const ENV_NANO_CELL_ID: &str = "NANO_CELL_ID";
 
 /// Default Sentry environment when `SENTRY_ENVIRONMENT` is unset.
 pub const DEFAULT_ENVIRONMENT: &str = "development";
@@ -225,6 +233,9 @@ pub struct SentryConfig {
     pub release: String,
     pub hostname: String,
     pub storage_engine: String,
+    pub enclave_slug: Option<String>,
+    pub plan_tier: Option<String>,
+    pub cell_id: Option<String>,
     pub queue_capacity: usize,
     pub rate_limit_per_min: u32,
     pub dedup_window: Duration,
@@ -234,7 +245,8 @@ pub struct SentryConfig {
 impl SentryConfig {
     /// Build configuration from an environment lookup function.
     ///
-    /// Returns `Ok(None)` when `SENTRY_DSN` is unset or blank.
+    /// Checks `SENTRY_DSN` first, then `NANO_SENTRY_DSN`. Returns `Ok(None)` when
+    /// both are unset or blank.
     pub fn from_lookup(
         service: &str,
         lookup: impl Fn(&str) -> Option<String>,
@@ -245,7 +257,8 @@ impl SentryConfig {
                 .filter(|v| !v.is_empty())
         };
 
-        let Some(raw_dsn) = non_empty(ENV_SENTRY_DSN) else {
+        let Some(raw_dsn) = non_empty(ENV_SENTRY_DSN).or_else(|| non_empty(ENV_NANO_SENTRY_DSN))
+        else {
             return Ok(None);
         };
 
@@ -255,6 +268,9 @@ impl SentryConfig {
         let release = non_empty(ENV_SENTRY_RELEASE)
             .unwrap_or_else(|| format!("nano@{}", env!("CARGO_PKG_VERSION")));
         let hostname = resolve_hostname_with(&lookup);
+        let enclave_slug = non_empty(ENV_NANO_ENCLAVE_SLUG);
+        let plan_tier = non_empty(ENV_NANO_PLAN_TIER);
+        let cell_id = non_empty(ENV_NANO_CELL_ID);
 
         Ok(Some(Self {
             dsn,
@@ -263,6 +279,9 @@ impl SentryConfig {
             release,
             hostname,
             storage_engine: STORAGE_ENGINE_TAG.to_string(),
+            enclave_slug,
+            plan_tier,
+            cell_id,
             queue_capacity: QUEUE_CAPACITY,
             rate_limit_per_min: RATE_LIMIT_PER_MIN,
             dedup_window: Duration::from_secs(DEDUP_WINDOW_SECS),
@@ -351,6 +370,17 @@ fn scrub_regexes() -> &'static ScrubRegexes {
     })
 }
 
+/// Exact first-party Rust crate identifiers that share the `nano_` prefix with
+/// secret tokens (`nano_*`) and must remain readable in Sentry `logger`/backtraces.
+const SAFE_NANO_CRATE_IDENTIFIERS: &[&str] = &[
+    "nano_spool",
+    "nano_mssp",
+    "nano_mssp_control_plane",
+    "nano_mssp_ingest_edge",
+    "nano_budget",
+    "nano_connector",
+];
+
 /// Scrub credentials, tokens, headers, and URL userinfo from arbitrary text
 /// before it can leave the process in a Sentry envelope.
 pub fn scrub_sensitive_text(input: &str) -> String {
@@ -367,7 +397,16 @@ pub fn scrub_sensitive_text(input: &str) -> String {
     let s = rx.auth_scheme.replace_all(&s, "$1 [REDACTED]");
     let s = rx.anthropic_key.replace_all(&s, REDACTED);
     let s = rx.openai_key.replace_all(&s, REDACTED);
-    let s = rx.nano_prefixed_token.replace_all(&s, REDACTED);
+    let s = rx
+        .nano_prefixed_token
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            SAFE_NANO_CRATE_IDENTIFIERS
+                .iter()
+                .copied()
+                .find(|&id| id == matched)
+                .unwrap_or(REDACTED)
+        });
     let s = rx.jwt_token.replace_all(&s, REDACTED);
     let s = rx.query_secret.replace_all(&s, "$1[REDACTED]");
     s.into_owned()
@@ -607,9 +646,27 @@ pub fn build_envelope_bytes(
         "storage_engine".into(),
         Value::String(config.storage_engine.clone()),
     );
+    if config.enclave_slug.is_some() || config.cell_id.is_some() {
+        tags.insert("deployment_model".into(), Value::String("hosted".into()));
+    }
+    if let Some(ref slug) = config.enclave_slug {
+        tags.insert("enclave_slug".into(), Value::String(slug.clone()));
+    }
+    if let Some(ref tier) = config.plan_tier {
+        tags.insert("plan_tier".into(), Value::String(tier.clone()));
+    }
+    if let Some(ref cell) = config.cell_id {
+        tags.insert("cell_id".into(), Value::String(cell.clone()));
+    }
     for (k, v) in &event.tags {
         tags.insert(k.clone(), Value::String(v.clone()));
     }
+
+    let server_name = config
+        .enclave_slug
+        .as_deref()
+        .map(|slug| format!("enclave-{slug}"))
+        .unwrap_or_else(|| config.hostname.clone());
 
     let mut payload = Map::new();
     payload.insert("event_id".into(), Value::String(event_id.to_string()));
@@ -625,10 +682,7 @@ pub fn build_envelope_bytes(
         Value::String(event.level.as_str().to_string()),
     );
     payload.insert("logger".into(), Value::String(event.category.clone()));
-    payload.insert(
-        "server_name".into(),
-        Value::String(config.hostname.clone()),
-    );
+    payload.insert("server_name".into(), Value::String(server_name));
     payload.insert("release".into(), Value::String(config.release.clone()));
     payload.insert(
         "environment".into(),
@@ -1477,5 +1531,43 @@ mod tests {
             "0.1.0",
             "nano-spool must inherit workspace release version, not hardcoded 0.1.0"
         );
+    }
+
+    #[test]
+    fn hosted_enclave_tags_and_nano_sentry_dsn_fallback_are_attached() {
+        let cfg = SentryConfig::from_lookup("nano-spool", |k| match k {
+            ENV_NANO_SENTRY_DSN => Some("https://pub@o123.ingest.sentry.io/456".to_string()),
+            ENV_NANO_ENCLAVE_SLUG => Some("foozbah".to_string()),
+            ENV_NANO_PLAN_TIER => Some("startup".to_string()),
+            ENV_NANO_CELL_ID => Some("prod-us-east-01".to_string()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+
+        let evt = SentryEvent::error("spool.hosted", "r2 timeout", BTreeMap::new());
+        let env_bytes = build_envelope_bytes(&cfg, &evt, "abcdef1234567890abcdef1234567890", Utc::now());
+        let env_str = String::from_utf8(env_bytes).unwrap();
+        let payload: Value = serde_json::from_str(env_str.lines().nth(2).unwrap()).unwrap();
+        assert_eq!(payload["server_name"], "enclave-foozbah");
+        assert_eq!(payload["tags"]["deployment_model"], "hosted");
+        assert_eq!(payload["tags"]["enclave_slug"], "foozbah");
+        assert_eq!(payload["tags"]["plan_tier"], "startup");
+        assert_eq!(payload["tags"]["cell_id"], "prod-us-east-01");
+    }
+
+    #[test]
+    fn scrubber_preserves_rust_crate_identifiers_but_redacts_nano_tokens() {
+        assert_eq!(
+            scrub_sensitive_text("nano_spool::ingest::control_plane_sync"),
+            "nano_spool::ingest::control_plane_sync"
+        );
+        assert_eq!(
+            scrub_sensitive_text("nano_mssp_control_plane::drivers::cloudflare"),
+            "nano_mssp_control_plane::drivers::cloudflare"
+        );
+        assert_eq!(scrub_sensitive_text("nano_secret456"), REDACTED);
+        assert_eq!(scrub_sensitive_text("nano_spool_secret123"), REDACTED);
+        assert_eq!(scrub_sensitive_text("nit_ingest789"), REDACTED);
     }
 }

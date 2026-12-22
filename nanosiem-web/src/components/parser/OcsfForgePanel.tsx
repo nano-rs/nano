@@ -26,7 +26,6 @@ import {
   FlaskConical,
   Hammer,
   History,
-  Layers,
   PauseCircle,
   Pencil,
   PlayCircle,
@@ -50,7 +49,6 @@ import { DetailSheet } from '@/components/ui/detail-sheet';
 import { Input } from '@/components/ui/input';
 import { Term } from '@/components/ui/term';
 import { useAuth } from '@/contexts/AuthContext';
-import { useAirGap } from '@/hooks/use-air-gap';
 import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
 import {
@@ -76,7 +74,6 @@ import {
 } from './forge-utils';
 
 const FORGE_STATUS_KEY = ['parsers-forge-status'] as const;
-const FORGE_PROFILES_KEY = ['parsers-forge-profiles'] as const;
 
 function formatDetectedFormat(fmt: ForgeDetectedFormat): string {
   if (typeof fmt === 'string') return fmt;
@@ -200,7 +197,6 @@ export interface OcsfForgePanelProps {
 export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgePanelProps = {}) {
   const { toast } = useToast();
   const { hasPermission } = useAuth();
-  const airGap = useAirGap();
   const queryClient = useQueryClient();
 
   const canCreate = hasPermission('parsers:create');
@@ -237,48 +233,11 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [togglingParser, setTogglingParser] = useState<string | null>(null);
   const [agentBundleOpen, setAgentBundleOpen] = useState(false);
-  const [profilesOpen, setProfilesOpen] = useState(false);
-  const [profilesSyncUrl, setProfilesSyncUrl] = useState('');
 
   const statusQuery = useQuery({
     queryKey: FORGE_STATUS_KEY,
     queryFn: () => api.parsersForge.status(),
     staleTime: 15_000,
-  });
-
-  const profilesQuery = useQuery({
-    queryKey: FORGE_PROFILES_KEY,
-    queryFn: () => api.parsersForge.listProfiles(),
-    enabled: profilesOpen,
-    staleTime: 15_000,
-  });
-
-  const syncProfilesMutation = useMutation({
-    mutationFn: (opts: { localOnly: boolean }) =>
-      api.parsersForge.syncProfiles(
-        opts.localOnly
-          ? { local_only: true }
-          : {
-              url:
-                profilesSyncUrl.trim() ||
-                profilesQuery.data?.default_sync_url ||
-                null,
-              local_only: false,
-            },
-      ),
-    onSuccess: (res) => {
-      void queryClient.invalidateQueries({ queryKey: FORGE_PROFILES_KEY });
-      void queryClient.invalidateQueries({ queryKey: FORGE_STATUS_KEY });
-      toast({
-        title: res.mode === 'remote_sync' ? 'Forge profiles synced' : 'Forge profiles reloaded',
-        description: `${res.total} active profile${res.total === 1 ? '' : 's'} (${res.revision})${
-          res.synced_nodes.length > 0 ? ` · ${res.synced_nodes.length} ingest node(s) updated` : ''
-        }.`,
-      });
-    },
-    onError: (err: Error) => {
-      toast({ title: 'Forge profiles sync failed', description: err.message, variant: 'destructive' });
-    },
   });
 
   const revisionsQuery = useQuery({
@@ -778,7 +737,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
             <Hammer className="w-4 h-4 text-primary shrink-0" strokeWidth={1.5} />
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-[13.5px] font-semibold text-foreground">OCSF Forge · Auto-Parser &amp; Drift Repair</h2>
+                <h2 className="text-[13.5px] font-semibold text-foreground">etch · Auto-Parser &amp; Drift Repair</h2>
                 {status && (
                   <span className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-border bg-background text-muted-foreground">
                     OCSF {status.ocsf_version}
@@ -842,22 +801,6 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
               size="sm"
               variant="outline"
               className="h-7 text-[11px] font-mono"
-              data-testid="forge-profiles-trigger"
-              onClick={() => setProfilesOpen(true)}
-            >
-              <Layers className="w-3 h-3 mr-1" strokeWidth={1.5} />
-              Profiles
-              {typeof (profilesQuery.data?.total ?? status?.forge_profiles_loaded) === 'number' && (
-                <span className="ml-1 text-muted-foreground tabular-nums">
-                  ({profilesQuery.data?.total ?? status?.forge_profiles_loaded})
-                </span>
-              )}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-7 text-[11px] font-mono"
               onClick={() => void statusQuery.refetch()}
               disabled={statusQuery.isFetching}
             >
@@ -876,7 +819,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
 
         {statusQuery.error && (
           <div role="alert" className="rounded border border-destructive/40 bg-destructive/5 px-3 py-2 text-[11.5px] text-destructive">
-            {(statusQuery.error as Error).message || 'Failed to load OCSF Forge status.'}
+            {(statusQuery.error as Error).message || 'Failed to load etch status.'}
           </div>
         )}
 
@@ -1169,7 +1112,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
               title="Copy a sanitized Markdown prompt bundle to finish this parser with a coding agent"
             >
               <Terminal className="w-3.5 h-3.5" strokeWidth={1.5} />
-              Agent bundle
+              Hand off to agent
             </Button>
           )}
         </div>
@@ -1703,7 +1646,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
           }
         }}
         size="lg"
-        breadcrumb={['OCSF Forge', 'Revisions']}
+        breadcrumb={['etch', 'Revisions']}
         title={revisionsParser ?? ''}
         description="Immutable PostgreSQL revision log. Rollback persists a new revision and syncs all ingest nodes."
         meta={
@@ -1809,119 +1752,6 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
             })}
           </div>
         )}
-      </DetailSheet>
-
-      {/* Dynamic Forge Profiles Drawer (NAN-6107) */}
-      <DetailSheet
-        open={profilesOpen}
-        onOpenChange={setProfilesOpen}
-        title="Forge Profiler Profiles"
-        description="Hot-reloadable framing rules, OCSF 1.10.0 class hints, and field bindings — update remotely or locally without upgrading the SIEM binary."
-      >
-        <div className="space-y-4">
-          <div className="rounded border border-border bg-background/60 p-3 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
-                Remote / Local Hot-Reload
-              </span>
-              {profilesQuery.data?.revision && (
-                <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                  rev {profilesQuery.data.revision}
-                </span>
-              )}
-            </div>
-            <Input
-              value={profilesSyncUrl}
-              onChange={(e) => setProfilesSyncUrl(e.target.value)}
-              disabled={airGap}
-              placeholder={profilesQuery.data?.default_sync_url || 'https://github.com/nano-rs/forge-profiles'}
-              className="h-7 font-mono text-[11px]"
-              aria-label="Forge profiles remote sync URL"
-            />
-            <div className="flex flex-wrap items-center gap-2">
-              {!airGap && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="h-7 text-[11px] font-mono"
-                  disabled={!canEdit || syncProfilesMutation.isPending}
-                  title={!canEdit ? 'Requires parsers:edit permission' : 'Fetch and hot-reload profiles from GitHub or bundle URL'}
-                  onClick={() => syncProfilesMutation.mutate({ localOnly: false })}
-                >
-                  <RefreshCw
-                    className={cn('w-3 h-3 mr-1', syncProfilesMutation.isPending && 'animate-spin')}
-                    strokeWidth={1.5}
-                  />
-                  Sync Remote
-                </Button>
-              )}
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-7 text-[11px] font-mono"
-                disabled={!canEdit || syncProfilesMutation.isPending}
-                title={!canEdit ? 'Requires parsers:edit permission' : 'Hot-reload local drop-in YAML files without network access'}
-                onClick={() => syncProfilesMutation.mutate({ localOnly: true })}
-              >
-                Reload Local
-              </Button>
-              {airGap && (
-                <span className="font-mono text-[10px] text-muted-foreground" data-testid="forge-profiles-airgap-note">
-                  <Term id="air-gapped">Air-gapped</Term> mode: remote sync disabled
-                </span>
-              )}
-            </div>
-            {profilesQuery.data?.profiles_dir && (
-              <div className="font-mono text-[10px] text-muted-foreground truncate" title={profilesQuery.data.profiles_dir}>
-                drop-in dir: <span className="text-foreground">{profilesQuery.data.profiles_dir}</span>
-              </div>
-            )}
-          </div>
-
-          {profilesQuery.isLoading ? (
-            <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground py-2">
-              <LoadingIcon className="w-3.5 h-3.5" />
-              Loading active profiles…
-            </div>
-          ) : profilesQuery.error ? (
-            <div role="alert" className="rounded border border-destructive/40 bg-destructive/5 px-3 py-2 text-[11.5px] text-destructive">
-              {(profilesQuery.error as Error).message || 'Failed to load forge profiles.'}
-            </div>
-          ) : (
-            <div className="space-y-2">
-              <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
-                Active Profiles ({profilesQuery.data?.total ?? 0})
-              </div>
-              {(profilesQuery.data?.profiles ?? []).map((prof) => (
-                <div
-                  key={prof.id}
-                  className="rounded border border-border bg-background/60 px-2.5 py-2 space-y-1"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <span className="font-mono text-[11.5px] font-semibold text-foreground">{prof.id}</span>
-                      <span className="text-[11px] text-muted-foreground ml-2">{prof.display_name}</span>
-                    </div>
-                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-border bg-card text-muted-foreground shrink-0">
-                      {prof.source}
-                    </span>
-                  </div>
-                  {prof.description && (
-                    <p className="text-[11px] text-muted-foreground leading-snug">{prof.description}</p>
-                  )}
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-muted-foreground tabular-nums">
-                    <span>class_uid <strong className="text-foreground">{prof.class_uid}</strong></span>
-                    <span>bindings <strong className="text-foreground">{prof.bindings_count}</strong></span>
-                    {prof.has_extract_regex && <span className="text-emerald-700 dark:text-emerald-400">extract_regex</span>}
-                    <span>digest {prof.digest.slice(0, 8)}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
       </DetailSheet>
 
       {/* Coding-Agent Handoff Drawer */}

@@ -95,6 +95,7 @@ import {
 } from '@/lib/recent-issued-tokens';
 import { nplFieldEquals } from '@/lib/npl-quote';
 import { systemSource } from '@/lib/source-catalog';
+import { isHostedHttpsOnlyIngest } from '@/lib/hosted-ingest';
 import { cn } from '@/lib/utils';
 
 export type QuickConnectTransport = DirectProtocol | 'syslog_vector';
@@ -1125,7 +1126,7 @@ export function QuickConnectFlow({
     : aiUpgrading && synthResult
       ? 'Instant preview ready · upgrading with pivt'
       : forgeRunning
-        ? 'Auto-parsing with ocsf-forge'
+        ? 'Auto-parsing with etch'
         : forgePhase === 'done' && isDeterministicNoAi
           ? 'Deterministic draft ready'
           : forgePhase === 'done'
@@ -1228,9 +1229,15 @@ export function QuickConnectFlow({
                 role="radiogroup"
                 aria-label="Transport"
                 data-testid="quick-transport-group"
-                className="grid grid-cols-2 sm:grid-cols-4 gap-0.5 rounded-md border border-border bg-background p-0.5"
+                className={cn(
+                  'grid grid-cols-2 gap-0.5 rounded-md border border-border bg-background p-0.5',
+                  isHostedHttpsOnlyIngest() ? 'sm:grid-cols-3' : 'sm:grid-cols-4',
+                )}
               >
-                {QUICK_TRANSPORTS.map((opt) => {
+                {(isHostedHttpsOnlyIngest()
+                  ? QUICK_TRANSPORTS.filter((opt) => opt.push)
+                  : QUICK_TRANSPORTS
+                ).map((opt) => {
                   const selected = transport === opt.id;
                   return (
                     <button
@@ -1569,7 +1576,7 @@ export function QuickConnectFlow({
                 <ChecklistIcon state={row4State} />
                 <div className="flex items-center gap-2 min-w-0">
                   <span className={cn('text-[12px] truncate', row4State === 'pending' ? 'text-muted-foreground' : 'text-foreground')}>
-                    Auto-parsing with ocsf-forge
+                    Auto-parsing with etch
                   </span>
                   {forgeRunning && !aiUpgrading && !synthResult ? (
                     <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground truncate">
@@ -1822,7 +1829,7 @@ export function QuickConnectFlow({
                             ? pivtBusyTip
                             : !activeVerification?.passed
                               ? 'All 5 OCSF verification gates must pass before promoting'
-                              : 'Promote this verified parser draft live into nanostore'
+                              : 'Promote this verified parser draft live into spool'
                         }
                       >
                         <Button

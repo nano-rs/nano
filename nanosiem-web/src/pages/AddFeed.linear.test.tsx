@@ -246,8 +246,26 @@ it('a failed Validate opens the Diagnostics pane, even from a collapsed pane on 
   expect(screen.getByRole('button', { name: /Tests/ }).className).not.toContain('bg-muted');
 });
 
-it('surfaces OCSF Forge (OCSF 1.10.0) directly in Parse step and applies forged parser', async () => {
-  mocks.forgeSynth.mockResolvedValue({
+it('surfaces etch (OCSF 1.10.0) directly in Parse step with loading banner and applies etched parser', async () => {
+  let resolveSynth!: (val: unknown) => void;
+  mocks.forgeSynth.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        resolveSynth = resolve;
+      }),
+  );
+  await reachCustomParser();
+  const sampleBox = screen.getByPlaceholderText(/event_type/);
+  fireEvent.change(sampleBox, { target: { value: '{"ts":"2026-11-27T01:00:00Z","src_ip":"10.0.0.1"}' } });
+  const etchBtn = screen.getByTestId('forge-ocsf-btn');
+  expect(etchBtn.textContent).toContain('Run etch');
+  expect(screen.getByTestId('vrl-agent-bundle-btn').textContent).toContain('Hand off to agent');
+  expect(screen.queryByTestId('forge-ocsf-promote-btn')).toBeNull();
+  fireEvent.click(etchBtn);
+  expect(await screen.findByTestId('add-feed-etch-progress')).toBeTruthy();
+  expect(etchBtn.textContent).toContain('Etching…');
+
+  resolveSynth({
     promoted: false,
     parser_name: 'vercel_ocsf',
     source_type: 'vercel',
@@ -280,10 +298,6 @@ it('surfaces OCSF Forge (OCSF 1.10.0) directly in Parse step and applies forged 
     parser_vrl: '.class_uid = 4002',
     parser_yaml: 'name: vercel_ocsf\n',
   });
-  await reachCustomParser();
-  const sampleBox = screen.getByPlaceholderText(/event_type/);
-  fireEvent.change(sampleBox, { target: { value: '{"ts":"2026-11-27T01:00:00Z","src_ip":"10.0.0.1"}' } });
-  fireEvent.click(screen.getByTestId('forge-ocsf-btn'));
   await waitFor(() =>
     expect(mocks.forgeSynth).toHaveBeenCalledWith({
       samples: ['{"ts":"2026-11-27T01:00:00Z","src_ip":"10.0.0.1"}'],
@@ -292,9 +306,11 @@ it('surfaces OCSF Forge (OCSF 1.10.0) directly in Parse step and applies forged 
     }),
   );
   const banner = await screen.findByTestId('add-feed-forge-result');
+  expect(screen.queryByTestId('add-feed-etch-progress')).toBeNull();
   expect(banner.textContent).toContain('vercel_ocsf');
   expect(banner.textContent).toContain('OCSF 1.10.0');
   expect(banner.textContent).toContain('5-Gate Pass');
+  expect(screen.getByTestId('forge-ocsf-btn').textContent).toContain('Re-run etch');
   expect((screen.getByLabelText('VRL') as HTMLTextAreaElement).value).toBe('.class_uid = 4002');
 });
 

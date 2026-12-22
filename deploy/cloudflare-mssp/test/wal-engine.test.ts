@@ -1157,4 +1157,83 @@ describe("EnclaveWalEngine zero-loss durability, idempotency conflict, rate limi
       "ALTER TABLE wal_dead_letter ADD COLUMN dead_lettered_at_ms INTEGER NOT NULL DEFAULT 0",
     );
   });
+
+  it("uses 5s fast-flush while container is awake, drains buffered logs immediately on wake, and reverts to tier sleep interval on sleep/expiry", async () => {
+    const storage = new InMemoryWalStorage();
+    const alarms = new MockAlarmScheduler();
+    let clock = 1_700_000_000_000;
+    const flusher: ContainerBatchFlusher = {
+      flushToContainer: async (enclaveId, _slug, batches) => ({
+        ack: {
+          committed: true,
+          segment_id: "seg-fast",
+          r2_key: `enclaves/${enclaveId}/segments/seg-fast.seg`,
+          sha256: VALID_SHA,
+          acked_seqs: batches.map((b) => b.seq),
+        },
+      }),
+    };
+    const wal = new EnclaveWalEngine(storage, flusher, alarms, () => clock);
+    wal.configure(ACME_ID, "acme", "hobby", {
+      scale_to_zero: true,
+      sleep_after_secs: 300,
+      keep_alive: false,
+      wal_flush_interval_secs: 300,
+      wal_flush_threshold_bytes: 16 * 1024 * 1024,
+      max_wal_bytes: 64 * 1024 * 1024,
+    });
+
+    // 1. While sleeping, Hobby tier schedules 300s flush alarm.
+    await wal.append(makeBatchReq("asleep-1"));
+    expect(alarms.scheduledAt).toBe(clock + 300_000);
+    expect(wal.status(ACME_ID)).toMatchObject({
+      container_awake: false,
+      container_awake_until_ms: null,
+      effective_flush_interval_secs: 300,
+    });
+
+    // 2. When container wakes with buffered logs, WAL pulls alarm forward to +50ms (immediate drain).
+    clock += 10_000;
+    const wakeState = await wal.setContainerAwakeState(ACME_ID, true, clock + 300_000, true);
+    expect(wakeState).toMatchObject({
+      container_awake: true,
+      effective_flush_interval_secs: 5,
+      flush_scheduled: true,
+    });
+    expect(alarms.scheduledAt).toBe(clock + 50);
+
+    // Flush clears pending batch and clears alarm.
+    const flushed = await wal.flushNow(ACME_ID);
+    expect(flushed.flushed_batches).toBe(1);
+    expect(alarms.scheduledAt).toBeNull();
+
+    // 3. Subsequent trickle ingest while awake schedules 5s fast-flush (NOT 300s!).
+    clock += 2_000;
+    await wal.append(makeBatchReq("awake-1"));
+    expect(alarms.scheduledAt).toBe(clock + 5_000);
+    expect(wal.status(ACME_ID)).toMatchObject({
+      container_awake: true,
+      effective_flush_interval_secs: 5,
+    });
+
+    // 4. Explicit sleep clears awake lease immediately -> next append uses 300s again.
+    await wal.flushNow(ACME_ID);
+    const sleepState = await wal.setContainerAwakeState(ACME_ID, false, 0, false);
+    expect(sleepState).toMatchObject({
+      container_awake: false,
+      container_awake_until_ms: null,
+      effective_flush_interval_secs: 300,
+    });
+    clock += 1_000;
+    await wal.append(makeBatchReq("asleep-2"));
+    expect(alarms.scheduledAt).toBe(clock + 300_000);
+
+    // 5. Even if sleep notification is missed, awake lease self-expires cleanly.
+    await wal.flushNow(ACME_ID);
+    await wal.setContainerAwakeState(ACME_ID, true, clock + 60_000, false);
+    clock += 61_000;
+    await wal.append(makeBatchReq("expired-1"));
+    expect(alarms.scheduledAt).toBe(clock + 300_000);
+    expect(wal.status(ACME_ID).container_awake).toBe(false);
+  });
 });

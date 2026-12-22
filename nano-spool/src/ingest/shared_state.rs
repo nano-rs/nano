@@ -820,10 +820,19 @@ impl PgSharedIngestState {
         // Postgres can otherwise race on `pg_type_typname_nsp_index`) and ALWAYS shut down `rt`
         // via `shutdown_background()` on error so `connect()` never panics when called from inside
         // an outer Tokio runtime.
+        let idle_timeout_secs = std::env::var("PG_IDLE_TIMEOUT")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|&secs| secs > 0)
+            .map(|secs| secs.clamp(5, 3600));
         let pool_res = Self::run_on(&rt, async move {
-            let pool = sqlx::postgres::PgPoolOptions::new()
+            let mut opts = sqlx::postgres::PgPoolOptions::new()
                 .max_connections(max_conns)
-                .acquire_timeout(Duration::from_secs(3))
+                .acquire_timeout(Duration::from_secs(3));
+            if let Some(secs) = idle_timeout_secs {
+                opts = opts.min_connections(0).idle_timeout(Duration::from_secs(secs));
+            }
+            let pool = opts
                 .connect(&url)
                 .await
                 .context("connect shared ingest state Postgres")?;

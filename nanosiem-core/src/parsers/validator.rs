@@ -1034,7 +1034,15 @@ impl VrlValidator {
     fn check_suspicious_patterns(&self, vrl_code: &str) -> Vec<String> {
         let mut warnings = Vec::new();
         for (pattern, description) in SUSPICIOUS_PATTERNS {
-            if vrl_code.contains(pattern) {
+            let matched = if *pattern == "\\x" {
+                // Single-quoted VRL raw regex literals (`r'...'`) must encode a literal
+                // apostrophe as `\x27`; Etch emits `r'=\x27([^\x27]*)\x27'` for KV/auditd
+                // parsing. Ignore benign `\x27` while still flagging any other `\x` escape.
+                vrl_code.replace("\\x27", "").contains("\\x")
+            } else {
+                vrl_code.contains(pattern)
+            };
+            if matched {
                 warnings.push(format!("Warning: {}", description));
             }
         }
@@ -2701,6 +2709,18 @@ mod tests {
             .await
             .unwrap();
         assert!(result.warnings.iter().any(|w| w.contains("Hex escape")));
+
+        // Single-quote regex escape `\x27` emitted by Etch KV/auditd parsers must NOT trigger
+        // a false-positive hex obfuscation warning.
+        let benign = validator()
+            .validate_vrl(r#".foo = replace("a='b'", r'=\x27([^\x27]*)\x27', "=\"$1\"")"#)
+            .await
+            .unwrap();
+        assert!(
+            !benign.warnings.iter().any(|w| w.contains("Hex escape")),
+            "benign \\x27 regex apostrophe escape should not warn: {:?}",
+            benign.warnings
+        );
     }
 
     #[tokio::test]

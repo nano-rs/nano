@@ -35,6 +35,7 @@ describe('firstEventSteps', () => {
   it('implies acceptance when the event is searchable first', () => {
     const steps = firstEventSteps(ISSUED, { receivedAt: null, searchableAt: '2026-11-03T10:00:30Z', state: 'searchable', events24h: 1, unparsed: false }, Date.parse(ISSUED) + 60_000);
     expect(steps.map((s) => s.state)).toEqual(['done', 'done', 'done']);
+    expect(steps[1]?.label).toBe('First request accepted by spool');
   });
   it('flags a searchable step waiting past its target', () => {
     const steps = firstEventSteps(ISSUED, { receivedAt: '2026-11-03T10:00:01Z', searchableAt: null, state: 'received', events24h: 0, unparsed: false }, Date.parse(ISSUED) + 5 * 60_000);

@@ -67,7 +67,6 @@ import {
   Play,
   Plus,
   RefreshCw,
-  Rocket,
   Route as RouteIcon,
   Rss,
   Search as SearchIcon,
@@ -77,6 +76,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { PivtIcon } from '@/components/icons/PivtIcon';
+import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -91,6 +91,7 @@ import { InfoTip } from '@/components/ui/info-tip';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { IssueCredentialPanel } from '@/components/add-data/IssueCredentialPanel';
 import { VectorMtlsBundleCard } from '@/components/add-data/VectorMtlsPanel';
+import { isHostedHttpsOnlyIngest } from '@/lib/hosted-ingest';
 import { FirstEventPanel, type FirstEventAutoParseHandoff } from '@/components/add-data/FirstEventPanel';
 import { CopyButton } from '@/components/add-data/CopyButton';
 import {
@@ -442,9 +443,13 @@ function AddFeedWizard({
   // source) or routed by a source configuration (pull / listener transports).
   const [transport, setTransport] = useState<'push' | 'pull'>('push');
   // NAN-4922 / Wave 23: which push transport Step 4 Connect shows.
+  const hostedHttpsOnly = isHostedHttpsOnlyIngest();
   const [protocol, setProtocol] = useState<WizardPushProtocol>(() => {
     const requested = searchParams.get('transport');
-    if (requested === 'hec' || requested === 'otlp_http' || requested === 'syslog' || requested === 'vector_native') {
+    if (requested === 'hec' || requested === 'otlp_http') {
+      return requested;
+    }
+    if (!hostedHttpsOnly && (requested === 'syslog' || requested === 'vector_native')) {
       return requested;
     }
     return 'nano_https';
@@ -714,6 +719,7 @@ function AddFeedWizard({
   }, [feedId]);
 
   // ------------ Derived state ------------
+  const MAX_AUTO_TEST_SAMPLES = 10;
   const sampleCount = useMemo(() => countSamples(sampleText), [sampleText]);
   const errors = validation.diagnostics.filter((d) => d.severity === 'error').length;
   const passingTests = tests.filter((t) => t.status === 'pass').length;
@@ -773,7 +779,7 @@ function AddFeedWizard({
     warningMessages: validation.diagnostics.filter((d) => d.severity === 'warn').map((d) => d.message),
     // Expert mode hides the samples box (and its deploy sends none), so
     // leftover text must not gate it as invisible tests.
-    sampleCount: entryPath === 'manual' ? 0 : sampleCount,
+    sampleCount: entryPath === 'manual' ? 0 : Math.min(sampleCount, MAX_AUTO_TEST_SAMPLES),
     testsRun,
     isTesting,
     passingTests,
@@ -812,10 +818,21 @@ function AddFeedWizard({
   // NAN-6109: no publish while "Fix with pivt" may still replace the parser.
   const canDeploy = deployGate.canDeploy && !repairing;
 
-  // ------------ First-class OCSF Forge (OCSF 1.10.0) synthesis ------------
+  // ------------ First-class etch (OCSF 1.10.0) synthesis ------------
   const [forgingOcsf, setForgingOcsf] = useState(false);
   const [promotingOcsf, setPromotingOcsf] = useState(false);
+  const [forgeStartedAt, setForgeStartedAt] = useState<number | null>(null);
+  const [forgeElapsedMs, setForgeElapsedMs] = useState(0);
   const [forgeResult, setForgeResult] = useState<ForgeSynthResponse | null>(null);
+
+  useEffect(() => {
+    if (!(forgingOcsf || promotingOcsf) || forgeStartedAt === null) return;
+    setForgeElapsedMs(Math.max(0, Date.now() - forgeStartedAt));
+    const timer = window.setInterval(() => {
+      setForgeElapsedMs(Math.max(0, Date.now() - forgeStartedAt));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [forgingOcsf, promotingOcsf, forgeStartedAt]);
 
   const handleForgeOcsf = useCallback(
     async (promote: boolean) => {
@@ -823,11 +840,13 @@ function AddFeedWizard({
       if (samples.length === 0) {
         toast({
           title: 'No samples',
-          description: 'Paste or load at least one raw log sample to forge an OCSF 1.10.0 parser.',
+          description: 'Paste or load at least one raw log sample to run etch.',
           variant: 'destructive',
         });
         return;
       }
+      setForgeStartedAt(Date.now());
+      setForgeElapsedMs(0);
       if (promote) setPromotingOcsf(true);
       else setForgingOcsf(true);
       try {
@@ -842,20 +861,20 @@ function AddFeedWizard({
         }
         if (promote && res.promoted) {
           toast({
-            title: `OCSF Forge promoted ${res.parser_name}`,
+            title: `etch promoted ${res.parser_name}`,
             description: `OCSF ${res.ocsf_version} 5-Gate passed · live hot-swap in ${res.hotswap_us} µs (gen ${res.generation ?? '—'}).`,
           });
         } else if (promote && !res.promoted) {
           toast({
             title: 'Promotion blocked by 5-Gate check',
-            description: res.rejection_reason || 'Review OCSF Forge gate diagnostics before promoting.',
+            description: res.rejection_reason || 'Review etch gate diagnostics before promoting.',
             variant: 'destructive',
           });
         } else {
           toast({
             title: res.verification.passed
-              ? `Forged ${res.parser_name} (OCSF ${res.ocsf_version})`
-              : `Draft forged (${res.parser_name})`,
+              ? `etch built ${res.parser_name} (OCSF ${res.ocsf_version})`
+              : `etch draft ready (${res.parser_name})`,
             description: res.verification.passed
               ? `5-Gate passed via ${res.backend_used} in ${res.rounds_used} round(s).`
               : res.rejection_reason || 'One or more OCSF 5-Gate checks failed.',
@@ -863,11 +882,12 @@ function AddFeedWizard({
           });
         }
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'OCSF Forge synthesis failed';
-        toast({ title: 'OCSF Forge failed', description: message, variant: 'destructive' });
+        const message = err instanceof Error ? err.message : 'etch synthesis failed';
+        toast({ title: 'etch failed', description: message, variant: 'destructive' });
       } finally {
         if (promote) setPromotingOcsf(false);
         else setForgingOcsf(false);
+        setForgeStartedAt(null);
       }
     },
     [feedId, sampleText, toast],
@@ -906,14 +926,22 @@ function AddFeedWizard({
     }
   }, []);
 
-  // The samples that count as tests (expert mode sends none).
-  const testSamples = useMemo(() => (entryPath === 'manual' ? [] : splitSamples(sampleText)), [entryPath, sampleText]);
+  // The samples that count as automated tests (expert mode sends none).
+  // Cap to 10 representative samples so Review & Publish finishes in a few seconds
+  // instead of issuing dozens of sequential /test-vrl calls when live traffic bursts.
+  const testSamples = useMemo(
+    () => (entryPath === 'manual' ? [] : splitSamples(sampleText).slice(0, MAX_AUTO_TEST_SAMPLES)),
+    [entryPath, sampleText],
+  );
 
   /** Validate + test one parser now, and show the result. */
   const checkNow = useCallback(
     async (code: string): Promise<ParserCheck> => {
       checkedKeyRef.current = `${code}\u0000${testSamples.join('\n')}`;
-      const [result, testResults] = await Promise.all([validateNow(code), testNow(code, testSamples)]);
+      // Run validate BEFORE sample tests: both share the 1-per-principal parser-test
+      // worker slot on nanosiem-api, so racing them via Promise.all caused HTTP 429s.
+      const result = await validateNow(code);
+      const testResults = await testNow(code, testSamples);
       return { validation: result, tests: testResults };
     },
     [testNow, testSamples, validateNow],
@@ -2762,6 +2790,7 @@ function AddFeedWizard({
               onCancelGenerate={handleCancelGenerate}
               forgingOcsf={forgingOcsf}
               promotingOcsf={promotingOcsf}
+              forgeElapsedMs={forgeElapsedMs}
               forgeResult={forgeResult}
               onForgeOcsf={handleForgeOcsf}
               onOpenAgentBundle={() => setAgentBundleOpen(true)}
@@ -4083,7 +4112,10 @@ function TransportStep({
         setAddingInlinePull(false);
         setProtocol(next as WizardPushProtocol);
       }} aria-label="Push transport">
-        {PUSH_TRANSPORT_OPTIONS.map((option) => (
+        {(isHostedHttpsOnlyIngest()
+          ? PUSH_TRANSPORT_OPTIONS.filter((o) => isTokenPushProtocol(o.id))
+          : PUSH_TRANSPORT_OPTIONS
+        ).map((option) => (
           <label key={option.id} className="flex items-center gap-3 rounded-md border border-border px-3 py-2 text-[12px] cursor-pointer" data-testid={`transport-${option.id}`}>
             <RadioGroupItem value={option.id} aria-label={option.label} />
             <span><span className="block text-foreground">{option.label}</span><FieldHint className="mt-0.5">{option.description}</FieldHint></span>
@@ -5010,6 +5042,7 @@ type Step2Props = {
   onCancelGenerate: () => void;
   forgingOcsf: boolean;
   promotingOcsf: boolean;
+  forgeElapsedMs: number;
   forgeResult: ForgeSynthResponse | null;
   onForgeOcsf: (promote: boolean) => Promise<void>;
   onOpenAgentBundle: () => void;
@@ -5056,6 +5089,7 @@ function Step2Parse(props: Step2Props) {
     onCancelGenerate,
     forgingOcsf,
     promotingOcsf,
+    forgeElapsedMs,
     forgeResult,
     onForgeOcsf,
     onOpenAgentBundle,
@@ -5213,6 +5247,7 @@ function Step2Parse(props: Step2Props) {
             onCancelGenerate={onCancelGenerate}
             forgingOcsf={forgingOcsf}
             promotingOcsf={promotingOcsf}
+            forgeElapsedMs={forgeElapsedMs}
             forgeResult={forgeResult}
             onForgeOcsf={onForgeOcsf}
             onOpenAgentBundle={onOpenAgentBundle}
@@ -5623,6 +5658,7 @@ type VrlPanelProps = {
   onCancelGenerate: () => void;
   forgingOcsf: boolean;
   promotingOcsf: boolean;
+  forgeElapsedMs: number;
   forgeResult: ForgeSynthResponse | null;
   onForgeOcsf: (promote: boolean) => Promise<void>;
   onOpenAgentBundle: () => void;
@@ -5655,6 +5691,7 @@ function VrlPanel(props: VrlPanelProps) {
     onCancelGenerate,
     forgingOcsf,
     promotingOcsf,
+    forgeElapsedMs,
     forgeResult,
     onForgeOcsf,
     onOpenAgentBundle,
@@ -5740,7 +5777,7 @@ function VrlPanel(props: VrlPanelProps) {
         <Hammer className="w-3 h-3 text-primary" />
         <span className="text-[11px] font-mono text-foreground">{feedId || 'parser'}.ocsf</span>
         <span className="text-[9.5px] font-mono uppercase tracking-[0.12em] px-1.5 py-px rounded border border-primary/30 bg-primary/10 text-primary">
-          <Term id="ocsf">OCSF</Term> 1.10.0 · ocsf-forge
+          <Term id="ocsf">OCSF</Term> 1.10.0 · etch
         </span>
         <div className="flex-1" />
         <Button
@@ -5751,34 +5788,25 @@ function VrlPanel(props: VrlPanelProps) {
           data-testid="forge-ocsf-btn"
           onClick={() => void onForgeOcsf(false)}
           disabled={sampleCount === 0 || forgingOcsf || promotingOcsf}
-          title={sampleCount === 0 ? 'Add at least one sample event to forge an OCSF 1.10.0 parser' : 'Synthesize and 5-Gate verify an OCSF 1.10.0 parser'}
+          title={
+            sampleCount === 0
+              ? 'Add at least one sample event to run etch'
+              : 'Synthesize and 5-Gate verify an OCSF 1.10.0 parser with etch'
+          }
         >
-          <Hammer className="w-3 h-3" />
-          {forgingOcsf ? 'Forging…' : 'Forge OCSF 1.10.0'}
+          {forgingOcsf ? <LoadingIcon className="w-3 h-3" /> : <Hammer className="w-3 h-3" />}
+          {forgingOcsf ? 'Etching…' : vrl.trim() ? 'Re-run etch' : 'Run etch'}
         </Button>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="h-6 gap-1 text-[10.5px]"
-          data-testid="forge-ocsf-promote-btn"
-          onClick={() => void onForgeOcsf(true)}
-          disabled={sampleCount === 0 || forgingOcsf || promotingOcsf}
-          title={sampleCount === 0 ? 'Add at least one sample event to forge & promote' : 'Forge, 5-Gate verify, and hot-swap live into nanostore'}
-        >
-          <Rocket className="w-3 h-3" />
-          {promotingOcsf ? 'Promoting…' : 'Forge & Promote'}
-        </Button>
-        {canUseParserAi && (
+        {canUseParserAi && !vrl.trim() && (
           <Button
             variant="outline"
             size="sm"
             className="h-6 gap-1 text-[10.5px]"
             onClick={onRegenerate}
-            disabled={genState === 'streaming' || repairing}
+            disabled={genState === 'streaming' || repairing || forgingOcsf}
           >
             <PivtIcon className="w-3 h-3" />
-            {genState === 'streaming' ? 'Generating…' : vrl.trim() ? 'Regenerate' : 'Generate with pivt'}
+            {genState === 'streaming' ? 'Generating…' : 'Generate with pivt'}
           </Button>
         )}
         {canUseParserAi && draftSaved && assist.hasProblems && (
@@ -5787,15 +5815,15 @@ function VrlPanel(props: VrlPanelProps) {
             size="sm"
             className="h-6 gap-1 text-[10.5px]"
             onClick={assist.onRepair}
-            disabled={repairing || genState === 'streaming' || pivtPending}
+            disabled={repairing || genState === 'streaming' || pivtPending || forgingOcsf}
             data-testid="parser-fix-with-pivt"
           >
             <PivtIcon className="w-3 h-3" />
             {repairing ? 'Fixing…' : 'Fix with pivt'}
           </Button>
         )}
-        <Button variant="outline" size="sm" className="h-6 gap-1 text-[10.5px]" onClick={() => void onValidate()} disabled={isValidating || !vrl.trim()}>
-          <Check className="w-3 h-3" />
+        <Button variant="outline" size="sm" className="h-6 gap-1 text-[10.5px]" onClick={() => void onValidate()} disabled={isValidating || forgingOcsf || !vrl.trim()}>
+          {isValidating ? <LoadingIcon className="w-3 h-3" /> : <Check className="w-3 h-3" />}
           {isValidating ? 'Validating…' : 'Validate'}
         </Button>
         {(forgeResult || sampleCount > 0) && (
@@ -5806,16 +5834,40 @@ function VrlPanel(props: VrlPanelProps) {
             className="h-6 gap-1 text-[10.5px]"
             data-testid="vrl-agent-bundle-btn"
             onClick={onOpenAgentBundle}
-            title="Copy a sanitized Markdown prompt bundle to finish this parser with a coding agent"
+            disabled={forgingOcsf}
+            title="Copy a secret-redacted handoff prompt with samples and diagnostics to finish this parser in an external coding agent"
           >
             <Terminal className="w-3 h-3" strokeWidth={1.5} />
-            Agent bundle
+            Hand off to agent
           </Button>
         )}
       </div>
 
-      {/* OCSF Forge 5-Gate verification result banner */}
-      {forgeResult && (
+      {/* etch synthesis progress banner */}
+      {(forgingOcsf || promotingOcsf) && (
+        <div
+          data-testid="add-feed-etch-progress"
+          className="shrink-0 border-b border-border bg-primary/[0.04] px-3 py-2"
+        >
+          <div className="flex items-center gap-2">
+            <LoadingIcon className="w-3.5 h-3.5 text-primary shrink-0" />
+            <span className="text-[11px] font-medium text-foreground">
+              {promotingOcsf
+                ? 'etch is synthesizing, 5-Gate verifying, and promoting live into spool…'
+                : `etch is synthesizing & 5-Gate verifying an OCSF 1.10.0 parser from ${sampleCount} ${sampleCount === 1 ? 'sample' : 'samples'}…`}
+            </span>
+            <span className="ml-auto text-[10.5px] font-mono text-muted-foreground tabular-nums">
+              {formatElapsed(forgeElapsedMs)}
+            </span>
+          </div>
+          <div className="text-[10px] text-muted-foreground/70 mt-0.5">
+            Usually takes 10–60 s depending on sample complexity.
+          </div>
+        </div>
+      )}
+
+      {/* etch 5-Gate verification result banner */}
+      {forgeResult && !forgingOcsf && !promotingOcsf && (
         <div
           data-testid="add-feed-forge-result"
           className="shrink-0 border-b border-border bg-card/60 px-3 py-1.5 flex flex-wrap items-center gap-2 font-mono text-[10.5px]"
@@ -6552,11 +6604,14 @@ function Step3Deploy(props: Step3Props) {
             <ul className="space-y-1 text-[10.5px] text-muted-foreground">
               <li className="flex gap-1.5">
                 <ArrowRight className="w-3 h-3 mt-0.5 shrink-0 text-muted-foreground/60" />
-                {transport === 'push' ? 'New events are parsed within seconds (nanostore live hot-swap)' : 'Routing rule activates within 2s'}
+                {transport === 'push' ? 'New events are parsed within seconds (spool live hot-swap)' : 'Routing rule activates within 2s'}
               </li>
               <li className="flex gap-1.5">
                 <ArrowRight className="w-3 h-3 mt-0.5 shrink-0 text-muted-foreground/60" />
-                First event appears in <span className="font-mono text-foreground/80">metadata.log_source={feedId || '—'}</span>
+                <span>
+                  First event appears in{' '}
+                  <span className="font-mono text-foreground/80 break-all">metadata.log_source={feedId || '—'}</span>
+                </span>
               </li>
               <li className="flex gap-1.5">
                 <ArrowRight className="w-3 h-3 mt-0.5 shrink-0 text-muted-foreground/60" />
@@ -6601,7 +6656,7 @@ function ArtifactCard({
         <div className="text-[12.5px] font-mono text-foreground">{primary}</div>
         {description && <div className="text-[10.5px] text-muted-foreground mt-1 leading-relaxed">{description}</div>}
         {rows && (
-          <div className="mt-2 grid grid-cols-[100px_1fr] gap-y-1 gap-x-3 text-[10.5px] font-mono">
+          <div className="mt-2 grid grid-cols-[minmax(148px,max-content)_minmax(0,1fr)] gap-y-1.5 gap-x-4 text-[10.5px] font-mono">
             {rows.map(([k, v]) => (
               <FragmentRow key={k} k={k} v={v} />
             ))}

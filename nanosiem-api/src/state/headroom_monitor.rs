@@ -127,9 +127,18 @@ pub struct ResourceTrackerSnapshot {
 /// and transient compaction waves (`HeadroomCategory::Compaction`) routinely spike for a single
 /// evaluation interval before draining, so they require sustained saturation (`>= 2` consecutive
 /// ticks) before alerting, while still reporting live utilization in `GET /api/system/headroom`
-/// and Prometheus.
+/// and Prometheus. Small (`limit <= 2`) best-effort background/heavy lanes (`query_lane_background`,
+/// `query_lane_duckdb_heavy`) require 3 consecutive ticks so normal 2-slot overlaps do not page.
 pub(crate) fn required_consecutive_ticks(item: &HeadroomItem) -> u32 {
     if item.category == HeadroomCategory::QueryLanes
+        && item.limit <= 2.0
+        && matches!(
+            item.resource.as_str(),
+            "query_lane_background" | "query_lane_duckdb_heavy"
+        )
+    {
+        3
+    } else if item.category == HeadroomCategory::QueryLanes
         || item.category == HeadroomCategory::Compaction
         || item.resource == "pg_pool_utilization"
     {
@@ -2779,6 +2788,49 @@ mod tests {
         // Two consecutive alerting ticks DO fire Critical.
         assert_eq!(
             tracker.evaluate(&crit, t0 + chrono::Duration::minutes(3)),
+            HeadroomAlertAction::Trigger {
+                severity: HeadroomStatus::Critical
+            }
+        );
+    }
+
+    #[test]
+    fn tracker_requires_three_consecutive_ticks_for_small_background_query_lanes() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap();
+        let mut tracker = HeadroomAlertTracker::new(chrono::Duration::minutes(30));
+
+        let mut bg_small = make_item_with_category(
+            "query_lane_background",
+            HeadroomCategory::QueryLanes,
+            100.0,
+        );
+        bg_small.current = 2.0;
+        bg_small.limit = 2.0;
+        assert_eq!(required_consecutive_ticks(&bg_small), 3);
+
+        // Larger background lane (>= 3 slots) and interactive/priority0 lanes still alert at 2 ticks.
+        let mut bg_large = bg_small.clone();
+        bg_large.current = 4.0;
+        bg_large.limit = 4.0;
+        assert_eq!(required_consecutive_ticks(&bg_large), 2);
+
+        let mut interactive_small = make_item_with_category(
+            "query_lane_interactive",
+            HeadroomCategory::QueryLanes,
+            100.0,
+        );
+        interactive_small.current = 2.0;
+        interactive_small.limit = 2.0;
+        assert_eq!(required_consecutive_ticks(&interactive_small), 2);
+
+        // 2 consecutive ticks on small background lane do NOT trigger; 3rd consecutive tick DOES.
+        assert_eq!(tracker.evaluate(&bg_small, t0), HeadroomAlertAction::None);
+        assert_eq!(
+            tracker.evaluate(&bg_small, t0 + chrono::Duration::minutes(1)),
+            HeadroomAlertAction::None
+        );
+        assert_eq!(
+            tracker.evaluate(&bg_small, t0 + chrono::Duration::minutes(2)),
             HeadroomAlertAction::Trigger {
                 severity: HeadroomStatus::Critical
             }

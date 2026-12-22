@@ -76,6 +76,6 @@ describe('repository write controls (NAN-5709)', () => {
     expect(page).toContain('const canConfigureFolders = canManageRepos && canSync;');
     expect(page.match(/onSyncNow=\{canSync \?/g)?.length).toBe(3);
     expect(page).toMatch(/onConfigureFolders=\{\s*canConfigureFolders/);
-    expect(page).toMatch(/\{canManageRepos \? \(\s*<div[^>]*>\s*<button/);
+    expect(page).not.toContain('Add nano rules');
   });
 });

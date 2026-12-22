@@ -687,74 +687,12 @@ test('shows Agent bundle button when a draft exists and serializes log_source_id
   expect(promotePayload.log_source_id).toBe('lsrc_123');
 });
 
-test('opens Forge Profiles drawer, lists loaded profiles, and triggers local/remote sync (NAN-6107)', async () => {
+test('does not expose manual GitHub Forge Profiler profile sync controls in the UI', async () => {
   parsersForge.status.mockResolvedValue({ ...baseStatus, forge_profiles_loaded: 2 });
-  parsersForge.listProfiles.mockResolvedValue({
-    revision: 'fp-1234567890abcdef',
-    loaded_at_ms: 1764345600000,
-    total: 2,
-    source_url: null,
-    default_sync_url: 'https://github.com/nano-rs/forge-profiles',
-    profiles_dir: '/tmp/nano-ocsf-live/forge-profiles',
-    profiles: [
-      {
-        id: 'av_edr_syslog_kv',
-        display_name: 'AV / EDR Syslog KV & Pipe-KV',
-        vendor: 'Generic AV/EDR',
-        product: 'Endpoint Detection',
-        description: 'Windows backslash paths and bracket/pipe prefixes.',
-        class_uid: 2004,
-        bindings_count: 6,
-        has_extract_regex: false,
-        source: 'builtin',
-        digest: 'abcdef0123456789',
-      },
-    ],
-  });
-  parsersForge.syncProfiles.mockResolvedValue({
-    synced: true,
-    mode: 'local_reload',
-    revision: 'fp-fedcba0987654321',
-    loaded_at_ms: 1764345601000,
-    total: 3,
-    source_url: null,
-    default_sync_url: 'https://github.com/nano-rs/forge-profiles',
-    profiles_dir: '/tmp/nano-ocsf-live/forge-profiles',
-    synced_nodes: ['http://127.0.0.1:18080'],
-    failed_nodes: [],
-    sync_complete: true,
-    profiles: [],
-  });
 
   renderPanel();
-  const trigger = await screen.findByTestId('forge-profiles-trigger');
-  await waitFor(() => expect(trigger.textContent).toContain('(2)'));
-  fireEvent.click(trigger);
-
-  expect(await screen.findByText('av_edr_syslog_kv')).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Reload Local' }));
-  await waitFor(() => expect(parsersForge.syncProfiles).toHaveBeenCalledWith({ local_only: true }));
-});
-
-test('disables and hides remote profile sync in air-gap mode while keeping Reload Local available', async () => {
-  perms.airGap = true;
-  parsersForge.status.mockResolvedValue(baseStatus);
-  parsersForge.listProfiles.mockResolvedValue({
-    revision: 'fp-1234567890abcdef',
-    loaded_at_ms: 1764345600000,
-    total: 1,
-    source_url: null,
-    default_sync_url: 'https://github.com/nano-rs/forge-profiles',
-    profiles_dir: '/tmp/nano-ocsf-live/forge-profiles',
-    profiles: [],
-  });
-
-  renderPanel();
-  const trigger = await screen.findByTestId('forge-profiles-trigger');
-  fireEvent.click(trigger);
-
-  await screen.findByRole('button', { name: 'Reload Local' });
+  expect(await screen.findByText(/etch · Auto-Parser/i)).toBeTruthy();
+  expect(screen.queryByTestId('forge-profiles-trigger')).toBeNull();
   expect(screen.queryByRole('button', { name: /Sync Remote/ })).toBeNull();
-  expect(screen.getByTestId('forge-profiles-airgap-note').textContent).toContain('remote sync disabled');
-  perms.airGap = false;
+  expect(screen.queryByRole('button', { name: 'Reload Local' })).toBeNull();
 });

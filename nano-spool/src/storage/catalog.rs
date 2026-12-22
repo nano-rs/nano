@@ -4991,12 +4991,26 @@ impl std::fmt::Debug for PgSegmentCatalog {
     }
 }
 
+/// Resolve optional idle socket timeout from `PG_IDLE_TIMEOUT` (seconds, clamped `5..=3600`).
+/// When unset (e.g. default self-hosted installs), returns `None` so sqlx's default idle behavior is unchanged.
+fn configured_catalog_idle_timeout() -> Option<std::time::Duration> {
+    std::env::var("PG_IDLE_TIMEOUT")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(|secs| std::time::Duration::from_secs(secs.clamp(5, 3600)))
+}
+
 impl PgSegmentCatalog {
     /// Connect eagerly to PostgreSQL using `catalog_url` (e.g. `postgres://user:pass@host/db`),
     /// sizing the pool via `NANO_CATALOG_MAX_CONNECTIONS` (default `8`).
     pub async fn connect(catalog_url: &str) -> Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(configured_catalog_max_connections())
+        let mut opts = PgPoolOptions::new()
+            .max_connections(configured_catalog_max_connections());
+        if let Some(idle) = configured_catalog_idle_timeout() {
+            opts = opts.min_connections(0).idle_timeout(idle);
+        }
+        let pool = opts
             .connect(catalog_url)
             .await
             .context("connect to PostgreSQL segment catalog")?;
@@ -5006,8 +5020,12 @@ impl PgSegmentCatalog {
     /// Build a lazy PostgreSQL pool (validates URL syntax without opening an immediate socket),
     /// sizing the pool via `NANO_CATALOG_MAX_CONNECTIONS` (default `8`).
     pub fn connect_lazy(catalog_url: &str) -> Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(configured_catalog_max_connections())
+        let mut opts = PgPoolOptions::new()
+            .max_connections(configured_catalog_max_connections());
+        if let Some(idle) = configured_catalog_idle_timeout() {
+            opts = opts.min_connections(0).idle_timeout(idle);
+        }
+        let pool = opts
             .connect_lazy(catalog_url)
             .context("parse PostgreSQL catalog URL")?;
         Ok(Self::from_pool(pool))

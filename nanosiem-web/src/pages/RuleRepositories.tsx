@@ -9,8 +9,6 @@
 
 import { Term } from '@/components/ui/term';
 import { useEffect, useMemo, useState } from 'react';
-import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
-import { contentBranchFor } from '@/lib/schema-fields';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, ArrowUpRight, GitPullRequest } from 'lucide-react';
@@ -27,9 +25,7 @@ import { useToast } from '@/hooks/use-toast';
 import { api } from '@/lib/api';
 import { useAirGap } from '@/hooks/use-air-gap';
 import type {
-  CreateRepositoryRequest,
   ImportRequest,
-  RuleRepository,
 } from '@/lib/api/rule-repositories';
 import { RepoSidebar } from '@/components/repositories/RepoSidebar';
 import { RepoPreview } from '@/components/repositories/RepoPreview';
@@ -343,38 +339,6 @@ export function RuleRepositories() {
   // Mutations
   // ----------------------------------------------------------------
 
-  const schemaMap = useSchemaFieldMap();
-  const createMutation = useMutation({
-    mutationFn: (req: CreateRepositoryRequest) => api.ruleRepositories.createRepository(req),
-    onSuccess: (repo: RuleRepository) => {
-      queryClient.invalidateQueries({ queryKey: ['rule-repositories'] });
-      setActiveRepoId(repo.id);
-      if (hasPermission('rule_repositories:sync')) {
-        toast({ title: `${repo.name} added — syncing…` });
-        // Kick off the first sync immediately so the rule list populates.
-        api.ruleRepositories
-          .syncRepository(repo.id)
-          .then(() => queryClient.invalidateQueries({ queryKey: ['rule-repositories'] }))
-          .catch((err: unknown) => {
-            toast({
-              title: 'Initial sync failed',
-              description: err instanceof Error ? err.message : 'Unable to start repository sync',
-              variant: 'destructive',
-            });
-          });
-      } else {
-        toast({ title: `${repo.name} added` });
-      }
-    },
-    onError: (err: Error) => {
-      toast({
-        title: 'Failed to add repository',
-        description: err.message,
-        variant: 'destructive',
-      });
-    },
-  });
-
   const syncMutation = useMutation({
     mutationFn: (id: string) => api.ruleRepositories.syncRepository(id),
     onSuccess: (result) => {
@@ -606,7 +570,7 @@ export function RuleRepositories() {
         <div className="flex-1 flex items-center justify-center p-8 text-center">
           <div className="max-w-md">
             <div className="text-[14px] font-medium text-foreground mb-2">
-              {airGap ? 'No rules synced yet' : 'No repositories connected'}
+              {airGap ? 'No rules synced yet' : 'Rule catalog syncing…'}
             </div>
             {airGap ? (
               <>
@@ -623,42 +587,11 @@ export function RuleRepositories() {
                 </div>
               </>
             ) : (
-              <>
-                <div className="text-[12px] text-muted-foreground leading-relaxed mb-4">
-                  Follow the official{' '}
-                  <code className="font-mono text-foreground/80">nano-rs/rules</code> catalog to sync rules.
-                </div>
-                {canManageRepos ? (
-                <div className="flex items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      createMutation.mutate({
-                        name: 'nano rules',
-                        url: 'https://github.com/nano-rs/rules',
-                        description: 'Official nano detection rules in native nPL format',
-                        // NAN-4903: OCSF installs follow `main`; UDM installs
-                        // stay on the frozen `legacy/clickhouse` channel.
-                        branch: contentBranchFor(schemaMap.profile),
-                        rules_path: '',
-                        rule_format: 'nanosiem',
-                        // NAN-4940: the first-party catalogs follow upstream hourly.
-                        auto_sync_enabled: true,
-                        sync_interval_hours: 1,
-                      })
-                    }
-                    disabled={createMutation.isPending || !schemaMap.ready}
-                    className="h-[28px] px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11.5px] font-medium"
-                  >
-                    {createMutation.isPending ? 'Adding…' : 'Add nano rules'}
-                  </button>
-                </div>
-                ) : (
-                  <div className="text-[11px] text-muted-foreground">
-                    Ask an administrator to add the catalog.
-                  </div>
-                )}
-              </>
+              <div className="text-[12px] text-muted-foreground leading-relaxed">
+                Official <span className="font-mono text-foreground/80">nano</span> detection rules sync
+                automatically through <span className="font-mono text-foreground/80">app.nano.rs</span> — usually
+                under a minute on first boot.
+              </div>
             )}
           </div>
         </div>

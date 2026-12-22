@@ -112,6 +112,8 @@ export interface AlarmScheduler {
 
 /** Max batches included in a single container HTTP flush call. */
 export const MAX_BATCHES_PER_FLUSH = 64;
+/** Fast-flush cadence (seconds) while the enclave container is actively awake (console open or 8h first-signup window). */
+export const AWAKE_WAL_FLUSH_INTERVAL_SECS = 5;
 /** Pending batch count that triggers an immediate flush (512 prevents 64s wakes on Hobby trickle). */
 export const BATCH_COUNT_FLUSH_TRIGGER = 512;
 /**
@@ -503,13 +505,14 @@ export class EnclaveWalEngine {
     const nextRetryRaw = this.storage.getMeta("next_retry_at_ms");
     const nextRetryAt = nextRetryRaw ? Number(nextRetryRaw) : 0;
     const inBackoff = Number.isFinite(nextRetryAt) && nextRetryAt > now;
+    const { effectiveFlushSecs } = this.resolveFlushInterval(policy, now);
 
     if (inBackoff) {
       await this.scheduleAlarmIfEarlier(nextRetryAt);
     } else if (shouldFlushNow) {
       await this.scheduleAlarmIfEarlier(now + 50);
     } else {
-      await this.scheduleAlarmIfEarlier(now + policy.wal_flush_interval_secs * 1000);
+      await this.scheduleAlarmIfEarlier(now + effectiveFlushSecs * 1000);
     }
 
     return {
@@ -777,11 +780,75 @@ export class EnclaveWalEngine {
     };
   }
 
+  private resolveFlushInterval(
+    policy: EnclaveSleepPolicy,
+    now: number,
+  ): { awake: boolean; awakeUntilMs: number | null; effectiveFlushSecs: number } {
+    const raw = this.storage.getMeta("container_awake_until_ms");
+    const parsed = raw ? Number(raw) : 0;
+    const awake = Number.isFinite(parsed) && parsed > now;
+    const awakeUntilMs = awake ? parsed : null;
+    const effectiveFlushSecs = awake
+      ? Math.min(policy.wal_flush_interval_secs, AWAKE_WAL_FLUSH_INTERVAL_SECS)
+      : policy.wal_flush_interval_secs;
+    return { awake, awakeUntilMs, effectiveFlushSecs };
+  }
+
+  /**
+   * Updates whether the enclave's Firecracker container is currently awake for interactive use
+   * (or within its post-signup 8h warm window). While awake, incoming WAL batches flush every 5s
+   * for near-real-time search; when asleep, the tier's sleep-friendly `wal_flush_interval_secs`
+   * (1–5m) applies. When transitioning to awake with buffered batches (`flushPending = true`),
+   * immediately schedules a drain alarm so queued logs become searchable right away.
+   */
+  async setContainerAwakeState(
+    enclaveId: string,
+    awake: boolean,
+    awakeUntilMs: number,
+    flushPending = false,
+  ): Promise<{
+    container_awake: boolean;
+    container_awake_until_ms: number | null;
+    effective_flush_interval_secs: number;
+    flush_scheduled: boolean;
+  }> {
+    this.assertPinnedEnclave(enclaveId);
+    const now = this.nowMs();
+    const policy = this.getSleepPolicy();
+    if (awake && Number.isFinite(awakeUntilMs) && awakeUntilMs > now) {
+      this.storage.setMeta("container_awake_until_ms", String(Math.floor(awakeUntilMs)));
+    } else {
+      this.storage.setMeta("container_awake_until_ms", "0");
+    }
+    const resolved = this.resolveFlushInterval(policy, now);
+    let flushScheduled = false;
+    if (resolved.awake) {
+      const totals = this.storage.pendingTotals();
+      const nextRetryRaw = this.storage.getMeta("next_retry_at_ms");
+      const nextRetryAt = nextRetryRaw ? Number(nextRetryRaw) : 0;
+      const inBackoff = Number.isFinite(nextRetryAt) && nextRetryAt > now;
+      if (totals.count > 0 && !inBackoff) {
+        const targetMs = flushPending ? now + 50 : now + resolved.effectiveFlushSecs * 1000;
+        await this.scheduleAlarmIfEarlier(targetMs);
+        flushScheduled = true;
+      }
+    }
+    return {
+      container_awake: resolved.awake,
+      container_awake_until_ms: resolved.awakeUntilMs,
+      effective_flush_interval_secs: resolved.effectiveFlushSecs,
+      flush_scheduled: flushScheduled,
+    };
+  }
+
   status(expectedEnclaveId?: string): WalStatusSnapshot {
     const enclaveId = this.storage.getMeta("enclave_id") ?? "";
     if (expectedEnclaveId && enclaveId && expectedEnclaveId !== enclaveId) {
       throw new Error("cross-enclave WAL status denied");
     }
+    const now = this.nowMs();
+    const policy = this.getSleepPolicy();
+    const { awake, awakeUntilMs, effectiveFlushSecs } = this.resolveFlushInterval(policy, now);
     const totals = this.storage.pendingTotals();
     const deadLetterCount = this.storage.deadLetterCount();
     const lastFlushAtRaw = this.storage.getMeta("last_flush_at_ms");
@@ -803,7 +870,10 @@ export class EnclaveWalEngine {
       next_retry_at_ms: nextRetryAtRaw ? Number(nextRetryAtRaw) : null,
       last_r2_key: this.storage.getMeta("last_r2_key") || null,
       last_error: lastError && lastError.length > 0 ? lastError : null,
-      sleep_policy: this.getSleepPolicy(),
+      container_awake: awake,
+      container_awake_until_ms: awakeUntilMs,
+      effective_flush_interval_secs: effectiveFlushSecs,
+      sleep_policy: policy,
     };
   }
 

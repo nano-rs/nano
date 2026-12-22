@@ -16,6 +16,7 @@
 
 import type { BindableSource } from '@/lib/api/ingest-tokens';
 import type { IngestEndpoint } from '@/lib/api/types';
+import { normalizeDefaultPortUrl } from '@/lib/hosted-ingest';
 
 export type SnippetEndpointInput =
   | Pick<IngestEndpoint, 'base_url' | 'hec_url' | 'hec_event_url' | 'nano_https_url' | 'direct_ocsf_url' | 'otlp_logs_url'>
@@ -39,19 +40,19 @@ export function resolveSnippetEndpoints(
   endpoint?: SnippetEndpointInput,
   fallbackOrigin?: string,
 ): ResolvedSnippetEndpoints {
-  const origin = (
+  const origin = normalizeDefaultPortUrl(
     endpoint?.base_url ||
     fallbackOrigin ||
-    (typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'https://nano.example')
+    (typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'https://nano.example'),
   ).replace(/\/+$/, '');
-  const hecUrl = (endpoint?.hec_url || origin).replace(/\/+$/, '');
+  const hecUrl = normalizeDefaultPortUrl(endpoint?.hec_url || origin).replace(/\/+$/, '');
   return {
     baseUrl: origin,
     hecUrl,
-    hecEventUrl: endpoint?.hec_event_url || `${hecUrl}/services/collector/event`,
-    httpIngestUrl: endpoint?.nano_https_url || `${origin}/ingest`,
-    directOcsfUrl: endpoint?.direct_ocsf_url || `${origin}/v1/direct-ocsf`,
-    otlpLogsUrl: endpoint?.otlp_logs_url || `${origin}/otlp/v1/logs`,
+    hecEventUrl: normalizeDefaultPortUrl(endpoint?.hec_event_url || `${hecUrl}/services/collector/event`),
+    httpIngestUrl: normalizeDefaultPortUrl(endpoint?.nano_https_url || `${origin}/ingest`),
+    directOcsfUrl: normalizeDefaultPortUrl(endpoint?.direct_ocsf_url || `${origin}/v1/direct-ocsf`),
+    otlpLogsUrl: normalizeDefaultPortUrl(endpoint?.otlp_logs_url || `${origin}/otlp/v1/logs`),
   };
 }
 

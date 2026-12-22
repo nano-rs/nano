@@ -7,6 +7,8 @@
 //! repository syncs, through [`super::source`]) see either the previous
 //! snapshot or the new one, never a mix.
 
+use std::io::Read;
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::{Connection, PgPool, Row};
@@ -228,23 +230,30 @@ impl ContentStore {
     }
 
     /// One file of the installed snapshot, refused before it is read when it
-    /// is larger than `cap` bytes. Large files are read in slices (NAN-5668).
+    /// is larger than `cap` bytes. Large files are read in slices (NAN-5668)
+    /// and transparently zstd-decompressed when stored with [`ZSTD_BLOB_MAGIC`].
     pub async fn read_file_capped(&self, channel: &str, path: &str, cap: u64) -> Result<CappedFile, sqlx::Error> {
         let path = path.trim_start_matches('/');
         let mut connection = self.pool.acquire().await?;
         let mut tx = connection.begin_with(SNAPSHOT_READ).await?;
-        let size: Option<i64> =
-            sqlx::query_scalar("SELECT octet_length(content)::bigint FROM content_channel_files WHERE channel = $1 AND path = $2")
-                .bind(channel)
-                .bind(path)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some(size) = size else { return Ok(CappedFile::Missing) };
-        if size as u64 > cap {
-            return Ok(CappedFile::TooLarge(size as u64));
+        let meta: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT size, octet_length(content)::bigint FROM content_channel_files WHERE channel = $1 AND path = $2",
+        )
+        .bind(channel)
+        .bind(path)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((logical_size, stored_len)) = meta else { return Ok(CappedFile::Missing) };
+        let effective_size = logical_size.max(stored_len);
+        if effective_size < 0 || effective_size as u64 > cap {
+            return Ok(CappedFile::TooLarge(effective_size.max(0) as u64));
         }
-        let body = read_sliced(&mut tx, channel, path, size).await?;
+        let raw = read_sliced(&mut tx, channel, path, stored_len).await?;
         tx.commit().await?;
+        let body = decode_stored_blob(raw, logical_size, path)?;
+        if body.len() as u64 > cap {
+            return Ok(CappedFile::TooLarge(body.len() as u64));
+        }
         Ok(CappedFile::Body(body))
     }
 
@@ -259,7 +268,7 @@ impl ContentStore {
         let mut connection = self.pool.acquire().await?;
         let mut tx = connection.begin_with(SNAPSHOT_READ).await?;
         let rows = sqlx::query(
-            "SELECT path, octet_length(content)::bigint AS len, \
+            "SELECT path, size, octet_length(content)::bigint AS len, \
                CASE WHEN octet_length(content) <= $3 THEN content END AS content \
              FROM content_channel_files WHERE channel = $1 AND (cardinality($2::text[]) = 0 \
              OR EXISTS (SELECT 1 FROM unnest($2::text[]) p WHERE p = '' OR path = p OR starts_with(path, p || '/'))) \
@@ -274,16 +283,18 @@ impl ContentStore {
         let mut large = Vec::new();
         for row in &rows {
             let path: String = row.get("path");
+            let logical_size: i64 = row.get("size");
             match row.get::<Option<Vec<u8>>, _>("content") {
                 Some(content) => {
-                    files.insert(path, content);
+                    files.insert(path.clone(), decode_stored_blob(content, logical_size, &path)?);
                 }
-                None => large.push((path, row.get::<i64, _>("len"))),
+                None => large.push((path, logical_size, row.get::<i64, _>("len"))),
             }
         }
         drop(rows);
-        for (path, size) in large {
-            let body = read_sliced(&mut tx, channel, &path, size).await?;
+        for (path, logical_size, stored_len) in large {
+            let raw = read_sliced(&mut tx, channel, &path, stored_len).await?;
+            let body = decode_stored_blob(raw, logical_size, &path)?;
             files.insert(path, body);
         }
         tx.commit().await?;
@@ -358,18 +369,38 @@ async fn install_on(
         if !batch.is_empty() {
             insert_batch(&mut tx, &d.channel, &batch).await?;
         }
-        // NAN-5668: a large file (the 53 MB MITRE bundle) goes up in
-        // slices and is assembled server-side, so the client never holds
-        // the bind buffer and the socket's write buffer of the whole file
-        // next to the verified copy (~194 MiB peak for that bundle).
-        if !large.is_empty() {
-            sqlx::query(
-                "CREATE TEMP TABLE content_file_slices (n integer NOT NULL, part bytea NOT NULL) ON COMMIT DROP",
-            )
-            .execute(&mut *tx)
-            .await?;
-        }
+        // Large files (e.g. the 53 MiB MITRE ATT&CK STIX JSON bundle) compress
+        // ~15x with zstd (~3.3 MiB), letting a single direct INSERT replace 53
+        // WAN round-trips and avoiding PostgreSQL `string_agg(bytea)` backend
+        // memory spikes (~280 MiB) that OOM small shared Postgres instances
+        // (e.g. PlanetScale PS_10). Uncompressible blobs still fall back to
+        // `content_file_slices`.
+        let mut temp_slices_created = false;
         for (path, content) in large {
+            let blob_sha1 = tree::git_blob_sha1(content);
+            let logical_size = content.len() as i64;
+            if let Some(encoded) = encode_large_blob(content).filter(|b| b.len() <= INSERT_BATCH_BYTES) {
+                sqlx::query(
+                    "INSERT INTO content_channel_files (channel, path, blob_sha1, size, content) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(&d.channel)
+                .bind(path.as_str())
+                .bind(&blob_sha1)
+                .bind(logical_size)
+                .bind(&encoded)
+                .execute(&mut *tx)
+                .await?;
+                continue;
+            }
+            if !temp_slices_created {
+                sqlx::query(
+                    "CREATE TEMP TABLE content_file_slices (n integer NOT NULL, part bytea NOT NULL) ON COMMIT DROP",
+                )
+                .execute(&mut *tx)
+                .await?;
+                temp_slices_created = true;
+            }
             for (n, part) in content.chunks(READ_SLICE_BYTES as usize).enumerate() {
                 sqlx::query("INSERT INTO content_file_slices (n, part) VALUES ($1, $2)")
                     .bind(n as i32)
@@ -383,8 +414,8 @@ async fn install_on(
             )
             .bind(&d.channel)
             .bind(path.as_str())
-            .bind(tree::git_blob_sha1(content))
-            .bind(content.len() as i64)
+            .bind(&blob_sha1)
+            .bind(logical_size)
             .execute(&mut *tx)
             .await?;
             let stored: Option<i64> = sqlx::query_scalar(
@@ -394,7 +425,7 @@ async fn install_on(
             .bind(path.as_str())
             .fetch_optional(&mut *tx)
             .await?;
-            if stored != Some(content.len() as i64) {
+            if stored != Some(logical_size) {
                 return Err(sqlx::Error::Protocol(format!(
                     "content file {path} stored {stored:?} of {} bytes",
                     content.len()
@@ -405,6 +436,54 @@ async fn install_on(
     }
     tx.commit().await?;
     Ok(tree_changed)
+}
+
+/// Leading-NUL 16-byte magic header marking transparently zstd-compressed large
+/// `content_channel_files.content` blobs (never collides with UTF-8 JSON/YAML/STIX).
+const ZSTD_BLOB_MAGIC: &[u8; 16] = b"\x00NANO_CF_ZSTD_1\x00";
+
+/// Compress a large file with zstd level 3 prefixed with [`ZSTD_BLOB_MAGIC`],
+/// returning `None` if compression does not shrink the payload.
+fn encode_large_blob(raw: &[u8]) -> Option<Vec<u8>> {
+    let compressed = zstd::bulk::compress(raw, 3).ok()?;
+    let total = ZSTD_BLOB_MAGIC.len().checked_add(compressed.len())?;
+    if total >= raw.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(ZSTD_BLOB_MAGIC);
+    out.extend_from_slice(&compressed);
+    Some(out)
+}
+
+/// Transparently decode a stored `content_channel_files.content` blob.
+/// Legacy uncompressed rows (without [`ZSTD_BLOB_MAGIC`]) pass through untouched;
+/// compressed blobs are bounded-decoded against `expected_size` to prevent zip bombs.
+fn decode_stored_blob(stored: Vec<u8>, expected_size: i64, path: &str) -> Result<Vec<u8>, sqlx::Error> {
+    if !stored.starts_with(ZSTD_BLOB_MAGIC) {
+        return Ok(stored);
+    }
+    let expected = usize::try_from(expected_size).map_err(|_| {
+        sqlx::Error::Protocol(format!(
+            "content file {path} has invalid uncompressed size {expected_size}"
+        ))
+    })?;
+    let payload = &stored[ZSTD_BLOB_MAGIC.len()..];
+    let decoder = zstd::stream::read::Decoder::new(payload).map_err(|e| {
+        sqlx::Error::Protocol(format!("content file {path} zstd init failed: {e}"))
+    })?;
+    let mut out = Vec::with_capacity(expected.min(64 * 1024 * 1024));
+    let mut bounded = decoder.take((expected as u64).saturating_add(1));
+    bounded.read_to_end(&mut out).map_err(|e| {
+        sqlx::Error::Protocol(format!("content file {path} zstd decode failed: {e}"))
+    })?;
+    if out.len() != expected {
+        return Err(sqlx::Error::Protocol(format!(
+            "content file {path} zstd decoded {} bytes, expected {expected}",
+            out.len()
+        )));
+    }
+    Ok(out)
 }
 
 /// Bytes of small-file content per batched UNNEST insert (NAN-5668).
@@ -520,8 +599,8 @@ pub async fn read_snapshot_files_on(
     let paths: Vec<String> = paths.iter().map(|p| p.trim_start_matches('/').to_string()).collect();
     let cap = i64::try_from(cap).unwrap_or(i64::MAX);
     let rows = sqlx::query(
-        "SELECT s.upstream_commit, p.ord, octet_length(f.content)::bigint AS size, \
-                CASE WHEN octet_length(f.content) <= $3 THEN f.content END AS content \
+        "SELECT s.upstream_commit, p.ord, f.size AS logical_size, octet_length(f.content)::bigint AS stored_size, \
+                CASE WHEN GREATEST(f.size, octet_length(f.content)) <= $3 THEN f.content END AS content \
            FROM content_channel_state s \
            CROSS JOIN unnest($2::text[]) WITH ORDINALITY AS p(path, ord) \
            LEFT JOIN content_channel_files f ON f.channel = s.channel AND f.path = p.path \
@@ -536,17 +615,84 @@ pub async fn read_snapshot_files_on(
     .await?;
     let Some(first) = rows.first() else { return Ok(None) };
     let commit: String = first.get("upstream_commit");
-    let files = rows
-        .iter()
-        .map(|r| {
-            let size: Option<i64> = r.get("size");
-            let content: Option<Vec<u8>> = r.get("content");
-            match (size, content) {
-                (None, _) => CappedFile::Missing,
-                (Some(_), Some(body)) => CappedFile::Body(body),
-                (Some(size), None) => CappedFile::TooLarge(size.max(0) as u64),
+    let mut files = Vec::with_capacity(rows.len());
+    for (idx, r) in rows.iter().enumerate() {
+        let logical_size: Option<i64> = r.get("logical_size");
+        let stored_size: Option<i64> = r.get("stored_size");
+        let content: Option<Vec<u8>> = r.get("content");
+        let path_ref = paths.get(idx).map(String::as_str).unwrap_or("");
+        match (logical_size, stored_size, content) {
+            (None, _, _) | (_, None, _) => files.push(CappedFile::Missing),
+            (Some(logical), Some(_), Some(raw)) => {
+                let body = decode_stored_blob(raw, logical, path_ref)?;
+                if body.len() as u64 > cap as u64 {
+                    files.push(CappedFile::TooLarge(body.len() as u64));
+                } else {
+                    files.push(CappedFile::Body(body));
+                }
             }
-        })
-        .collect();
+            (Some(logical), Some(stored), None) => {
+                files.push(CappedFile::TooLarge(logical.max(stored).max(0) as u64));
+            }
+        }
+    }
     Ok(Some(SnapshotFiles { commit, files }))
+}
+
+#[cfg(test)]
+mod zstd_blob_tests {
+    use super::{decode_stored_blob, encode_large_blob, ZSTD_BLOB_MAGIC};
+
+    #[test]
+    fn large_json_compresses_and_round_trips_identically() {
+        let mut sample = Vec::with_capacity(2 * 1024 * 1024);
+        sample.extend_from_slice(b"{\"objects\":[");
+        for i in 0..12_000 {
+            if i > 0 {
+                sample.push(b',');
+            }
+            sample.extend_from_slice(
+                format!(
+                    "{{\"type\":\"attack-pattern\",\"id\":\"attack-pattern--{i:08}\",\"name\":\"Technique {i}\",\"x_mitre_domains\":[\"enterprise-attack\"]}}"
+                )
+                .as_bytes(),
+            );
+        }
+        sample.extend_from_slice(b"]}");
+
+        let encoded = encode_large_blob(&sample).expect("JSON compresses cleanly");
+        assert!(encoded.starts_with(ZSTD_BLOB_MAGIC));
+        assert!(
+            encoded.len() * 10 < sample.len(),
+            "expected >=10x compression on repetitive STIX JSON (got {} vs {})",
+            encoded.len(),
+            sample.len()
+        );
+
+        let decoded = decode_stored_blob(encoded, sample.len() as i64, "enterprise-attack.json")
+            .expect("round-trip decodes cleanly");
+        assert_eq!(decoded, sample);
+    }
+
+    #[test]
+    fn legacy_uncompressed_blob_passes_through_unchanged() {
+        let raw = b"{\"legacy\":true}".to_vec();
+        let decoded = decode_stored_blob(raw.clone(), raw.len() as i64, "legacy.json")
+            .expect("legacy passthrough");
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn rejects_corrupted_zstd_or_size_mismatch_zip_bomb() {
+        let sample = vec![b'A'; 65_536];
+        let encoded = encode_large_blob(&sample).expect("compresses");
+        // Size smaller than actual decompressed output (zip-bomb guard).
+        assert!(decode_stored_blob(encoded.clone(), 1024, "bomb.json").is_err());
+        // Size larger than actual decompressed output.
+        assert!(decode_stored_blob(encoded.clone(), 100_000, "short.json").is_err());
+        // Corrupted payload after magic header.
+        let mut corrupt = ZSTD_BLOB_MAGIC.to_vec();
+        corrupt.extend_from_slice(b"not-valid-zstd-frame");
+        assert!(decode_stored_blob(corrupt, 100, "corrupt.json").is_err());
+    }
 }

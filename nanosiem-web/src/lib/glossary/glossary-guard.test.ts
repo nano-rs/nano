@@ -45,8 +45,6 @@ const ALLOWLIST: Record<string, string> = {
     'HEC sits inside an InfoTip tooltip body; keep non-interactive tooltips free of nested interactive Term popovers.',
   'pages/IngestCredentials.tsx::otlp':
     'OTLP sits inside an InfoTip tooltip body; keep non-interactive tooltips free of nested interactive Term popovers.',
-  'pages/ParserRepositories.tsx::ocsf':
-    'OCSF Forge label sits inside a role="tab" trigger; keep tabs cleanly clickable without inline Term helpers.',
   'pages/RuleRepositories.tsx::push-target':
     'Push targets label sits inside a header action button; keep action buttons cleanly clickable.',
   'pages/Rules.tsx::retro-hunt':

@@ -586,6 +586,26 @@ export class EnclaveWalDO extends DurableObject<CloudflareWorkerEnv> {
         return Response.json(report, { status: report.error ? 502 : 200 });
       }
 
+      if (request.method === "POST" && path === "/__internal/container-state") {
+        const body = (await request.json().catch(() => null)) as {
+          enclave_id?: string;
+          awake?: boolean;
+          awake_until_ms?: number;
+          flush_pending?: boolean;
+        } | null;
+        const enclaveId = body?.enclave_id ?? request.headers.get("x-nano-enclave-id") ?? "";
+        if (!enclaveId) {
+          return Response.json({ error: "missing enclave_id" }, { status: 400 });
+        }
+        const res = await this.engine.setContainerAwakeState(
+          enclaveId,
+          Boolean(body?.awake),
+          typeof body?.awake_until_ms === "number" ? body.awake_until_ms : 0,
+          Boolean(body?.flush_pending),
+        );
+        return Response.json(res, { status: 200 });
+      }
+
       if (
         request.method === "GET" &&
         (path === "/status" || path === "/__internal/stats" || path === "/stats")

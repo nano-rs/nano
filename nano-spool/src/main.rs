@@ -3590,7 +3590,9 @@ async fn async_main() -> Result<()> {
                                 _ = ticker.tick() => {
                                     if pool_opt.is_none() {
                                         match sqlx::postgres::PgPoolOptions::new()
-                                            .max_connections(2)
+                                            .max_connections(1)
+                                            .min_connections(0)
+                                            .idle_timeout(Duration::from_secs(60))
                                             .acquire_timeout(Duration::from_secs(5))
                                             .connect(&pg_url)
                                             .await

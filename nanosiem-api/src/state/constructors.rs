@@ -227,6 +227,32 @@ fn build_user_search_service_for_nanostore(
     build_user_search_service_for_nanostore_with_sql_executor(base_search_service, nano_ocsf, None)
 }
 
+/// Compute the bounded concurrency ceiling for `ShadowInvestigationService`.
+///
+/// In nanostore mode, shadow investigation hunts execute in `QueryLane::Background`.
+/// Pinning `max_concurrent` strictly below the active `background_max_concurrent` lane
+/// capacity (`bg_cap - 1`, clamped `1..=3`) ensures automated case triage never fills
+/// 100% of the background lane on small-memory nodes (which previously tripped
+/// `CRITICAL capacity headroom alert (>=95%): Query lane 'background'` and rejected
+/// sibling background analytics queries). Overridable via `NANO_SHADOW_MAX_CONCURRENT`.
+#[cfg(feature = "enterprise")]
+fn resolve_shadow_investigation_max_concurrent(
+    background_lane_capacity: Option<usize>,
+    env_override: Option<&str>,
+) -> usize {
+    if let Some(raw) = env_override {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            if parsed >= 1 {
+                return parsed.clamp(1, 16);
+            }
+        }
+    }
+    match background_lane_capacity {
+        Some(bg_cap) => bg_cap.saturating_sub(1).clamp(1, 3),
+        None => 3,
+    }
+}
+
 /// Construct [`ShadowInvestigationService`] with explicit nanostore `external_executor`
 /// verification so automated SOC triage hunts execute against `NanoOcsfBackend` rather
 /// than a dead ClickHouse client (`A8.4`).
@@ -829,6 +855,13 @@ impl AppState {
                     melod_service.clone(),
                     agent_config_registry.clone(),
                 ));
+            let shadow_bg_cap = nano_ocsf
+                .as_ref()
+                .map(|b| b.lane_controller().config().background_max_concurrent);
+            let shadow_max_concurrent = resolve_shadow_investigation_max_concurrent(
+                shadow_bg_cap,
+                std::env::var("NANO_SHADOW_MAX_CONCURRENT").ok().as_deref(),
+            );
             build_shadow_investigation_service_with_sql_executor(
                 pg_pool.clone(),
                 &dual_pool,
@@ -836,7 +869,7 @@ impl AppState {
                 nano_ocsf.as_ref(),
                 shared_nano_sql_executor.as_ref(),
                 shadow_ai_client,
-                3, // max 3 concurrent investigations
+                shadow_max_concurrent,
             )
         };
 
@@ -1929,6 +1962,37 @@ mod license_witness_dir_tests {
         assert!(
             lower.contains("x-clickhouse-key: handoff_secret"),
             "expected x-clickhouse-key header in request: {captured}"
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn shadow_investigation_concurrency_scales_below_background_lane_capacity() {
+        // Small-memory node (e.g. path: background_max_concurrent=2) must cap shadow
+        // investigations at 1 so automated triage cannot saturate 2/2 slots on its own.
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(Some(1), None), 1);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(Some(2), None), 1);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(Some(3), None), 2);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(Some(4), None), 3);
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(Some(12), None), 3);
+        // ClickHouse-only mode keeps default 3.
+        assert_eq!(super::resolve_shadow_investigation_max_concurrent(None, None), 3);
+        // Explicit NANO_SHADOW_MAX_CONCURRENT override takes precedence (clamped 1..=16).
+        assert_eq!(
+            super::resolve_shadow_investigation_max_concurrent(Some(2), Some("2")),
+            2
+        );
+        assert_eq!(
+            super::resolve_shadow_investigation_max_concurrent(Some(2), Some("0")),
+            1
+        );
+        assert_eq!(
+            super::resolve_shadow_investigation_max_concurrent(Some(2), Some("invalid")),
+            1
+        );
+        assert_eq!(
+            super::resolve_shadow_investigation_max_concurrent(Some(2), Some("99")),
+            16
         );
     }
 }

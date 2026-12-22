@@ -13,17 +13,27 @@ function escapeHtml(raw: string): string {
  * monochrome aesthetic. Auto-polls `/t/<slug>/health?wake=1` until the container
  * is listening, then reloads the original path cleanly.
  */
-export function renderWakingEnclaveHtml(slug: string, retryAfterSecs = 2): string {
+export function renderWakingEnclaveHtml(
+  slug: string,
+  retryAfterSecs = 2,
+  isFirstBoot = false,
+): string {
   const safeSlug = escapeHtml(slug);
   const safeSlugJson = JSON.stringify(slug);
   const pollMs = Math.max(1000, retryAfterSecs * 1000);
+  const pageTitle = isFirstBoot ? `Initializing ${safeSlug} — nano` : `Waking ${safeSlug} — nano`;
+  const heading = isFirstBoot ? "Initializing your enclave..." : "Waking your enclave...";
+  const bodyCopy = isFirstBoot
+    ? "First-time setup is running database migrations and starting your isolated SIEM container. This runs once on signup (typically 2–3 minutes), then your enclave stays live for 8 hours."
+    : "Your isolated SIEM container was scaled to zero while idle. Durable edge ingest kept accepting logs with zero loss while sleeping.";
+  const initialStatus = isFirstBoot ? "initializing database &amp; container" : "starting container";
 
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Waking ${safeSlug} — nano</title>
+  <title>${pageTitle}</title>
   <style>
     :root {
       color-scheme: dark;
@@ -105,11 +115,11 @@ export function renderWakingEnclaveHtml(slug: string, retryAfterSecs = 2): strin
 <body>
   <main class="shell">
     <section class="card" role="status" aria-live="polite">
-      <div class="breadcrumb">nano cloud / enclave / ${safeSlug}</div>
-      <h1>Waking your enclave...</h1>
-      <p>Your isolated SIEM container was scaled to zero to save compute. Durable edge WAL kept accepting logs with zero loss while sleeping.</p>
+      <div class="breadcrumb">nano hosted / enclave / ${safeSlug}</div>
+      <h1>${heading}</h1>
+      <p>${bodyCopy}</p>
       <div class="meta">
-        <span><span class="dot"></span><span id="status-text">starting container</span></span>
+        <span><span class="dot"></span><span id="status-text">${initialStatus}</span></span>
         <span id="elapsed">0.0s</span>
       </div>
     </section>

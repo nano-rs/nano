@@ -38,6 +38,7 @@ import {
   resolveDoPlacement,
   verifyExpectedJurisdiction,
 } from "./do-placement.js";
+import { captureWorkerExceptionToSentry } from "./sentry.js";
 import type {
   CloudflareWorkerEnv,
   ContainerInstanceType,
@@ -72,10 +73,14 @@ const INGEST_ENDPOINTS = new Set([
 const ROUTE_CACHE_TTL_MS = 3_000;
 const routeCacheBySlug = new Map<string, { fetchedAtMs: number; route: EnclaveRouteRecord | null }>();
 const routeCacheById = new Map<string, { fetchedAtMs: number; route: EnclaveRouteRecord | null }>();
+/** Per-isolate throttle for interactive awake heartbeats sent to EnclaveWalDO. */
+const WAL_AWAKE_SYNC_THROTTLE_MS = 30_000;
+const lastWalAwakeSyncByEnclave = new Map<string, number>();
 
 export function clearRouteCacheForTest(): void {
   routeCacheBySlug.clear();
   routeCacheById.clear();
+  lastWalAwakeSyncByEnclave.clear();
 }
 
 function invalidateRouteCache(slug?: string, enclaveId?: string): void {
@@ -248,6 +253,7 @@ async function handleDriverAdmin(
   request: Request,
   env: CloudflareWorkerEnv,
   url: URL,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   const auth = await verifyDriverAuth(request, env.CF_EDGE_DRIVER_TOKEN);
   if (!auth.ok) {
@@ -687,6 +693,21 @@ async function handleDriverAdmin(
     }
 
     invalidateRouteCache(routeRecord.slug, routeRecord.enclave_id);
+
+    // Kick off non-blocking first-boot warm-up immediately upon brand-new signup so
+    // initial Postgres schema migrations run in the background right away (and stay
+    // live during the 8-hour first-signup grace window).
+    if (!existingRoute && ctx) {
+      ctx.waitUntil(
+        containerStub(env, routeRecord.enclave_id, instanceType)
+          .fetch("https://container.internal/__internal/warm", {
+            method: "POST",
+            headers: internalDoHeaders(env),
+          })
+          .catch(() => {}),
+      );
+    }
+
     return Response.json({
       registered: true,
       enclave: routeRecord,
@@ -1219,6 +1240,19 @@ async function handleDriverAdmin(
     return new Response(sleepResp.body, { status: sleepResp.status, headers: sleepResp.headers });
   }
 
+  // POST /internal/cf-driver/enclaves/:slug/warm — non-blocking first-boot / cold warm-up trigger
+  if (request.method === "POST" && action === "warm") {
+    const warmResp = await containerStub(
+      env,
+      route.enclave_id,
+      route.container_instance_type,
+    ).fetch("https://container.internal/__internal/warm", {
+      method: "POST",
+      headers: internalDoHeaders(env),
+    });
+    return new Response(warmResp.body, { status: warmResp.status, headers: warmResp.headers });
+  }
+
   // DELETE /internal/cf-driver/enclaves/:slug — honest fail-closed shred across WAL + ALL container DO namespaces:
   // Honors optional `?enclave_id=<uuid>` safety check (409 on mismatch) and shreds WAL + every unique
   // container DO namespace BEFORE deleting the registry route!
@@ -1336,27 +1370,72 @@ async function handleDriverAdmin(
 }
 
 /**
+ * Infers an enclave slug from `<slug>.<edge-host>` when the caller posts directly to their
+ * dedicated hosted ingest subdomain (e.g. `https://foozbah.us-east-01.cloud.nano.rs/ingest`)
+ * without sending a custom `X-Customer-Id` header.
+ */
+function extractSubdomainEnclaveSlug(url: URL, env: CloudflareWorkerEnv): string | null {
+  const host = url.hostname.toLowerCase();
+  const baseHosts: string[] = [];
+  if (env.EDGE_PUBLIC_URL) {
+    try {
+      baseHosts.push(new URL(env.EDGE_PUBLIC_URL).hostname.toLowerCase());
+    } catch {
+      // ignore invalid EDGE_PUBLIC_URL
+    }
+  }
+  for (const baseHost of baseHosts) {
+    const suffix = `.${baseHost}`;
+    if (host.endsWith(suffix)) {
+      const candidate = host.slice(0, host.length - suffix.length);
+      if (candidate && !candidate.includes(".") && validateEnclaveSlug(candidate) === null) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Handles public zero-trust telemetry ingestion (`/ingest`, `/v1/direct-ocsf`, HEC, OTLP).
+ * Accepts either explicit `X-Customer-Id`, dedicated subdomain (`<slug>.<edge-host>/ingest`),
+ * or path-prefixed `/t/<slug>/ingest`.
  */
 async function handleIngest(
   request: Request,
   env: CloudflareWorkerEnv,
   url: URL,
+  inferredSlug?: string | null,
+  effectiveEndpointPath?: string,
 ): Promise<Response> {
   if (request.method !== "POST") {
     return jsonError(405, "method_not_allowed", "ingest endpoints accept POST only");
   }
 
-  const custHeader = extractCustomerId(request.headers);
-  if (!custHeader.value) {
-    return jsonError(400, "missing_customer_id", custHeader.error ?? "X-Customer-Id required");
+  const endpointPath = effectiveEndpointPath ?? url.pathname;
+  let customerId: string | null = null;
+  if (request.headers.has("x-customer-id")) {
+    const custHeader = extractCustomerId(request.headers);
+    if (!custHeader.value) {
+      return jsonError(400, "missing_customer_id", custHeader.error ?? "X-Customer-Id required");
+    }
+    customerId = custHeader.value;
+  } else {
+    customerId = inferredSlug ?? extractSubdomainEnclaveSlug(url, env);
+  }
+  if (!customerId) {
+    return jsonError(
+      400,
+      "missing_customer_id",
+      "X-Customer-Id header (or <slug>.<edge-host> ingest URL) is required",
+    );
   }
   const token = extractIngestToken(request.headers);
   if (!token) {
     return jsonError(401, "unauthorized", "missing ingest bearer/HEC token");
   }
 
-  const route = await fetchRouteByCustomerId(env, custHeader.value);
+  const route = await fetchRouteByCustomerId(env, customerId);
   if (!route) {
     return jsonError(403, "forbidden", "invalid customer or ingest credential");
   }
@@ -1387,13 +1466,33 @@ async function handleIngest(
     return jsonError(403, "mtls_rejected", mtls.error);
   }
 
-  const matched = await verifyEnclaveIngestCredential(
+  const matchedEdge = await verifyEnclaveIngestCredential(
     route.active_credentials,
     token,
     mtls.fingerprintSha256,
   );
-  if (!matched) {
-    return jsonError(403, "forbidden", "invalid ingest credential for this enclave");
+  let matchedAppSourceType: string | null = null;
+  if (!matchedEdge) {
+    const tokenHash = await sha256Hex(token);
+    let matchedApp: { source_type?: string | null; ingest_mode?: string | null } | null = null;
+    for (const appCred of route.app_credentials ?? []) {
+      if (constantTimeEqual(tokenHash, appCred.token_sha256.toLowerCase())) {
+        matchedApp = appCred;
+      }
+    }
+    if (!matchedApp) {
+      return jsonError(403, "forbidden", "invalid ingest credential for this enclave");
+    }
+    if (matchedApp.ingest_mode === "direct_ocsf" && endpointPath !== "/v1/direct-ocsf") {
+      return jsonError(
+        403,
+        "ingest_mode_mismatch",
+        "direct_ocsf ingest tokens may only post to /v1/direct-ocsf",
+      );
+    }
+    if (matchedApp.source_type && matchedApp.source_type.trim().length > 0) {
+      matchedAppSourceType = matchedApp.source_type.trim();
+    }
   }
 
   const contentLengthRaw = request.headers.get("content-length");
@@ -1433,7 +1532,7 @@ async function handleIngest(
 
   const contentType = request.headers.get("content-type") ?? "application/x-ndjson";
   const contentEncoding = request.headers.get("content-encoding") ?? "identity";
-  const sourceType = extractSourceType(request.headers);
+  const sourceType = extractSourceType(request.headers) ?? matchedAppSourceType;
   const payloadSha256 = await sha256Hex(bodyBytes);
   const batchId =
     rawIdemKey && rawIdemKey.length > 0 ? rawIdemKey : `b-${crypto.randomUUID()}`;
@@ -1451,7 +1550,7 @@ async function handleIngest(
       enclave_id: route.enclave_id,
       slug: route.slug,
       batch_id: batchId,
-      endpoint: url.pathname,
+      endpoint: endpointPath,
       content_type: contentType,
       content_encoding: contentEncoding,
       source_type: sourceType,
@@ -1566,6 +1665,88 @@ async function handleR2UploadBridge(
 }
 
 /**
+ * Per-enclave zero-trust sync of in-app ingest token SHA-256 hashes from `nanosiem-api`
+ * (`POST /internal/enclave-sync/:enclave_id/ingest-tokens`). Authenticated strictly against
+ * THAT enclave's `NANO_INTERNAL_CONTROL_TOKEN` inside its isolated `EnclaveContainerDO`, so
+ * no enclave can ever modify another customer's credentials.
+ */
+async function handleEnclaveAppTokenSync(
+  request: Request,
+  env: CloudflareWorkerEnv,
+  url: URL,
+): Promise<Response> {
+  if (request.method !== "POST") {
+    return jsonError(405, "method_not_allowed", "enclave token sync accepts POST only");
+  }
+  const match = url.pathname.match(/^\/internal\/enclave-sync\/([^/]+)\/ingest-tokens$/);
+  if (!match) {
+    return jsonError(404, "not_found", "unknown enclave sync endpoint");
+  }
+  const enclaveId = match[1]!;
+  if (!isValidUuid(enclaveId)) {
+    return jsonError(400, "invalid_enclave_id", "invalid enclave UUID");
+  }
+  const syncToken =
+    request.headers.get("x-nano-internal-token")?.trim() ||
+    extractBearerToken(request.headers) ||
+    "";
+  if (!syncToken) {
+    return jsonError(401, "unauthorized", "missing X-Nano-Internal-Token");
+  }
+  const route = await fetchRouteByCustomerId(env, enclaveId, true);
+  if (!route || route.enclave_id !== enclaveId || route.status === "offboarded") {
+    return jsonError(403, "forbidden", "enclave not authorized for token sync");
+  }
+  const verifyResp = await containerStub(env, route.enclave_id, route.container_instance_type).fetch(
+    "https://container.internal/__internal/verify-sync-token",
+    {
+      method: "POST",
+      headers: internalDoHeaders(env, { "content-type": "application/json" }),
+      body: JSON.stringify({ enclave_id: enclaveId, token: syncToken }),
+    },
+  );
+  if (!verifyResp.ok) {
+    return jsonError(403, "forbidden", "invalid enclave internal sync token");
+  }
+  const body = (await request.json().catch(() => null)) as {
+    tokens?: Array<{
+      id?: string;
+      token_hash?: string;
+      source_type?: string | null;
+      enabled?: boolean;
+      ingest_mode?: string | null;
+    }>;
+  } | null;
+  if (!body || !Array.isArray(body.tokens)) {
+    return jsonError(400, "invalid_json", "expected { tokens: [...] } payload");
+  }
+  const credentials = body.tokens
+    .filter((t) => t && t.enabled !== false && typeof t.token_hash === "string")
+    .map((t) => ({
+      id: typeof t.id === "string" ? t.id : "",
+      token_sha256: t.token_hash!.trim().toLowerCase(),
+      source_type: typeof t.source_type === "string" ? t.source_type : null,
+      ingest_mode: typeof t.ingest_mode === "string" ? t.ingest_mode : null,
+    }));
+  const regResp = await registryStub(env).fetch(
+    `https://registry.internal/credentials/sync-app/${encodeURIComponent(enclaveId)}`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ credentials }),
+    },
+  );
+  if (!regResp.ok) {
+    return new Response(regResp.body, { status: regResp.status, headers: regResp.headers });
+  }
+  invalidateRouteCache(route.slug, route.enclave_id);
+  const resBody = (await regResp.json().catch(() => ({ loaded: credentials.length }))) as {
+    loaded?: number;
+  };
+  return Response.json({ loaded: resBody.loaded ?? credentials.length });
+}
+
+/**
  * Proxies customer console/API traffic (`/t/<slug>/*`) and internal Control Plane RPCs
  * (`/internal/enclaves/<slug>/*`) strictly to that customer's own `EnclaveContainerDO`.
  */
@@ -1576,6 +1757,7 @@ async function handleEnclaveProxy(
   slug: string,
   enclavePath: string,
   isControlPlaneRpc: boolean,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   const slugErr = validateEnclaveSlug(slug);
   if (slugErr) {
@@ -1633,12 +1815,29 @@ async function handleEnclaveProxy(
     }
   }
 
+  // Canonicalize bare `/t/<slug>` -> `/t/<slug>/` on interactive GET/HEAD AFTER console access passes
+  // so relative URLs and scoped `/t/<slug>/` cookies match `nginx.mssp.conf` parity.
+  if (
+    !isControlPlaneRpc &&
+    (request.method === "GET" || request.method === "HEAD") &&
+    url.pathname === `/t/${slug}`
+  ) {
+    return new Response(null, {
+      status: 308,
+      headers: {
+        location: `/t/${slug}/${url.search}`,
+        "cache-control": "no-store",
+      },
+    });
+  }
+
   const headers = sanitizeForwardHeaders(request.headers);
   headers.delete("x-nano-edge-driver-token");
   headers.delete(INTERNAL_DO_SECRET_HEADER);
   headers.set("x-nano-enclave-id", route.enclave_id);
   headers.set("x-nano-enclave-slug", route.slug);
   headers.set("x-nano-public-prefix", `/t/${route.slug}`);
+  headers.set("x-nano-public-host", url.host);
   if (isControlPlaneRpc) {
     headers.set("x-nano-wait-for-wake", "true");
   }
@@ -1652,12 +1851,138 @@ async function handleEnclaveProxy(
     redirect: "manual",
   });
 
-  return containerStub(env, route.enclave_id, route.container_instance_type).fetch(forwarded);
+  const resp = await containerStub(env, route.enclave_id, route.container_instance_type).fetch(
+    forwarded,
+  );
+  if (!isControlPlaneRpc && resp.headers.get("x-nano-enclave-state") === "awake") {
+    const now = Date.now();
+    const lastSync = lastWalAwakeSyncByEnclave.get(route.enclave_id) ?? 0;
+    const wokeNow = Number(resp.headers.get("x-nano-wake-ms") ?? "0") > 0;
+    if (wokeNow || now - lastSync >= WAL_AWAKE_SYNC_THROTTLE_MS) {
+      lastWalAwakeSyncByEnclave.set(route.enclave_id, now);
+      const awakeSecs =
+        route.sleep_policy.keep_alive || !route.sleep_policy.scale_to_zero
+          ? 600
+          : Math.max(30, route.sleep_policy.sleep_after_secs);
+      const syncPromise = walStub(env, route.enclave_id)
+        .fetch("https://wal.internal/__internal/container-state", {
+          method: "POST",
+          headers: internalDoHeaders(env, {
+            "content-type": "application/json",
+            "x-nano-enclave-id": route.enclave_id,
+          }),
+          body: JSON.stringify({
+            enclave_id: route.enclave_id,
+            awake: true,
+            awake_until_ms: now + awakeSecs * 1000,
+            flush_pending: wokeNow || lastSync === 0,
+          }),
+        })
+        .catch(() => {});
+      if (ctx) {
+        ctx.waitUntil(syncPromise);
+      } else {
+        await syncPromise;
+      }
+    }
+  }
+  return resp;
+}
+
+function isStaticEnclaveAssetPath(path: string): boolean {
+  if (
+    path !== "/logo_small_dark_theme.svg" &&
+    path !== "/logo.svg" &&
+    path !== "/favicon.ico" &&
+    !path.startsWith("/enclave-assets/")
+  ) {
+    return false;
+  }
+  const lower = path.toLowerCase();
+  if (lower.includes("..") || lower.includes("%2e") || lower.includes("\\") || lower.includes("%5c")) {
+    return false;
+  }
+  return true;
+}
+
+async function handleEnclaveStaticAsset(
+  request: Request,
+  env: CloudflareWorkerEnv,
+  url: URL,
+  ctx?: ExecutionContext,
+): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return jsonError(405, "method_not_allowed", "static assets accept GET or HEAD only");
+  }
+  if (env.ASSETS) {
+    return env.ASSETS.fetch(request);
+  }
+
+  const cache = (typeof caches !== "undefined" ? (caches as unknown as { default?: Cache }).default : undefined);
+  const cacheKey = new Request(url.toString(), { method: "GET" });
+  if (cache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) return cached;
+  }
+
+  // Prefer the already-awake enclave referenced by same-origin Referer (`/t/<slug>/...`),
+  // falling back to the first active enclave in the registry (all enclaves serve identical
+  // public static `nanosiem-enclave-web` JS/CSS/font bundles).
+  let route: EnclaveRouteRecord | null = null;
+  const referer = request.headers.get("referer");
+  if (referer) {
+    try {
+      const refUrl = new URL(referer);
+      const m = refUrl.pathname.match(/^\/t\/([a-z0-9][a-z0-9-]{0,30}[a-z0-9])(?:\/|$)/);
+      if (m && m[1]) {
+        const candidate = await fetchRouteBySlug(env, m[1]);
+        if (candidate && (candidate.status === "active" || candidate.status === "offboarding_hold")) {
+          route = candidate;
+        }
+      }
+    } catch {
+      // ignore malformed referer
+    }
+  }
+  if (!route) {
+    const listResp = await registryStub(env).fetch("https://registry.internal/routes");
+    if (listResp.ok) {
+      const listBody = (await listResp.json()) as { routes?: EnclaveRouteRecord[] };
+      route =
+        (listBody.routes ?? []).find(
+          (r) => r.status === "active" || r.status === "offboarding_hold",
+        ) ?? null;
+    }
+  }
+  if (!route) {
+    return jsonError(404, "not_found", "static assets unavailable");
+  }
+
+  const assetReq = new Request(`https://enclave-container.internal${url.pathname}`, {
+    method: request.method,
+    headers: {
+      accept: request.headers.get("accept") ?? "*/*",
+      "x-nano-enclave-id": route.enclave_id,
+      "x-nano-enclave-slug": route.slug,
+      "x-nano-no-wake": "true",
+    },
+  });
+  const resp = await containerStub(env, route.enclave_id, route.container_instance_type).fetch(assetReq);
+  if (resp.ok && request.method === "GET" && cache && url.pathname.startsWith("/enclave-assets/assets/")) {
+    const toCache = resp.clone();
+    if (ctx) {
+      ctx.waitUntil(cache.put(cacheKey, toCache).catch(() => {}));
+    } else {
+      await cache.put(cacheKey, toCache).catch(() => {});
+    }
+  }
+  return resp;
 }
 
 export async function handleWorkerFetch(
   request: Request,
   env: CloudflareWorkerEnv,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   let placement: ReturnType<typeof resolveDoPlacement>;
   try {
@@ -1698,11 +2023,15 @@ export async function handleWorkerFetch(
   }
 
   if (path.startsWith("/internal/cf-driver/")) {
-    return handleDriverAdmin(request, env, url);
+    return handleDriverAdmin(request, env, url, ctx);
   }
 
   if (path.startsWith("/internal/r2-upload/")) {
     return handleR2UploadBridge(request, env, url);
+  }
+
+  if (path.startsWith("/internal/enclave-sync/")) {
+    return handleEnclaveAppTokenSync(request, env, url);
   }
 
   if (path.startsWith("/internal/enclaves/")) {
@@ -1722,7 +2051,16 @@ export async function handleWorkerFetch(
     const slashIdx = rest.indexOf("/");
     const slug = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
     const enclavePath = slashIdx >= 0 ? rest.slice(slashIdx) : "/";
-    return handleEnclaveProxy(request, env, url, slug, enclavePath, false);
+    if (request.method === "POST" && INGEST_ENDPOINTS.has(enclavePath)) {
+      return handleIngest(request, env, url, slug, enclavePath);
+    }
+    return handleEnclaveProxy(request, env, url, slug, enclavePath, false, ctx);
+  }
+
+  // Public compiled SPA assets (`/enclave-assets/*` & logos) served from Workers Static Assets
+  // when bound, or edge-cached from the enclave container's embedded `nanosiem-enclave-web` bundle.
+  if (isStaticEnclaveAssetPath(path)) {
+    return handleEnclaveStaticAsset(request, env, url, ctx);
   }
 
   // Static UI assets (`nano-mssp-ui` / `nanosiem-web`) served at $0 container compute cost.
@@ -1733,50 +2071,102 @@ export async function handleWorkerFetch(
   return jsonError(404, "not_found", "route not found");
 }
 
+function routePrefixForTelemetry(pathname: string): string {
+  const seg = pathname.split("/").filter(Boolean)[0];
+  return seg ? `/${seg}` : "/";
+}
+
+function isTransientDoDisconnectError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /network connection lost|durable object .* reset|code has been updated/i.test(msg);
+}
+
 const worker: ExportedHandler<CloudflareWorkerEnv> = {
-  async fetch(request, env) {
-    return handleWorkerFetch(request, env);
+  async fetch(request, env, ctx) {
+    try {
+      return await handleWorkerFetch(request, env, ctx);
+    } catch (err) {
+      let routePrefix = "/";
+      try {
+        routePrefix = routePrefixForTelemetry(new URL(request.url).pathname);
+      } catch {
+        // Ignore malformed URLs during error capture.
+      }
+      // Cloudflare evicts in-flight Durable Object stubs with `"Network connection lost."`
+      // during Worker rollouts and long container env-refresh restarts. Convert those
+      // transient `/t/*` disconnects into a clean retryable 503 instead of a 500 + Sentry page.
+      if (routePrefix === "/t" && isTransientDoDisconnectError(err)) {
+        return Response.json(
+          {
+            code: "enclave_reconnecting",
+            message: "Enclave is reconnecting after an edge update; retry shortly",
+            retry_after_secs: 2,
+          },
+          {
+            status: 503,
+            headers: {
+              "cache-control": "no-store",
+              "retry-after": "2",
+              "x-nano-enclave-state": "waking",
+            },
+          },
+        );
+      }
+      ctx.waitUntil(
+        captureWorkerExceptionToSentry(env, err, {
+          operation: "fetch",
+          method: request.method,
+          routePrefix,
+        }),
+      );
+      return jsonError(500, "internal_error", "unexpected edge worker error");
+    }
   },
 
   async scheduled(_controller, env, ctx) {
     ctx.waitUntil(
       (async () => {
         try {
-          resolveDoPlacement(env);
-        } catch (err) {
-          console.error("scheduled skipped due to invalid DO placement:", err);
-          return;
-        }
-        const resp = await registryStub(env).fetch("https://registry.internal/routes");
-        if (!resp.ok) return;
-        const { routes } = (await resp.json()) as { routes: EnclaveRouteRecord[] };
-        const now = Date.now();
-        await Promise.allSettled(
-          routes
-            .filter((r) => r.status === "active" && !r.ingest_paused)
-            .map(async (r) => {
-              const stResp = await walStub(env, r.enclave_id).fetch("https://wal.internal/status", {
-                headers: internalDoHeaders(env, { "x-nano-enclave-id": r.enclave_id }),
-              });
-              if (!stResp.ok) return;
-              const st = (await stResp.json()) as {
-                pending_batches: number;
-                last_flush_at_ms: number | null;
-                next_retry_at_ms: number | null;
-              };
-              if (st.next_retry_at_ms !== null && now < st.next_retry_at_ms) {
-                return;
-              }
-              const intervalMs = Math.max(1000, r.sleep_policy.wal_flush_interval_secs * 1000);
-              const due = st.last_flush_at_ms === null || now - st.last_flush_at_ms >= intervalMs;
-              if (st.pending_batches > 0 && due) {
-                await walStub(env, r.enclave_id).fetch("https://wal.internal/flush", {
-                  method: "POST",
+          try {
+            resolveDoPlacement(env);
+          } catch (err) {
+            console.error("scheduled skipped due to invalid DO placement:", err);
+            return;
+          }
+          const resp = await registryStub(env).fetch("https://registry.internal/routes");
+          if (!resp.ok) return;
+          const { routes } = (await resp.json()) as { routes: EnclaveRouteRecord[] };
+          const now = Date.now();
+          await Promise.allSettled(
+            routes
+              .filter((r) => r.status === "active" && !r.ingest_paused)
+              .map(async (r) => {
+                const stResp = await walStub(env, r.enclave_id).fetch("https://wal.internal/status", {
                   headers: internalDoHeaders(env, { "x-nano-enclave-id": r.enclave_id }),
                 });
-              }
-            }),
-        );
+                if (!stResp.ok) return;
+                const st = (await stResp.json()) as {
+                  pending_batches: number;
+                  last_flush_at_ms: number | null;
+                  next_retry_at_ms: number | null;
+                };
+                if (st.next_retry_at_ms !== null && now < st.next_retry_at_ms) {
+                  return;
+                }
+                const intervalMs = Math.max(1000, r.sleep_policy.wal_flush_interval_secs * 1000);
+                const due = st.last_flush_at_ms === null || now - st.last_flush_at_ms >= intervalMs;
+                if (st.pending_batches > 0 && due) {
+                  await walStub(env, r.enclave_id).fetch("https://wal.internal/flush", {
+                    method: "POST",
+                    headers: internalDoHeaders(env, { "x-nano-enclave-id": r.enclave_id }),
+                  });
+                }
+              }),
+          );
+        } catch (err) {
+          await captureWorkerExceptionToSentry(env, err, { operation: "scheduled" });
+          throw err;
+        }
       })(),
     );
   },

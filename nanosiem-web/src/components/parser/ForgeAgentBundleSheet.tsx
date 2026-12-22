@@ -98,7 +98,7 @@ function ForgeAgentBundleSheetContent({
       open={open}
       onOpenChange={onOpenChange}
       size="lg"
-      breadcrumb={['OCSF Forge', 'Agent handoff']}
+      breadcrumb={['etch', 'Agent handoff']}
       title="Finish parser with a coding agent"
       icon={<Terminal className="w-4 h-4 text-primary" strokeWidth={1.5} />}
       description="Copy a secret-redacted Markdown handoff bundle with samples, draft parser, and 5-Gate diagnostics."

@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
   CloudflareWorkerEnv,
+  EnclaveAppIngestCredential,
   EnclaveConsoleAccessPolicy,
   EnclaveIngestCredential,
   EnclaveRouteRecord,
@@ -82,18 +83,22 @@ export class EnclaveRegistryDO extends DurableObject<CloudflareWorkerEnv> {
           { status: 409 },
         );
       }
+      const mergedRoute: EnclaveRouteRecord = {
+        ...route,
+        app_credentials: route.app_credentials ?? existingBySlug?.app_credentials ?? [],
+      };
       this.sql.exec(
         `INSERT INTO enclaves (slug, enclave_id, route_json, updated_at)
          VALUES (?, ?, ?, ?)
          ON CONFLICT(slug) DO UPDATE SET
            route_json = excluded.route_json,
            updated_at = excluded.updated_at`,
-        route.slug,
-        route.enclave_id,
-        JSON.stringify(route),
-        route.updated_at,
+        mergedRoute.slug,
+        mergedRoute.enclave_id,
+        JSON.stringify(mergedRoute),
+        mergedRoute.updated_at,
       );
-      return Response.json(route);
+      return Response.json(mergedRoute);
     }
 
     // Atomic policy patch: updates plan/tier/sleep/quotas/status WITHOUT touching
@@ -130,8 +135,9 @@ export class EnclaveRegistryDO extends DurableObject<CloudflareWorkerEnv> {
         r2_upload_mode: patch.r2_upload_mode ?? existing.r2_upload_mode,
         api_image: patch.api_image ?? existing.api_image,
         spool_image: patch.spool_image ?? existing.spool_image,
-        // Preserve active_credentials and console_access verbatim!
+        // Preserve active_credentials, app_credentials, and console_access verbatim!
         active_credentials: existing.active_credentials,
+        app_credentials: existing.app_credentials ?? [],
         console_access: existing.console_access,
         updated_at: new Date().toISOString(),
       };
@@ -193,6 +199,50 @@ export class EnclaveRegistryDO extends DurableObject<CloudflareWorkerEnv> {
       });
     }
 
+    // Atomic app-credential snapshot sync from the enclave's own nanosiem-api (preserves active_credentials!).
+    if (request.method === "POST" && path.startsWith("/credentials/sync-app/")) {
+      const enclaveId = decodeURIComponent(path.slice("/credentials/sync-app/".length));
+      const existing = this.getByCustomerId(enclaveId);
+      if (!existing || existing.enclave_id !== enclaveId) {
+        return Response.json({ error: "not_found" }, { status: 404 });
+      }
+      const body = (await request.json().catch(() => null)) as {
+        credentials?: EnclaveAppIngestCredential[];
+      } | null;
+      const incoming = Array.isArray(body?.credentials) ? body.credentials : [];
+      const sanitized: EnclaveAppIngestCredential[] = [];
+      const seenHashes = new Set<string>();
+      for (const item of incoming.slice(0, 512)) {
+        if (!item || typeof item.token_sha256 !== "string") continue;
+        const hash = item.token_sha256.trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(hash) || seenHashes.has(hash)) continue;
+        seenHashes.add(hash);
+        sanitized.push({
+          id: typeof item.id === "string" && item.id.trim() ? item.id.trim().slice(0, 128) : hash.slice(0, 16),
+          token_sha256: hash,
+          source_type:
+            typeof item.source_type === "string" && item.source_type.trim()
+              ? item.source_type.trim().slice(0, 128)
+              : null,
+          ingest_mode:
+            typeof item.ingest_mode === "string" && item.ingest_mode.trim()
+              ? item.ingest_mode.trim().slice(0, 32)
+              : null,
+        });
+      }
+      const updated: EnclaveRouteRecord = {
+        ...existing,
+        app_credentials: sanitized,
+        updated_at: new Date().toISOString(),
+      };
+      this.saveRoute(existing.slug, updated);
+      return Response.json({
+        synced: true,
+        loaded: sanitized.length,
+        slug: existing.slug,
+      });
+    }
+
     // Atomic revoke-all credentials.
     if (request.method === "DELETE" && path.startsWith("/credentials/all/")) {
       const slug = decodeURIComponent(path.slice("/credentials/all/".length));
@@ -201,6 +251,7 @@ export class EnclaveRegistryDO extends DurableObject<CloudflareWorkerEnv> {
       const updated: EnclaveRouteRecord = {
         ...existing,
         active_credentials: [],
+        app_credentials: [],
         updated_at: new Date().toISOString(),
       };
       this.saveRoute(slug, updated);
@@ -287,6 +338,7 @@ export class EnclaveRegistryDO extends DurableObject<CloudflareWorkerEnv> {
       const updated: EnclaveRouteRecord = {
         ...existing,
         active_credentials: [],
+        app_credentials: [],
         updated_at: new Date().toISOString(),
       };
       this.saveRoute(slug, updated);

@@ -49,24 +49,74 @@ export async function validateParserVrl(vrl: string): Promise<ParserValidation> 
   }
 }
 
-/** Run the parser on every sample, as the Tests pane shows it. */
-export async function testParserVrl(vrl: string, samples: string[]): Promise<ParserSampleTest[]> {
+function isRateLimitedError(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null)?.status;
+  if (status === 429) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /too many requests|per-user limit|429/i.test(msg);
+}
+
+/** Run the parser on every sample, as the Tests pane shows it.
+ *
+ * Runs sequentially (1 sample at a time) so we never stampede the server's
+ * 1-per-principal parser-test worker limit (`ADMISSION_WAIT = 2s` -> HTTP 429),
+ * retrying once on a transient 429 from another tab.
+ */
+export async function testParserVrl(
+  vrl: string,
+  samples: string[],
+  options?: { ocsfAutoNormalize?: boolean },
+): Promise<ParserSampleTest[]> {
   if (!vrl.trim() || samples.length === 0) return [];
-  return Promise.all(
-    samples.map(async (sample, i) => {
+  const results: ParserSampleTest[] = [];
+  for (let i = 0; i < samples.length; i++) {
+    const sample = samples[i];
+    let lastErr: unknown = null;
+    let done = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const r = await api.testLogSourceVrl(vrl, sample);
+        const r = await api.testLogSourceVrl(
+          vrl,
+          sample,
+          undefined,
+          undefined,
+          options?.ocsfAutoNormalize,
+        );
         const extracted = r.extracted_field_count ?? (r.output ? Object.keys(r.output).length : 0);
-        return { name: `sample ${i + 1}`, status: r.success ? ('pass' as const) : ('fail' as const), extracted, error: r.error };
+        results.push({
+          name: `sample ${i + 1}`,
+          status: r.success ? 'pass' : 'fail',
+          extracted,
+          error: r.error,
+        });
+        done = true;
+        break;
       } catch (err) {
-        return { name: `sample ${i + 1}`, status: 'fail' as const, extracted: 0, error: err instanceof Error ? err.message : 'Test failed' };
+        lastErr = err;
+        if (attempt === 0 && isRateLimitedError(err)) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          continue;
+        }
+        break;
       }
-    }),
-  );
+    }
+    if (!done) {
+      results.push({
+        name: `sample ${i + 1}`,
+        status: 'fail',
+        extracted: 0,
+        error: lastErr instanceof Error ? lastErr.message : 'Test failed',
+      });
+    }
+  }
+  return results;
 }
 
 export async function checkParserVrl(vrl: string, samples: string[]): Promise<ParserCheck> {
-  const [validation, tests] = await Promise.all([validateParserVrl(vrl), testParserVrl(vrl, samples)]);
+  // Run validation before sample tests so they never compete for the single
+  // per-principal parser-test worker slot on nanosiem-api.
+  const validation = await validateParserVrl(vrl);
+  const tests = await testParserVrl(vrl, samples);
   return { validation, tests };
 }
 

@@ -87,7 +87,7 @@ export function firstEventSteps(issuedAt: string, facts: FirstEventFacts | undef
     { key: 'issued', label: 'Token issued', state: 'done', at: issuedAt, elapsedMs: null, overTarget: false },
     {
       key: 'received',
-      label: 'First request accepted by nanostore',
+      label: 'First request accepted by spool',
       state: receivedDone ? 'done' : 'active',
       at: facts?.receivedAt ?? null,
       elapsedMs: gap(issued, received),
@@ -184,7 +184,7 @@ export function troubleshootingHints(
     hints.push({
       id: 'accepted-not-searchable',
       tone: 'warning',
-      title: 'nanostore ingest accepted requests but no event is searchable yet',
+      title: 'spool ingest accepted requests but no event is searchable yet',
       detail: 'The requests carried no events, or the events failed to write. HEC needs an "event" field; HTTP JSON needs a JSON object, array or NDJSON body.',
     });
   }

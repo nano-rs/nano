@@ -22,8 +22,6 @@
 //   • Sidebar stats grid (total / used / upd / drift)
 
 import { useEffect, useMemo, useState } from 'react';
-import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
-import { contentBranchFor } from '@/lib/schema-fields';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useSyncCompleteEffect } from '@/hooks/use-sync-complete';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -41,9 +39,7 @@ import { usePivtPage } from '@/contexts/pivt-page';
 import { api } from '@/lib/api';
 import { useAirGap } from '@/hooks/use-air-gap';
 import type {
-  CreateParserRepositoryRequest,
   ParserImportPreview,
-  ParserRepository,
 } from '@/lib/api/parser-repositories';
 import type { SourceConfiguration } from '@/lib/api/types';
 import { ParserUpstreamDiffModal } from '@/components/repositories/ParserUpstreamDiffModal';
@@ -97,16 +93,15 @@ export function ParserRepositories() {
   const canViewForge = hasPermission('parsers:view');
   const canManageRepos = hasPermission('parser_repositories:manage');
   const canSyncRepos = hasPermission('parser_repositories:sync');
-  // Surface OCSF Forge (OCSF 1.10.0) as the default primary parser surface ONLY
-  // when the user has `parsers:view`; otherwise default to the Git parser
-  // catalog so `parser_repositories:view`-only users never hit an immediate 403.
+  // Default to the official Parser Catalog when opening Repositories; OCSF Forge
+  // remains one click away on the view toggle for custom parser authoring.
   const requestedView = searchParams.get('view');
   const activeView: 'forge' | 'catalog' =
-    requestedView === 'catalog' || !canViewForge ? 'catalog' : 'forge';
+    requestedView === 'forge' && canViewForge ? 'forge' : 'catalog';
   const setActiveView = (next: 'forge' | 'catalog') => {
     if (next === 'forge' && !canViewForge) return;
-    if (next === 'catalog') {
-      setSearchParams({ view: 'catalog' }, { replace: true });
+    if (next === 'forge') {
+      setSearchParams({ view: 'forge' }, { replace: true });
     } else {
       setSearchParams({}, { replace: true });
     }
@@ -121,12 +116,26 @@ export function ParserRepositories() {
       <button
         type="button"
         role="tab"
+        aria-selected={activeView === 'catalog'}
+        onClick={() => setActiveView('catalog')}
+        className={cn(
+          'h-[24px] px-2.5 text-[11px] font-medium',
+          activeView === 'catalog'
+            ? 'bg-primary/15 text-foreground'
+            : 'text-muted-foreground hover:text-foreground',
+        )}
+      >
+        Catalog
+      </button>
+      <button
+        type="button"
+        role="tab"
         aria-selected={activeView === 'forge'}
         disabled={!canViewForge}
         title={!canViewForge ? 'Requires parsers:view permission' : undefined}
         onClick={() => setActiveView('forge')}
         className={cn(
-          'h-[24px] px-2.5 text-[11px] font-medium inline-flex items-center gap-1',
+          'h-[24px] px-2.5 text-[11px] font-medium inline-flex items-center gap-1 border-l border-border',
           !canViewForge
             ? 'text-muted-foreground/50 cursor-not-allowed'
             : activeView === 'forge'
@@ -135,21 +144,7 @@ export function ParserRepositories() {
         )}
       >
         <Hammer className="w-3 h-3" strokeWidth={1.5} />
-        OCSF Forge
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeView === 'catalog'}
-        onClick={() => setActiveView('catalog')}
-        className={cn(
-          'h-[24px] px-2.5 text-[11px] font-medium border-l border-border',
-          activeView === 'catalog'
-            ? 'bg-primary/15 text-foreground'
-            : 'text-muted-foreground hover:text-foreground',
-        )}
-      >
-        Catalog
+        etch
       </button>
     </div>
   );
@@ -516,37 +511,6 @@ export function ParserRepositories() {
   // Mutations
   // ----------------------------------------------------------------
 
-  const schemaMap = useSchemaFieldMap();
-  const createMutation = useMutation({
-    mutationFn: (req: CreateParserRepositoryRequest) =>
-      api.parserRepositories.createRepository(req),
-    onSuccess: (repo: ParserRepository) => {
-      queryClient.invalidateQueries({ queryKey: ['parser-repositories'] });
-      setActiveRepoId(repo.id);
-      toast({ title: `${repo.name} added. Syncing…` });
-      // Kick off the first sync immediately so the parser list populates.
-      if (canSyncRepos && !airGap) {
-        api.parserRepositories
-          .syncRepository(repo.id)
-          .then(() => queryClient.invalidateQueries({ queryKey: ['parser-repositories'] }))
-          .catch((err: unknown) => {
-            toast({
-              title: 'Initial sync failed to start',
-              description: err instanceof Error ? err.message : String(err),
-              variant: 'destructive',
-            });
-          });
-      }
-    },
-    onError: (err: Error) => {
-      toast({
-        title: 'Failed to add repository',
-        description: err.message,
-        variant: 'destructive',
-      });
-    },
-  });
-
   const syncMutation = useMutation({
     mutationFn: (id: string) => api.parserRepositories.syncRepository(id),
     onSuccess: (result) => {
@@ -832,7 +796,7 @@ export function ParserRepositories() {
           <div className="flex-1 flex items-center justify-center p-8 text-center">
             <div className="max-w-md">
               <div className="text-[14px] font-medium text-foreground mb-2">
-                {airGap ? 'No parsers synced yet' : 'No repositories connected'}
+                {airGap ? 'No parsers synced yet' : 'Parser catalog syncing…'}
               </div>
               {airGap ? (
                 <>
@@ -848,38 +812,11 @@ export function ParserRepositories() {
                   </div>
                 </>
               ) : (
-                <>
-                  <div className="text-[12px] text-muted-foreground leading-relaxed mb-4">
-                    Official library: <code className="font-mono text-foreground/80">nano-rs/parsers</code>
-                  </div>
-                  {canManageRepos ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        createMutation.mutate({
-                          name: 'nano parsers',
-                          url: 'https://github.com/nano-rs/parsers',
-                          description: 'Official nano parsers for common log sources',
-                          // NAN-4903: OCSF installs follow `main`; UDM installs
-                          // stay on the frozen `legacy/clickhouse` channel.
-                          branch: contentBranchFor(schemaMap.profile),
-                          parsers_path: 'parsers/',
-                          // NAN-4940: the first-party catalogs follow upstream hourly.
-                          auto_sync_enabled: true,
-                          sync_interval_hours: 1,
-                        })
-                      }
-                      disabled={createMutation.isPending || !schemaMap.ready}
-                      className="h-[28px] px-3 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 text-[11.5px] font-medium disabled:opacity-60 disabled:cursor-not-allowed"
-                    >
-                      {createMutation.isPending ? 'Adding…' : 'Add nano parsers'}
-                    </button>
-                  ) : (
-                    <div className="text-[11px] font-mono text-muted-foreground">
-                      Requires parser_repositories:manage to connect repositories.
-                    </div>
-                  )}
-                </>
+                <div className="text-[12px] text-muted-foreground leading-relaxed">
+                  Official <span className="font-mono text-foreground/80">nano</span> parser catalogs sync
+                  automatically through <span className="font-mono text-foreground/80">app.nano.rs</span> — usually
+                  under a minute on first boot.
+                </div>
               )}
             </div>
           </div>
