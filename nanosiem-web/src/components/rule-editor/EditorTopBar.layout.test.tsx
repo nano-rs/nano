@@ -76,14 +76,15 @@ describe('rule editor top row (NAN-5783)', () => {
 });
 
 describe('rule editor bottom tray (NAN-5783)', () => {
-  it('sizes to the editor column: the header wraps and the cards stack by container width', () => {
+  it('sizes to the editor column: the header wraps and does not duplicate Test rule (UI-006)', () => {
     const { container } = render(
-      <BottomTray validation={null} matchCount={12} lastSavedLabel="2m ago" versions={[]} onOpenTest={() => {}} />,
+      <BottomTray validation={null} matchCount={12} lastSavedLabel="2m ago" versions={[]} />,
     );
     const tray = container.firstElementChild as HTMLElement;
     expect(classes(tray)).toContain('@container/tray');
     const header = tray.querySelector('button[aria-controls="rule-editor-bottom-tray-body"]') as HTMLElement;
     expect(classes(header)).toContain('flex-wrap');
     expect(classes(header)).not.toContain('h-9');
+    expect(screen.queryByRole('button', { name: /Test rule/ })).toBeNull();
   });
 });

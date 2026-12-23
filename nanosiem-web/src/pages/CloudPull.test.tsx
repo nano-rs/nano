@@ -158,6 +158,9 @@ it('lists only pull transports with targets, credentials, human status, and open
   expect(screen.getByRole('link', { name: 'Cloud pull' }).getAttribute('aria-current')).toBe('page');
   expect(screen.getByRole('link', { name: 'Credentials' }).getAttribute('href')).toBe('/ingestion/log-sources/credentials');
   expect(screen.getByRole('link', { name: '3rd-Party Feeds' }).getAttribute('href')).toBe('/ingestion/log-sources/pull-feeds');
+  // UI-023: no redundant "Saved credentials" header button; credential names in the table link to their record.
+  expect(screen.queryByRole('link', { name: /Saved credentials/ })).toBeNull();
+  expect(within(sources).getByRole('link', { name: 'AWS prod' }).getAttribute('href')).toBe('/ingestion/log-sources/credentials?cred=cred_aws');
 
   // Clicking a row opens the unified edit drawer (with Advanced routing tucked as a secondary link).
   fireEvent.click(within(sources).getByTestId('pull-source-row-a'));
@@ -234,7 +237,11 @@ it('separates Ingest tokens and Cloud & connector secrets cleanly on Credentials
   expect(screen.queryByTestId('ingest-tokens-panel')).toBeNull();
   expect(screen.queryByTestId('push-listeners')).toBeNull();
   fireEvent.click(within(store).getByRole('button', { name: /Add credential/ }));
-  expect(await screen.findByTestId('add-credential-sheet')).toBeTruthy();
+  const addSheet = await screen.findByTestId('add-credential-sheet');
+  expect(addSheet).toBeTruthy();
+  // UI-014: sheet explains in-place Rotate rather than delete and re-add.
+  expect(within(addSheet).getByText("You can't view this secret again after you save it. To replace it later, open the credential and choose Rotate.")).toBeTruthy();
+  expect(within(addSheet).queryByText(/delete and re-add/i)).toBeNull();
 });
 
 it('opens a credential named by ?cred= on Credentials (the old /ingestion/credentials/:id link)', async () => {

@@ -298,7 +298,7 @@ test('formats last_cycle_at in UTC, uses OCSF metadata.log_source copy, and show
 
   expect(await screen.findByTestId('etch-no-ingest-banner')).toBeTruthy();
   expect(screen.getByTestId('etch-effective-state').textContent).toBe(
-    'Inactive (no nanostore ingest)',
+    'Inactive (no nano/spool ingest)',
   );
   expect(screen.getByTestId('etch-last-cycle-at').textContent).toContain('UTC');
   expect(screen.getByText(/metadata\.log_source/i)).toBeTruthy();

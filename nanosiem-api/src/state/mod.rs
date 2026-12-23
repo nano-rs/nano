@@ -408,6 +408,11 @@ pub struct AppState {
     /// `AgentLaneExecutor` (zero duplicate DuckDB pools or segment caches).
     #[cfg(feature = "enterprise")]
     pub embedded_search_state: Option<nanosiem_search::SearchState>,
+    /// Per-instance monotonic cache of `system_initialized && has_users` for `GET /api/setup/status`.
+    /// Once true, setup is irreversibly complete and subsequent probes return immediately with zero
+    /// PostgreSQL round-trips. Scoped to `AppState` (never a process-global static) so tests with
+    /// fresh `AppState` remain 100% isolated.
+    pub system_initialized_cached: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
@@ -1776,6 +1781,11 @@ impl nanosiem_enterprise::handlers::cases::CasesAppState for AppState {
         &self,
     ) -> Arc<dyn nanosiem_core::extensions::ShadowInvestigationHook> {
         self.shadow_investigation_hook.clone()
+    }
+    fn shadow_investigation_service(
+        &self,
+    ) -> Option<Arc<nanosiem_enterprise::cases::ShadowInvestigationService>> {
+        Some(self.shadow_investigation_service.clone())
     }
     fn ai_client(&self) -> Arc<dyn nanosiem_core::extensions::AiClient> {
         Arc::new(nanosiem_enterprise::melod::MelodAiClientBridge::live(

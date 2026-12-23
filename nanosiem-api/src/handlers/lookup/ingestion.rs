@@ -747,6 +747,7 @@ fn ssrf_error_to_api(err: SsrfError) -> ApiError {
         e @ (SsrfError::EgressProxyRequired(_) | SsrfError::EgressProxyMisconfigured(_)) => {
             ApiError::ValidationError(e.to_string())
         }
+        e @ SsrfError::RateLimited { .. } => ApiError::TooManyRequests(e.to_string()),
     }
 }
 

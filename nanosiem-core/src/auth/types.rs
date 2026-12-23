@@ -533,6 +533,11 @@ pub struct ApiKey {
     #[schema(value_type = Option<String>)]
     pub created_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
+    /// Whether queries authenticated with this key automatically route through
+    /// the isolated Agent Lane pool and admission class (migration 435).
+    #[sqlx(default)]
+    #[serde(default)]
+    pub agent_lane: bool,
 }
 
 /// API Key creation response (includes the full key, shown only once)
@@ -545,6 +550,9 @@ pub struct ApiKeyCreated {
     pub name: String,
     pub key_prefix: String,
     pub created_at: DateTime<Utc>,
+    /// Whether this key routes queries through the isolated Agent Lane pool.
+    #[serde(default)]
+    pub agent_lane: bool,
 }
 
 /// Request to create an API key
@@ -559,12 +567,22 @@ pub struct CreateApiKeyRequest {
     pub expires_at: Option<DateTime<Utc>>,
     pub rate_limit: Option<i32>,
     /// NAN-5900: a named scope preset the SERVER resolves, instead of a
-    /// hand-picked list. Only `"admin"` exists: every permission in the
-    /// catalogue at creation time (a snapshot; later-added permissions are not
-    /// granted automatically). The caller must hold every one of them, and an
-    /// expiry is required.
+    /// hand-picked list. Supported presets:
+    /// - `"admin"`: every permission in the catalogue at creation time (snapshot;
+    ///   later-added permissions are not granted automatically).
+    /// - `"agent"`: read-only analytical telemetry + raw DuckDB SQL bundle
+    ///   (`search:execute`, `search:sql`, `detections:view`, `enrichments:view`,
+    ///   `dashboards:view`, `log_sources:view`) with `agent_lane = true` (never
+    ///   grants write/admin permissions or `audit:view`).
+    /// The caller must hold every permission the preset grants, and an expiry
+    /// in the future is required.
     #[serde(default)]
     pub preset: Option<String>,
+    /// Mark the created key to automatically route queries through the isolated
+    /// Agent Lane pool and admission class. Always set `true` when `preset` is
+    /// `"agent"`. Cannot be combined with `"admin"` or `audit:view`.
+    #[serde(default)]
+    pub agent_lane: bool,
 }
 
 /// JWT token claims

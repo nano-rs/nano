@@ -13,7 +13,7 @@
  */
 
 import { useMemo } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Navigate, useSearchParams } from 'react-router-dom';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePivtPage } from '@/contexts/pivt-page';
@@ -61,6 +61,14 @@ function useResolveTab(): AccessTabId {
 }
 
 export function AccessControlPage() {
+  const [params] = useSearchParams();
+  if (params.get('tab') === 'sso') {
+    return <Navigate to="/settings/oidc" replace />;
+  }
+  return <AccessControlContent />;
+}
+
+function AccessControlContent() {
   useDocumentTitle('Access Control');
   const tab = useResolveTab();
 

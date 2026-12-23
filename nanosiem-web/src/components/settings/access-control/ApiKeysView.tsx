@@ -27,11 +27,15 @@ import {
   Check,
   ShieldOff,
   Pencil,
+  Route,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
+import { useCapabilities } from '@/hooks/use-capabilities';
+import { useDeploymentFlags } from '@/hooks/use-air-gap';
+import { getServiceUrl } from '@/lib/api/utils';
 import {
   api,
   type ApiKeySummary,
@@ -109,6 +113,131 @@ function AdminKeyPill() {
   );
 }
 
+/** Marks an Agent Lane key whose queries automatically route into the isolated Agent Lane pool. */
+function AgentLaneKeyPill() {
+  return (
+    <span
+      data-testid="agent-lane-key-pill"
+      title="Queries using this key automatically route through the isolated Agent Lane pool."
+      className="inline-flex items-center gap-1 h-4 px-1.5 rounded-sm border text-[9.5px] font-medium shrink-0 border-emerald-500/40 text-emerald-600 dark:text-emerald-400 bg-emerald-500/5"
+    >
+      <Route className="w-[10px] h-[10px]" strokeWidth={1.5} />
+      Agent Lane
+    </span>
+  );
+}
+
+function CopySnippetRow({
+  label,
+  hint,
+  command,
+  testId,
+}: {
+  label: string;
+  hint?: string;
+  command: string;
+  testId?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="space-y-1" data-testid={testId}>
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-[10.5px] font-medium text-foreground/85">
+          {label}
+          {hint && <span className="text-muted-foreground font-normal ml-1.5">{hint}</span>}
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            navigator.clipboard?.writeText(command);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1800);
+          }}
+          className="inline-flex items-center gap-1 text-[10.5px] text-primary hover:text-primary/90 shrink-0"
+        >
+          {copied ? <Check className="w-[11px] h-[11px]" strokeWidth={1.5} /> : <Copy className="w-[11px] h-[11px]" strokeWidth={1.5} />}
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <pre className="rounded-sm border border-border bg-background/60 px-2.5 py-1.5 font-mono text-[10.5px] text-foreground/90 overflow-x-auto whitespace-pre-wrap break-all">
+        {command}
+      </pre>
+    </div>
+  );
+}
+
+/**
+ * Compact Agent Lane quick-connect card shown on reveal-once (with the live secret)
+ * and on the key detail panel (with `<your-api-key>` placeholder, never a secret).
+ */
+function AgentLaneConnectCard({ secretKey }: { secretKey?: string }) {
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://your-nano-host';
+  const serviceBase = getServiceUrl('/api/agentlane/schema').replace(/\/+$/, '');
+  const baseUrl = /^https?:\/\//i.test(serviceBase)
+    ? serviceBase
+    : `${origin.replace(/\/+$/, '')}${serviceBase}`;
+  const apiKeyValue = secretKey ?? '<your-api-key>';
+  const schemaCmd = `curl -sS -H "X-API-Key: ${apiKeyValue}" "${baseUrl}/api/agentlane/schema"`;
+  const sqlCmd = `curl -sS -X POST "${baseUrl}/api/agentlane/sql" -H "X-API-Key: ${apiKeyValue}" -H "Content-Type: application/json" -d '{"sql":"SELECT \\"process.name\\", count(*) AS n FROM ocsf_process_activity GROUP BY 1 ORDER BY n DESC LIMIT 10"}'`;
+  const nplCmd = `curl -sS -X POST "${baseUrl}/api/agentlane/npl" -H "X-API-Key: ${apiKeyValue}" -H "Content-Type: application/json" -d '{"query":"class_uid=3002 status_id=2 | stats count by user.name | head 10"}'`;
+
+  return (
+    <div
+      className="rounded-md border border-emerald-500/35 bg-emerald-500/5 p-3.5 space-y-2.5"
+      data-testid="agent-lane-connect-card"
+    >
+      <div className="flex items-start gap-2">
+        <Route className="w-[14px] h-[14px] text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" strokeWidth={1.5} />
+        <div className="min-w-0 flex-1">
+          <div className="text-[12px] font-medium text-foreground">Connect your AI agent</div>
+          <div className="text-[11px] text-muted-foreground mt-0.5">
+            Live OCSF 1.10.0 <span className="font-mono text-[10.5px]">SKILL.md</span> for Claude Code, Codex, or MCP — queries automatically run inside the isolated Agent Lane pool on nano/spool.
+          </div>
+        </div>
+      </div>
+      <div className="space-y-2">
+        <CopySnippetRow
+          label="Live OCSF 1.10.0 schema + SKILL.md"
+          hint="GET /api/agentlane/schema"
+          command={schemaCmd}
+          testId="agent-lane-snippet-schema"
+        />
+        <CopySnippetRow
+          label="DuckDB SQL"
+          hint="POST /api/agentlane/sql"
+          command={sqlCmd}
+          testId="agent-lane-snippet-sql"
+        />
+        <CopySnippetRow
+          label="nPL search"
+          hint="POST /api/agentlane/npl"
+          command={nplCmd}
+          testId="agent-lane-snippet-npl"
+        />
+      </div>
+    </div>
+  );
+}
+
+function AgentLaneUnavailableNotice({ storageEngine }: { storageEngine?: string }) {
+  const message =
+    storageEngine === 'clickhouse'
+      ? 'Native nano/spool Agent Lane endpoints are unavailable on ClickHouse deployments.'
+      : 'Agent Lane is currently paused or unavailable on this deployment.';
+  return (
+    <div
+      data-testid="agent-lane-unavailable-notice"
+      className="rounded-md border border-border bg-muted/30 px-3 py-2 flex items-center gap-2 text-[11.5px] text-muted-foreground"
+    >
+      <AlertCircle className="w-[13px] h-[13px] shrink-0" strokeWidth={1.5} />
+      <span>{message}</span>
+    </div>
+  );
+}
+
 interface ApiKeyListItemProps {
   apiKey: ApiKeySummary;
   isAdmin?: boolean;
@@ -140,6 +269,7 @@ function ApiKeyListItem({ apiKey, isAdmin = false, selected, onSelect }: ApiKeyL
           )}>
             {STATUS_PILL[status].label}
           </span>
+          {apiKey.agent_lane && <AgentLaneKeyPill />}
           {isAdmin && <AdminKeyPill />}
         </div>
         <div className="font-mono text-[10.5px] text-muted-foreground truncate mt-0.5">{apiKey.key_prefix}…</div>
@@ -160,6 +290,8 @@ function ApiKeyListItem({ apiKey, isAdmin = false, selected, onSelect }: ApiKeyL
 interface ApiKeyDetailProps {
   apiKey: ApiKeySummary;
   permissions: PermissionInfo[];
+  agentLaneAvailable: boolean;
+  storageEngine?: string;
   onEdit: () => void;
   onRotate: () => void;
   onRevoke: () => void;
@@ -167,7 +299,17 @@ interface ApiKeyDetailProps {
   onDelete: () => void;
 }
 
-function ApiKeyDetail({ apiKey, permissions, onEdit, onRotate, onRevoke, onEnable, onDelete }: ApiKeyDetailProps) {
+function ApiKeyDetail({
+  apiKey,
+  permissions,
+  agentLaneAvailable,
+  storageEngine,
+  onEdit,
+  onRotate,
+  onRevoke,
+  onEnable,
+  onDelete,
+}: ApiKeyDetailProps) {
   const { hasPermission } = useAuth();
   const canEdit = hasPermission('apikeys:edit');
   const canDelete = hasPermission('apikeys:delete');
@@ -186,6 +328,7 @@ function ApiKeyDetail({ apiKey, permissions, onEdit, onRotate, onRevoke, onEnabl
             <div className="flex items-center gap-2">
               <div className="text-[17px] font-semibold text-foreground tracking-tight leading-none">{apiKey.name}</div>
               <StatusPill status={status} />
+              {apiKey.agent_lane && <AgentLaneKeyPill />}
             </div>
             <div className="flex items-center gap-2 mt-1.5 font-mono text-[11px] text-muted-foreground">
               <span>{apiKey.key_prefix}…</span>
@@ -254,6 +397,12 @@ function ApiKeyDetail({ apiKey, permissions, onEdit, onRotate, onRevoke, onEnabl
         </div>
 
         <CallVolumeChart apiKeyId={apiKey.id} />
+
+        {apiKey.agent_lane && (
+          agentLaneAvailable
+            ? <AgentLaneConnectCard />
+            : <AgentLaneUnavailableNotice storageEngine={storageEngine} />
+        )}
 
         {/* Scopes */}
         <div>
@@ -404,17 +553,22 @@ function OwnerClampNotice({ withheld }: { withheld: string[] }) {
 
 interface RevealOnceCardProps {
   secret: ApiKeyCreatedResponse;
+  agentLaneAvailable: boolean;
+  storageEngine?: string;
   onDismiss: () => void;
 }
 
-function RevealOnceCard({ secret, onDismiss }: RevealOnceCardProps) {
+function RevealOnceCard({ secret, agentLaneAvailable, storageEngine, onDismiss }: RevealOnceCardProps) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="m-5 rounded-md border border-yellow-500/40 bg-yellow-500/5 p-4" data-testid="api-key-reveal-card">
       <div className="flex items-start gap-3">
         <AlertCircle className="w-[14px] h-[14px] text-yellow-500 shrink-0 mt-0.5" />
-        <div className="flex-1">
-          <div className="text-[13px] font-medium text-foreground">New API key: copy it now</div>
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2">
+            <div className="text-[13px] font-medium text-foreground">New API key: copy it now</div>
+            {secret.agent_lane && <AgentLaneKeyPill />}
+          </div>
           <div className="text-[11.5px] text-muted-foreground mt-1">
             Shown only once. Store it somewhere safe; nano keeps no copy.
           </div>
@@ -432,6 +586,13 @@ function RevealOnceCard({ secret, onDismiss }: RevealOnceCardProps) {
               {copied ? 'Copied' : 'Copy'}
             </button>
           </div>
+          {secret.agent_lane && (
+            <div className="mt-3">
+              {agentLaneAvailable
+                ? <AgentLaneConnectCard secretKey={secret.key} />
+                : <AgentLaneUnavailableNotice storageEngine={storageEngine} />}
+            </div>
+          )}
           <div className="mt-3 flex items-center gap-2">
             <Button size="sm" className="h-7 text-[11.5px] px-2.5" onClick={onDismiss}>
               I've stored it. Dismiss.
@@ -446,6 +607,9 @@ function RevealOnceCard({ secret, onDismiss }: RevealOnceCardProps) {
 export function ApiKeysView() {
   const { toast } = useToast();
   const { hasPermission } = useAuth();
+  const { capabilities } = useCapabilities();
+  const { storageEngine } = useDeploymentFlags();
+  const agentLaneAvailable = Boolean(capabilities.agentLane) && storageEngine === 'nanostore';
   const canCreate = hasPermission('apikeys:create');
 
   const [keys, setKeys] = useState<ApiKeySummary[]>([]);
@@ -593,7 +757,12 @@ export function ApiKeysView() {
   return (
     <>
       {createdSecret && (
-        <RevealOnceCard secret={createdSecret} onDismiss={() => setCreatedSecret(null)} />
+        <RevealOnceCard
+          secret={createdSecret}
+          agentLaneAvailable={agentLaneAvailable}
+          storageEngine={storageEngine}
+          onDismiss={() => setCreatedSecret(null)}
+        />
       )}
 
       <div className="flex-1 flex min-h-0">
@@ -651,6 +820,8 @@ export function ApiKeysView() {
           <ApiKeyDetail
             apiKey={selected}
             permissions={permissions}
+            agentLaneAvailable={agentLaneAvailable}
+            storageEngine={storageEngine}
             onEdit={() => setShowEdit(true)}
             onRotate={() => setPendingRotate(selected)}
             onRevoke={() => setPendingRevoke(selected)}
@@ -671,6 +842,7 @@ export function ApiKeysView() {
         onCreated={async (res) => {
           setShowCreate(false);
           setCreatedSecret(res);
+          setSelectedId(res.id);
           await fetchAll();
         }}
       />

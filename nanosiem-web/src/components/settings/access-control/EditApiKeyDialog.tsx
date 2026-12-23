@@ -13,7 +13,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { KeyRound } from 'lucide-react';
+import { KeyRound, Route } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { useToast } from '@/hooks/use-toast';
 import {
@@ -66,9 +66,14 @@ export function EditApiKeyDialog({ open, apiKey, permissions, onClose, onSaved }
     return scopes.filter(s => !known.has(s));
   }, [permissions, scopes]);
 
+  const isAgentLane = apiKey.agent_lane === true;
+  const auditBlocked = isAgentLane && scopes.includes('audit:view');
+  const canGrantForKey = (permissionId: string) =>
+    hasPermission(permissionId) && !(isAgentLane && permissionId === 'audit:view');
+
   const nameValid = name.trim().length >= 2;
   const scopeValid = scopes.length > 0;
-  const canSubmit = nameValid && scopeValid && unknownSelected.length === 0 && !saving;
+  const canSubmit = nameValid && scopeValid && unknownSelected.length === 0 && !auditBlocked && !saving;
 
   const handleSubmit = async () => {
     if (!canSubmit) return;
@@ -110,6 +115,17 @@ export function EditApiKeyDialog({ open, apiKey, permissions, onClose, onSaved }
         </SheetHeader>
 
         <div className="overflow-y-auto scrollbar-thin px-5 py-4 flex flex-col gap-4 flex-1 min-h-0">
+          {isAgentLane && (
+            <div className="rounded-md border border-emerald-500/35 bg-emerald-500/5 px-3 py-2 text-[11px] text-foreground/85 flex items-start gap-2" data-testid="edit-agent-lane-notice">
+              <Route className="w-[13px] h-[13px] text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" strokeWidth={1.5} />
+              <div>
+                <span className="font-medium text-emerald-600 dark:text-emerald-400">Agent Lane key</span>
+                {' — '}queries automatically route through the isolated Agent Lane pool. This flag is permanent and{' '}
+                <span className="font-mono text-[10.5px]">audit:view</span> cannot be granted.
+              </div>
+            </div>
+          )}
+
           <div>
             <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">Name</label>
             <input
@@ -138,10 +154,15 @@ export function EditApiKeyDialog({ open, apiKey, permissions, onClose, onSaved }
             <ScopeSelector
               key={open ? apiKey.id : 'closed'}
               permissions={permissions}
-              canGrant={hasPermission}
+              canGrant={canGrantForKey}
               initialScopes={apiKey.permissions}
               onChange={setScopes}
             />
+            {auditBlocked && (
+              <div className="text-[10.5px] text-yellow-500 mt-1.5" data-testid="agent-lane-audit-block">
+                Agent Lane keys cannot hold <span className="font-mono">audit:view</span>. Remove it to save.
+              </div>
+            )}
             {unknownSelected.length > 0 && (
               <div className="text-[10.5px] text-yellow-500 mt-1.5" data-testid="unknown-scopes-block">
                 Clear {unknownSelected.length === 1 ? 'the 1 scope' : `the ${unknownSelected.length} scopes`} under

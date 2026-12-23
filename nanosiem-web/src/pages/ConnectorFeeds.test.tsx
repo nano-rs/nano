@@ -83,11 +83,13 @@ it('renders as the Pull feeds tab with each feed credential masked and rotatable
   expect(await screen.findByRole('button', { name: /Rotate & activate v3/ })).toBeTruthy();
 });
 
-it('keeps the bottom credentials table off 3rd-Party Feeds and links to Credentials instead', async () => {
+it('keeps the bottom credentials table and redundant header button off 3rd-Party Feeds and links feed credentials directly (UI-023)', async () => {
   renderPage();
-  await screen.findByTestId('pull-feeds-region');
+  const region = await screen.findByTestId('pull-feeds-region');
   expect(screen.queryByTestId('credentials-manager')).toBeNull();
-  expect(screen.getByRole('link', { name: /Saved credentials/ }).getAttribute('href')).toBe('/ingestion/log-sources/credentials?tab=secrets');
+  expect(screen.queryByRole('link', { name: /Saved credentials/ })).toBeNull();
+  expect(screen.getByRole('link', { name: 'Credentials' }).getAttribute('href')).toBe('/ingestion/log-sources/credentials');
+  expect((await within(region).findByRole('link', { name: 'Okta token' })).getAttribute('href')).toBe('/ingestion/log-sources/credentials?cred=cred_okta');
 });
 
 it('directs a credentials-only role without log_sources:view to the Credentials tab', async () => {

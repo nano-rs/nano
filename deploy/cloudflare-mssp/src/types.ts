@@ -96,7 +96,20 @@ export interface EnclaveRouteRecord {
   app_credentials?: EnclaveAppIngestCredential[];
   api_image?: string;
   spool_image?: string;
+  /** Optional per-enclave model override for Zero-Trust Hosted Included AI (`null` clears to fleet default). */
+  included_ai_model?: string | null;
+  /** Optional per-enclave rolling 24h request cap override (`null` clears to fleet default). */
+  included_ai_daily_limit?: number | null;
+  /** Whether Hosted Included AI is enabled for this enclave (defaults `true`; set `false` to disable per tenant). */
+  included_ai_enabled?: boolean;
   updated_at: string;
+}
+
+/** Fleet-wide Hosted Included AI defaults stored in EnclaveRegistryDO SQLite (`PUT /internal/cf-driver/config/included-ai`). */
+export interface FleetIncludedAiConfig {
+  default_model?: string | null;
+  default_daily_limit?: number | null;
+  updated_at?: string;
 }
 
 /** Full enclave registration payload accepted by PUT /internal/cf-driver/enclaves/:slug. */
@@ -141,6 +154,9 @@ export interface RegisterEnclaveRequest {
   wal_flush_port?: number;
   api_image?: string;
   spool_image?: string;
+  included_ai_model?: string | null;
+  included_ai_daily_limit?: number | null;
+  included_ai_enabled?: boolean;
 }
 
 export interface PolicyUpdateRequest {
@@ -160,6 +176,9 @@ export interface PolicyUpdateRequest {
   parent_license_json?: string;
   api_image?: string;
   spool_image?: string;
+  included_ai_model?: string | null;
+  included_ai_daily_limit?: number | null;
+  included_ai_enabled?: boolean;
 }
 
 /** Full persisted per-enclave configuration stored exclusively inside EnclaveContainerDO. */
@@ -336,6 +355,39 @@ export interface ContainerStatusSnapshot {
   r2_upload_mode: R2UploadMode;
 }
 
+export type WatchdogStatus = "sleeping" | "healthy" | "degraded" | "recovered" | "unhealthy";
+export type WatchdogAction =
+  | "none"
+  | "observe"
+  | "self_healed"
+  | "escalate_throttled"
+  | "escalate_heal_failed";
+
+export interface WatchdogProbeResult {
+  enclave_id: string;
+  slug: string;
+  status: WatchdogStatus;
+  action: WatchdogAction;
+  consecutive_failures: number;
+  heals_last_hour: number;
+  wake_ms?: number;
+  reason?: string;
+}
+
+export interface WatchdogCellSummary {
+  cell_id: string;
+  checked_at: string;
+  total_active_enclaves: number;
+  healthy: number;
+  sleeping: number;
+  degraded: number;
+  self_healed: number;
+  escalated: number;
+  total_pending_wal_batches: number;
+  total_dead_letter_batches: number;
+  results: WatchdogProbeResult[];
+}
+
 export interface CloudflareWorkerEnv {
   /** Shared strongly consistent enclave routing table (SQLite DO). */
   ENCLAVE_REGISTRY: DurableObjectNamespace;
@@ -376,6 +428,38 @@ export interface CloudflareWorkerEnv {
   SENTRY_RELEASE?: string;
   /** Explicit opt-in (`"true"`) required to forward `SENTRY_DSN` on restricted residency jurisdictions (`eu`, `fedramp`). */
   SENTRY_ALLOW_RESTRICTED_JURISDICTION?: string;
+  /** Optional Kestrel/ops SIEM ingest base URL (e.g. `https://ingest.kestrel.nano.rs`) for zero-PII platform operational telemetry. */
+  OPS_TELEMETRY_INGEST_BASE_URL?: string;
+  /** Optional ingest bearer token Worker secret for `OPS_TELEMETRY_INGEST_BASE_URL` (never persisted in DO SQLite or logged). */
+  OPS_TELEMETRY_TOKEN?: string;
+  /** Optional shared `X-Nano-Relay-Secret` header required by `ingest.kestrel.nano.rs` front door for Cloudflare Worker egress. */
+  OPS_TELEMETRY_RELAY_SECRET?: string;
+  /** Explicit opt-in (`"true"`) required to ship ops telemetry on restricted residency jurisdictions (`eu`, `fedramp`). */
+  OPS_TELEMETRY_ALLOW_RESTRICTED_JURISDICTION?: string;
+  /** Optional Slack incoming webhook URL (`https://hooks.slack.com/...`) for critical watchdog/self-heal escalations. */
+  OPS_SLACK_WEBHOOK_URL?: string;
+  /** Optional per-enclave outbound SSRF-guarded egress cap (req/min, default `240`). */
+  NANO_OUTBOUND_EGRESS_RPM?: string;
+  /** Optional per-enclave outbound egress burst capacity (default `60`). */
+  NANO_OUTBOUND_EGRESS_BURST?: string;
+  /** Optional per-enclave SOAR concurrent vendor exchanges cap (default `8`). */
+  SOAR_MAX_CONCURRENT_EXCHANGES?: string;
+  /** Optional Cloudflare account ID for Cloudflare Email Sending API (Worker-only; NEVER passed to enclave containers). */
+  CLOUDFLARE_EMAIL_ACCOUNT_ID?: string;
+  /** Optional Cloudflare API token with Email Sending permission (Worker-only secret; NEVER passed to enclave containers). */
+  CLOUDFLARE_EMAIL_API_TOKEN?: string;
+  /** Optional sender address for hosted scheduled report notifications (Worker-only; e.g. `Nano SIEM <reports@nano.rs>`). */
+  EMAIL_FROM?: string;
+  /** Explicit opt-in (`"true"`) required to enable hosted report email sending on restricted residency jurisdictions (`eu`, `fedramp`). */
+  REPORT_EMAIL_ALLOW_RESTRICTED_JURISDICTION?: string;
+  /** Optional Cloudflare AI Gateway auth token for Zero-Trust Hosted Included AI (Worker-only secret; NEVER passed to enclave containers). */
+  CF_AIG_AUTH_TOKEN?: string;
+  /** Optional Cloudflare AI Gateway base URL (e.g. `https://gateway.ai.cloudflare.com/v1/<acct>/<gw>`) for Hosted Included AI (Worker-only; NEVER passed to enclave containers). */
+  CLOUDFLARE_AI_GATEWAY_URL?: string;
+  /** Optional server-pinned model override for Hosted Included AI (default `workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214`). */
+  HOSTED_INCLUDED_AI_MODEL?: string;
+  /** Optional per-enclave rolling 24h request limit for Hosted Included AI (default `200`). */
+  HOSTED_INCLUDED_AI_DAILY_LIMIT?: string;
   /**
    * Optional hard Durable Object data-residency jurisdiction (`eu` or `fedramp`). When set,
    * every DO namespace is scoped via `ns.jurisdiction(DO_JURISDICTION)` and every `/internal/cf-driver/*`

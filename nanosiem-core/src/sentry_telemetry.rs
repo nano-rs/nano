@@ -449,6 +449,10 @@ fn is_sensitive_key(key: &str) -> bool {
             | "jwt_secret"
             | "postgres_password"
             | "nanosiem_encryption_key"
+            | "nano_cold_tier_sse_c_key"
+            | "nano_object_store_sse_c_key"
+            | "x-amz-server-side-encryption-customer-key"
+            | "sse_c_key"
             | "sentry_dsn"
             | "nano_sentry_dsn"
             | "dsn"
@@ -484,6 +488,7 @@ fn is_sensitive_key(key: &str) -> bool {
         || normalized.ends_with("_apikeys")
         || normalized.ends_with("_encryption_key")
         || normalized.ends_with("_encryption_keys")
+        || normalized.ends_with("_sse_c_key")
         || normalized.ends_with("_private_key")
         || normalized.ends_with("_secret_key")
         || normalized.ends_with("_dsn")

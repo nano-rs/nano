@@ -1028,6 +1028,7 @@ mod authorization_tests {
             name: "report-test".to_string(),
             permissions: permissions.iter().map(|permission| permission.to_string()).collect(),
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         })
     }
 

@@ -84,10 +84,12 @@ test('surfaces query limits error instead of masking with defaults', () => {
   expect(mock.limits.refetch).toHaveBeenCalledTimes(1);
 });
 
-test('omits dead Resource budgets controls, labels ClickHouse-only cost toggle, and reports 60s apply window', async () => {
+test('omits dead Resource budgets controls, labels ClickHouse-only cost toggle, uses nano/spool copy, and reports 60s apply window', async () => {
   render(<SearchSettings />);
   expect(screen.queryByText('Resource budgets')).toBeNull();
   expect(screen.getByText('ClickHouse only')).toBeTruthy();
+  expect(document.body.textContent).toContain('nano/spool');
+  expect(document.body.textContent).not.toMatch(/\bnanostore\b/i);
 
   const globalInput = screen.getByLabelText('Global ad-hoc limit');
   fireEvent.change(globalInput, { target: { value: '40' } });

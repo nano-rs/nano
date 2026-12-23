@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 const mockApi = vi.hoisted(() => ({
   validateLogSourceVrl: vi.fn(),
   testLogSourceVrl: vi.fn(),
+  testLogSourceVrlBatch: undefined as ReturnType<typeof vi.fn> | undefined,
 }));
 vi.mock('@/lib/api', () => ({ api: mockApi }));
 
@@ -197,6 +198,81 @@ describe('testParserVrl and checkParserVrl serialization', () => {
       const results = await pending;
       expect(results).toEqual([{ name: 'sample 1', status: 'pass', extracted: 3, error: undefined }]);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses single-compile testLogSourceVrlBatch when samples.length > 1 and preserves auto-normalize option', async () => {
+    const batchFn = vi.fn().mockResolvedValue({
+      results: [
+        { success: true, extracted_field_count: 6, output: { class_uid: 1007 } },
+        { success: false, extracted_field_count: 0, error: 'OCSF validation failed: missing time' },
+      ],
+    });
+    mockApi.testLogSourceVrl.mockClear();
+    mockApi.testLogSourceVrlBatch = batchFn;
+    try {
+      const results = await testParserVrl('.class_uid = 1007', ['s1', 's2'], { ocsfAutoNormalize: true });
+      expect(batchFn).toHaveBeenCalledTimes(1);
+      expect(batchFn).toHaveBeenCalledWith('.class_uid = 1007', ['s1', 's2'], undefined, true);
+      expect(mockApi.testLogSourceVrl).not.toHaveBeenCalled();
+      expect(results).toEqual([
+        { name: 'sample 1', status: 'pass', extracted: 6, error: undefined },
+        { name: 'sample 2', status: 'fail', extracted: 0, error: 'OCSF validation failed: missing time' },
+      ]);
+    } finally {
+      mockApi.testLogSourceVrlBatch = undefined;
+    }
+  });
+
+  it('falls back cleanly to sequential testLogSourceVrl when batch endpoint returns HTTP 404 or 405', async () => {
+    const batchFn = vi
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockRejectedValueOnce(Object.assign(new Error('Method Not Allowed'), { status: 405 }));
+    mockApi.testLogSourceVrl.mockReset().mockResolvedValue({
+      success: true,
+      extracted_field_count: 4,
+      output: { class_uid: 4001 },
+    });
+    mockApi.testLogSourceVrlBatch = batchFn;
+    try {
+      const res404 = await testParserVrl('.class_uid = 4001', ['s1', 's2']);
+      expect(res404.map((r) => r.status)).toEqual(['pass', 'pass']);
+      expect(mockApi.testLogSourceVrl).toHaveBeenCalledTimes(2);
+
+      mockApi.testLogSourceVrl.mockClear();
+      const res405 = await testParserVrl('.class_uid = 4001', ['a', 'b']);
+      expect(res405.map((r) => r.status)).toEqual(['pass', 'pass']);
+      expect(mockApi.testLogSourceVrl).toHaveBeenCalledTimes(2);
+    } finally {
+      mockApi.testLogSourceVrlBatch = undefined;
+    }
+  });
+
+  it('chunks batches >20 samples and retries once on transient HTTP 429', async () => {
+    vi.useFakeTimers();
+    const samples = Array.from({ length: 23 }, (_, i) => `raw-${i}`);
+    const batchFn = vi
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error('Too many requests'), { status: 429 }))
+      .mockImplementation(async (_vrl: string, chunk: string[]) => ({
+        results: chunk.map(() => ({ success: true, extracted_field_count: 2 })),
+      }));
+    mockApi.testLogSourceVrlBatch = batchFn;
+    try {
+      const pending = testParserVrl('.x = 1', samples);
+      await vi.advanceTimersByTimeAsync(1600);
+      const results = await pending;
+      expect(results).toHaveLength(23);
+      expect(results[0].name).toBe('sample 1');
+      expect(results[22].name).toBe('sample 23');
+      // 1 failed 429 attempt + 1 retried 20-sample chunk + 1 remaining 3-sample chunk = 3 calls.
+      expect(batchFn).toHaveBeenCalledTimes(3);
+      expect(batchFn.mock.calls[1][1]).toHaveLength(20);
+      expect(batchFn.mock.calls[2][1]).toHaveLength(3);
+    } finally {
+      mockApi.testLogSourceVrlBatch = undefined;
       vi.useRealTimers();
     }
   });

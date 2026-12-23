@@ -14,6 +14,7 @@ fn auth() -> AuthContext {
         name: "NAN-5683 deleter".to_string(),
         permissions: vec![nanosiem_core::auth::permissions::LOG_SOURCES_DELETE.to_string()],
         user_id: Some(uuid::Uuid::now_v7()),
+        agent_lane: false,
     })
 }
 

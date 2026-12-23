@@ -399,7 +399,7 @@ describe('RC16 Observability UI fixes', () => {
     expect(cells.some((c) => c === '/' || c?.startsWith('/ ') || c?.endsWith(' /'))).toBe(false);
   });
 
-  it('ObservabilityConsole hides Alerts tab and blocks deep-link without alerts:view', () => {
+  it('ObservabilityConsole renders an Observability h1 heading above the tabs and blocks Alerts without alerts:view (UI-028)', () => {
     mocks.perms = new Set(['search:execute']);
     render(
       <MemoryRouter initialEntries={['/observability/alerts']}>
@@ -408,6 +408,8 @@ describe('RC16 Observability UI fixes', () => {
         </Routes>
       </MemoryRouter>,
     );
+    const heading = screen.getByRole('heading', { level: 1, name: 'Observability' });
+    expect(heading).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Alerts' })).toBeNull();
     expect(screen.getByText(/alerts:view/i)).toBeTruthy();
   });

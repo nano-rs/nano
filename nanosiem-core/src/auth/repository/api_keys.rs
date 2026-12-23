@@ -49,6 +49,7 @@ impl ApiKeyRepository {
 
     /// Create a new API key
     /// Requirements: 12.1
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_key(
         &self,
         name: &str,
@@ -59,11 +60,12 @@ impl ApiKeyRepository {
         expires_at: Option<DateTime<Utc>>,
         rate_limit: Option<i32>,
         created_by: Option<Uuid>,
+        agent_lane: bool,
     ) -> Result<ApiKey, ApiKeyRepositoryError> {
         let mut tx = self.pool.begin().await?;
         let api_key = Self::insert_key(
             &mut tx, name, description, key_hash, key_prefix, permissions, expires_at,
-            rate_limit, created_by,
+            rate_limit, created_by, agent_lane,
         )
         .await?;
         tx.commit().await?;
@@ -85,6 +87,7 @@ impl ApiKeyRepository {
         expires_at: Option<DateTime<Utc>>,
         rate_limit: Option<i32>,
         created_by: Option<Uuid>,
+        agent_lane: bool,
         audit: F,
     ) -> Result<(ApiKey, AuditEvent), ApiKeyRepositoryError>
     where
@@ -93,7 +96,7 @@ impl ApiKeyRepository {
         let mut tx = self.pool.begin().await?;
         let api_key = Self::insert_key(
             &mut tx, name, description, key_hash, key_prefix, permissions, expires_at,
-            rate_limit, created_by,
+            rate_limit, created_by, agent_lane,
         )
         .await?;
         let event = audit(&api_key);
@@ -113,11 +116,12 @@ impl ApiKeyRepository {
         expires_at: Option<DateTime<Utc>>,
         rate_limit: Option<i32>,
         created_by: Option<Uuid>,
+        agent_lane: bool,
     ) -> Result<ApiKey, ApiKeyRepositoryError> {
         let api_key = sqlx::query_as::<_, ApiKey>(
             r#"
-            INSERT INTO api_keys (name, description, key_hash, key_prefix, permissions, expires_at, rate_limit, created_by)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            INSERT INTO api_keys (name, description, key_hash, key_prefix, permissions, expires_at, rate_limit, created_by, agent_lane)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             RETURNING *
             "#
         )
@@ -129,6 +133,7 @@ impl ApiKeyRepository {
         .bind(expires_at)
         .bind(rate_limit)
         .bind(created_by)
+        .bind(agent_lane)
         .fetch_one(&mut **tx)
         .await?;
 

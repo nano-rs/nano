@@ -53,6 +53,6 @@ pub use ssrf::{
     ai_base_url_validator, describe_ai_base_url_error, pin_resolved_addrs, pin_resolved_addrs_with,
     private_ai_endpoints_allowed, restricted_redirect_policy, IpCidr, PinnedFetchError,
     ProxyPolicy, SsrfConfig, SsrfError, SsrfValidator, ALLOW_PRIVATE_AI_ENDPOINTS_ENV,
-    PRIVATE_AI_ENDPOINTS_HINT,
+    PRIVATE_AI_ENDPOINTS_HINT, SSRF_BLOCKED_DOMAINS_ENV,
 };
 pub use types::{InputLookupConfig, InputLookupFormat, InputLookupParams, UrlTemplate};

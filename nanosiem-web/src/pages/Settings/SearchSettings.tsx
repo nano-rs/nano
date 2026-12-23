@@ -472,7 +472,7 @@ export function SearchSettings() {
                   </div>
                   <div className="text-[11px] text-muted-foreground mt-0.5">
                     Stop a search that the ClickHouse <Term id="cost-guard">cost check</Term> says is too expensive,
-                    instead of only warning. On nanostore, oversized queries escalate automatically via the pre-flight gate.
+                    instead of only warning. On nano/spool, oversized queries escalate automatically via the pre-flight gate.
                   </div>
                 </div>
                 <Switch

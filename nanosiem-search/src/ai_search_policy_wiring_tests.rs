@@ -39,6 +39,7 @@ async fn call(key_name: Option<&str>, headers: &[(&str, &str)], query: &str) -> 
             name: name.to_string(),
             permissions: vec!["search:execute".to_string()],
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         })
     });
     let app = Router::new()
@@ -191,6 +192,7 @@ async fn refusal_is_attributed_to_the_member_and_client_ip() {
         name: "ci export".to_string(),
         permissions: vec!["search:execute".to_string()],
         user_id: Some(owner),
+        agent_lane: false,
     }))
     .await;
     assert_eq!(seen["actor"], owner.to_string(), "the key OWNER is the member: {seen}");

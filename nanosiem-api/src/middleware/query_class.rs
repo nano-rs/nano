@@ -24,13 +24,15 @@ use nanosiem_core::search::admission;
 
 use crate::middleware::AuthContext;
 
-/// Whether this principal is a Desktop agent credential.
+/// Whether this principal is an agent credential (an Agent Lane API key or a
+/// legacy Desktop-minted agent key).
 pub fn is_agent_credential(auth: &AuthContext) -> bool {
     auth.is_api_key
-        && auth
-            .api_key_name
-            .as_deref()
-            .is_some_and(admission::is_agent_api_key_name)
+        && (auth.api_key_agent_lane
+            || auth
+                .api_key_name
+                .as_deref()
+                .is_some_and(admission::is_agent_api_key_name))
 }
 
 /// Layer inside `auth_middleware` (it needs `AuthContext`).

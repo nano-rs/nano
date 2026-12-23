@@ -72,6 +72,7 @@ mod tests {
             user_id: Some(Uuid::now_v7()),
             name: "headroom-test".into(),
             permissions: perms.iter().map(ToString::to_string).collect(),
+            agent_lane: false,
         })
     }
 

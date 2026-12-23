@@ -68,7 +68,8 @@ use nano_spool::storage::multivm::{
 };
 use nano_spool::storage::otel_store::{OtelStore, OtelStoreConfig, DEFAULT_MAX_OTEL_BYTES};
 use nano_spool::storage::{
-    rebuild_catalog_from_object_store_with_uri_base, reparse_segments_in_dir, run_compactor_daemon,
+    rebuild_catalog_from_object_store_with_uri_base, reparse_segments_in_dir,
+    resolve_prevalence_snapshot_object_key, run_compactor_daemon,
     serve_stateless_search_with_tokens, CatalogRebuildReport,
     ColdTierConfig, CompactorGcConfig, DiskPressureConfig, DistributedCompactorGc,
     LiveIngestConfig, LiveIngestHandle, LiveIngestPipeline, LiveOcsfStore, MultiVmConfig,
@@ -78,7 +79,8 @@ use nano_spool::storage::{
     DEFAULT_COMPACTOR_INTERVAL_SECS, DEFAULT_COMPACT_THRESHOLD,
     DEFAULT_DISTRIBUTED_COMPACT_MIN_SEGMENTS, DEFAULT_FLUSH_SECS, DEFAULT_GC_GRACE_SECS,
     DEFAULT_L2_COMPACT_THRESHOLD, DEFAULT_MAX_WAL_BYTES,
-    DEFAULT_MULTI_VM_GC_GRACE_SECS, DEFAULT_MULTI_VM_ORPHAN_GRACE_SECS, DEFAULT_ORPHAN_MIN_AGE_SECS,
+    DEFAULT_MULTI_VM_GC_GRACE_SECS, DEFAULT_MULTI_VM_ORPHAN_GRACE_SECS,
+    DEFAULT_MULTI_VM_PREVALENCE_UPLOAD_INTERVAL_SECS, DEFAULT_ORPHAN_MIN_AGE_SECS,
     DEFAULT_PREVALENCE_SYNC_INTERVAL_SECS, DEFAULT_RETENTION_CHECK_SECS,
 };
 use nano_spool::types::{OcsfRecord, OcsfVersion, RbacScope};
@@ -246,6 +248,11 @@ enum Cmd {
         /// Opt-in to honoring sender-declared `.source_type` on Vector v2 (`NAN-4907`; default `false` pins `vector_native`; env: `NANO_VECTOR_NATIVE_TRUST_SOURCE_TYPE`).
         #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
         vector_native_trust_source_type: Option<bool>,
+        /// Opt-in embedded leader-elected compactor & prevalence/entity-directory snapshot publisher
+        /// inside `--role ingest` for single-enclave hosted deployments (default: `false`;
+        /// env: `NANO_EMBEDDED_COMPACTOR`). Multi-VM K8s `--role ingest` HPA pods MUST keep this `false`.
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+        embedded_compactor: Option<bool>,
         /// Optional auto-shutdown after N seconds (useful for scripted blast benchmarks).
         #[arg(long)]
         duration_secs: Option<u64>,
@@ -450,6 +457,37 @@ fn resolve_env_u64(cli_val: Option<u64>, env_key: &str, default: u64) -> Result<
             .with_context(|| format!("invalid {env_key}={raw:?} (expected u64 or \"auto\")")),
         _ => Ok(default),
     }
+}
+
+fn resolve_env_u64_multi(cli_val: Option<u64>, env_keys: &[&str], default: u64) -> Result<u64> {
+    if let Some(v) = cli_val {
+        return Ok(v);
+    }
+    for &env_key in env_keys {
+        if let Ok(raw) = std::env::var(env_key) {
+            if !nano_budget::is_auto_or_empty(&raw) {
+                return raw
+                    .trim()
+                    .parse::<u64>()
+                    .with_context(|| format!("invalid {env_key}={raw:?} (expected u64 or \"auto\")"));
+            }
+        }
+    }
+    Ok(default)
+}
+
+fn resolve_compact_min_segments(env_raw: Option<&str>, default_l2_threshold: usize) -> Result<usize> {
+    if let Some(raw) = env_raw.filter(|s| !nano_budget::is_auto_or_empty(s)) {
+        let parsed = raw
+            .trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid NANO_COMPACT_MIN_SEGMENTS={raw:?} (expected usize >= 1)"))?;
+        if parsed == 0 {
+            bail!("invalid NANO_COMPACT_MIN_SEGMENTS=0 (expected >= 1)");
+        }
+        return Ok(parsed);
+    }
+    Ok(default_l2_threshold.max(DEFAULT_DISTRIBUTED_COMPACT_MIN_SEGMENTS))
 }
 
 fn resolve_env_bool(cli_val: Option<bool>, env_key: &str, default: bool) -> Result<bool> {
@@ -740,6 +778,65 @@ fn build_compactor_gc_config(
     if eff_cold_tier.is_enabled() {
         comp_cfg.cold_tier = Some(eff_cold_tier.clone());
     }
+    comp_cfg
+}
+
+/// Construct a tightly bounded [`CompactorGcConfig`] for the opt-in `--embedded-compactor`
+/// inside `--role ingest` (single-enclave hosted mode).
+///
+/// Enforces exact object-store key alignment with `PrevalenceSyncLoop` (`prevalence_object_key`)
+/// and `EntityDirectorySyncLoop` (`object_prefix`), and bounds CPU/RAM (`compaction_workers = 1`,
+/// `sharded_workers_enabled = false`, `compaction_cycle_budget_secs <= 15`,
+/// `max_chunks_per_cycle <= 8`).
+#[allow(clippy::too_many_arguments)]
+fn build_embedded_compactor_gc_config(
+    node_id: &str,
+    scratch_dir: PathBuf,
+    uri_base: String,
+    key_prefix: &str,
+    compact_min_segments: usize,
+    compact_max_rows: usize,
+    output_format: SegmentFormat,
+    retention_days: u32,
+    explicit_cold_tier_retention_days: Option<u32>,
+    gc_grace_secs: u64,
+    orphan_grace_secs: u64,
+    prevalence_publish_secs: u64,
+    eff_cold_tier: &ColdTierConfig,
+) -> CompactorGcConfig {
+    let mut comp_cfg = build_compactor_gc_config(
+        node_id,
+        scratch_dir,
+        uri_base,
+        compact_min_segments,
+        compact_max_rows,
+        output_format,
+        retention_days,
+        explicit_cold_tier_retention_days,
+        gc_grace_secs,
+        orphan_grace_secs,
+        eff_cold_tier,
+    );
+    let trimmed_prefix = key_prefix.trim().trim_matches('/');
+    comp_cfg.object_prefix = if trimmed_prefix.is_empty() {
+        "segments".to_string()
+    } else {
+        format!("{trimmed_prefix}/segments")
+    };
+    comp_cfg.prevalence_object_key = resolve_prevalence_snapshot_object_key(key_prefix);
+    comp_cfg.prevalence_upload_interval_secs = prevalence_publish_secs;
+    comp_cfg.compaction_workers = 1;
+    comp_cfg.sharded_workers_enabled = false;
+    comp_cfg.compaction_cycle_budget_secs = if comp_cfg.compaction_cycle_budget_secs == 0 {
+        15
+    } else {
+        comp_cfg.compaction_cycle_budget_secs.min(15)
+    };
+    comp_cfg.max_chunks_per_cycle = if comp_cfg.max_chunks_per_cycle == 0 {
+        8
+    } else {
+        comp_cfg.max_chunks_per_cycle.min(8)
+    };
     comp_cfg
 }
 
@@ -2165,6 +2262,7 @@ async fn async_main() -> Result<()> {
             vector_native_key,
             vector_native_ca,
             vector_native_trust_source_type,
+            embedded_compactor,
             duration_secs,
         } => {
             let eff_syslog_udp_addr =
@@ -2197,12 +2295,28 @@ async fn async_main() -> Result<()> {
             .map(|list| format!("{} CIDR(s)", list.len()))
             .unwrap_or_else(|| "UNRESTRICTED".to_string());
             let ingest_hardening = IngestServerHardeningEnv::from_env()?;
-            let eff_prevalence_sync_secs = resolve_env_u64(
+            let eff_prevalence_sync_secs = resolve_env_u64_multi(
                 None,
-                "NANO_PREVALENCE_SYNC_INTERVAL_SECS",
+                &[
+                    "NANO_PREVALENCE_SYNC_INTERVAL_SECS",
+                    "NANO_PREVALENCE_SYNC_SECS",
+                ],
                 DEFAULT_PREVALENCE_SYNC_INTERVAL_SECS,
             )?
             .max(1);
+            let eff_prevalence_publish_secs = resolve_env_u64(
+                None,
+                "NANO_PREVALENCE_PUBLISH_SECS",
+                DEFAULT_MULTI_VM_PREVALENCE_UPLOAD_INTERVAL_SECS,
+            )?;
+            let eff_compactor_interval_secs = resolve_env_u64(
+                None,
+                "NANO_COMPACTOR_INTERVAL_SECS",
+                DEFAULT_COMPACTOR_INTERVAL_SECS,
+            )?
+            .max(1);
+            let eff_embedded_compactor =
+                resolve_env_bool(embedded_compactor, "NANO_EMBEDDED_COMPACTOR", false)?;
             let eff_entity_dir_sync_secs = resolve_env_u64(
                 None,
                 ENTITY_DIR_SYNC_INTERVAL_SECS_ENV,
@@ -2396,6 +2510,10 @@ async fn async_main() -> Result<()> {
                     std::env::temp_dir().join(format!("nanostore-{eff_node_id}"))
                 });
                 let resolved_cache_dir = eff_cache_dir.unwrap_or_else(|| work_dir.join("nvme_cache"));
+                let eff_compact_min_segments = resolve_compact_min_segments(
+                    std::env::var("NANO_COMPACT_MIN_SEGMENTS").ok().as_deref(),
+                    eff_l2_threshold,
+                )?;
                 let multivm_cfg = MultiVmConfig {
                     role: eff_role,
                     node_id: eff_node_id.clone(),
@@ -2409,9 +2527,8 @@ async fn async_main() -> Result<()> {
                     cache_max_bytes: eff_cache_max_bytes,
                     flush_rows,
                     flush_secs,
-                    compactor_interval_secs: DEFAULT_COMPACTOR_INTERVAL_SECS,
-                    compact_min_segments: eff_l2_threshold
-                        .max(DEFAULT_DISTRIBUTED_COMPACT_MIN_SEGMENTS),
+                    compactor_interval_secs: eff_compactor_interval_secs,
+                    compact_min_segments: eff_compact_min_segments,
                     compact_max_rows: eff_l2_target_rows,
                     retention_days: eff_retention_days,
                     gc_grace_secs: eff_gc_grace_secs,
@@ -2528,7 +2645,7 @@ async fn async_main() -> Result<()> {
 
                         let mut flusher_cfg =
                             MultiVmFlusherConfig::new(&eff_node_id, &multivm_cfg.wal_dir);
-                        flusher_cfg.uri_base = uri_base;
+                        flusher_cfg.uri_base = uri_base.clone();
                         flusher_cfg.format = eff_seg_format;
                         flusher_cfg.wal_enabled = wal;
                         flusher_cfg.flush_rows = flush_rows;
@@ -3129,6 +3246,69 @@ async fn async_main() -> Result<()> {
                             } else {
                                 None
                             };
+                        // Opt-in embedded compactor + prevalence/entity-directory publisher for
+                        // single-enclave hosted deployments (default `false` so multi-VM K8s
+                        // `--role ingest` HPA pods remain 100% stateless). Reuses existing
+                        // `catalog` + `store` Arcs (zero extra PostgreSQL connection pools).
+                        let embedded_compactor_handle: Option<(
+                            Arc<DistributedCompactorGc>,
+                            tokio::sync::watch::Sender<bool>,
+                            tokio::task::JoinHandle<Result<nano_spool::storage::CompactorCycleReport>>,
+                        )> = if eff_embedded_compactor {
+                            if let Ok(raw_pool_max) = std::env::var("NANO_CATALOG_MAX_CONNECTIONS") {
+                                if raw_pool_max.trim().parse::<u32>().is_ok_and(|n| n < 3) {
+                                    tracing::warn!(
+                                        node_id = %eff_node_id,
+                                        catalog_max_connections = %raw_pool_max,
+                                        "NANO_EMBEDDED_COMPACTOR enabled with NANO_CATALOG_MAX_CONNECTIONS < 3; recommend >= 3 so pinned leader lock + GDPR lock + catalog queries never contend"
+                                    );
+                                }
+                            }
+                            let comp_cfg = build_embedded_compactor_gc_config(
+                                &eff_node_id,
+                                work_dir.join("compactor_scratch"),
+                                uri_base.clone(),
+                                &multivm_cfg.key_prefix,
+                                multivm_cfg.compact_min_segments,
+                                multivm_cfg.compact_max_rows,
+                                eff_seg_format,
+                                eff_retention_days,
+                                eff_cold_tier_retention_days,
+                                eff_gc_grace_secs,
+                                eff_orphan_min_age_secs,
+                                eff_prevalence_publish_secs,
+                                &eff_cold_tier,
+                            );
+                            debug_assert_eq!(
+                                comp_cfg.prevalence_object_key, prevalence_sync_key,
+                                "embedded compactor prevalence_object_key must match PrevalenceSyncLoop"
+                            );
+                            let embedded_prev_key = comp_cfg.prevalence_object_key.clone();
+                            let embedded_min_segs = comp_cfg.min_segments_to_compact;
+                            let embedded_max_chunks = comp_cfg.max_chunks_per_cycle;
+                            let embedded_budget_secs = comp_cfg.compaction_cycle_budget_secs;
+                            let embedded_compactor = Arc::new(DistributedCompactorGc::new(
+                                comp_cfg,
+                                Arc::clone(&catalog),
+                                Arc::clone(&store),
+                            ));
+                            let (comp_stop_tx, comp_stop_rx) =
+                                tokio::sync::watch::channel(false);
+                            let comp_daemon = tokio::spawn(run_compactor_daemon(
+                                Arc::clone(&embedded_compactor),
+                                Duration::from_secs(multivm_cfg.compactor_interval_secs),
+                                comp_stop_rx,
+                            ));
+                            println!(
+                                "  Embedded Compactor/GC ACTIVE: interval={}s | min_segments={embedded_min_segs} | prevalence_key={embedded_prev_key} | prevalence_publish={}s | workers={} | max_chunks={embedded_max_chunks} | cycle_budget={embedded_budget_secs}s",
+                                multivm_cfg.compactor_interval_secs,
+                                eff_prevalence_publish_secs,
+                                embedded_compactor.compaction_workers(),
+                            );
+                            Some((embedded_compactor, comp_stop_tx, comp_daemon))
+                        } else {
+                            None
+                        };
                         println!(
                             "Multi-VM Stateless Ingest listening on {} | tls={} | node_id={eff_node_id} | provider={} | format={eff_seg_format} | wal={wal} | max_wal_bytes={eff_max_wal_bytes}",
                             handle.base_url(),
@@ -3206,7 +3386,30 @@ async fn async_main() -> Result<()> {
                         // reserved for HTTP drain and Multi-VM WAL/retry flushing.
                         let _ = prevalence_stop_tx.send(true);
                         let _ = entity_dir_stop_tx.send(true);
+                        if let Some((ref comp, ref comp_stop_tx, _)) = embedded_compactor_handle {
+                            comp.request_shutdown();
+                            let _ = comp_stop_tx.send(true);
+                        }
                         tokio::join!(
+                            async {
+                                if let Some((comp, _, mut jh)) = embedded_compactor_handle {
+                                    if tokio::time::timeout(Duration::from_secs(3), &mut jh)
+                                        .await
+                                        .is_err()
+                                    {
+                                        jh.abort();
+                                        tracing::warn!(
+                                            node_id = %eff_node_id,
+                                            "embedded compactor daemon did not finish within 3s shutdown budget; aborted task and releasing leadership"
+                                        );
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(500),
+                                            comp.release_leadership(),
+                                        )
+                                        .await;
+                                    }
+                                }
+                            },
                             async {
                                 if let Some(fd) = forge_daemon_handle {
                                     let _ = tokio::time::timeout(Duration::from_secs(5), fd.shutdown()).await;
@@ -3331,7 +3534,7 @@ async fn async_main() -> Result<()> {
                         return Ok(());
                     }
                     NodeRole::Compactor => {
-                        let comp_cfg = build_compactor_gc_config(
+                        let mut comp_cfg = build_compactor_gc_config(
                             &eff_node_id,
                             work_dir.join("compactor_scratch"),
                             uri_base,
@@ -3344,6 +3547,9 @@ async fn async_main() -> Result<()> {
                             eff_orphan_min_age_secs,
                             &eff_cold_tier,
                         );
+                        comp_cfg.prevalence_object_key =
+                            resolve_prevalence_snapshot_object_key(&multivm_cfg.key_prefix);
+                        comp_cfg.prevalence_upload_interval_secs = eff_prevalence_publish_secs;
 
                         let compactor = Arc::new(DistributedCompactorGc::new(
                             comp_cfg,
@@ -6668,5 +6874,109 @@ mod tests {
         );
 
         srv.shutdown_with_timeout(Duration::from_secs(2)).await;
+    }
+
+    #[test]
+    fn phase0_embedded_compactor_cli_flag_bounds_and_key_alignment() {
+        use nano_spool::storage::entity_directory::entity_dir_object_key;
+        use nano_spool::storage::InMemoryObjectStore;
+
+        // 1. Default `--role ingest` leaves `--embedded-compactor` unset (resolves to false so
+        //    multi-VM K8s HPA ingest pods remain 100% unchanged).
+        let default_cli = Cli::try_parse_from(["nano-spool", "serve", "--role", "ingest"])
+            .expect("parse default ingest CLI");
+        match default_cli.cmd {
+            Cmd::Serve {
+                embedded_compactor, ..
+            } => assert_eq!(embedded_compactor, None),
+            _ => panic!("expected Cmd::Serve"),
+        }
+
+        // 2. Explicit `--embedded-compactor` and `--embedded-compactor=false` parse cleanly.
+        let enabled_cli = Cli::try_parse_from([
+            "nano-spool",
+            "serve",
+            "--role",
+            "ingest",
+            "--embedded-compactor",
+        ])
+        .expect("parse --embedded-compactor CLI");
+        match enabled_cli.cmd {
+            Cmd::Serve {
+                embedded_compactor, ..
+            } => assert_eq!(embedded_compactor, Some(true)),
+            _ => panic!("expected Cmd::Serve"),
+        }
+
+        let disabled_cli = Cli::try_parse_from([
+            "nano-spool",
+            "serve",
+            "--role",
+            "ingest",
+            "--embedded-compactor=false",
+        ])
+        .expect("parse --embedded-compactor=false CLI");
+        match disabled_cli.cmd {
+            Cmd::Serve {
+                embedded_compactor, ..
+            } => assert_eq!(embedded_compactor, Some(false)),
+            _ => panic!("expected Cmd::Serve"),
+        }
+
+        // 3. `resolve_compact_min_segments` honors explicit `1`, rejects `0`, and preserves
+        //    existing `>= 4` default when unset.
+        assert_eq!(resolve_compact_min_segments(Some("1"), 4).unwrap(), 1);
+        assert_eq!(resolve_compact_min_segments(Some("2"), 4).unwrap(), 2);
+        assert_eq!(
+            resolve_compact_min_segments(None, 2).unwrap(),
+            DEFAULT_DISTRIBUTED_COMPACT_MIN_SEGMENTS
+        );
+        assert!(resolve_compact_min_segments(Some("0"), 4).is_err());
+
+        // 4. `build_embedded_compactor_gc_config` clamps hosted CPU/RAM bounds AND guarantees
+        //    exact object-store key alignment with `PrevalenceSyncLoop` & `EntityDirectorySyncLoop`
+        //    for both empty and non-empty `key_prefix`.
+        let cold_cfg = ColdTierConfig::disabled();
+        let store: Arc<dyn nano_spool::storage::ObjectStore> =
+            Arc::new(InMemoryObjectStore::new());
+        for prefix in ["", "enclave-a"] {
+            let cfg = build_embedded_compactor_gc_config(
+                "enclave-cf-0",
+                PathBuf::from("/tmp/phase0-embedded-scratch"),
+                "r2://bucket/enclaves/e1".to_string(),
+                prefix,
+                1,
+                100_000,
+                SegmentFormat::Seg,
+                365,
+                None,
+                30,
+                3600,
+                60,
+                &cold_cfg,
+            );
+            assert_eq!(cfg.compaction_workers, 1);
+            assert!(!cfg.sharded_workers_enabled);
+            assert!(cfg.compaction_cycle_budget_secs > 0 && cfg.compaction_cycle_budget_secs <= 15);
+            assert!(cfg.max_chunks_per_cycle > 0 && cfg.max_chunks_per_cycle <= 8);
+            assert_eq!(cfg.min_segments_to_compact, 1);
+            assert_eq!(cfg.prevalence_upload_interval_secs, 60);
+
+            let sync_loop =
+                PrevalenceSyncLoop::new(Arc::clone(&store), prefix, Duration::from_secs(30));
+            assert_eq!(
+                cfg.prevalence_object_key,
+                sync_loop.object_key(),
+                "embedded compactor and PrevalenceSyncLoop must target the exact same object key for prefix={prefix:?}"
+            );
+
+            let ed_loop =
+                EntityDirectorySyncLoop::new(Arc::clone(&store), prefix, Duration::from_secs(30));
+            assert_eq!(
+                entity_dir_object_key(&cfg.object_prefix),
+                ed_loop.object_key(),
+                "embedded compactor and EntityDirectorySyncLoop must target the exact same object key for prefix={prefix:?}"
+            );
+        }
     }
 }

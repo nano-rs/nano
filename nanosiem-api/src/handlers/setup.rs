@@ -9,6 +9,7 @@
 //! - initialize_system() - Create initial admin account
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::{
     extract::{ConnectInfo, State},
@@ -58,6 +59,107 @@ impl SetupError {
     }
 }
 
+/// Returns `true` when `err` represents a transient PostgreSQL connection drop
+/// (e.g. PlanetScale / PgBouncer admin recycle `57P01`, shutdown `57P02`/`57P03`,
+/// connection exception `08xxx`, or socket I/O / pool timeout / protocol EOF)
+/// where retrying once on a fresh pooled connection is safe for read-only lookups.
+pub(crate) fn is_transient_pg_connection_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::Protocol(_) => true,
+        sqlx::Error::Database(db_err) => db_err.code().as_deref().is_some_and(|code| {
+            matches!(code, "57P01" | "57P02" | "57P03") || code.starts_with("08")
+        }),
+        _ => false,
+    }
+}
+
+async fn retry_once_on_transient_pg<T, E, F, Fut, Pred>(
+    op_name: &'static str,
+    mut op: F,
+    is_transient: Pred,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    Pred: Fn(&E) -> bool,
+    E: std::fmt::Display,
+{
+    match op().await {
+        Ok(val) => Ok(val),
+        Err(first_err) if is_transient(&first_err) => {
+            tracing::warn!(
+                operation = op_name,
+                error = %first_err,
+                "setup status lookup hit transient PG connection error; retrying once on fresh pooled connection"
+            );
+            op().await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) async fn resolve_setup_status_with_cache<FInit, FutInit, FUsers, FutUsers>(
+    cached: &AtomicBool,
+    setup_token_configured: bool,
+    fetch_initialized: FInit,
+    fetch_has_users: FUsers,
+) -> Result<SetupStatusResponse, (StatusCode, Json<SetupError>)>
+where
+    FInit: FnMut() -> FutInit,
+    FutInit: std::future::Future<Output = Result<bool, sqlx::Error>>,
+    FUsers: FnMut() -> FutUsers,
+    FutUsers: std::future::Future<Output = Result<bool, UserRepositoryError>>,
+{
+    if cached.load(Ordering::Acquire) {
+        return Ok(SetupStatusResponse {
+            initialized: true,
+            has_users: true,
+            setup_token_required: false,
+        });
+    }
+
+    let initialized = retry_once_on_transient_pg(
+        "is_system_initialized",
+        fetch_initialized,
+        is_transient_pg_connection_error,
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(SetupError::new("database_error", &e.to_string())),
+        )
+    })?;
+
+    let has_users = retry_once_on_transient_pg(
+        "has_users",
+        fetch_has_users,
+        |e| match e {
+            UserRepositoryError::DatabaseError(sqlx_err) => {
+                is_transient_pg_connection_error(sqlx_err)
+            }
+            _ => false,
+        },
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(SetupError::new("database_error", &e.to_string())),
+        )
+    })?;
+
+    if initialized && has_users {
+        cached.store(true, Ordering::Release);
+    }
+
+    Ok(SetupStatusResponse {
+        initialized,
+        has_users,
+        setup_token_required: !initialized && setup_token_configured,
+    })
+}
+
 /// Check if system is initialized
 ///
 /// Requirements: 13.4, 13.5
@@ -78,27 +180,15 @@ impl SetupError {
 pub async fn get_setup_status(
     State(state): State<AppState>,
 ) -> Result<Json<SetupStatusResponse>, (StatusCode, Json<SetupError>)> {
-    // Check if system_initialized flag is set
-    let initialized = first_admin::is_system_initialized(&state.pool).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(SetupError::new("database_error", &e.to_string())),
-        )
-    })?;
+    let response = resolve_setup_status_with_cache(
+        state.system_initialized_cached.as_ref(),
+        SetupToken::from_env().is_configured(),
+        || first_admin::is_system_initialized(&state.pool),
+        || state.user_repo.has_users(),
+    )
+    .await?;
 
-    // Check if any users exist
-    let has_users = state.user_repo.has_users().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(SetupError::new("database_error", &e.to_string())),
-        )
-    })?;
-
-    Ok(Json(SetupStatusResponse {
-        initialized,
-        has_users,
-        setup_token_required: !initialized && SetupToken::from_env().is_configured(),
-    }))
+    Ok(Json(response))
 }
 
 /// Request to initialize the system with an admin account
@@ -235,6 +325,12 @@ pub async fn initialize_system(
             (status, Json(SetupError::new(error_type, message)))
         })?;
 
+    // System is now irreversibly initialized with its first admin user; cache on
+    // this AppState so subsequent `GET /api/setup/status` probes need zero DB queries.
+    state
+        .system_initialized_cached
+        .store(true, Ordering::Release);
+
     // Log the setup completion to the ClickHouse audit store (system-of-record).
     state.emit_audit(
         AuditEvent::builder(AuditSource::Auth, SYSTEM_INITIALIZED)
@@ -247,11 +343,21 @@ pub async fn initialize_system(
             .build(),
     );
 
-    // Trigger model catalog sync in the background so the new instance
-    // gets the latest available models from upstream immediately. Open-core
-    // builds skip — there's no AI provider catalog to sync.
+    // Seed the editable built-in "AI Case Triage" automation flow now that the
+    // first admin user exists, and trigger model catalog sync in the background
+    // so the new instance gets the latest available models immediately.
+    // Open-core builds skip — neither SOAR nor the AI provider catalog exist.
     #[cfg(feature = "enterprise")]
     {
+        if let Err(e) =
+            nanosiem_enterprise::soar::builtin_flows::ensure_default_ai_triage_flow(&state.pool)
+                .await
+        {
+            tracing::warn!(
+                error = %e,
+                "Initial built-in AI Case Triage flow seed failed — will retry automatically"
+            );
+        }
         let pool = state.pool.clone();
         tokio::spawn(async move {
             let service = ModelCatalogSyncService::new(pool);

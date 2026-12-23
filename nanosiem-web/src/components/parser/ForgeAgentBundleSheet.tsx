@@ -16,6 +16,7 @@ import { Button } from '@/components/ui/button';
 import { DetailSheet } from '@/components/ui/detail-sheet';
 import { Term } from '@/components/ui/term';
 import type { ForgeVerificationReport } from '@/lib/api/parsers-forge';
+import { getServiceUrl } from '@/lib/api/utils';
 import { buildForgeAgentBundle } from '@/lib/forge-agent-bundle';
 
 export interface ForgeAgentBundleSheetProps {
@@ -55,10 +56,16 @@ function ForgeAgentBundleSheetContent({
   rejectionReason,
   onOpenInVrlEditor,
 }: ForgeAgentBundleSheetProps) {
-  const apiBaseUrl =
+  const origin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
       : undefined;
+  const serviceBase = getServiceUrl('/api/parsers/forge/validate').replace(/\/+$/, '');
+  const apiBaseUrl = /^https?:\/\//i.test(serviceBase)
+    ? serviceBase
+    : origin
+      ? `${origin.replace(/\/+$/, '')}${serviceBase}`
+      : serviceBase || undefined;
 
   const bundle = useMemo(
     () =>

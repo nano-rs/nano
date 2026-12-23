@@ -6,47 +6,32 @@
 import type { ReactNode } from 'react';
 import {
   Box,
-  Clock,
   Download,
-  GitBranch,
   GitCommit,
-  RefreshCw,
   Search as SearchIcon,
 } from 'lucide-react';
-import { SiGithub } from '@icons-pack/react-simple-icons';
 import { cn } from '@/lib/utils';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { PermissionAction } from '@/components/repositories/PermissionAction';
 import type { ActionAccess } from '@/components/repositories/repository-action-policy';
 import { CategoryChip, Chk, FilterPills, StatusChip, TransportChip } from './chips';
-import type { CategoryCount, ParserRepoView, RepoParserView } from './helpers';
+import type { CategoryCount, RepoParserView } from './helpers';
 import { Term } from '@/components/ui/term';
 
 // ------------------------------------------------------------------
-// Header strip — title + active-repo pill above the three panes
+// Header strip — title + view toggle + air-gap import slot
 // ------------------------------------------------------------------
 
 interface HeaderProps {
-  repo: ParserRepoView | null;
-  onSyncNow: () => void;
-  onOpenHistory: () => void;
-  syncing: boolean;
-  canSync?: boolean;
   /**
-   * Air-gap mode (NAN-1226): when provided, replaces the egress "Sync now"
-   * control with an offline bundle-sync affordance.
+   * Air-gap mode (NAN-1226): offline bundle-sync affordance.
    */
   airgapSlot?: ReactNode;
-  /** Optional segmented view switch (e.g. Catalog | OCSF Forge). */
+  /** Optional segmented view switch (e.g. Catalog | etch). */
   viewToggleSlot?: ReactNode;
 }
 
 export function ReposHeader({
-  repo,
-  onSyncNow,
-  onOpenHistory,
-  syncing,
-  canSync = true,
   airgapSlot,
   viewToggleSlot,
 }: HeaderProps) {
@@ -67,49 +52,8 @@ export function ReposHeader({
         </div>
       </div>
 
-      {airgapSlot ? (
+      {airgapSlot && (
         <div className="flex items-center shrink-0">{airgapSlot}</div>
-      ) : (
-        repo && (
-          <div className="hidden md:flex items-center gap-2.5 rounded-lg border border-border bg-card pl-3 pr-1 py-1 shrink-0">
-            <SiGithub className="w-[13px] h-[13px] text-foreground/70" />
-            <div className="flex flex-col">
-              <div className="font-mono text-[11px] text-foreground truncate">{repo.slug}</div>
-              <div className="text-[10px] text-muted-foreground font-mono flex items-center gap-1">
-                <GitBranch className="w-[9px] h-[9px]" strokeWidth={1.5} />
-                {repo.branch} · {repo.lastCommit.sha}
-              </div>
-            </div>
-            <div className="w-px h-7 bg-border mx-1" />
-            <button
-              type="button"
-              onClick={onOpenHistory}
-              className="h-[26px] px-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-foreground/5 text-[10.5px] font-mono flex items-center gap-1"
-            >
-              <Clock className="w-[11px] h-[11px]" strokeWidth={1.5} />
-              {repo.lastSync.relative}
-            </button>
-            {canSync && (
-              <button
-                type="button"
-                onClick={onSyncNow}
-                disabled={syncing}
-                className={cn(
-                  'h-[26px] px-2 rounded-md text-[10.5px] font-mono flex items-center gap-1 border',
-                  syncing
-                    ? 'border-border bg-foreground/5 text-muted-foreground cursor-not-allowed'
-                    : 'border-border bg-card hover:bg-muted text-foreground/70 hover:text-foreground',
-                )}
-              >
-                <RefreshCw
-                  className={cn('w-[11px] h-[11px]', syncing && 'animate-spin')}
-                  strokeWidth={1.5}
-                />
-                {syncing ? 'Syncing…' : 'Sync now'}
-              </button>
-            )}
-          </div>
-        )
       )}
     </div>
   );

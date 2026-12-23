@@ -65,6 +65,22 @@
       "note": "test_deep_soar_pack_browsing_and_install and test_capability_cells_keep_their_chips_inside (NAN-5759 crowded-catalog layout) need the soar-lab catalog signer: they run under `scripts/e2e.sh run soar ui` and SKIP on a plain `run ui` / `run enterprise` stack. Only the page smoke and custom-pack editor tests cover this route there.",
       "edition": "enterprise"
     },
+    "/automation/playbooks": {
+      "smoke": true,
+      "tests": [
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/content_acceptance/test_playbook_library_autodelivery.py::test_official_playbooks_reach_the_library_without_a_click"
+      ],
+      "edition": "enterprise"
+    },
+    "/automation/settings": {
+      "smoke": true,
+      "tests": [
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/enterprise/ui/test_v2036_soar_settings_layout.py"
+      ],
+      "edition": "enterprise"
+    },
     "/automation/flows": {
       "smoke": true,
       "tests": [
@@ -459,6 +475,9 @@
         "tests/ui/test_etch_forge_ui.py::test_etch_haiku_live_synth_and_quarantine_self_heal_ui",
         "tests/ui/test_etch_forge_ui.py::test_etch_schema_drift_repair_and_rollback_ui"
       ]
+    },
+    "/ingestion/migration": {
+      "skip": "SIEM Migration Hub and Source Onboarding Tracker (v2.7.2): verified by SiemMigrationHub Vitest suite, Rust nano-migrate 4-Gate Synthetic Proof tests, and live nano-cf-enclave:2.7.2-rc.5 container E2E (9 vendors, Splunk conversion verifiedExact=1, RBAC tag-forgery 403, staging import 200); dedicated Playwright UI spec queued for v2.7.3."
     },
     "/ingestion/pipelines": {
       "smoke": true,
@@ -857,14 +876,6 @@
       ],
       "edition": "enterprise"
     },
-    "/settings/ai?tab=monitoring": {
-      "smoke": true,
-      "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/enterprise/ui/test_v25_settings_enterprise_suite.py::test_v25_settings_ai_all_six_tabs"
-      ],
-      "edition": "enterprise"
-    },
     "/settings/ai?tab=providers": {
       "smoke": true,
       "tests": [
@@ -1083,22 +1094,9 @@
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_storage_search_and_prevalence"
-      ]
-    },
-    "/settings/storage?tab=nanostore": {
-      "smoke": true,
-      "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
+        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_storage_search_and_prevalence",
         "tests/ui/test_deep_admin_settings.py::test_retention_raise_and_restore",
         "tests/ui/test_spool_onboarding_mtls_ui.py::test_storage_settings_spool_tab_ui"
-      ]
-    },
-    "/settings/storage?tab=postgres": {
-      "smoke": true,
-      "tests": [
-        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
-        "tests/ui/test_v25_settings_core_suite.py::test_v25_settings_storage_search_and_prevalence"
       ]
     },
     "/settings/user": {

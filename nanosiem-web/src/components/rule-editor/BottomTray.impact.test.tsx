@@ -6,7 +6,7 @@
  * and the states: zero-fill, totals per calendar window, baseline, quiet state.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { BottomTray } from './BottomTray';
 
 vi.mock('@/hooks/use-capabilities', () => ({
@@ -74,5 +74,38 @@ describe('Impact & baseline card (NAN-5842)', () => {
     const c = card(undefined);
     expect(within(c).queryByTestId('rule-impact-chart')).toBeNull();
     expect(within(c).getByText('no activity data yet')).toBeTruthy();
+  });
+
+  it('shows the real-time switch only once: in Validation when open, in the header only when collapsed (UI-007)', () => {
+    const onSwitch = vi.fn();
+    render(
+      <BottomTray
+        validation={{ valid: true, realtimeEligible: true, realtimeEligibleReason: 'Simple filter' }}
+        versions={[]}
+        onSwitchToRealtime={onSwitch}
+      />,
+    );
+    // Open by default: Validation card shows the switch; header nudge stays hidden.
+    expect(screen.getByRole('button', { name: 'Switch to real-time' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Eligible for real-time/ })).toBeNull();
+    // Collapse tray: header nudge appears and triggers onSwitchToRealtime.
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse rule details' }));
+    expect(screen.queryByRole('button', { name: 'Switch to real-time' })).toBeNull();
+    const headerNudge = screen.getByRole('button', { name: /Eligible for real-time/ });
+    fireEvent.click(headerNudge);
+    expect(onSwitch).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops the duplicate Version history card and renders Unchecked only once in the tray header (UI-013)', () => {
+    render(
+      <BottomTray
+        validation={null}
+        versions={[{ id: 1, label: 'v1', versionNumber: 1, when: '1d ago', msg: 'initial' }]}
+      />,
+    );
+    expect(screen.queryByText(/Version history/i)).toBeNull();
+    expect(screen.getAllByText(/^Unchecked$/i)).toHaveLength(1);
+    // Compact version count stays in the header strip.
+    expect(screen.getByText(/v1/)).toBeTruthy();
   });
 });

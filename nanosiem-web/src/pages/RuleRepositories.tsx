@@ -30,7 +30,7 @@ import type {
 import { RepoSidebar } from '@/components/repositories/RepoSidebar';
 import { RepoPreview } from '@/components/repositories/RepoPreview';
 import { RepositoryFilters } from '@/components/repositories/RepositoryFilters';
-import { filterRepositoryItems, ruleSourceTypes, sourceTypeCounts, type ImportStatusFilter } from '@/components/repositories/repository-filters';
+import { filterRepositoryItems, ruleSourceTypes, sourceTypeCounts } from '@/components/repositories/repository-filters';
 import {
   ReposHeader,
   ReposTable,
@@ -111,7 +111,6 @@ export function RuleRepositories() {
   const [activeRepoId, setActiveRepoId] = useState<string | null>(null);
   const [activeCat, setActiveCat] = useState<CategoryCount['id']>('all');
   const [query, setQuery] = useState('');
-  const [importStatus, setImportStatus] = useState<ImportStatusFilter>('all');
   const [selectedSourceTypes, setSelectedSourceTypes] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null);
@@ -119,7 +118,6 @@ export function RuleRepositories() {
   useEffect(() => {
     setActiveCat('all');
     setQuery('');
-    setImportStatus('all');
     setSelectedSourceTypes(new Set());
     setSelected(new Set());
   }, [activeRepoId]);
@@ -228,12 +226,11 @@ export function RuleRepositories() {
 
   const filtered = useMemo(() => filterRepositoryItems(ruleViews, {
     query,
-    importStatus,
     selectedSourceTypes,
     sourceTypes: (rule) => ruleSourceTypes(rule.raw),
     searchText: (rule) => [rule.name, rule.desc, rule.source, ...rule.mitre].join(' '),
     inCategory: (rule) => activeCat === 'all' || rule.status.toLowerCase() === activeCat,
-  }), [ruleViews, activeCat, query, importStatus, selectedSourceTypes]);
+  }), [ruleViews, activeCat, query, selectedSourceTypes]);
 
   const focusedRepoRule = selectedRuleId ? ruleViews.find((r) => r.id === selectedRuleId) ?? null : null;
   usePivtPage({
@@ -258,7 +255,7 @@ export function RuleRepositories() {
               upstream_updates: upstreamData?.total_count ?? 0,
             }
           : null,
-        filters: { category: activeCat, import_status: importStatus, query: query || null },
+        filters: { category: activeCat, query: query || null },
         selected_rule: focusedRepoRule ? { id: focusedRepoRule.id, name: focusedRepoRule.name, status: focusedRepoRule.status, mitre: focusedRepoRule.mitre.slice(0, 5) } : null,
         rules: filtered.slice(0, 15).map((r) => ({ id: r.id, name: r.name, status: r.status, mitre: r.mitre.slice(0, 3) })),
       },
@@ -267,7 +264,6 @@ export function RuleRepositories() {
   });
 
   const sourceCounts = useMemo(() => sourceTypeCounts(ruleViews, (rule) => ruleSourceTypes(rule.raw)), [ruleViews]);
-  const importedCount = ruleViews.filter((rule) => rule.raw.is_imported).length;
 
   const selectedRule = ruleViews.find((r) => r.id === selectedRuleId) ?? null;
   const selectedRules = filtered.filter((r) => selected.has(r.id));
@@ -610,10 +606,6 @@ export function RuleRepositories() {
     <TooltipProvider>
       <div className="-m-3 flex h-[calc(100%+1.5rem)] overflow-hidden min-h-0 flex-col [contain:layout]">
         <ReposHeader
-        repo={activeRepo}
-        onSyncNow={canSync ? () => syncMutation.mutate(activeRepo.id) : undefined}
-        onOpenHistory={() => setHistoryOpen(true)}
-        syncing={syncMutation.isPending && syncMutation.variables === activeRepo.id}
         pushTargetsSlot={pushTargetsButton}
         airgapSlot={
           airGap ? (
@@ -668,14 +660,11 @@ export function RuleRepositories() {
           />
           <FilterRow categories={categories} activeId={activeCat} onActivate={setActiveCat} />
           <RepositoryFilters
-            importStatus={importStatus}
-            onImportStatusChange={setImportStatus}
-            importCounts={{ all: ruleViews.length, imported: importedCount, notImported: ruleViews.length - importedCount }}
             sourceCounts={sourceCounts}
             selectedSourceTypes={selectedSourceTypes}
             onSourceTypesChange={setSelectedSourceTypes}
-            hasFilters={activeCat !== 'all' || importStatus !== 'all' || selectedSourceTypes.size > 0 || !!query}
-            onClear={() => { setActiveCat('all'); setImportStatus('all'); setSelectedSourceTypes(new Set()); setQuery(''); }}
+            hasFilters={activeCat !== 'all' || selectedSourceTypes.size > 0 || !!query}
+            onClear={() => { setActiveCat('all'); setSelectedSourceTypes(new Set()); setQuery(''); }}
           />
           {(upstreamData?.total_count ?? 0) > 0 && activeCat !== 'updated' && (
             <button

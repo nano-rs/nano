@@ -122,6 +122,7 @@ export function RuleEditorRedesign() {
   const upstreamDiffAccess = ruleDiffAccess(hasPermission);
   const isNewMode = location.pathname.endsWith('/new') || routeId === 'new';
   const id = isNewMode ? undefined : routeId;
+  const noRuleSelected = !id && !isNewMode;
 
   // Seed params from AI / content / duplicate flows — all handled identically to
   // the legacy editor so existing entry points keep working.
@@ -183,7 +184,7 @@ export function RuleEditorRedesign() {
   useBreadcrumbTitle(isNewMode ? 'New Rule' : apiRule?.name || null);
 
   const editorRef = useRef<CodeMirrorEditorRef>(null);
-  const [editorContent, setEditorContent] = useState(() => createDetectionTemplate(user?.name || ''));
+  const [editorContent, setEditorContent] = useState(() => (isNewMode ? createDetectionTemplate(user?.name || '') : ''));
   const [savedContent, setSavedContent] = useState<string>('');
   // NAN-5683: every control mirrors the server check of the endpoint it calls
   // (see rule-action-access.ts); `canWrite` gates every buffer write.
@@ -247,17 +248,14 @@ export function RuleEditorRedesign() {
   // it would re-trigger on back-nav).
   const [upstreamMergeOpen, setUpstreamMergeOpen] = useState(false);
 
-  // Version history — loaded lazily when a rule is focused. Surfaces in the
-  // expanded Bottom Tray card. Inline view / revert UX arrives with the
-  // Inspector drawer + Docs tab in PR 3/4 — for this PR we render summaries
-  // and link out to the legacy editor for the revert action.
+  // Version history — loaded lazily when a rule is focused for the BottomTray
+  // version count header (full version history lives in the Inspector Versions tab).
   const [versions, setVersions] = useState<RuleVersionSummary[]>([]);
-  const [versionsError, setVersionsError] = useState<string | null>(null);
   // NAN-5315: bumped after a successful save so the version panel refetches
   // (the save writes a new version; keying the fetch on `id` alone left the
   // panel stale until a reload).
   const [versionsNonce, setVersionsNonce] = useState(0);
-  // NAN-622 — when a BottomTray version chip is clicked we hand the id to
+  // NAN-622 — when a `?version=` deep link is opened we hand the id to
   // InspectorDrawer; the Versions tab consumes it and clears it via
   // `onPendingVersionConsumed` so the next click re-fires the effect even
   // for the same id.
@@ -267,7 +265,6 @@ export function RuleEditorRedesign() {
   useEffect(() => {
     if (!id) {
       setVersions([]);
-      setVersionsError(null);
       return;
     }
     let cancelled = false;
@@ -278,7 +275,6 @@ export function RuleEditorRedesign() {
         if (cancelled) return;
         if (!resp.ok) {
           setVersions([]);
-          setVersionsError(`HTTP ${resp.status}`);
           return;
         }
         // The API's RuleVersionResponse: the author is `created_by_name`
@@ -291,10 +287,8 @@ export function RuleEditorRedesign() {
         if (cancelled) return;
         if (!Array.isArray(raw)) {
           setVersions([]);
-          setVersionsError('unexpected response');
           return;
         }
-        setVersionsError(null);
         setVersions(
           raw.map((v) => ({
             id: v.id,
@@ -305,10 +299,9 @@ export function RuleEditorRedesign() {
             msg: v.change_reason,
           })),
         );
-      } catch (e: unknown) {
+      } catch {
         if (!cancelled) {
           setVersions([]);
-          setVersionsError(e instanceof Error ? e.message : 'request failed');
         }
       }
     })();
@@ -475,6 +468,17 @@ export function RuleEditorRedesign() {
     }
   }, [apiRule, user?.name]);
 
+
+  // Clear stale buffer when landing on bare `/rules/editor` with no rule selected.
+  useEffect(() => {
+    if (noRuleSelected) {
+      setEditorContent('');
+      setSavedContent('');
+      setValidation(null);
+      setTriageHintsChanged(false);
+      setCaseChanged(false);
+    }
+  }, [noRuleSelected]);
 
   // Reset draft when entering /new without any seed params.
   useEffect(() => {
@@ -1143,19 +1147,21 @@ export function RuleEditorRedesign() {
     icon: 'Shield',
     getContext: () => ({
       pageKey: 'rule-editor',
-      title: savedRule ? `Rule · ${savedRule.name}` : 'New rule',
+      title: savedRule ? `Rule · ${savedRule.name}` : isNewMode ? 'New rule' : 'Rule editor',
       entity: savedRule ? { kind: 'rule', id: savedRule.id, name: savedRule.name } : undefined,
-      facts: [
-        ...(savedRule ? [{ label: 'mode', value: savedRule.mode }, { label: 'severity', value: savedRule.severity }] : []),
-        { label: 'unsaved', value: hasChanges ? 'yes' : 'no' },
-        ...(validation ? [{ label: 'valid', value: validation.valid ? 'yes' : 'no' }] : []),
-      ],
+      facts: noRuleSelected
+        ? []
+        : [
+            ...(savedRule ? [{ label: 'mode', value: savedRule.mode }, { label: 'severity', value: savedRule.severity }] : []),
+            { label: 'unsaved', value: hasChanges ? 'yes' : 'no' },
+            ...(validation ? [{ label: 'valid', value: validation.valid ? 'yes' : 'no' }] : []),
+          ],
       data: {
         rule: savedRule ? ruleSummary(savedRule) : null,
         saved_query: savedRule?.query ?? null,
-        editor_query: actualQuery,
-        unsaved_changes: hasChanges,
-        validation: validation ? { valid: validation.valid, error: validation.error ?? null } : null,
+        editor_query: noRuleSelected ? '' : actualQuery,
+        unsaved_changes: noRuleSelected ? false : hasChanges,
+        validation: !noRuleSelected && validation ? { valid: validation.valid, error: validation.error ?? null } : null,
       },
     }),
     actions: pivtActions,
@@ -1312,181 +1318,194 @@ export function RuleEditorRedesign() {
         />
       </div>
 
-      {/* Main editor pane. */}
-      <div className="flex-1 min-w-0 flex flex-col min-h-0">
-        <EditorTopBar
-          metadata={metadata}
-          isNewMode={isNewMode}
-          apiMode={apiRule?.mode}
-          archived={apiRule?.archived}
-          dirty={hasChanges}
-          saving={saving}
-          valid={!validation || validation.valid}
-          viewMode={viewMode}
-          onViewMode={handleViewMode}
-          onBack={() => requestNav(-1)}
-          onSave={ruleActions.save ? handleSave : undefined}
-          onDiscard={ruleActions.discard ? handleDiscard : undefined}
-          onFormat={ruleActions.format ? handleFormat : undefined}
-          onOpenTest={ruleActions.test ? handleOpenTest : undefined}
-          onViewMatches={ruleActions.viewMatches ? () => navigate(`/rules/${id}/matches`) : undefined}
-          onDuplicate={ruleActions.duplicate ? () => navigate(`/rules/editor/new?duplicate=${id}`) : undefined}
-          onTogglePause={ruleActions.lifecycle ? handleTogglePause : undefined}
-          onPromote={ruleActions.lifecycle ? handlePromote : undefined}
-          onDemote={ruleActions.lifecycle ? handleDemote : undefined}
-          lifecyclePending={lifecyclePending}
-          onArchive={ruleActions.archive ? () => setShowArchiveConfirm(true) : undefined}
-          onUnarchive={ruleActions.unarchive ? handleUnarchive : undefined}
-          onDelete={ruleActions.delete ? () => setShowDeleteConfirm(true) : undefined}
-          onOpenTune={ruleActions.tune ? handleOpenTune : undefined}
-          enabledLenses={new Set<ViewMode>(['code', 'flow', 'form'])}
-          availableFolders={availableFolders}
-          onFolderChange={canWrite ? handleFolderChange : undefined}
-          folderSettings={folderSettings}
-        />
-
-        {ruleArchived && (
-          <ArchivedRuleBanner onUnarchive={ruleActions.unarchive ? handleUnarchive : undefined} />
-        )}
-
-        <div className="flex-1 min-h-0 flex">
-          {viewMode === 'code' && (
-            <CodeLens
-              ref={editorRef}
-              value={editorContent}
-              onChange={setEditorContentIfWritable}
-              onValidationChange={setValidation}
-              readOnly={!canWrite}
-              archived={ruleArchived}
-              detectionMode={detectionModeLens}
-              validation={validation}
-              onOpenValidationDetails={() => setValidationDetailsOpen(true)}
-              onFormat={ruleActions.format ? handleFormat : undefined}
-            />
-          )}
-          {viewMode === 'flow' && (
-            <FlowLens query={actualQuery} schedule={metadata.schedule} lookback={metadata.lookback} />
-          )}
-          {viewMode === 'form' && (
-            <FormLens value={editorContent} onChange={setEditorContentIfWritable} readOnly={!canWrite} />
-          )}
+      {/* Main editor pane — or an honest empty state on bare `/rules/editor`. */}
+      {noRuleSelected ? (
+        <div
+          className="flex-1 min-w-0 flex items-center justify-center px-6"
+          data-testid="rule-editor-empty"
+        >
+          <div className="text-center max-w-sm">
+            <ShieldPlus className="w-8 h-8 text-muted-foreground/70 mx-auto mb-3" strokeWidth={1.5} />
+            <p className="text-[13px] font-medium text-foreground">
+              Pick a rule on the left, or create one
+            </p>
+            <p className="mt-1 text-[11.5px] text-muted-foreground">
+              Select a detection rule to inspect or edit its query
+              {canCreate ? ', or use New rule in the sidebar.' : '.'}
+            </p>
+          </div>
         </div>
+      ) : (
+        <>
+          <div className="flex-1 min-w-0 flex flex-col min-h-0">
+            <EditorTopBar
+              metadata={metadata}
+              isNewMode={isNewMode}
+              apiMode={apiRule?.mode}
+              archived={apiRule?.archived}
+              dirty={hasChanges}
+              saving={saving}
+              valid={!validation || validation.valid}
+              viewMode={viewMode}
+              onViewMode={handleViewMode}
+              onBack={() => requestNav(-1)}
+              onSave={ruleActions.save ? handleSave : undefined}
+              onDiscard={ruleActions.discard ? handleDiscard : undefined}
+              onFormat={ruleActions.format ? handleFormat : undefined}
+              onOpenTest={ruleActions.test ? handleOpenTest : undefined}
+              onViewMatches={ruleActions.viewMatches ? () => navigate(`/rules/${id}/matches`) : undefined}
+              onDuplicate={ruleActions.duplicate ? () => navigate(`/rules/editor/new?duplicate=${id}`) : undefined}
+              onTogglePause={ruleActions.lifecycle ? handleTogglePause : undefined}
+              onPromote={ruleActions.lifecycle ? handlePromote : undefined}
+              onDemote={ruleActions.lifecycle ? handleDemote : undefined}
+              lifecyclePending={lifecyclePending}
+              onArchive={ruleActions.archive ? () => setShowArchiveConfirm(true) : undefined}
+              onUnarchive={ruleActions.unarchive ? handleUnarchive : undefined}
+              onDelete={ruleActions.delete ? () => setShowDeleteConfirm(true) : undefined}
+              onOpenTune={ruleActions.tune ? handleOpenTune : undefined}
+              enabledLenses={new Set<ViewMode>(['code', 'flow', 'form'])}
+              availableFolders={availableFolders}
+              onFolderChange={canWrite ? handleFolderChange : undefined}
+              folderSettings={folderSettings}
+            />
 
-        <BottomTray
-          validation={validation}
-          matchCount={apiRule?.match_count}
-          lastSavedLabel={lastSavedLabel}
-          versions={versions}
-          versionsError={versionsError}
-          // NAN-5842: a rule that never fired has no key in the stats map; once
-          // the map has loaded that means zero matches, not "no data".
-          dailyStats={id && detectionStats ? (detectionStats[id] ?? []) : undefined}
-          ruleId={ruleActions.tuneSettings ? id : undefined}
-          readOnly={!canWrite}
-          onSwitchToRealtime={realtimeNudgeAvailable ? switchToRealtime : undefined}
-          onOpenTest={ruleActions.test ? handleOpenTest : undefined}
-          onOpenVersion={(v) => {
-            setInspectorCollapsed(false);
-            setPendingVersionFocusId(v.id);
-          }}
-        />
-      </div>
+            {ruleArchived && (
+              <ArchivedRuleBanner onUnarchive={ruleActions.unarchive ? handleUnarchive : undefined} />
+            )}
 
-      <InspectorDrawer
-        collapsed={inspectorCollapsed}
-        onToggle={() => setInspectorCollapsed((v) => !v)}
-        hints={triageHints}
-        onHintsChange={handleHintsChange}
-        ruleMeta={{
-          name: metadata.title,
-          description: metadata.description,
-          query: actualQuery,
-          mitreTactics: metadata.mitre_tactics
-            ? metadata.mitre_tactics.split(',').map((s) => s.trim()).filter(Boolean)
-            : [],
-          mitreTechniques: metadata.mitre_techniques
-            ? metadata.mitre_techniques.split(',').map((s) => s.trim()).filter(Boolean)
-            : [],
-        }}
-        melodConnected={melodStatus?.connected}
-        playbookMode={playbookMode}
-        onPlaybookModeChange={handlePlaybookModeChange}
-        playbookId={playbookPickId}
-        onPlaybookIdChange={handlePlaybookIdChange}
-        ruleId={id}
-        readOnly={!canWrite}
-        lastTest={lastTest}
-        onRunTest={handleRunTest}
-        testRunning={testRunningSaved || testRunningUnsaved}
-        isUnsaved={isNewMode}
-        referenceUrl={metadata.reference_url}
-        mitreTactics={
-          metadata.mitre_tactics
-            ? metadata.mitre_tactics.split(',').map((s) => s.trim()).filter(Boolean)
-            : []
-        }
-        mitreTechniques={
-          metadata.mitre_techniques
-            ? metadata.mitre_techniques.split(',').map((s) => s.trim()).filter(Boolean)
-            : []
-        }
-        description={metadata.description}
-        caseVisibility={caseVisibility}
-        caseGroupIds={caseGroupIds}
-        caseAssignedGroupId={caseAssignedGroupId}
-        onCaseVisibilityChange={(v) => {
-          setCaseVisibility(v);
-          setCaseChanged(true);
-        }}
-        onCaseGroupIdsChange={(ids) => {
-          setCaseGroupIds(ids);
-          setCaseChanged(true);
-        }}
-        onCaseAssignedGroupChange={(gid) => {
-          setCaseAssignedGroupId(gid);
-          setCaseChanged(true);
-        }}
-        currentQuery={actualQuery}
-        onVersionReverted={() => {
-          refetchRule();
-          refetchRules();
-        }}
-        pendingVersionFocusId={pendingVersionFocusId}
-        onPendingVersionConsumed={() => setPendingVersionFocusId(null)}
-      />
+            <div className="flex-1 min-h-0 flex">
+              {viewMode === 'code' && (
+                <CodeLens
+                  ref={editorRef}
+                  value={editorContent}
+                  onChange={setEditorContentIfWritable}
+                  onValidationChange={setValidation}
+                  readOnly={!canWrite}
+                  archived={ruleArchived}
+                  detectionMode={detectionModeLens}
+                  onFormat={ruleActions.format ? handleFormat : undefined}
+                />
+              )}
+              {viewMode === 'flow' && (
+                <FlowLens query={actualQuery} schedule={metadata.schedule} lookback={metadata.lookback} />
+              )}
+              {viewMode === 'form' && (
+                <FormLens value={editorContent} onChange={setEditorContentIfWritable} readOnly={!canWrite} />
+              )}
+            </div>
 
-      {/* Test drawer — absolute-positioned child of the content row so its
-          backdrop dims the rule rail + main pane + inspector, and the
-          panel itself slides up from the bottom of the whole row. Mirrors
-          `design-ref/shadcn/editor-test-drawer.jsx`. */}
-      <TestDrawer
-        open={testDrawerOpen && ruleActions.test}
-        onClose={() => setTestDrawerOpen(false)}
-        query={actualQuery}
-        // NAN-5501: the saved-rule endpoint tests the PERSISTED rule, so only
-        // use it while the editor matches what's saved — otherwise the drawer
-        // would run the stale rule instead of the one being edited.
-        ruleId={isNewMode || editorContent !== savedContent ? undefined : id}
-        runSavedTest={testDetectionMut}
-        runUnsavedTest={testQueryMut}
-        dataset={unsavedTestTarget.dataset}
-        scheduleCron={unsavedTestTarget.scheduleCron}
-        lookbackMinutes={unsavedTestTarget.lookbackMinutes}
-        onApplyQuery={
-          canWrite
-            ? (nextQuery) => {
-                // Rebuild the document with the drawer's working copy as the
-                // new body. The YAML frontmatter carries over unchanged so
-                // metadata the analyst set (severity, mode, MITRE, playbook)
-                // keeps its edits. UNSAVED pill lights up on next render.
-                setEditorContent(serializeDetectionMetadata(metadata, nextQuery));
-                toast.success('Applied to editor', {
-                  description: 'Switch to CODE or save to persist.',
-                });
-              }
-            : undefined
-        }
-      />
+            <BottomTray
+              validation={validation}
+              matchCount={apiRule?.match_count}
+              lastSavedLabel={lastSavedLabel}
+              versions={versions}
+              // NAN-5842: a rule that never fired has no key in the stats map; once
+              // the map has loaded that means zero matches, not "no data".
+              dailyStats={id && detectionStats ? (detectionStats[id] ?? []) : undefined}
+              ruleId={ruleActions.tuneSettings ? id : undefined}
+              readOnly={!canWrite}
+              onSwitchToRealtime={realtimeNudgeAvailable ? switchToRealtime : undefined}
+              onOpenValidationDetails={() => setValidationDetailsOpen(true)}
+            />
+          </div>
+
+          <InspectorDrawer
+            collapsed={inspectorCollapsed}
+            onToggle={() => setInspectorCollapsed((v) => !v)}
+            hints={triageHints}
+            onHintsChange={handleHintsChange}
+            ruleMeta={{
+              name: metadata.title,
+              description: metadata.description,
+              query: actualQuery,
+              mitreTactics: metadata.mitre_tactics
+                ? metadata.mitre_tactics.split(',').map((s) => s.trim()).filter(Boolean)
+                : [],
+              mitreTechniques: metadata.mitre_techniques
+                ? metadata.mitre_techniques.split(',').map((s) => s.trim()).filter(Boolean)
+                : [],
+            }}
+            melodConnected={melodStatus?.connected}
+            playbookMode={playbookMode}
+            onPlaybookModeChange={handlePlaybookModeChange}
+            playbookId={playbookPickId}
+            onPlaybookIdChange={handlePlaybookIdChange}
+            ruleId={id}
+            readOnly={!canWrite}
+            lastTest={lastTest}
+            onRunTest={handleRunTest}
+            testRunning={testRunningSaved || testRunningUnsaved}
+            isUnsaved={isNewMode}
+            referenceUrl={metadata.reference_url}
+            mitreTactics={
+              metadata.mitre_tactics
+                ? metadata.mitre_tactics.split(',').map((s) => s.trim()).filter(Boolean)
+                : []
+            }
+            mitreTechniques={
+              metadata.mitre_techniques
+                ? metadata.mitre_techniques.split(',').map((s) => s.trim()).filter(Boolean)
+                : []
+            }
+            description={metadata.description}
+            caseVisibility={caseVisibility}
+            caseGroupIds={caseGroupIds}
+            caseAssignedGroupId={caseAssignedGroupId}
+            onCaseVisibilityChange={(v) => {
+              setCaseVisibility(v);
+              setCaseChanged(true);
+            }}
+            onCaseGroupIdsChange={(ids) => {
+              setCaseGroupIds(ids);
+              setCaseChanged(true);
+            }}
+            onCaseAssignedGroupChange={(gid) => {
+              setCaseAssignedGroupId(gid);
+              setCaseChanged(true);
+            }}
+            currentQuery={actualQuery}
+            onVersionReverted={() => {
+              refetchRule();
+              refetchRules();
+            }}
+            pendingVersionFocusId={pendingVersionFocusId}
+            onPendingVersionConsumed={() => setPendingVersionFocusId(null)}
+          />
+
+          {/* Test drawer — absolute-positioned child of the content row so its
+              backdrop dims the rule rail + main pane + inspector, and the
+              panel itself slides up from the bottom of the whole row. Mirrors
+              `design-ref/shadcn/editor-test-drawer.jsx`. */}
+          <TestDrawer
+            open={testDrawerOpen && ruleActions.test}
+            onClose={() => setTestDrawerOpen(false)}
+            query={actualQuery}
+            // NAN-5501: the saved-rule endpoint tests the PERSISTED rule, so only
+            // use it while the editor matches what's saved — otherwise the drawer
+            // would run the stale rule instead of the one being edited.
+            ruleId={isNewMode || editorContent !== savedContent ? undefined : id}
+            runSavedTest={testDetectionMut}
+            runUnsavedTest={testQueryMut}
+            dataset={unsavedTestTarget.dataset}
+            scheduleCron={unsavedTestTarget.scheduleCron}
+            lookbackMinutes={unsavedTestTarget.lookbackMinutes}
+            onApplyQuery={
+              canWrite
+                ? (nextQuery) => {
+                    // Rebuild the document with the drawer's working copy as the
+                    // new body. The YAML frontmatter carries over unchanged so
+                    // metadata the analyst set (severity, mode, MITRE, playbook)
+                    // keeps its edits. UNSAVED pill lights up on next render.
+                    setEditorContent(serializeDetectionMetadata(metadata, nextQuery));
+                    toast.success('Applied to editor', {
+                      description: 'Switch to CODE or save to persist.',
+                    });
+                  }
+                : undefined
+            }
+          />
+        </>
+      )}
 
       <Suspense fallback={null}>
         {/* Reused legacy dialogs — AlertDialog primitives shared with the redesign. */}

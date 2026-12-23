@@ -65,6 +65,7 @@ fn api_key(perms: &[&str], denied: &[&str]) -> AuthContext {
         name: "probe".to_string(),
         permissions: perms.iter().map(|p| p.to_string()).collect(),
         user_id: Some(Uuid::now_v7()),
+        agent_lane: false,
     };
     let mut auth = AuthContext::from_api_key(&info);
     auth.denied_sources = scope_set(denied);

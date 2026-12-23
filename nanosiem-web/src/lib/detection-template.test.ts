@@ -20,4 +20,22 @@ describe('createDetectionTemplate', () => {
     expect(metadata.detection_mode).toBe('scheduled');
     expect(metadata.schedule).toBeTruthy();
   });
+
+  it('defaults tags and MITRE mappings to empty strings while honoring ?mitre= overrides (UI-015)', () => {
+    const { metadata } = parseDetectionMetadata(tpl);
+    expect(metadata.tags).toBe('');
+    expect(metadata.mitre_tactics).toBe('');
+    expect(metadata.mitre_techniques).toBe('');
+    expect(tpl).not.toContain('tag1');
+    expect(tpl).not.toContain('T1078');
+    expect(tpl).not.toContain('TA0001');
+
+    const withOverride = createDetectionTemplate('analyst', {
+      mitre_tactics: 'TA0002',
+      mitre_techniques: 'T1059.001',
+    });
+    const parsedOverride = parseDetectionMetadata(withOverride);
+    expect(parsedOverride.metadata.mitre_tactics).toBe('TA0002');
+    expect(parsedOverride.metadata.mitre_techniques).toBe('T1059.001');
+  });
 });

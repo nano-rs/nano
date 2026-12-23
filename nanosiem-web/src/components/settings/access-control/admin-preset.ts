@@ -14,6 +14,17 @@
  */
 
 export const ADMIN_PRESET_ID = 'admin';
+export const AGENT_PRESET_ID = 'agent';
+
+/** Read-only analytical scopes granted by the server-side `"agent"` preset. Never includes write/admin or `audit:view`. */
+export const AGENT_PRESET_PERMISSIONS = [
+  'search:execute',
+  'search:sql',
+  'detections:view',
+  'enrichments:view',
+  'dashboards:view',
+  'log_sources:view',
+] as const;
 
 export interface CatalogueEntry {
   id: string;
@@ -33,6 +44,29 @@ export function canUseAdminPreset(
   canGrant: (permissionId: string) => boolean,
 ): boolean {
   return catalogue.length > 0 && adminPresetMissing(catalogue, canGrant).length === 0;
+}
+
+/** Permissions from the Agent Lane bundle that exist in the live catalogue (sorted). */
+export function agentPresetGranted(catalogue: readonly CatalogueEntry[]): string[] {
+  const known = new Set(catalogue.map(p => p.id));
+  return AGENT_PRESET_PERMISSIONS.filter(id => known.has(id)).sort((a, b) => a.localeCompare(b));
+}
+
+/** Permissions in the Agent Lane bundle that the creator doesn't hold (sorted). */
+export function agentPresetMissing(
+  catalogue: readonly CatalogueEntry[],
+  canGrant: (permissionId: string) => boolean,
+): string[] {
+  return agentPresetGranted(catalogue).filter(id => !canGrant(id));
+}
+
+/** Can this creator pick the Agent Lane preset? Requires holding every resolved bundle permission. */
+export function canUseAgentPreset(
+  catalogue: readonly CatalogueEntry[],
+  canGrant: (permissionId: string) => boolean,
+): boolean {
+  const granted = agentPresetGranted(catalogue);
+  return granted.length > 0 && agentPresetMissing(catalogue, canGrant).length === 0;
 }
 
 /**

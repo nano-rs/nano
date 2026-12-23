@@ -600,10 +600,86 @@ pub fn command_pushable_to_duckdb(cmd: &Command) -> bool {
 
 #[derive(Debug, Clone)]
 pub(super) struct ScanColSpec {
+    /// Original logical / storage OCSF field name used to read hot segments, cold Parquet, and
+    /// cold JSON payloads (e.g. `"unmapped.AUID"`).
     pub(super) name: String,
+    /// Strictly unique (ASCII case-insensitively) Arrow / DuckDB column name registered on
+    /// `ocsf_stream_arrow`. Equals `name` whenever no case-collision exists.
+    pub(super) duckdb_name: String,
     pub(super) dtype: DataType,
     pub(super) nullable: bool,
     pub(super) is_array_leaf: bool,
+}
+
+/// Deterministically disambiguate `specs` so every DuckDB column name on `ocsf_stream_arrow` is
+/// strictly unique ASCII case-insensitively (and disjoint from `_all_text_leaves` when enabled),
+/// returning `(arrow_schema, logical_to_duckdb, duckdb_to_logical)`.
+pub(super) fn finalize_scan_col_specs_and_schema(
+    specs: &mut [ScanColSpec],
+    needs_all_text: bool,
+) -> (Arc<Schema>, HashMap<String, String>, HashMap<String, String>) {
+    let raw_names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+    let reserved: &[&str] = if needs_all_text {
+        &["_all_text_leaves"]
+    } else {
+        &[]
+    };
+    let duckdb_names =
+        nano_spool::query::gear2_duckdb::disambiguate_duckdb_column_names_with_reserved(
+            &raw_names,
+            reserved,
+        );
+    let mut logical_to_duckdb = HashMap::new();
+    let mut duckdb_to_logical = HashMap::new();
+    let mut schema_fields: Vec<Field> =
+        Vec::with_capacity(specs.len() + usize::from(needs_all_text));
+    for (spec, dname) in specs.iter_mut().zip(duckdb_names) {
+        if dname != spec.name {
+            logical_to_duckdb.insert(spec.name.clone(), dname.clone());
+            duckdb_to_logical.insert(dname.clone(), spec.name.clone());
+        }
+        spec.duckdb_name = dname;
+        schema_fields.push(Field::new(
+            &spec.duckdb_name,
+            spec.dtype.clone(),
+            spec.nullable,
+        ));
+    }
+    if needs_all_text {
+        schema_fields.push(Field::new("_all_text_leaves", DataType::Utf8, false));
+    }
+    (
+        Arc::new(Schema::new(schema_fields)),
+        logical_to_duckdb,
+        duckdb_to_logical,
+    )
+}
+
+/// Restore disambiguated DuckDB column names (e.g. `"unmapped.AUID_2"`) back to their original
+/// case-sensitive logical OCSF field names (`"unmapped.AUID"`) when emitting JSON rows.
+pub(super) fn restore_duckdb_col_names(
+    cols: Vec<String>,
+    duckdb_to_logical: &HashMap<String, String>,
+) -> Vec<String> {
+    if duckdb_to_logical.is_empty() {
+        return cols;
+    }
+    let mut taken: HashSet<String> = cols
+        .iter()
+        .filter(|c| !duckdb_to_logical.contains_key(*c))
+        .cloned()
+        .collect();
+    cols.into_iter()
+        .map(|c| {
+            if let Some(orig) = duckdb_to_logical.get(&c) {
+                if taken.insert(orig.clone()) {
+                    return orig.clone();
+                }
+            }
+            taken.insert(c.clone());
+            c
+        })
+        .collect()
 }
 
 pub(super) fn collect_required_columns_for_duckdb(
@@ -1148,6 +1224,7 @@ pub(super) fn infer_column_specs(
         if col == ROW_ADDR_COL {
             specs.push(ScanColSpec {
                 name: col.clone(),
+                duckdb_name: col.clone(),
                 dtype: DataType::UInt64,
                 nullable: false,
                 is_array_leaf: false,
@@ -1157,6 +1234,7 @@ pub(super) fn infer_column_specs(
         if col == "event_time_ms" || col == "ingest_time_ms" {
             specs.push(ScanColSpec {
                 name: col.clone(),
+                duckdb_name: col.clone(),
                 dtype: DataType::Int64,
                 nullable: false,
                 is_array_leaf: false,
@@ -1166,6 +1244,7 @@ pub(super) fn infer_column_specs(
         if col == "class_uid" {
             specs.push(ScanColSpec {
                 name: col.clone(),
+                duckdb_name: col.clone(),
                 dtype: DataType::Int64,
                 nullable: false,
                 is_array_leaf: false,
@@ -1175,6 +1254,7 @@ pub(super) fn infer_column_specs(
         if col == "_id" || col == "source_type" {
             specs.push(ScanColSpec {
                 name: col.clone(),
+                duckdb_name: col.clone(),
                 dtype: DataType::Utf8,
                 nullable: false,
                 is_array_leaf: false,
@@ -1247,6 +1327,7 @@ pub(super) fn infer_column_specs(
         if seen_dtype.is_none() && saw_array_leaf {
             specs.push(ScanColSpec {
                 name: col.clone(),
+                duckdb_name: col.clone(),
                 dtype: DataType::Utf8,
                 nullable: false,
                 is_array_leaf: true,
@@ -1298,6 +1379,7 @@ pub(super) fn infer_column_specs(
         let nullable = !matches!(dtype, DataType::Utf8);
         specs.push(ScanColSpec {
             name: col.clone(),
+            duckdb_name: col.clone(),
             dtype,
             nullable,
             is_array_leaf: saw_array_leaf,
@@ -3543,6 +3625,13 @@ fn align_arrow_batch_to_schema(
         let src_arr = col_idx
             .get(spec.name.as_str())
             .copied()
+            .or_else(|| {
+                if spec.duckdb_name != spec.name {
+                    col_idx.get(spec.duckdb_name.as_str()).copied()
+                } else {
+                    None
+                }
+            })
             .or_else(|| match spec.name.as_str() {
                 "_id" => col_idx.get("id").copied(),
                 "id" => col_idx.get("_id").copied(),
@@ -3627,7 +3716,7 @@ fn align_arrow_batch_to_schema(
                 ColumnBuffer::Utf8(v)
             }
         };
-        bufs.push((spec.name.clone(), buf));
+        bufs.push((spec.duckdb_name.clone(), buf));
     }
 
     if needs_all_text {
@@ -4691,6 +4780,7 @@ fn hydrate_winning_rows_from_segments(
     final_cols: &[String],
     dropped_orig_cols: &HashSet<String>,
     pass1_output_array_leaf_cols: &HashSet<String>,
+    output_duckdb_to_logical: &HashMap<String, String>,
     byte_budget: usize,
     cancel: Option<&AgentLaneCancelToken>,
 ) -> Result<(Vec<Value>, bool, bool), String> {
@@ -4726,9 +4816,13 @@ fn hydrate_winning_rows_from_segments(
 
         if overlay_col_names.is_empty() {
             for f in schema.fields() {
-                let name = f.name().as_str();
-                if name != ROW_ADDR_COL && name != "_all_text_leaves" {
-                    overlay_col_names.push(name.to_string());
+                let raw_name = f.name().as_str();
+                if raw_name != ROW_ADDR_COL && raw_name != "_all_text_leaves" {
+                    let logical_name = output_duckdb_to_logical
+                        .get(raw_name)
+                        .map(String::as_str)
+                        .unwrap_or(raw_name);
+                    overlay_col_names.push(logical_name.to_string());
                 }
             }
         }
@@ -4738,15 +4832,17 @@ fn hydrate_winning_rows_from_segments(
             .iter()
             .enumerate()
             .filter_map(|(i, f)| {
-                let name = f.name().as_str();
-                if name == ROW_ADDR_COL || name == "_all_text_leaves" {
+                let raw_name = f.name().as_str();
+                if raw_name == ROW_ADDR_COL || raw_name == "_all_text_leaves" {
                     None
                 } else {
-                    Some((
-                        i,
-                        name.to_string(),
-                        pass1_output_array_leaf_cols.contains(name),
-                    ))
+                    let logical_name = output_duckdb_to_logical
+                        .get(raw_name)
+                        .map(String::as_str)
+                        .unwrap_or(raw_name);
+                    let is_arr_leaf = pass1_output_array_leaf_cols.contains(raw_name)
+                        || pass1_output_array_leaf_cols.contains(logical_name);
+                    Some((i, logical_name.to_string(), is_arr_leaf))
                 }
             })
             .collect();
@@ -5323,18 +5419,21 @@ pub fn execute_duckdb_deep_page_raw_over_live(
     let pass1_col_specs = vec![
         ScanColSpec {
             name: ROW_ADDR_COL.to_string(),
+            duckdb_name: ROW_ADDR_COL.to_string(),
             dtype: DataType::UInt64,
             nullable: false,
             is_array_leaf: false,
         },
         ScanColSpec {
             name: "event_time_ms".to_string(),
+            duckdb_name: "event_time_ms".to_string(),
             dtype: DataType::Int64,
             nullable: false,
             is_array_leaf: false,
         },
         ScanColSpec {
             name: "_id".to_string(),
+            duckdb_name: "_id".to_string(),
             dtype: DataType::Utf8,
             nullable: false,
             is_array_leaf: false,
@@ -5426,7 +5525,8 @@ pub fn execute_duckdb_deep_page_raw_over_live(
 
     let (tx, rx) =
         std::sync::mpsc::sync_channel::<anyhow::Result<RecordBatch>>(HOT_STRIPE_CHANNEL_CAP);
-    let mut compiled_meta: Option<(Vec<String>, HashSet<String>, bool)> = None;
+    let mut compiled_meta: Option<(Vec<String>, HashSet<String>, HashMap<String, String>, bool)> =
+        None;
     let stop_flag = AtomicBool::new(false);
     let telemetry_ref = telemetry.as_ref();
     let ordered_ref = &ordered_live;
@@ -5722,7 +5822,12 @@ pub fn execute_duckdb_deep_page_raw_over_live(
                     page_offset,
                 )
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-                compiled_meta = Some((c.output_cols, c.output_array_leaf_cols, c.is_aggregated));
+                compiled_meta = Some((
+                    c.output_cols,
+                    c.output_array_leaf_cols,
+                    c.output_duckdb_to_logical,
+                    c.is_aggregated,
+                ));
                 Ok(c.sql)
             },
             probe_limit,
@@ -5782,8 +5887,8 @@ pub fn execute_duckdb_deep_page_raw_over_live(
     drop(pooled_exec);
     drop(_duck_permit);
 
-    let (_compiled_output_cols, output_array_leaf_cols, is_aggregated) =
-        compiled_meta.unwrap_or_else(|| (Vec::new(), HashSet::new(), false));
+    let (_compiled_output_cols, output_array_leaf_cols, output_duckdb_to_logical, is_aggregated) =
+        compiled_meta.unwrap_or_else(|| (Vec::new(), HashSet::new(), HashMap::new(), false));
 
     // Pass 2: collect ONLY the unique winning global segment indices from `<= page_limit` rows,
     // re-open ONLY those winning handles in bounded parallel chunks, remap `_row_addr`, and
@@ -5962,6 +6067,7 @@ pub fn execute_duckdb_deep_page_raw_over_live(
         &wide_final_cols,
         &dropped_orig_cols,
         &output_array_leaf_cols,
+        &output_duckdb_to_logical,
         effective_byte_budget,
         cancel,
     )?;
@@ -6397,7 +6503,7 @@ fn execute_duckdb_pushdown_inner_paged(
         (!cold_types.is_empty()).then_some(&cold_types),
     );
 
-    let (pass1_col_specs, pass1_needs_all_text) = if use_two_pass {
+    let (mut pass1_col_specs, pass1_needs_all_text) = if use_two_pass {
         let mut p1_cols: Vec<String> = Vec::with_capacity(narrow_late_mat_cols.len() + 1);
         p1_cols.push(ROW_ADDR_COL.to_string());
         p1_cols.extend(narrow_late_mat_cols);
@@ -6406,20 +6512,13 @@ fn execute_duckdb_pushdown_inner_paged(
         (wide_col_specs.clone(), needs_all_text)
     };
 
+    let (schema, logical_to_duckdb, duckdb_to_logical) =
+        finalize_scan_col_specs_and_schema(&mut pass1_col_specs, pass1_needs_all_text);
     let array_leaf_cols: HashSet<String> = pass1_col_specs
         .iter()
         .filter(|s| s.is_array_leaf)
-        .map(|s| s.name.clone())
+        .map(|s| s.duckdb_name.clone())
         .collect();
-
-    let mut schema_fields: Vec<Field> = pass1_col_specs
-        .iter()
-        .map(|s| Field::new(&s.name, s.dtype.clone(), s.nullable))
-        .collect();
-    if pass1_needs_all_text {
-        schema_fields.push(Field::new("_all_text_leaves", DataType::Utf8, false));
-    }
-    let schema = Arc::new(Schema::new(schema_fields));
     let duckdb_input_cols = schema.fields().len();
 
     // Acquire concurrency gate UNCONDITIONALLY before borrowing a pooled DuckDB executor so active
@@ -6470,7 +6569,8 @@ fn execute_duckdb_pushdown_inner_paged(
 
     let (tx, rx) =
         std::sync::mpsc::sync_channel::<anyhow::Result<RecordBatch>>(HOT_STRIPE_CHANNEL_CAP);
-    let mut compiled_meta: Option<(Vec<String>, HashSet<String>, bool)> = None;
+    let mut compiled_meta: Option<(Vec<String>, HashSet<String>, HashMap<String, String>, bool)> =
+        None;
     let stop_flag = AtomicBool::new(false);
     let telemetry_ref = telemetry.as_ref();
 
@@ -6716,11 +6816,13 @@ fn execute_duckdb_pushdown_inner_paged(
             Arc::clone(&schema),
             rx,
             |base_rel| {
-                let c = compile_duckdb_pipeline_paged(
+                let c = compile_duckdb_pipeline_paged_with_aliases(
                     base_rel,
                     &input_cols,
                     &input_types,
                     &array_leaf_cols,
+                    &logical_to_duckdb,
+                    &duckdb_to_logical,
                     stages,
                     now_ms,
                     start_ms,
@@ -6731,7 +6833,12 @@ fn execute_duckdb_pushdown_inner_paged(
                     page_offset,
                 )
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-                compiled_meta = Some((c.output_cols, c.output_array_leaf_cols, c.is_aggregated));
+                compiled_meta = Some((
+                    c.output_cols,
+                    c.output_array_leaf_cols,
+                    c.output_duckdb_to_logical,
+                    c.is_aggregated,
+                ));
                 Ok(c.sql)
             },
             probe_limit,
@@ -6797,8 +6904,8 @@ fn execute_duckdb_pushdown_inner_paged(
     drop(pooled_exec);
     drop(_duck_permit);
 
-    let (compiled_output_cols, output_array_leaf_cols, is_aggregated) =
-        compiled_meta.unwrap_or_else(|| (Vec::new(), HashSet::new(), false));
+    let (compiled_output_cols, output_array_leaf_cols, output_duckdb_to_logical, is_aggregated) =
+        compiled_meta.unwrap_or_else(|| (Vec::new(), HashSet::new(), HashMap::new(), false));
 
     let (final_cols, rows, truncated, bytes_truncated) = if use_two_pass {
         let (wide_final_cols, dropped_orig_cols) =
@@ -6811,6 +6918,7 @@ fn execute_duckdb_pushdown_inner_paged(
             &wide_final_cols,
             &dropped_orig_cols,
             &output_array_leaf_cols,
+            &output_duckdb_to_logical,
             effective_byte_budget,
             cancel,
         )?;
@@ -6831,17 +6939,19 @@ fn execute_duckdb_pushdown_inner_paged(
         let mut out_rows: Vec<Value> = Vec::new();
         let mut row_bytes = 0usize;
         let mut budget_hit = false;
+        let restore_map = (!output_duckdb_to_logical.is_empty()).then_some(&output_duckdb_to_logical);
         for batch in batches {
             if out_rows.len() >= result_limit {
                 break;
             }
-            let (cols_b, rows_b) = arrow_batches_to_json_rows_with_array_leaves_and_drops(
+            let (cols_b, rows_b) = arrow_batches_to_json_rows_with_array_leaves_drops_and_restore(
                 std::slice::from_ref(&batch),
                 result_limit - out_rows.len(),
                 is_raw_output && !is_aggregated,
                 is_timechart,
                 &output_array_leaf_cols,
                 &dropped_cols,
+                restore_map,
             );
             drop(batch);
             if columns.is_empty() {
@@ -6861,7 +6971,7 @@ fn execute_duckdb_pushdown_inner_paged(
             }
         }
         let cols = if columns.is_empty() {
-            compiled_output_cols
+            restore_duckdb_col_names(compiled_output_cols, &output_duckdb_to_logical)
         } else {
             columns
         };
@@ -7940,6 +8050,7 @@ fn execute_single_pass_federated_raw_inner(
                         .map(|s| (*s).clone())
                         .unwrap_or_else(|| ScanColSpec {
                             name: c.clone(),
+                            duckdb_name: c.clone(),
                             dtype: DataType::Utf8,
                             nullable: true,
                             is_array_leaf: false,
@@ -8299,7 +8410,7 @@ fn build_stripe_record_batch_with_row_addr(
             for &r in hits {
                 v.push(encode_row_addr(seg_idx, stripe_idx, r));
             }
-            fields.push(Field::new(spec.name.clone(), DataType::UInt64, false));
+            fields.push(Field::new(spec.duckdb_name.clone(), DataType::UInt64, false));
             arrays.push(Arc::new(UInt64Array::from(v)));
             continue;
         }
@@ -8309,7 +8420,7 @@ fn build_stripe_record_batch_with_row_addr(
                 for &r in hits {
                     v.push(view.resolve_opt_i64(&spec.name, r as usize).unwrap_or(0));
                 }
-                fields.push(Field::new(spec.name.clone(), DataType::Int64, false));
+                fields.push(Field::new(spec.duckdb_name.clone(), DataType::Int64, false));
                 arrays.push(Arc::new(Int64Array::from(v)));
             }
             (DataType::Int64, true) => {
@@ -8317,7 +8428,7 @@ fn build_stripe_record_batch_with_row_addr(
                 for &r in hits {
                     v.push(view.resolve_opt_i64(&spec.name, r as usize));
                 }
-                fields.push(Field::new(spec.name.clone(), DataType::Int64, true));
+                fields.push(Field::new(spec.duckdb_name.clone(), DataType::Int64, true));
                 arrays.push(Arc::new(Int64Array::from(v)));
             }
             (DataType::UInt64, false) => {
@@ -8325,7 +8436,7 @@ fn build_stripe_record_batch_with_row_addr(
                 for &r in hits {
                     v.push(view.resolve_opt_u64(&spec.name, r as usize).unwrap_or(0));
                 }
-                fields.push(Field::new(spec.name.clone(), DataType::UInt64, false));
+                fields.push(Field::new(spec.duckdb_name.clone(), DataType::UInt64, false));
                 arrays.push(Arc::new(UInt64Array::from(v)));
             }
             (DataType::UInt64, true) => {
@@ -8333,7 +8444,7 @@ fn build_stripe_record_batch_with_row_addr(
                 for &r in hits {
                     v.push(view.resolve_opt_u64(&spec.name, r as usize));
                 }
-                fields.push(Field::new(spec.name.clone(), DataType::UInt64, true));
+                fields.push(Field::new(spec.duckdb_name.clone(), DataType::UInt64, true));
                 arrays.push(Arc::new(UInt64Array::from(v)));
             }
             (DataType::Float64, _) => {
@@ -8341,7 +8452,7 @@ fn build_stripe_record_batch_with_row_addr(
                 for &r in hits {
                     v.push(view.resolve_opt_f64(&spec.name, r as usize));
                 }
-                fields.push(Field::new(spec.name.clone(), DataType::Float64, true));
+                fields.push(Field::new(spec.duckdb_name.clone(), DataType::Float64, true));
                 arrays.push(Arc::new(Float64Array::from(v)));
             }
             (DataType::Boolean, _) => {
@@ -8349,7 +8460,7 @@ fn build_stripe_record_batch_with_row_addr(
                 for &r in hits {
                     v.push(view.resolve_opt_bool(&spec.name, r as usize));
                 }
-                fields.push(Field::new(spec.name.clone(), DataType::Boolean, true));
+                fields.push(Field::new(spec.duckdb_name.clone(), DataType::Boolean, true));
                 arrays.push(Arc::new(BooleanArray::from(v)));
             }
             _ => {
@@ -8416,7 +8527,7 @@ fn build_stripe_record_batch_with_row_addr(
                         builder.append_value(cow.as_ref());
                     }
                 }
-                fields.push(Field::new(spec.name.clone(), DataType::Utf8, false));
+                fields.push(Field::new(spec.duckdb_name.clone(), DataType::Utf8, false));
                 arrays.push(Arc::new(builder.finish()));
             }
         }
@@ -8589,7 +8700,7 @@ pub(super) fn build_cold_json_record_batch(
                 ColumnBuffer::Utf8(v)
             }
         };
-        bufs.push((spec.name.clone(), buf));
+        bufs.push((spec.duckdb_name.clone(), buf));
     }
 
     if needs_all_text {
@@ -8643,6 +8754,7 @@ pub(super) struct CompiledDuckDbSql {
     pub(super) sql: String,
     pub(super) output_cols: Vec<String>,
     pub(super) output_array_leaf_cols: HashSet<String>,
+    pub(super) output_duckdb_to_logical: HashMap<String, String>,
     pub(super) is_aggregated: bool,
 }
 
@@ -8688,9 +8800,22 @@ pub(super) struct SqlCompileState {
     /// and `where` stay numeric) and formatted as RFC3339 only in the FINAL projection, matching
     /// the in-memory `compute_rich_aggregation` output (NAN-6140).
     pub(super) epoch_ms_cols: HashSet<String>,
+    /// Mapping from original case-sensitive logical OCSF field name (e.g. `"unmapped.AUID"`) to
+    /// its disambiguated DuckDB column name (`"unmapped.AUID_2"`) when a case-collision occurred.
+    pub(super) logical_to_duckdb: HashMap<String, String>,
+    /// Reverse mapping from disambiguated DuckDB column name (`"unmapped.AUID_2"`) back to the
+    /// original case-sensitive logical OCSF field name (`"unmapped.AUID"`) for JSON output.
+    pub(super) duckdb_to_logical: HashMap<String, String>,
 }
 
 impl SqlCompileState {
+    pub(super) fn logical_name<'a>(&'a self, duckdb_col: &'a str) -> &'a str {
+        self.duckdb_to_logical
+            .get(duckdb_col)
+            .map(String::as_str)
+            .unwrap_or(duckdb_col)
+    }
+
     pub(super) fn resolve_col(&self, field: &str) -> String {
         let trimmed = field.trim();
         if self.time_bucket_aliases.contains(trimmed) && self.has_col("_time_bucket_ms") {
@@ -8701,10 +8826,39 @@ impl SqlCompileState {
         {
             return trimmed.to_string();
         }
+        if let Some(mapped) = self.logical_to_duckdb.get(trimmed) {
+            if self.cur_cols.iter().any(|c| c == mapped) {
+                return mapped.clone();
+            }
+        }
         if let Some(alias) = self.agg_alias_by_call.get(trimmed) {
             return alias.clone();
         }
         map_udm_to_ocsf_field_for_class(trimmed, self.class_uid_hint).into_owned()
+    }
+
+    pub(super) fn resolve_filter_candidates(&self, field: &str) -> Vec<String> {
+        let trimmed = field.trim();
+        if self.derived_fields.contains(trimmed) || self.has_col(trimmed) {
+            return vec![trimmed.to_string()];
+        }
+        if let Some(mapped) = self.logical_to_duckdb.get(trimmed) {
+            if self.has_col(mapped) {
+                return vec![mapped.clone()];
+            }
+        }
+        udm_filter_candidate_fields(trimmed, self.class_uid_hint)
+            .into_iter()
+            .map(|c| {
+                let s = c.into_owned();
+                if let Some(mapped) = self.logical_to_duckdb.get(&s) {
+                    if self.has_col(mapped) {
+                        return mapped.clone();
+                    }
+                }
+                s
+            })
+            .collect()
     }
 
     pub(super) fn resolve_sort_col(&self, field: &str) -> String {
@@ -8854,6 +9008,43 @@ fn compile_duckdb_pipeline_paged(
     late_mat_narrow_output: bool,
     page_offset: usize,
 ) -> Result<CompiledDuckDbSql, String> {
+    let empty_l2d = HashMap::new();
+    let empty_d2l = HashMap::new();
+    compile_duckdb_pipeline_paged_with_aliases(
+        base_rel,
+        input_cols,
+        input_types,
+        input_array_leaf_cols,
+        &empty_l2d,
+        &empty_d2l,
+        stages,
+        now_ms,
+        start_ms,
+        end_ms,
+        class_uid_hint,
+        outer_limit,
+        late_mat_narrow_output,
+        page_offset,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_duckdb_pipeline_paged_with_aliases(
+    base_rel: &str,
+    input_cols: &[String],
+    input_types: &HashMap<String, DataType>,
+    input_array_leaf_cols: &HashSet<String>,
+    logical_to_duckdb: &HashMap<String, String>,
+    duckdb_to_logical: &HashMap<String, String>,
+    stages: &[Command],
+    now_ms: i64,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    class_uid_hint: Option<u32>,
+    outer_limit: Option<usize>,
+    late_mat_narrow_output: bool,
+    page_offset: usize,
+) -> Result<CompiledDuckDbSql, String> {
     let cur_types: HashMap<String, SqlValType> = input_types
         .iter()
         .map(|(k, dt)| (k.clone(), dtype_to_sql_val_type(dt)))
@@ -8882,6 +9073,8 @@ fn compile_duckdb_pipeline_paged(
         agg_alias_by_call: HashMap::new(),
         time_bucket_aliases: HashSet::new(),
         epoch_ms_cols: HashSet::new(),
+        logical_to_duckdb: logical_to_duckdb.clone(),
+        duckdb_to_logical: duckdb_to_logical.clone(),
     };
 
     if page_offset > 0 && !matches!(stages.last(), Some(Command::Sort { .. } | Command::Head { .. })) {
@@ -8908,6 +9101,7 @@ fn compile_duckdb_pipeline_paged(
             sql: format!("SELECT {proj} FROM {base_rel}"),
             output_cols: visible,
             output_array_leaf_cols: st.array_leaf_cols,
+            output_duckdb_to_logical: st.duckdb_to_logical,
             is_aggregated: false,
         });
     }
@@ -9014,6 +9208,7 @@ fn compile_duckdb_pipeline_paged(
         } else {
             st.array_leaf_cols
         },
+        output_duckdb_to_logical: st.duckdb_to_logical,
         is_aggregated,
     })
 }
@@ -9182,14 +9377,47 @@ where
                             .map(|c| (c.clone(), quote_ident(c)))
                             .collect();
                         let (expr_sql, out_ty) = eval_expr_to_duckdb_sql(st, &a.expression)?;
-                        let alias_expr = format!("{expr_sql} AS {}", quote_ident(&a.field));
-                        if let Some(slot) = proj.iter_mut().find(|(n, _)| n == &a.field) {
+                        let target_col = if let Some(mapped) = st.logical_to_duckdb.get(&a.field) {
+                            if st.cur_cols.iter().any(|c| c == mapped) {
+                                mapped.clone()
+                            } else {
+                                a.field.clone()
+                            }
+                        } else if !st.cur_cols.iter().any(|c| c == &a.field)
+                            && st
+                                .cur_cols
+                                .iter()
+                                .any(|c| c.eq_ignore_ascii_case(&a.field))
+                        {
+                            let used_lower: HashSet<String> = st
+                                .cur_cols
+                                .iter()
+                                .map(|c| c.to_ascii_lowercase())
+                                .collect();
+                            let mut suffix = 2usize;
+                            let disambig = loop {
+                                let cand = format!("{}_{suffix}", a.field);
+                                if !used_lower.contains(&cand.to_ascii_lowercase()) {
+                                    break cand;
+                                }
+                                suffix += 1;
+                            };
+                            st.logical_to_duckdb
+                                .insert(a.field.clone(), disambig.clone());
+                            st.duckdb_to_logical
+                                .insert(disambig.clone(), a.field.clone());
+                            disambig
+                        } else {
+                            a.field.clone()
+                        };
+                        let alias_expr = format!("{expr_sql} AS {}", quote_ident(&target_col));
+                        if let Some(slot) = proj.iter_mut().find(|(n, _)| n == &target_col) {
                             slot.1 = alias_expr;
                         } else {
-                            proj.push((a.field.clone(), alias_expr));
-                            st.cur_cols.push(a.field.clone());
+                            proj.push((target_col.clone(), alias_expr));
+                            st.cur_cols.push(target_col.clone());
                         }
-                        st.cur_types.insert(a.field.clone(), out_ty);
+                        st.cur_types.insert(target_col.clone(), out_ty);
                         let is_alias_of_array_leaf = match &a.expression {
                             EvalExpression::Field(src_f) => {
                                 let src_col = st.resolve_col(src_f);
@@ -9198,12 +9426,12 @@ where
                             _ => false,
                         };
                         if is_alias_of_array_leaf {
-                            st.array_leaf_cols.insert(a.field.clone());
+                            st.array_leaf_cols.insert(target_col.clone());
                         } else {
-                            st.array_leaf_cols.remove(&a.field);
+                            st.array_leaf_cols.remove(&target_col);
                         }
-                        st.derived_fields.insert(a.field.clone());
-                        st.epoch_ms_cols.remove(&a.field);
+                        st.derived_fields.insert(target_col.clone());
+                        st.epoch_ms_cols.remove(&target_col);
                         let cols_sql: Vec<String> = proj.into_iter().map(|(_, s)| s).collect();
                         let step_body = format!("SELECT {} FROM {prev_rel}", cols_sql.join(", "));
                         if a_i + 1 < assignments.len() {
@@ -9401,17 +9629,85 @@ where
                 }
             }
             Command::Rename { mappings } => {
+                let resolved_pairs: Vec<(String, &str)> = mappings
+                    .iter()
+                    .map(|m| (st.resolve_col(&m.from), m.to.as_str()))
+                    .collect();
+                let renamed_froms: HashSet<&str> =
+                    resolved_pairs.iter().map(|(f, _)| f.as_str()).collect();
+                let exact_targets: HashSet<&str> =
+                    resolved_pairs.iter().map(|(_, t)| *t).collect();
+                let mut used_lower: HashSet<String> = st
+                    .cur_cols
+                    .iter()
+                    .filter(|c| {
+                        !renamed_froms.contains(c.as_str())
+                            && !exact_targets.contains(c.as_str())
+                            && !exact_targets.contains(st.logical_name(c))
+                    })
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
                 let mut rename_map: BTreeMap<String, String> = BTreeMap::new();
                 let mut overwritten: BTreeSet<String> = BTreeSet::new();
-                for m in mappings {
-                    let from = st.resolve_col(&m.from);
-                    if from != m.to {
-                        overwritten.insert(m.to.clone());
+                for (from, raw_to) in resolved_pairs {
+                    let resolved_to = if let Some(mapped) = st.logical_to_duckdb.get(raw_to) {
+                        if st.has_col(mapped) {
+                            let m = mapped.clone();
+                            used_lower.insert(m.to_ascii_lowercase());
+                            m
+                        } else if used_lower.insert(raw_to.to_ascii_lowercase()) {
+                            raw_to.to_string()
+                        } else {
+                            let mut suffix = 2usize;
+                            let cand = loop {
+                                let c = format!("{raw_to}_{suffix}");
+                                if used_lower.insert(c.to_ascii_lowercase()) {
+                                    break c;
+                                }
+                                suffix += 1;
+                            };
+                            st.logical_to_duckdb
+                                .insert(raw_to.to_string(), cand.clone());
+                            st.duckdb_to_logical
+                                .insert(cand.clone(), raw_to.to_string());
+                            cand
+                        }
+                    } else if st.has_col(raw_to) || used_lower.insert(raw_to.to_ascii_lowercase()) {
+                        used_lower.insert(raw_to.to_ascii_lowercase());
+                        raw_to.to_string()
+                    } else {
+                        let mut suffix = 2usize;
+                        let cand = loop {
+                            let c = format!("{raw_to}_{suffix}");
+                            if used_lower.insert(c.to_ascii_lowercase()) {
+                                break c;
+                            }
+                            suffix += 1;
+                        };
+                        st.logical_to_duckdb
+                            .insert(raw_to.to_string(), cand.clone());
+                        st.duckdb_to_logical
+                            .insert(cand.clone(), raw_to.to_string());
+                        cand
+                    };
+                    if from != resolved_to {
+                        overwritten.insert(resolved_to.clone());
+                        if st.has_col(&from) {
+                            if let Some(old_log) = st.duckdb_to_logical.remove(&from) {
+                                if st
+                                    .logical_to_duckdb
+                                    .get(&old_log)
+                                    .is_some_and(|v| v == &from)
+                                {
+                                    st.logical_to_duckdb.remove(&old_log);
+                                }
+                            }
+                        }
                     }
-                    rename_map.insert(from, m.to.clone());
-                    // Register `m.to` as derived unconditionally (even when `m.from` is absent
-                    // from `st.cur_cols`) so downstream stages never remap `m.to` to `unmapped.<to>`.
-                    st.derived_fields.insert(m.to.clone());
+                    rename_map.insert(from, resolved_to.clone());
+                    // Register `resolved_to` as derived unconditionally (even when `m.from` is absent
+                    // from `st.cur_cols`) so downstream stages never remap it to `unmapped.<to>`.
+                    st.derived_fields.insert(resolved_to);
                 }
                 let mut entries: Vec<(String, String)> = Vec::new();
                 let mut next_types = HashMap::new();
@@ -9479,12 +9775,38 @@ where
                 let mut next_types = HashMap::new();
                 let mut next_array_leaves = HashSet::new();
                 let mut next_epoch = HashSet::new();
+                let mut used_out_lower: HashSet<String> = HashSet::with_capacity(fields.len());
+                let mut exact_out_seen: HashSet<String> = HashSet::with_capacity(fields.len());
                 for tf in fields {
                     if tf.name == "*" {
                         continue;
                     }
                     let src = st.resolve_col(&tf.name);
-                    let out_name = tf.alias.clone().unwrap_or_else(|| src.clone());
+                    let desired_out = tf.alias.clone().unwrap_or_else(|| src.clone());
+                    let out_name = if used_out_lower.insert(desired_out.to_ascii_lowercase()) {
+                        desired_out.clone()
+                    } else {
+                        let mut suffix = 2usize;
+                        let cand = loop {
+                            let c = format!("{desired_out}_{suffix}");
+                            if used_out_lower.insert(c.to_ascii_lowercase()) {
+                                break c;
+                            }
+                            suffix += 1;
+                        };
+                        if !exact_out_seen.contains(&desired_out) {
+                            let logical_lbl = if tf.alias.is_some() {
+                                desired_out.clone()
+                            } else {
+                                st.logical_name(&src).to_string()
+                            };
+                            st.logical_to_duckdb
+                                .insert(logical_lbl.clone(), cand.clone());
+                            st.duckdb_to_logical.insert(cand.clone(), logical_lbl);
+                        }
+                        cand
+                    };
+                    exact_out_seen.insert(desired_out);
                     let expr = if out_name != src
                         || !st.has_col(&src)
                         || st.should_coalesce_action_with_activity_name(&src)
@@ -9523,33 +9845,76 @@ where
             }
             Command::Fields { fields, keep } => {
                 let resolved: Vec<String> = fields.iter().map(|f| st.resolve_col(f)).collect();
-                let mut next_cols: Vec<String> = if *keep {
-                    resolved.clone()
+                let (mut next_cols, mut proj): (Vec<String>, Vec<String>) = if *keep {
+                    let mut used_out_lower: HashSet<String> =
+                        HashSet::with_capacity(resolved.len());
+                    let mut exact_seen: HashSet<String> = HashSet::with_capacity(resolved.len());
+                    let mut cols_acc = Vec::with_capacity(resolved.len());
+                    let mut proj_acc = Vec::with_capacity(resolved.len());
+                    for src in resolved {
+                        let out_c = if used_out_lower.insert(src.to_ascii_lowercase()) {
+                            src.clone()
+                        } else {
+                            let mut suffix = 2usize;
+                            let cand = loop {
+                                let c = format!("{src}_{suffix}");
+                                if used_out_lower.insert(c.to_ascii_lowercase()) {
+                                    break c;
+                                }
+                                suffix += 1;
+                            };
+                            if !exact_seen.contains(&src) {
+                                let logical_lbl = st.logical_name(&src).to_string();
+                                st.logical_to_duckdb
+                                    .insert(logical_lbl.clone(), cand.clone());
+                                st.duckdb_to_logical.insert(cand.clone(), logical_lbl);
+                            }
+                            cand
+                        };
+                        exact_seen.insert(src.clone());
+                        let expr = if st.should_coalesce_action_with_activity_name(&src) {
+                            format!("{} AS {}", st.col_ref_sql(&src), quote_ident(&out_c))
+                        } else if st.has_col(&src) {
+                            if out_c == src {
+                                quote_ident(&src)
+                            } else {
+                                format!("{} AS {}", quote_ident(&src), quote_ident(&out_c))
+                            }
+                        } else {
+                            format!("'' AS {}", quote_ident(&out_c))
+                        };
+                        cols_acc.push(out_c);
+                        proj_acc.push(expr);
+                    }
+                    (cols_acc, proj_acc)
                 } else {
                     let drop_set: BTreeSet<&str> = resolved.iter().map(String::as_str).collect();
-                    st.cur_cols
+                    let cols_acc: Vec<String> = st
+                        .cur_cols
                         .iter()
                         .filter(|c| !drop_set.contains(c.as_str()))
                         .cloned()
-                        .collect()
+                        .collect();
+                    let proj_acc: Vec<String> = cols_acc
+                        .iter()
+                        .map(|c| {
+                            if st.should_coalesce_action_with_activity_name(c) {
+                                format!("{} AS {}", st.col_ref_sql(c), quote_ident(c))
+                            } else if st.has_col(c) {
+                                quote_ident(c)
+                            } else {
+                                format!("'' AS {}", quote_ident(c))
+                            }
+                        })
+                        .collect();
+                    (cols_acc, proj_acc)
                 };
                 if st.has_col("__nano_left_ord")
                     && !next_cols.iter().any(|c| c == "__nano_left_ord")
                 {
                     next_cols.push("__nano_left_ord".to_string());
+                    proj.push(quote_ident("__nano_left_ord"));
                 }
-                let proj: Vec<String> = next_cols
-                    .iter()
-                    .map(|c| {
-                        if st.should_coalesce_action_with_activity_name(c) {
-                            format!("{} AS {}", st.col_ref_sql(c), quote_ident(c))
-                        } else if st.has_col(c) {
-                            quote_ident(c)
-                        } else {
-                            format!("'' AS {}", quote_ident(c))
-                        }
-                    })
-                    .collect();
                 st.cur_cols = next_cols;
                 format!("SELECT {} FROM {prev_rel}", proj.join(", "))
             }
@@ -9564,11 +9929,12 @@ where
                     .as_deref()
                     .map(|f| st.resolve_col(f))
                     .unwrap_or_else(|| "event_time_ms".to_string());
-                let out_col = alias.clone().unwrap_or_else(|| "time_bucket".to_string());
+                let logical_out = alias.clone().unwrap_or_else(|| "time_bucket".to_string());
                 let expr = format!(
                     "(CAST(FLOOR(CAST({} AS DOUBLE) / {span_ms}.0) AS BIGINT) * {span_ms})",
                     st.col_as_opt_double_sql(&src)
                 );
+                let out_col = resolve_or_alloc_cur_target_col(st, &logical_out);
                 let mut proj: Vec<(String, String)> = st
                     .cur_cols
                     .iter()
@@ -10359,6 +10725,50 @@ fn register_stats_agg_metadata(
     }
 }
 
+fn alloc_duckdb_out_alias(logical: &str, used_lower: &mut HashSet<String>) -> String {
+    if used_lower.insert(logical.to_ascii_lowercase()) {
+        return logical.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let cand = format!("{logical}_{suffix}");
+        if used_lower.insert(cand.to_ascii_lowercase()) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
+fn resolve_or_alloc_cur_target_col(st: &mut SqlCompileState, logical_target: &str) -> String {
+    if let Some(mapped) = st.logical_to_duckdb.get(logical_target) {
+        if st.cur_cols.iter().any(|c| c == mapped) {
+            return mapped.clone();
+        }
+    }
+    if st.cur_cols.iter().any(|c| c == logical_target) {
+        return logical_target.to_string();
+    }
+    if st
+        .cur_cols
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(logical_target))
+    {
+        let mut used_lower: HashSet<String> = st
+            .cur_cols
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let disambig = alloc_duckdb_out_alias(logical_target, &mut used_lower);
+        st.logical_to_duckdb
+            .insert(logical_target.to_string(), disambig.clone());
+        st.duckdb_to_logical
+            .insert(disambig.clone(), logical_target.to_string());
+        disambig
+    } else {
+        logical_target.to_string()
+    }
+}
+
 fn compile_stats_cte(
     st: &mut SqlCompileState,
     prev_rel: &str,
@@ -10375,6 +10785,9 @@ fn compile_stats_cte(
 
     let mut group_specs: Vec<(String, String)> = Vec::new();
     let mut seen_gb: HashSet<String> = HashSet::new();
+    let mut used_out_lower: HashSet<String> = HashSet::new();
+    let mut next_l2d: HashMap<String, String> = HashMap::new();
+    let mut next_d2l: HashMap<String, String> = HashMap::new();
     let mut proj = Vec::new();
     let mut group_exprs = Vec::new();
     let mut order_by = Vec::new();
@@ -10388,7 +10801,12 @@ fn compile_stats_cte(
             if !seen_gb.insert(resolved.clone()) {
                 continue;
             }
-            let out_name = resolved.clone();
+            let logical_lbl = st.logical_name(&resolved).to_string();
+            let out_name = alloc_duckdb_out_alias(&resolved, &mut used_out_lower);
+            if out_name != logical_lbl {
+                next_l2d.insert(logical_lbl.clone(), out_name.clone());
+                next_d2l.insert(out_name.clone(), logical_lbl);
+            }
             let q = quote_ident(&out_name);
             if st.should_coalesce_action_with_activity_name(&resolved) {
                 let expr = st.col_ref_sql(&resolved);
@@ -10397,10 +10815,15 @@ fn compile_stats_cte(
                 order_by.push(format!("{q} ASC NULLS LAST"));
                 group_specs.push((out_name.clone(), expr));
             } else if st.has_col(&resolved) {
-                proj.push(q.clone());
-                group_exprs.push(q.clone());
+                let src_q = quote_ident(&resolved);
+                if out_name == resolved {
+                    proj.push(src_q.clone());
+                } else {
+                    proj.push(format!("{src_q} AS {q}"));
+                }
+                group_exprs.push(src_q.clone());
                 order_by.push(format!("{q} ASC NULLS LAST"));
-                group_specs.push((out_name.clone(), q));
+                group_specs.push((out_name.clone(), src_q));
             } else {
                 proj.push(format!("'' AS {q}"));
                 group_exprs.push(q.clone());
@@ -10413,6 +10836,19 @@ fn compile_stats_cte(
             next_cols.push(out_name.clone());
             next_types.insert(out_name.clone(), st.col_type(&resolved));
             st.derived_fields.insert(out_name);
+        }
+    }
+
+    // Disambiguate aggregation output aliases case-insensitively against BOTH group-by keys
+    // and earlier aggregation aliases (e.g. `| stats count as AUID by auid`) while preserving
+    // logical restoration via `next_d2l`!
+    for agg in &mut disambig {
+        let logical_alias = agg.output_alias();
+        let duck_alias = alloc_duckdb_out_alias(&logical_alias, &mut used_out_lower);
+        if duck_alias != logical_alias {
+            agg.alias = Some(duck_alias.clone());
+            next_l2d.insert(logical_alias.clone(), duck_alias.clone());
+            next_d2l.insert(duck_alias, logical_alias);
         }
     }
 
@@ -10493,6 +10929,8 @@ fn compile_stats_cte(
     st.cur_cols = next_cols;
     st.cur_types = next_types;
     st.epoch_ms_cols = next_epoch;
+    st.logical_to_duckdb = next_l2d;
+    st.duckdb_to_logical = next_d2l;
 
     Ok(sql)
 }
@@ -10507,11 +10945,16 @@ fn compile_timechart_cte(
     let mut disambig = aggregations.to_vec();
     Aggregation::disambiguate_default_aliases(&mut disambig);
 
+    let ts_col = st.resolve_col("event_time_ms");
     let bucket_expr = format!(
-        "(CAST(FLOOR(CAST(\"event_time_ms\" AS DOUBLE) / {span_ms}.0) AS BIGINT) * {span_ms})"
+        "(CAST(FLOOR(CAST({} AS DOUBLE) / {span_ms}.0) AS BIGINT) * {span_ms})",
+        quote_ident(&ts_col)
     );
     let mut group_specs = vec![("_time_bucket_ms".to_string(), bucket_expr.clone())];
     let mut seen_gb: HashSet<String> = HashSet::from(["_time_bucket_ms".to_string()]);
+    let mut used_out_lower: HashSet<String> = HashSet::from(["_time_bucket_ms".to_string()]);
+    let mut next_l2d: HashMap<String, String> = HashMap::new();
+    let mut next_d2l: HashMap<String, String> = HashMap::new();
     let mut proj = vec![format!("{bucket_expr} AS \"_time_bucket_ms\"")];
     let mut group_by = vec![bucket_expr];
     let mut order_by = vec!["\"_time_bucket_ms\" ASC".to_string()];
@@ -10529,26 +10972,47 @@ fn compile_timechart_cte(
         if !seen_gb.insert(resolved.clone()) {
             continue;
         }
-        let q = quote_ident(&resolved);
+        let logical_lbl = st.logical_name(&resolved).to_string();
+        let out_name = alloc_duckdb_out_alias(&resolved, &mut used_out_lower);
+        if out_name != logical_lbl {
+            next_l2d.insert(logical_lbl.clone(), out_name.clone());
+            next_d2l.insert(out_name.clone(), logical_lbl);
+        }
+        let q = quote_ident(&out_name);
         if st.should_coalesce_action_with_activity_name(&resolved) {
             let expr = st.col_ref_sql(&resolved);
             proj.push(format!("{expr} AS {q}"));
             group_by.push(expr.clone());
             order_by.push(format!("{q} ASC NULLS LAST"));
-            group_specs.push((resolved.clone(), expr));
+            group_specs.push((out_name.clone(), expr));
         } else if st.has_col(&resolved) {
-            proj.push(q.clone());
-            group_by.push(q.clone());
+            let src_q = quote_ident(&resolved);
+            if out_name == resolved {
+                proj.push(src_q.clone());
+            } else {
+                proj.push(format!("{src_q} AS {q}"));
+            }
+            group_by.push(src_q.clone());
             order_by.push(format!("{q} ASC NULLS LAST"));
-            group_specs.push((resolved.clone(), q));
+            group_specs.push((out_name.clone(), src_q));
         } else {
             proj.push(format!("'' AS {q}"));
             group_by.push("''".to_string());
-            group_specs.push((resolved.clone(), "''".to_string()));
+            group_specs.push((out_name.clone(), "''".to_string()));
         }
-        next_cols.push(resolved.clone());
-        next_types.insert(resolved.clone(), st.col_type(&resolved));
-        st.derived_fields.insert(resolved);
+        next_cols.push(out_name.clone());
+        next_types.insert(out_name.clone(), st.col_type(&resolved));
+        st.derived_fields.insert(out_name);
+    }
+
+    for agg in &mut disambig {
+        let logical_alias = agg.output_alias();
+        let duck_alias = alloc_duckdb_out_alias(&logical_alias, &mut used_out_lower);
+        if duck_alias != logical_alias {
+            agg.alias = Some(duck_alias.clone());
+            next_l2d.insert(logical_alias.clone(), duck_alias.clone());
+            next_d2l.insert(duck_alias, logical_alias);
+        }
     }
 
     let spillable_opt = try_compile_spillable_pushdown_group_sql(
@@ -10620,6 +11084,8 @@ fn compile_timechart_cte(
 
     st.cur_cols = next_cols;
     st.cur_types = next_types;
+    st.logical_to_duckdb = next_l2d;
+    st.duckdb_to_logical = next_d2l;
 
     Ok(sql)
 }
@@ -10758,23 +11224,29 @@ fn compile_eventstats_cte(
         } else {
             format!(" OVER (PARTITION BY {})", partition_exprs.join(", "))
         };
+        // Pre-compile window expressions BEFORE updating output alias mappings so input column
+        // references in later aggs still resolve against `prev_rel`!
+        let mut compiled_wins = Vec::with_capacity(disambig.len());
+        for agg in &disambig {
+            let (win_sql, out_ty) = compile_window_agg_sql(st, agg, &over_clause)?;
+            compiled_wins.push((agg.output_alias(), win_sql, out_ty));
+        }
         let mut proj: Vec<(String, String)> = st
             .cur_cols
             .iter()
             .map(|c| (c.clone(), quote_ident(c)))
             .collect();
-        for agg in &disambig {
-            let alias = agg.output_alias();
-            let (win_sql, out_ty) = compile_window_agg_sql(st, agg, &over_clause)?;
-            let item = format!("{win_sql} AS {}", quote_ident(&alias));
-            if let Some(slot) = proj.iter_mut().find(|(n, _)| n == &alias) {
+        for (logical_alias, win_sql, out_ty) in compiled_wins {
+            let target_col = resolve_or_alloc_cur_target_col(st, &logical_alias);
+            let item = format!("{win_sql} AS {}", quote_ident(&target_col));
+            if let Some(slot) = proj.iter_mut().find(|(n, _)| n == &target_col) {
                 slot.1 = item;
             } else {
-                proj.push((alias.clone(), item));
-                st.cur_cols.push(alias.clone());
+                proj.push((target_col.clone(), item));
+                st.cur_cols.push(target_col.clone());
             }
-            st.cur_types.insert(alias.clone(), out_ty);
-            st.derived_fields.insert(alias);
+            st.cur_types.insert(target_col.clone(), out_ty);
+            st.derived_fields.insert(target_col);
         }
         let cols_sql: Vec<String> = proj.into_iter().map(|(_, s)| s).collect();
         return Ok(format!("SELECT {} FROM {prev_rel}", cols_sql.join(", ")));
@@ -10883,15 +11355,16 @@ fn compile_eventstats_cte(
     for ((ai, target_alias), out_ty) in target_aliases.iter().enumerate().zip(out_types.into_iter())
     {
         let internal_q = quote_ident(&format!("{ev_pfx}evagg_{ai}"));
-        let out_expr = format!("r.{internal_q} AS {}", quote_ident(target_alias));
-        if let Some(pos) = st.cur_cols.iter().position(|c| c == target_alias) {
+        let target_col = resolve_or_alloc_cur_target_col(st, target_alias);
+        let out_expr = format!("r.{internal_q} AS {}", quote_ident(&target_col));
+        if let Some(pos) = st.cur_cols.iter().position(|c| c == &target_col) {
             join_select[pos] = out_expr;
         } else {
             join_select.push(out_expr);
-            st.cur_cols.push(target_alias.clone());
+            st.cur_cols.push(target_col.clone());
         }
-        st.cur_types.insert(target_alias.clone(), out_ty);
-        st.derived_fields.insert(target_alias.clone());
+        st.cur_types.insert(target_col.clone(), out_ty);
+        st.derived_fields.insert(target_col);
     }
     extra_ctes.push(format!("{agg_cte_q} AS ({agg_body})"));
 
@@ -10926,53 +11399,82 @@ fn compile_top_rare_cte(
     show_percent: bool,
     is_rare: bool,
 ) -> String {
-    let mut fields = Vec::with_capacity(1 + by_fields.len());
-    fields.push(st.resolve_col(field));
+    let mut raw_fields = Vec::with_capacity(1 + by_fields.len());
+    raw_fields.push(st.resolve_col(field));
     for bf in by_fields {
-        fields.push(st.resolve_col(bf));
+        let r = st.resolve_col(bf);
+        if !raw_fields.iter().any(|seen| seen == &r) {
+            raw_fields.push(r);
+        }
     }
-    let f_idents: Vec<String> = fields.iter().map(|f| quote_ident(f)).collect();
+    let mut used_out_lower: HashSet<String> = HashSet::with_capacity(raw_fields.len() + 2);
+    let mut next_l2d: HashMap<String, String> = HashMap::new();
+    let mut next_d2l: HashMap<String, String> = HashMap::new();
+    let mut out_fields: Vec<String> = Vec::with_capacity(raw_fields.len());
+    let mut inner_proj: Vec<String> = Vec::with_capacity(raw_fields.len());
+    let mut inner_gb: Vec<String> = Vec::with_capacity(raw_fields.len());
+    let mut next_types = HashMap::new();
+
+    for f in &raw_fields {
+        let logical_lbl = st.logical_name(f).to_string();
+        let out_name = alloc_duckdb_out_alias(f, &mut used_out_lower);
+        if out_name != logical_lbl {
+            next_l2d.insert(logical_lbl.clone(), out_name.clone());
+            next_d2l.insert(out_name.clone(), logical_lbl);
+        }
+        let out_q = quote_ident(&out_name);
+        if st.should_coalesce_action_with_activity_name(f) || !st.has_col(f) {
+            inner_proj.push(format!("{} AS {out_q}", st.col_ref_sql(f)));
+        } else if out_name == *f {
+            inner_proj.push(out_q);
+        } else {
+            inner_proj.push(format!("{} AS {out_q}", quote_ident(f)));
+        }
+        inner_gb.push(st.col_ref_sql(f));
+        next_types.insert(out_name.clone(), st.col_type(f));
+        st.derived_fields.insert(out_name.clone());
+        out_fields.push(out_name);
+    }
+
+    let count_out = alloc_duckdb_out_alias("count", &mut used_out_lower);
+    if count_out != "count" {
+        next_l2d.insert("count".to_string(), count_out.clone());
+        next_d2l.insert(count_out.clone(), "count".to_string());
+    }
+    let count_q = quote_ident(&count_out);
+    let f_idents: Vec<String> = out_fields.iter().map(|f| quote_ident(f)).collect();
     let f_list = f_idents.join(", ");
-    let inner_proj: Vec<String> = fields
-        .iter()
-        .map(|f| {
-            let q = quote_ident(f);
-            if st.should_coalesce_action_with_activity_name(f) || !st.has_col(f) {
-                format!("{} AS {q}", st.col_ref_sql(f))
-            } else {
-                q
-            }
-        })
-        .collect();
-    let inner_gb: Vec<String> = fields.iter().map(|f| st.col_ref_sql(f)).collect();
     let dir = if is_rare { "ASC" } else { "DESC" };
-    let mut order_by = vec![format!("\"count\" {dir}")];
+    let mut order_by = vec![format!("{count_q} {dir}")];
     for fi in &f_idents {
         order_by.push(format!("{fi} ASC NULLS LAST"));
     }
-    let mut next_cols = fields.clone();
-    next_cols.push("count".to_string());
-    let mut next_types = HashMap::new();
-    for f in &fields {
-        next_types.insert(f.clone(), st.col_type(f));
-        st.derived_fields.insert(f.clone());
-    }
-    next_types.insert("count".to_string(), SqlValType::Int);
-    st.derived_fields.insert("count".to_string());
+    let mut next_cols = out_fields;
+    next_cols.push(count_out.clone());
+    next_types.insert(count_out.clone(), SqlValType::Int);
+    st.derived_fields.insert(count_out);
 
     let outer_proj = if show_percent {
-        next_cols.push("percent".to_string());
-        next_types.insert("percent".to_string(), SqlValType::Float);
-        st.derived_fields.insert("percent".to_string());
+        let pct_out = alloc_duckdb_out_alias("percent", &mut used_out_lower);
+        if pct_out != "percent" {
+            next_l2d.insert("percent".to_string(), pct_out.clone());
+            next_d2l.insert(pct_out.clone(), "percent".to_string());
+        }
+        let pct_q = quote_ident(&pct_out);
+        next_cols.push(pct_out.clone());
+        next_types.insert(pct_out.clone(), SqlValType::Float);
+        st.derived_fields.insert(pct_out);
         format!(
-            "{f_list}, \"__tr_cnt\" AS \"count\", \
-             (CAST(\"__tr_cnt\" AS DOUBLE) * 100.0 / NULLIF(CAST(SUM(\"__tr_cnt\") OVER () AS DOUBLE), 0.0)) AS \"percent\""
+            "{f_list}, \"__tr_cnt\" AS {count_q}, \
+             (CAST(\"__tr_cnt\" AS DOUBLE) * 100.0 / NULLIF(CAST(SUM(\"__tr_cnt\") OVER () AS DOUBLE), 0.0)) AS {pct_q}"
         )
     } else {
-        format!("{f_list}, \"__tr_cnt\" AS \"count\"")
+        format!("{f_list}, \"__tr_cnt\" AS {count_q}")
     };
     st.cur_cols = next_cols;
     st.cur_types = next_types;
+    st.logical_to_duckdb = next_l2d;
+    st.duckdb_to_logical = next_d2l;
 
     format!(
         "SELECT {outer_proj} FROM \
@@ -11436,16 +11938,7 @@ where
                     }
                 }
             }
-            let candidates = if st.derived_fields.contains(field.trim())
-                || st.has_col(field.trim())
-            {
-                vec![field.trim().to_string()]
-            } else {
-                udm_filter_candidate_fields(field, st.class_uid_hint)
-                    .into_iter()
-                    .map(|c| c.into_owned())
-                    .collect()
-            };
+            let candidates = st.resolve_filter_candidates(field);
             let is_neg = matches!(
                 op,
                 Comparator::Ne
@@ -11518,16 +12011,7 @@ where
                     });
                 }
             }
-            let candidates = if st.derived_fields.contains(field.trim())
-                || st.has_col(field.trim())
-            {
-                vec![field.trim().to_string()]
-            } else {
-                udm_filter_candidate_fields(field, st.class_uid_hint)
-                    .into_iter()
-                    .map(|c| c.into_owned())
-                    .collect()
-            };
+            let candidates = st.resolve_filter_candidates(field);
             let raw_vals: Vec<String> = values.iter().map(core_value_to_str).collect();
             let mut branches: Vec<String> = Vec::new();
             for c in &candidates {
@@ -13243,11 +13727,35 @@ fn arrow_batches_to_json_rows_with_array_leaves_and_drops(
     array_leaf_cols: &HashSet<String>,
     dropped_cols: &HashSet<String>,
 ) -> (Vec<String>, Vec<Value>) {
+    arrow_batches_to_json_rows_with_array_leaves_drops_and_restore(
+        batches,
+        max_rows,
+        is_raw_events,
+        is_timechart,
+        array_leaf_cols,
+        dropped_cols,
+        None,
+    )
+}
+
+fn arrow_batches_to_json_rows_with_array_leaves_drops_and_restore(
+    batches: &[RecordBatch],
+    max_rows: usize,
+    is_raw_events: bool,
+    is_timechart: bool,
+    array_leaf_cols: &HashSet<String>,
+    dropped_cols: &HashSet<String>,
+    duckdb_to_logical: Option<&HashMap<String, String>>,
+) -> (Vec<String>, Vec<Value>) {
     let Some(first) = batches.first() else {
         return (Vec::new(), Vec::new());
     };
     let schema = first.schema();
-    let col_names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    let raw_col_names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    let col_names: Vec<String> = match duckdb_to_logical {
+        Some(map) if !map.is_empty() => restore_duckdb_col_names(raw_col_names.clone(), map),
+        _ => raw_col_names.clone(),
+    };
     let present_non_internal: HashSet<&str> = col_names
         .iter()
         .map(String::as_str)
@@ -13274,9 +13782,10 @@ fn arrow_batches_to_json_rows_with_array_leaves_and_drops(
 
                 for c in 0..num_cols {
                     let name = &col_names[c];
+                    let raw_name = &raw_col_names[c];
                     let val = decode_array_leaf_json_value(
                         arrow_cell_to_json(batch.column(c).as_ref(), r),
-                        array_leaf_cols.contains(name),
+                        array_leaf_cols.contains(raw_name) || array_leaf_cols.contains(name),
                     );
                     if name == "_id" {
                         if let Value::String(ref s) = val {
@@ -13357,12 +13866,13 @@ fn arrow_batches_to_json_rows_with_array_leaves_and_drops(
                 let mut bucket_ms: Option<i64> = None;
                 for c in 0..num_cols {
                     let name = &col_names[c];
+                    let raw_name = &raw_col_names[c];
                     if name.starts_with("__nano_pred_") {
                         continue;
                     }
                     let val = decode_array_leaf_json_value(
                         arrow_cell_to_json(batch.column(c).as_ref(), r),
-                        array_leaf_cols.contains(name),
+                        array_leaf_cols.contains(raw_name) || array_leaf_cols.contains(name),
                     );
                     if name == "_time_bucket_ms" {
                         // Internal bucket key: surfaced as RFC3339 `time_bucket` / `_time` /
@@ -16123,6 +16633,8 @@ mod tests {
             agg_alias_by_call: HashMap::new(),
             time_bucket_aliases: HashSet::new(),
             epoch_ms_cols: HashSet::new(),
+            logical_to_duckdb: HashMap::new(),
+            duckdb_to_logical: HashMap::new(),
         }
     }
 
@@ -19983,12 +20495,14 @@ mod tests {
         let specs = vec![
             ScanColSpec {
                 name: "authorization_info.permission".to_string(),
+                duckdb_name: "authorization_info.permission".to_string(),
                 dtype: DataType::Utf8,
                 nullable: true,
                 is_array_leaf: false,
             },
             ScanColSpec {
                 name: "unmapped.req.user".to_string(),
+                duckdb_name: "unmapped.req.user".to_string(),
                 dtype: DataType::Utf8,
                 nullable: true,
                 is_array_leaf: false,
@@ -20584,6 +21098,546 @@ mod tests {
             stats_key.is_empty() || stats_key[0]["count"] == serde_json::json!(0),
             "narrow cold projection must not leak JSON object keys: {stats_key:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn pushdown_handles_case_colliding_auditd_unmapped_columns() {
+        use crate::nano_ocsf::adapter::compile_core_query;
+        use nano_spool::storage::{SegmentWriter, WriterConfig};
+        use nano_spool::types::{OcsfRecord, OcsfVersion};
+
+        let base_ms: i64 = 1_765_000_000_000;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nano_pushdown_auditd_ci_cols_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let seg_path = tmp_dir.join("auditd_ci.seg");
+        let mut id1 = [0u8; 16];
+        id1[15] = 1;
+        let mut id2 = [0u8; 16];
+        id2[15] = 2;
+        // Write >= 2 rows so `SegmentWriter` shreds BOTH `unmapped.auid` and `unmapped.AUID`
+        // (plus `unmapped.uid` and `unmapped.UID`) into promoted `scalar_columns()`.
+        let (seg_bytes, _) = SegmentWriter::write_to_vec(
+            vec![
+                OcsfRecord {
+                    id: id1,
+                    event_time_ms: base_ms + 1_000,
+                    ingest_time_ms: base_ms + 1_000,
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "linux_auditd".to_string(),
+                    payload: serde_json::json!({
+                        "class_uid": 1007,
+                        "activity_id": 1,
+                        "device": { "hostname": "prod-linux-01" },
+                        "process": { "name": "sudo", "pid": 4242 },
+                        "unmapped": {
+                            "auid": "1000",
+                            "AUID": "opsadmin",
+                            "uid": "0",
+                            "UID": "root",
+                            "extra_01": "v01",
+                            "extra_02": "v02",
+                            "extra_03": "v03",
+                            "extra_04": "v04",
+                            "extra_05": "v05",
+                            "extra_06": "v06",
+                            "extra_07": "v07",
+                            "extra_08": "v08",
+                            "extra_09": "v09",
+                            "extra_10": "v10",
+                            "extra_11": "v11",
+                            "extra_12": "v12",
+                            "extra_13": "v13",
+                            "extra_14": "v14",
+                            "extra_15": "v15",
+                            "extra_16": "v16"
+                        }
+                    }),
+                    wire_bytes: 256,
+                    matched_rule_ids: Vec::new(),
+                },
+                OcsfRecord {
+                    id: id2,
+                    event_time_ms: base_ms + 2_000,
+                    ingest_time_ms: base_ms + 2_000,
+                    class_uid: 1007,
+                    ocsf_version: OcsfVersion::V1_10,
+                    source_type_id: 1,
+                    source_type: "linux_auditd".to_string(),
+                    payload: serde_json::json!({
+                        "class_uid": 1007,
+                        "activity_id": 1,
+                        "device": { "hostname": "prod-linux-02" },
+                        "process": { "name": "bash", "pid": 4243 },
+                        "unmapped": {
+                            "auid": "1001",
+                            "AUID": "deploy",
+                            "uid": "1001",
+                            "UID": "deploy",
+                            "extra_01": "w01",
+                            "extra_02": "w02",
+                            "extra_03": "w03",
+                            "extra_04": "w04",
+                            "extra_05": "w05",
+                            "extra_06": "w06",
+                            "extra_07": "w07",
+                            "extra_08": "w08",
+                            "extra_09": "w09",
+                            "extra_10": "w10",
+                            "extra_11": "w11",
+                            "extra_12": "w12",
+                            "extra_13": "w13",
+                            "extra_14": "w14",
+                            "extra_15": "w15",
+                            "extra_16": "w16"
+                        }
+                    }),
+                    wire_bytes: 256,
+                    matched_rule_ids: Vec::new(),
+                },
+            ],
+            WriterConfig {
+                segment_id: "auditd_ci".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(&seg_path, seg_bytes).unwrap();
+        let reader = Arc::new(SegmentReader::open_local(&seg_path).unwrap());
+        assert!(
+            reader.scalar_columns().iter().any(|c| c == "unmapped.auid")
+                && reader.scalar_columns().iter().any(|c| c == "unmapped.AUID"),
+            "segment must shred BOTH unmapped.auid and unmapped.AUID into scalar_columns: {:?}",
+            reader.scalar_columns()
+        );
+
+        let rbac = RbacScope::default();
+        let scope = ScopeSet::unrestricted();
+        let now_ms = base_ms + 60_000;
+
+        fn extract_cmds(q: &nanosiem_core::query::Query) -> Vec<Command> {
+            match q {
+                nanosiem_core::query::Query::Search(_) => Vec::new(),
+                nanosiem_core::query::Query::Piped { source, command } => {
+                    let mut cmds = extract_cmds(source);
+                    cmds.push(command.clone());
+                    cmds
+                }
+            }
+        }
+        let parse_stages = |q: &str| -> (FilterExpr, Vec<Command>) {
+            let comp = compile_core_query(q, None, now_ms).unwrap();
+            let stages = if !comp.duckdb_stages.is_empty() {
+                comp.duckdb_stages
+            } else {
+                extract_cmds(&nanosiem_core::query::parse_query(q).unwrap())
+            };
+            assert!(!stages.is_empty(), "expected DuckDB stages for {q}");
+            (comp.plan.scan_filter, stages)
+        };
+
+        // 1. Wide select-all pushdown (`LateMatMode::ForceWide` forces every column through `ocsf_stream_arrow`)
+        let (flt_eval, stg_eval) = parse_stages(r#"class_uid=1007 | eval tag="checked""#);
+        let res_eval = execute_duckdb_pushdown_inner(
+            &flt_eval,
+            &stg_eval,
+            std::slice::from_ref(&reader),
+            &[],
+            None,
+            None,
+            &rbac,
+            &scope,
+            DuckDbConfig::default(),
+            now_ms,
+            None,
+            None,
+            Some(1007),
+            true,
+            false,
+            100,
+            None,
+            SearchLane::Interactive,
+            None,
+            LateMatMode::ForceWide,
+        )
+        .expect("wide pushdown with colliding unmapped.auid/AUID must succeed");
+        assert_eq!(res_eval.rows.len(), 2);
+        let r_ops = res_eval
+            .rows
+            .iter()
+            .find(|r| r["device.hostname"] == "prod-linux-01")
+            .expect("prod-linux-01 row");
+        assert_eq!(r_ops["unmapped.auid"], serde_json::json!("1000"));
+        assert_eq!(r_ops["unmapped.AUID"], serde_json::json!("opsadmin"));
+        assert_eq!(r_ops["unmapped.uid"], serde_json::json!("0"));
+        assert_eq!(r_ops["unmapped.UID"], serde_json::json!("root"));
+        assert_eq!(r_ops["tag"], serde_json::json!("checked"));
+
+        // 2. Filtering on the uppercase colliding column (`unmapped.AUID`) resolves accurately
+        let (flt_where, stg_where) =
+            parse_stages(r#"class_uid=1007 | eval tag="ok" | where unmapped.AUID="opsadmin""#);
+        let res_where = execute_duckdb_pushdown_inner(
+            &flt_where,
+            &stg_where,
+            std::slice::from_ref(&reader),
+            &[],
+            None,
+            None,
+            &rbac,
+            &scope,
+            DuckDbConfig::default(),
+            now_ms,
+            None,
+            None,
+            Some(1007),
+            true,
+            false,
+            100,
+            None,
+            SearchLane::Interactive,
+            None,
+            LateMatMode::ForceWide,
+        )
+        .expect("where on uppercase unmapped.AUID must succeed");
+        assert_eq!(res_where.rows.len(), 1);
+        assert_eq!(res_where.rows[0]["unmapped.auid"], serde_json::json!("1000"));
+        assert_eq!(res_where.rows[0]["unmapped.AUID"], serde_json::json!("opsadmin"));
+
+        // 3. Explicit `table` projecting BOTH case-colliding columns side-by-side
+        let (flt_tbl, stg_tbl) = parse_stages(
+            r#"class_uid=1007 | table unmapped.auid, unmapped.AUID, unmapped.uid, unmapped.UID"#,
+        );
+        let res_tbl = execute_duckdb_pushdown_inner(
+            &flt_tbl,
+            &stg_tbl,
+            std::slice::from_ref(&reader),
+            &[],
+            None,
+            None,
+            &rbac,
+            &scope,
+            DuckDbConfig::default(),
+            now_ms,
+            None,
+            None,
+            Some(1007),
+            false,
+            false,
+            100,
+            None,
+            SearchLane::Interactive,
+            None,
+            LateMatMode::ForceWide,
+        )
+        .expect("table with both unmapped.auid and unmapped.AUID must succeed");
+        assert_eq!(res_tbl.rows.len(), 2);
+        let t_ops = res_tbl
+            .rows
+            .iter()
+            .find(|r| r["unmapped.auid"] == "1000")
+            .expect("auid=1000 row");
+        assert_eq!(t_ops["unmapped.AUID"], serde_json::json!("opsadmin"));
+        assert_eq!(t_ops["unmapped.uid"], serde_json::json!("0"));
+        assert_eq!(t_ops["unmapped.UID"], serde_json::json!("root"));
+
+        // 4. `stats count by unmapped.AUID` restores logical grouping column name
+        let (flt_stats, stg_stats) =
+            parse_stages(r#"class_uid=1007 | stats count by unmapped.AUID"#);
+        let res_stats = execute_duckdb_pushdown_inner(
+            &flt_stats,
+            &stg_stats,
+            std::slice::from_ref(&reader),
+            &[],
+            None,
+            None,
+            &rbac,
+            &scope,
+            DuckDbConfig::default(),
+            now_ms,
+            None,
+            None,
+            Some(1007),
+            false,
+            false,
+            100,
+            None,
+            SearchLane::Interactive,
+            None,
+            LateMatMode::ForceWide,
+        )
+        .expect("stats by unmapped.AUID must succeed");
+        assert_eq!(res_stats.rows.len(), 2);
+        let s_ops = res_stats
+            .rows
+            .iter()
+            .find(|r| r["unmapped.AUID"] == "opsadmin")
+            .expect("opsadmin stats group");
+        assert_eq!(s_ops["count"], serde_json::json!(1));
+
+        // 5. `rename device.hostname AS unmapped.AUID` overwrites the disambiguated column cleanly
+        let (flt_ren, stg_ren) =
+            parse_stages(r#"class_uid=1007 | rename device.hostname AS unmapped.AUID"#);
+        let res_ren = execute_duckdb_pushdown_inner(
+            &flt_ren,
+            &stg_ren,
+            std::slice::from_ref(&reader),
+            &[],
+            None,
+            None,
+            &rbac,
+            &scope,
+            DuckDbConfig::default(),
+            now_ms,
+            None,
+            None,
+            Some(1007),
+            true,
+            false,
+            100,
+            None,
+            SearchLane::Interactive,
+            None,
+            LateMatMode::ForceWide,
+        )
+        .expect("rename targeting case-colliding unmapped.AUID must succeed");
+        assert_eq!(res_ren.rows.len(), 2);
+        let r_ren = res_ren
+            .rows
+            .iter()
+            .find(|r| r["unmapped.auid"] == "1000")
+            .expect("auid=1000 renamed row");
+        assert_eq!(r_ren["unmapped.AUID"], serde_json::json!("prod-linux-01"));
+
+        // 6. P1-3: Two-Pass late materialization (`LateMatMode::Auto` over > 20 wide columns)
+        //    MUST map Pass-1 disambiguated overlay columns back to logical names so `eval` /
+        //    `rename` on `unmapped.AUID` (when Pass-1 narrow_cols also includes `unmapped.auid`)
+        //    are NEVER dropped or overwritten with stale raw segment values!
+        let (flt_2p_eval, stg_2p_eval) = parse_stages(
+            r#"class_uid=1007 | eval unmapped.AUID = concat(unmapped.auid, "_overridden") | sort -event_time_ms | head 10"#,
+        );
+        let res_2p_eval = execute_duckdb_pushdown_inner(
+            &flt_2p_eval,
+            &stg_2p_eval,
+            std::slice::from_ref(&reader),
+            &[],
+            None,
+            None,
+            &rbac,
+            &scope,
+            DuckDbConfig::default(),
+            now_ms,
+            None,
+            None,
+            Some(1007),
+            true,
+            false,
+            10,
+            None,
+            SearchLane::Interactive,
+            None,
+            LateMatMode::Auto,
+        )
+        .expect("Two-Pass late materialization with eval on disambiguated unmapped.AUID must succeed");
+        assert!(res_2p_eval.late_materialized, "must exercise Two-Pass hydration");
+        assert_eq!(res_2p_eval.rows.len(), 2);
+        let r_2p_eval_1000 = res_2p_eval
+            .rows
+            .iter()
+            .find(|r| r["unmapped.auid"] == "1000")
+            .expect("auid=1000 row in Two-Pass eval");
+        assert_eq!(
+            r_2p_eval_1000["unmapped.AUID"],
+            serde_json::json!("1000_overridden"),
+            "Pass-1 eval overlay on disambiguated unmapped.AUID must survive Pass-2 hydration"
+        );
+        assert_eq!(
+            r_2p_eval_1000["unmapped.extra_01"],
+            serde_json::json!("v01"),
+            "Pass-2 wide hydration must still populate untouched wide fields"
+        );
+
+        let (flt_2p_ren, stg_2p_ren) = parse_stages(
+            r#"class_uid=1007 | eval auid_copy = unmapped.auid | rename device.hostname AS unmapped.AUID | sort -event_time_ms | head 10"#,
+        );
+        let res_2p_ren = execute_duckdb_pushdown_inner(
+            &flt_2p_ren,
+            &stg_2p_ren,
+            std::slice::from_ref(&reader),
+            &[],
+            None,
+            None,
+            &rbac,
+            &scope,
+            DuckDbConfig::default(),
+            now_ms,
+            None,
+            None,
+            Some(1007),
+            true,
+            false,
+            10,
+            None,
+            SearchLane::Interactive,
+            None,
+            LateMatMode::Auto,
+        )
+        .expect("Two-Pass late materialization with rename onto disambiguated unmapped.AUID must succeed");
+        assert!(res_2p_ren.late_materialized);
+        let r_2p_ren = res_2p_ren
+            .rows
+            .iter()
+            .find(|r| r["unmapped.auid"] == "1000")
+            .expect("auid=1000 row in Two-Pass rename");
+        assert_eq!(
+            r_2p_ren["unmapped.AUID"],
+            serde_json::json!("prod-linux-01"),
+            "Pass-1 rename overlay onto disambiguated unmapped.AUID must survive Pass-2 hydration"
+        );
+
+        // 7. P2-2: Case-insensitive output alias collision tracking in `stats`, `timechart`,
+        //    `eventstats`, `top`, and `bin`!
+        let (flt_sa, stg_sa) = parse_stages(r#"class_uid=1007 | stats count as AUID by unmapped.auid | rename unmapped.auid as auid | stats sum(AUID) as AUID by auid"#);
+        let res_sa = execute_duckdb_pushdown_inner(
+            &flt_sa,
+            &stg_sa,
+            std::slice::from_ref(&reader),
+            &[],
+            None,
+            None,
+            &rbac,
+            &scope,
+            DuckDbConfig::default(),
+            now_ms,
+            None,
+            None,
+            Some(1007),
+            false,
+            false,
+            100,
+            None,
+            SearchLane::Interactive,
+            None,
+            LateMatMode::ForceWide,
+        )
+        .expect("stats count/sum as AUID by auid must succeed without DuckDB duplicate column error");
+        assert_eq!(res_sa.rows.len(), 2);
+        let sa_1000 = res_sa
+            .rows
+            .iter()
+            .find(|r| r["auid"] == "1000")
+            .expect("auid=1000 stats group");
+        assert_eq!(sa_1000["AUID"].as_f64(), Some(1.0));
+
+        // Direct `| eval auid = unmapped.auid | stats count as AUID by auid`
+        let (flt_sa2, stg_sa2) =
+            parse_stages(r#"class_uid=1007 | eval auid = unmapped.auid | stats count as AUID by auid"#);
+        let res_sa2 = execute_duckdb_pushdown_inner(
+            &flt_sa2,
+            &stg_sa2,
+            std::slice::from_ref(&reader),
+            &[],
+            None,
+            None,
+            &rbac,
+            &scope,
+            DuckDbConfig::default(),
+            now_ms,
+            None,
+            None,
+            Some(1007),
+            false,
+            false,
+            100,
+            None,
+            SearchLane::Interactive,
+            None,
+            LateMatMode::ForceWide,
+        )
+        .expect("stats count as AUID by auid must succeed");
+        let sa2_1000 = res_sa2
+            .rows
+            .iter()
+            .find(|r| r["auid"] == "1000")
+            .expect("auid=1000 stats group");
+        assert_eq!(sa2_1000["AUID"], serde_json::json!(1));
+
+        // `| eval COUNT = device.hostname | top COUNT` (field named COUNT collides with `count` output)
+        let (flt_top, stg_top) =
+            parse_stages(r#"class_uid=1007 | eval COUNT = device.hostname | top COUNT"#);
+        let res_top = execute_duckdb_pushdown_inner(
+            &flt_top,
+            &stg_top,
+            std::slice::from_ref(&reader),
+            &[],
+            None,
+            None,
+            &rbac,
+            &scope,
+            DuckDbConfig::default(),
+            now_ms,
+            None,
+            None,
+            Some(1007),
+            false,
+            false,
+            100,
+            None,
+            SearchLane::Interactive,
+            None,
+            LateMatMode::ForceWide,
+        )
+        .expect("top COUNT must disambiguate count column cleanly");
+        assert_eq!(res_top.rows.len(), 2);
+        let top_row = res_top
+            .rows
+            .iter()
+            .find(|r| r["COUNT"] == "prod-linux-01")
+            .expect("top COUNT row for prod-linux-01");
+        assert_eq!(top_row["count"], serde_json::json!(1));
+
+        // `| eval auid = unmapped.auid | eventstats count as AUID by auid` & `| eval TIME_BUCKET = "x" | bin span=5m`
+        let (flt_ev, stg_ev) = parse_stages(
+            r#"class_uid=1007 | eval auid = unmapped.auid, TIME_BUCKET = "orig" | eventstats count as AUID by auid | bin span=5m"#,
+        );
+        let res_ev = execute_duckdb_pushdown_inner(
+            &flt_ev,
+            &stg_ev,
+            std::slice::from_ref(&reader),
+            &[],
+            None,
+            None,
+            &rbac,
+            &scope,
+            DuckDbConfig::default(),
+            now_ms,
+            None,
+            None,
+            Some(1007),
+            false,
+            false,
+            100,
+            None,
+            SearchLane::Interactive,
+            None,
+            LateMatMode::ForceWide,
+        )
+        .expect("eventstats as AUID + bin time_bucket against TIME_BUCKET must succeed");
+        assert_eq!(res_ev.rows.len(), 2);
+        for row in &res_ev.rows {
+            assert_eq!(row["AUID"], serde_json::json!(1));
+            assert_eq!(row["TIME_BUCKET"], serde_json::json!("orig"));
+            assert!(row.get("time_bucket").is_some());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

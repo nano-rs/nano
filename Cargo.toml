@@ -20,13 +20,15 @@ members = [
     "nano-spool",
     # NAN-6003..6006: standalone Auto-OCSF 1.9.0 CEGIS parser compiler crate + CLI
     "ocsf-forge",
+    # Standalone SIEM Migration Hub engine (read-only vendor pullers, OCSF 1.10 skill, 4-Gate Synthetic Proof Engine)
+    "nano-migrate",
     # Pillar 4: standalone sandboxed CLI-harness AI bridge + autonomous hunt worker
     "nano-agent-worker",
     # Standalone MSSP Command Plane crate (never linked into Open or standard Enterprise binaries)
 ]
 
 [workspace.package]
-version = "2.7.1"
+version = "2.7.2"
 edition = "2021"
 authors = ["NanoSIEM Team"]
 license = "AGPL-3.0-or-later"

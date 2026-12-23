@@ -306,28 +306,6 @@ impl AppState {
         })
     }
 
-    /// Recover case investigations that were interrupted by a prior process
-    /// and sweep due re-triage coordination rows. This is a licensed worker:
-    /// callers must place it inside the case component supervisor so it never
-    /// starts before admission and is aborted at hard expiry.
-    #[cfg(feature = "enterprise")]
-    pub fn start_shadow_investigation_recovery(&self) -> tokio::task::JoinHandle<()> {
-        let service = self.shadow_investigation_service.clone();
-
-        tokio::spawn(async move {
-            // NAN-1490: resume from the durable checkpoint without recharging
-            // credit. NAN-1488: also recover orphaned DUE coordination rows.
-            service.resume_interrupted().await;
-            service.sweep_due_coordination().await;
-
-            // The component supervisor owns persistent worker handles and
-            // treats an early return as a crashed group. Recovery is one-shot,
-            // but its admitted task stays alive until hard stop/shutdown aborts
-            // the whole case group.
-            std::future::pending::<()>().await;
-        })
-    }
-
     /// Start leader-only schedulers (signal processor, enrichment, tuning, disk pressure).
     ///
     /// Detection rules and scheduled jobs are now distributed (SKIP LOCKED) and

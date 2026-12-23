@@ -366,12 +366,14 @@ describe('EasyModeParserEditor UI', () => {
       target: { value: '{"ts":"2026-12-18T12:00:00Z","user":"alice","src_ip":"10.0.0.5"}' },
     });
 
-    fireEvent.click(screen.getByTestId('forge-easy-mode-btn'));
+    const moreBtn = screen.getByTestId('forge-more-actions');
+    fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByTestId('forge-easy-mode-btn'));
     await waitFor(() => expect(parsersForge.compileIr).toHaveBeenCalledTimes(1));
     expect(await screen.findByTestId('easy-mode-parser-editor')).toBeTruthy();
 
-    const promoteBtn = await screen.findByRole('button', { name: 'Promote Draft' });
-    fireEvent.click(promoteBtn);
+    const publishBtn = await screen.findByRole('button', { name: 'Publish' });
+    fireEvent.click(publishBtn);
 
     await waitFor(() =>
       expect(parsersForge.promote).toHaveBeenCalledWith(

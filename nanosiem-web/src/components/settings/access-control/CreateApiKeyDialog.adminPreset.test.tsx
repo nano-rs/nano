@@ -15,6 +15,12 @@ vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({ hasPermission: (p: string) => perms.value.has(p) }),
 }));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
+vi.mock('@/hooks/use-capabilities', () => ({
+  useCapabilities: () => ({ edition: 'enterprise', version: 'test', capabilities: { agentLane: false } }),
+}));
+vi.mock('@/hooks/use-air-gap', () => ({
+  useDeploymentFlags: () => ({ airGap: false, managed: false, aiGateway: false, storageEngine: 'clickhouse' }),
+}));
 
 import type { PermissionInfo } from '@/lib/api';
 import { CreateApiKeyDialog } from './CreateApiKeyDialog';

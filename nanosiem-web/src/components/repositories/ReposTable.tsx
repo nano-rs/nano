@@ -7,44 +7,33 @@ import { Term } from '@/components/ui/term';
 import type { ReactNode } from 'react';
 import {
   Box,
-  Clock,
   Download,
-  GitBranch,
   GitCommit,
-  RefreshCw,
   Search as SearchIcon,
 } from 'lucide-react';
-import { SiGithub } from '@icons-pack/react-simple-icons';
 import { cn } from '@/lib/utils';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { PermissionAction } from './PermissionAction';
 import { Chk, FilterPills, SeverityDot, StatusChip } from './chips';
-import type { CategoryCount, RepoRuleView, RepoView } from './helpers';
+import type { CategoryCount, RepoRuleView } from './helpers';
 import type { ActionAccess } from './repository-action-policy';
 
 // ------------------------------------------------------------------
-// Header strip — title + active-repo pill above the three panes
+// Header strip — title + push-targets + air-gap import slot
 // ------------------------------------------------------------------
 
 interface HeaderProps {
-  repo: RepoView | null;
-  /** Omitted without `rule_repositories:sync`: the button is not rendered (NAN-5709). */
-  onSyncNow?: () => void;
-  onOpenHistory: () => void;
-  syncing: boolean;
   /**
-   * Air-gap mode (NAN-1226): when provided, replaces the egress "Sync now"
-   * control with an offline bundle-sync affordance.
+   * Air-gap mode (NAN-1226): offline bundle-sync affordance.
    */
   airgapSlot?: ReactNode;
   /**
-   * Detection-as-Code push-target control (NAN-1745). Rendered in the header
-   * action cluster next to the repo pill — distinct from the pull-only repos.
+   * Detection-as-Code push-target control (NAN-1745).
    */
   pushTargetsSlot?: ReactNode;
 }
 
-export function ReposHeader({ repo, onSyncNow, onOpenHistory, syncing, airgapSlot, pushTargetsSlot }: HeaderProps) {
+export function ReposHeader({ airgapSlot, pushTargetsSlot }: HeaderProps) {
   return (
     <div className="shrink-0 border-b border-border bg-card/30 px-5 py-3.5 flex items-start gap-4">
       <div className="w-[38px] h-[38px] rounded-lg border border-border bg-card flex items-center justify-center shrink-0">
@@ -66,46 +55,8 @@ export function ReposHeader({ repo, onSyncNow, onOpenHistory, syncing, airgapSlo
 
       {pushTargetsSlot}
 
-      {airgapSlot ? (
+      {airgapSlot && (
         <div className="flex items-center shrink-0">{airgapSlot}</div>
-      ) : (
-        repo && (
-          <div className="hidden md:flex items-center gap-2.5 rounded-lg border border-border bg-card pl-3 pr-1 py-1 shrink-0">
-            <SiGithub className="w-[13px] h-[13px] text-foreground/70" />
-            <div className="flex flex-col">
-              <div className="font-mono text-[11px] text-foreground truncate">{repo.slug}</div>
-              <div className="text-[10px] text-muted-foreground font-mono flex items-center gap-1">
-                <GitBranch className="w-[9px] h-[9px]" strokeWidth={1.5} />
-                {repo.branch} · {repo.lastCommit.sha}
-              </div>
-            </div>
-            <div className="w-px h-7 bg-border mx-1" />
-            <button
-              type="button"
-              onClick={onOpenHistory}
-              className="h-[26px] px-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-foreground/5 text-[10.5px] font-mono flex items-center gap-1"
-            >
-              <Clock className="w-[11px] h-[11px]" strokeWidth={1.5} />
-              {repo.lastSync.relative}
-            </button>
-            {onSyncNow && (
-            <button
-              type="button"
-              onClick={onSyncNow}
-              disabled={syncing}
-              className={cn(
-                'h-[26px] px-2 rounded-md text-[10.5px] font-mono flex items-center gap-1 border',
-                syncing
-                  ? 'border-border bg-foreground/5 text-muted-foreground cursor-not-allowed'
-                  : 'border-border bg-card hover:bg-muted text-foreground/70 hover:text-foreground',
-              )}
-            >
-              <RefreshCw className={cn('w-[11px] h-[11px]', syncing && 'animate-spin')} strokeWidth={1.5} />
-              {syncing ? 'Syncing…' : 'Sync now'}
-            </button>
-            )}
-          </div>
-        )
       )}
     </div>
   );

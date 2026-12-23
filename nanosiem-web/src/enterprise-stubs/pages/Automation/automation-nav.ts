@@ -7,6 +7,11 @@ import type { NavItem } from '@/components/layout/AppLayout';
 
 export const AUTOMATION_SECTION_ICON = Workflow;
 
-export function useAutomationNav(): { items: NavItem[]; pendingApprovals: string | null } {
-  return { items: [], pendingApprovals: null };
+export function useAutomationNav(): {
+  items: NavItem[];
+  pendingApprovals: string | null;
+  soarEnabled: boolean;
+  soarLoading: boolean;
+} {
+  return { items: [], pendingApprovals: null, soarEnabled: false, soarLoading: false };
 }

@@ -4,7 +4,9 @@
 //! the no-escalation rule: only a caller holding EVERY catalogue permission
 //! can mint one.
 
-use super::{api_key_created_details, resolve_create_preset, PresetRefusal, ADMIN_PRESET};
+use super::{
+    api_key_created_details, resolve_create_preset, PresetRefusal, ADMIN_PRESET, AGENT_PRESET,
+};
 use chrono::{Duration, Utc};
 use nanosiem_core::auth::CreateApiKeyRequest;
 use serde_json::json;
@@ -154,6 +156,7 @@ fn created_details_name_the_preset() {
         expires_at: None,
         rate_limit: None,
         preset: Some(ADMIN_PRESET.into()),
+        agent_lane: false,
     });
     assert_eq!(d["preset"], json!("admin"));
     assert_eq!(d["permissions"], json!(["alerts:view", "users:view"]));
@@ -209,4 +212,115 @@ fn permissions_required_is_a_400() {
     let (status, body) = PresetRefusal::PermissionsRequired.into_response();
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(body.error, "permissions_required");
+}
+
+fn full_catalogue() -> Vec<String> {
+    [
+        "audit:view",
+        "dashboards:view",
+        "detections:view",
+        "enrichments:view",
+        "log_sources:view",
+        "roles:edit",
+        "search:execute",
+        "search:sql",
+        "users:edit",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+#[test]
+fn agent_preset_grants_readonly_analytical_bundle_and_never_audit_or_write() {
+    let now = Utc::now();
+    let cat = full_catalogue();
+    let caller: HashSet<&str> = cat.iter().map(|s| s.as_str()).collect();
+    let got = resolve_create_preset(
+        Some(AGENT_PRESET),
+        &[],
+        Some(now + Duration::days(90)),
+        now,
+        &cat,
+        &caller,
+    )
+    .expect("caller holding analytical bundle may mint agent preset")
+    .expect("preset resolves to list");
+
+    assert_eq!(
+        got,
+        vec![
+            "dashboards:view",
+            "detections:view",
+            "enrichments:view",
+            "log_sources:view",
+            "search:execute",
+            "search:sql",
+        ]
+    );
+    assert!(!got.iter().any(|p| p == "audit:view"));
+    assert!(!got.iter().any(|p| p == "roles:edit" || p == "users:edit"));
+}
+
+#[test]
+fn agent_preset_enforces_no_escalation_and_future_expiry() {
+    let now = Utc::now();
+    let cat = full_catalogue();
+    let missing_sql = holds(&[
+        "search:execute",
+        "detections:view",
+        "enrichments:view",
+        "dashboards:view",
+        "log_sources:view",
+    ]);
+    assert_eq!(
+        resolve_create_preset(
+            Some(AGENT_PRESET),
+            &[],
+            Some(now + Duration::days(30)),
+            now,
+            &cat,
+            &missing_sql,
+        )
+        .unwrap_err(),
+        PresetRefusal::Escalation(vec!["search:sql".into()])
+    );
+
+    let caller: HashSet<&str> = cat.iter().map(|s| s.as_str()).collect();
+    for expires in [None, Some(now - Duration::minutes(1)), Some(now)] {
+        assert_eq!(
+            resolve_create_preset(Some(AGENT_PRESET), &[], expires, now, &cat, &caller)
+                .unwrap_err(),
+            PresetRefusal::ExpiryRequired
+        );
+    }
+
+    assert_eq!(
+        resolve_create_preset(
+            Some(AGENT_PRESET),
+            &["search:execute".into()],
+            Some(now + Duration::days(30)),
+            now,
+            &cat,
+            &caller,
+        )
+        .unwrap_err(),
+        PresetRefusal::WithPermissions
+    );
+}
+
+#[test]
+fn agent_preset_created_details_record_preset_and_agent_lane_flag() {
+    let d = api_key_created_details(&CreateApiKeyRequest {
+        name: "claude-soc-agent".into(),
+        description: None,
+        permissions: vec!["search:sql".into(), "search:execute".into()],
+        expires_at: None,
+        rate_limit: None,
+        preset: Some(AGENT_PRESET.into()),
+        agent_lane: true,
+    });
+    assert_eq!(d["preset"], json!("agent"));
+    assert_eq!(d["agent_lane"], json!(true));
+    assert_eq!(d["permissions"], json!(["search:execute", "search:sql"]));
 }

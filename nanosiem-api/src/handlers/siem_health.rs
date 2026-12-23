@@ -417,6 +417,7 @@ pub async fn trigger_health_check(
             .read()
             .await
             .as_ref()
+            .filter(|s| !s.is_hosted_included_only())
             .map(|s| s.ai_client_arc())
             .map(|shared| {
                 Arc::new(nanosiem_enterprise::melod::MelodAiClientBridge::new(shared))
@@ -1257,6 +1258,7 @@ mod tests {
                 permissions::AUDIT_VIEW.to_string(),
             ],
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         });
         auth.denied_sources = scope(denied);
         auth
@@ -1398,6 +1400,7 @@ mod tests {
             name: "health-check integration".to_string(),
             permissions: vec![permissions::SETTINGS_SYSTEM.to_string()],
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         })
     }
 

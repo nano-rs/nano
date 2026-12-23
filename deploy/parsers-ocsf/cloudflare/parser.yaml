@@ -354,9 +354,12 @@ parser_vrl: |
               .firewall_rule = fr
           }
           # BotScore is Cloudflare's 1-99 likelihood that the client is human (lower = more likely bot);
-          # invert to OCSF risk_score so high risk_score corresponds to automated bot traffic.
-          bs = to_int(p.BotScore) ?? -1
-          if bs >= 0 && bs <= 100 { .risk_score = 100 - bs }
+          # 0 means "not computed" and null/absent means unavailable — never fabricate risk_score = 100.
+          if is_integer(p.BotScore) || is_float(p.BotScore) || is_string(p.BotScore) {
+              bs = to_int(p.BotScore) ?? -1
+              if bs >= 0 && bs <= 99 { unmapped.bot_score = bs }
+              if bs >= 1 && bs <= 99 { .risk_score = 100 - bs }
+          }
           if length(unmapped) > 0 { .unmapped = unmapped }
       }
   } else {

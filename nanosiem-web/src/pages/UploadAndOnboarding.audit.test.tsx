@@ -32,8 +32,15 @@ const mocks = vi.hoisted(() => ({
       has_parsers: false,
       has_search_history: false,
     } as Record<string, boolean> | null,
+    loading: false,
     error: null as Error | null,
     refetch: vi.fn(),
+  },
+  tier: {
+    status: { limits: { sso_enabled: true } } as { limits: { sso_enabled: boolean } } | null,
+    loading: false,
+    error: null as Error | null,
+    hasSso: true,
   },
   systemConfig: { data: { deployment_mode: 'self_hosted' } as { deployment_mode?: string } | null },
   completeStep: vi.fn(),
@@ -51,7 +58,7 @@ vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({ hasPermission: () => true }),
 }));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: mocks.toast }) }));
-vi.mock('@/hooks/use-tier', () => ({ useTierContext: () => ({ hasSso: true }) }));
+vi.mock('@/hooks/use-tier', () => ({ useTierContext: () => mocks.tier }));
 vi.mock('@/hooks/use-capabilities', () => ({
   useCapabilities: () => ({ capabilities: { melod: true, sso: true } }),
 }));
@@ -82,7 +89,14 @@ beforeEach(() => {
       has_search_history: false,
     },
     error: null,
+    loading: false,
     refetch: vi.fn(),
+  };
+  mocks.tier = {
+    status: { limits: { sso_enabled: true } },
+    loading: false,
+    error: null,
+    hasSso: true,
   };
   mocks.systemConfig = { data: { deployment_mode: 'self_hosted' } };
   mocks.completeStep.mockReset().mockResolvedValue({});
@@ -164,6 +178,7 @@ describe('UploadHistory & OnboardingWizard audit fixes', () => {
     mocks.systemConfig = { data: { deployment_mode: 'managed' } };
     mocks.onboardingStatus = {
       data: null,
+      loading: false,
       error: new Error('status probe 503'),
       refetch: vi.fn(),
     };
@@ -198,5 +213,72 @@ describe('UploadHistory & OnboardingWizard audit fixes', () => {
         }),
       ),
     );
+  });
+
+  it('UI-002/003/004/026/027: removes Skip for now, links SSO to /settings/oidc, holds skeleton until status+tier load, uses enterprise copy and rounded-md', () => {
+    // 1. While status or tier is loading, show skeleton instead of false "No sources yet" / "Not configured"
+    mocks.onboardingStatus = { data: null, loading: true, error: null, refetch: vi.fn() };
+    mocks.tier = { status: null, loading: true, error: null, hasSso: false };
+    const { container, rerender } = render(
+      <MemoryRouter>
+        <OnboardingWizard />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId('onboarding-steps-skeleton')).toBeTruthy();
+    expect(screen.queryByText('No sources yet')).toBeNull();
+    expect(screen.queryByText('Not configured')).toBeNull();
+    expect(screen.queryByText('Not included')).toBeNull();
+    // UI-002: no "Skip for now" button
+    expect(screen.queryByRole('button', { name: /Skip for now/i })).toBeNull();
+    // UI-027: no rounded-xl cards
+    expect(container.querySelectorAll('.rounded-xl')).toHaveLength(0);
+
+    // 2. When status is missing without error and tier failed (status: null), show Status unavailable and never lock SSO
+    mocks.onboardingStatus = { data: null, loading: false, error: null, refetch: vi.fn() };
+    mocks.tier = { status: null, loading: false, error: new Error('tier 503'), hasSso: false };
+    rerender(
+      <MemoryRouter>
+        <OnboardingWizard />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByText('No sources yet')).toBeNull();
+    expect(screen.queryByText('Not included')).toBeNull();
+    expect(screen.getAllByText('Status unavailable').length).toBeGreaterThan(0);
+
+    // 3. Once tier confirms SSO unavailable, lock SSO with enterprise-license wording (no "Pro")
+    mocks.onboardingStatus = {
+      data: {
+        has_ai_provider: true,
+        has_org_context: false,
+        has_users: true,
+        has_sso: false,
+        has_log_sources: true,
+        has_parsers: false,
+        has_search_history: false,
+      },
+      loading: false,
+      error: null,
+      refetch: vi.fn(),
+    };
+    mocks.tier = { status: { limits: { sso_enabled: false } }, loading: false, error: null, hasSso: false };
+    rerender(
+      <MemoryRouter>
+        <OnboardingWizard />
+      </MemoryRouter>,
+    );
+    expect(screen.getByText('Single sign-on needs an enterprise license.')).toBeTruthy();
+    expect(screen.queryByText(/Pro and above/i)).toBeNull();
+
+    // 4. Once tier confirms SSO available, clicking Configure on SSO routes to /settings/oidc
+    mocks.tier = { status: { limits: { sso_enabled: true } }, loading: false, error: null, hasSso: true };
+    rerender(
+      <MemoryRouter>
+        <OnboardingWizard />
+      </MemoryRouter>,
+    );
+    const ssoRow = screen.getByText('Single Sign-On').closest('div.group') as HTMLElement;
+    const configureBtn = ssoRow.querySelector('button:last-of-type') as HTMLButtonElement;
+    fireEvent.click(configureBtn);
+    expect(mocks.navigate).toHaveBeenCalledWith('/settings/oidc');
   });
 });

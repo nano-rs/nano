@@ -17,7 +17,6 @@ import {
   Plug,
   Plus,
   Radio,
-  RefreshCw,
   RotateCcw,
   Search,
   Server,
@@ -884,7 +883,6 @@ export function CredentialsManager({
         }}
         resultsCount={filtered.length}
         totalCount={credentials.length}
-        onRefresh={refetch}
         canCreate={canCreate}
         onAdd={() => setAddOpen(true)}
       />
@@ -1058,7 +1056,6 @@ function Toolbar({
   onEnvChange,
   resultsCount,
   totalCount,
-  onRefresh,
   canCreate,
   onAdd,
 }: {
@@ -1070,7 +1067,6 @@ function Toolbar({
   onEnvChange: (id: EnvironmentFilter) => void;
   resultsCount: number;
   totalCount: number;
-  onRefresh: () => void;
   canCreate: boolean;
   onAdd: () => void;
   providers: readonly string[];
@@ -1113,9 +1109,6 @@ function Toolbar({
         {resultsCount}
         {resultsCount !== totalCount && <span className="text-muted-foreground/60"> / {totalCount}</span>}
       </span>
-      <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={onRefresh}>
-        <RefreshCw className="w-3.5 h-3.5" />
-      </Button>
       {canCreate && (
         <Button size="sm" className="h-8 gap-1.5" onClick={onAdd}>
           <Plus className="w-3.5 h-3.5" />
@@ -2505,8 +2498,8 @@ function AddCredentialForm({
         <div className="rounded-md border border-amber-500/20 bg-amber-500/5 px-3 py-2.5 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed flex items-start gap-2">
           <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" />
           <span>
-            Secret values can&rsquo;t be viewed again after creation. To rotate, delete and re-add
-            the credential.
+            You can&apos;t view this secret again after you save it. To replace it later, open the
+            credential and choose Rotate.
           </span>
         </div>
       </div>

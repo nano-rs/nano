@@ -46,6 +46,84 @@ export const MAX_IDEMPOTENCY_KEY_LEN = 128;
 export const MAX_SOURCE_TYPE_LEN = 128;
 export const MIN_DRIVER_TOKEN_LEN = 32;
 
+/**
+ * Authoritative Cloudflare Containers platform limits (verified Dec 21, 2026).
+ * - Default single-instance limits doubled Dec 17, 2026: 8 vCPU, 24 GiB RAM, 40 GB disk.
+ * - Disk-to-memory ratio restriction removed Sep 29, 2026.
+ * - Docs: https://developers.cloudflare.com/containers/platform/limits/
+ */
+export const CF_CONTAINER_PLATFORM_LIMITS = {
+  minCustomVcpu: 0.0625,
+  maxInstanceVcpu: 8,
+  minInstanceMemoryMib: 256,
+  maxInstanceMemoryMib: 24 * 1024,
+  minInstanceDiskMb: 2_000,
+  maxInstanceDiskMb: 40_000,
+  maxAccountConcurrentVcpu: 15_000,
+  maxAccountConcurrentMemoryGib: 60 * 1024,
+  maxAccountConcurrentDiskGb: 300_000,
+  maxAccountImageStorageGb: 50,
+  maxEnvVarBytes: 16_000,
+  maxTotalEnvBytes: 640_000,
+  maxOutboundHttpBodyBytes: 100 * 1024 * 1024,
+  maxSnapshotGb: 20,
+  snapshotRetentionDays: 30,
+} as const;
+
+export interface CustomContainerInstanceSpec {
+  vcpu: number;
+  memoryMib: number;
+  diskMb: number;
+}
+
+/** Validates a custom container size against Cloudflare's Dec 2026 default single-instance bounds. */
+export function validateCustomContainerInstanceSpec(
+  spec: CustomContainerInstanceSpec,
+): string | null {
+  if (
+    !Number.isFinite(spec.vcpu) ||
+    spec.vcpu < CF_CONTAINER_PLATFORM_LIMITS.minCustomVcpu ||
+    spec.vcpu > CF_CONTAINER_PLATFORM_LIMITS.maxInstanceVcpu
+  ) {
+    return `vcpu ${spec.vcpu} out of default bounds (${CF_CONTAINER_PLATFORM_LIMITS.minCustomVcpu}..=${CF_CONTAINER_PLATFORM_LIMITS.maxInstanceVcpu})`;
+  }
+  if (
+    !Number.isInteger(spec.memoryMib) ||
+    spec.memoryMib < CF_CONTAINER_PLATFORM_LIMITS.minInstanceMemoryMib ||
+    spec.memoryMib > CF_CONTAINER_PLATFORM_LIMITS.maxInstanceMemoryMib
+  ) {
+    return `memoryMib ${spec.memoryMib} out of default bounds (${CF_CONTAINER_PLATFORM_LIMITS.minInstanceMemoryMib}..=${CF_CONTAINER_PLATFORM_LIMITS.maxInstanceMemoryMib})`;
+  }
+  if (
+    !Number.isInteger(spec.diskMb) ||
+    spec.diskMb < CF_CONTAINER_PLATFORM_LIMITS.minInstanceDiskMb ||
+    spec.diskMb > CF_CONTAINER_PLATFORM_LIMITS.maxInstanceDiskMb
+  ) {
+    return `diskMb ${spec.diskMb} out of default bounds (${CF_CONTAINER_PLATFORM_LIMITS.minInstanceDiskMb}..=${CF_CONTAINER_PLATFORM_LIMITS.maxInstanceDiskMb})`;
+  }
+  return null;
+}
+
+/**
+ * Validates `ctx.container.start()` env var UTF-8 byte lengths (`name + value`, excluding `=`)
+ * against Cloudflare's 16,000 B per-var and 640,000 B total ceilings.
+ */
+export function validateContainerEnvBudget(envVars: Record<string, string>): string | null {
+  const encoder = new TextEncoder();
+  let totalBytes = 0;
+  for (const [name, value] of Object.entries(envVars)) {
+    const entryBytes = encoder.encode(name).byteLength + encoder.encode(value).byteLength;
+    if (entryBytes > CF_CONTAINER_PLATFORM_LIMITS.maxEnvVarBytes) {
+      return `env var '${name}' is ${entryBytes} bytes (max ${CF_CONTAINER_PLATFORM_LIMITS.maxEnvVarBytes} bytes)`;
+    }
+    totalBytes += entryBytes;
+    if (totalBytes > CF_CONTAINER_PLATFORM_LIMITS.maxTotalEnvBytes) {
+      return `total container env vars exceed ${CF_CONTAINER_PLATFORM_LIMITS.maxTotalEnvBytes} bytes (reached ${totalBytes} bytes at '${name}')`;
+    }
+  }
+  return null;
+}
+
 export const INTERNAL_DO_SECRET_HEADER = "x-nano-do-internal-secret";
 
 export const STRIPPED_INBOUND_HEADERS: readonly string[] = [
@@ -62,6 +140,7 @@ export const STRIPPED_INBOUND_HEADERS: readonly string[] = [
   "x-nano-enclave-state",
   "x-nano-access-blocked",
   "x-nano-source-type",
+  "x-nano-ai-agent",
   "x-client-cert",
   "x-client-cert-san",
   "ssl-client-cert",

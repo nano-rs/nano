@@ -502,10 +502,12 @@ function NotificationSettings() {
           <h1 className="text-[18px] font-semibold tracking-tight text-foreground">Notifications</h1>
           <p className="text-[11.5px] text-muted-foreground mt-0.5">Send alerts to Slack, Teams, PagerDuty or your own web address through <Term id="notification-channel">notification channels</Term></p>
         </div>
-        <Button onClick={openCreate} size="sm" className="h-7 text-[11.5px] px-2.5 gap-1.5" data-testid="add-channel">
-          <Plus className="w-3 h-3" />
-          Add channel
-        </Button>
+        {channels.length > 0 && (
+          <Button onClick={openCreate} size="sm" className="h-7 text-[11.5px] px-2.5 gap-1.5" data-testid="add-channel">
+            <Plus className="w-3 h-3" />
+            Add channel
+          </Button>
+        )}
       </div>
 
       {/* Deep-link base URL */}
@@ -556,7 +558,7 @@ function NotificationSettings() {
         <div className="rounded-md border border-border bg-card/40 px-4 py-10 text-center">
           <Bell className="w-8 h-8 text-muted-foreground/40 mx-auto mb-3" />
           <p className="text-[12.5px] text-foreground font-medium">No notification channels</p>
-          <Button onClick={openCreate} size="sm" className="h-7 text-[11.5px] px-2.5 mt-4 gap-1.5">
+          <Button onClick={openCreate} size="sm" className="h-7 text-[11.5px] px-2.5 mt-4 gap-1.5" data-testid="add-channel">
             <Plus className="w-3 h-3" />
             Add channel
           </Button>

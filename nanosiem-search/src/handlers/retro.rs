@@ -86,11 +86,15 @@ pub async fn retro(
         }
     }
 
+    let _agent_permit =
+        super::search::acquire_agent_companion_permit(&state, &auth, "agent-retro").await?;
     let start = Instant::now();
     if let Some(ref nano) = state.nano_ocsf {
-        let result = nano
-            .retro_view_for_tenant(&request, &scope, caller_tenant.as_deref())
-            .await;
+        let result = super::search::run_with_agent_class_if_needed(
+            &auth,
+            nano.retro_view_for_tenant(&request, &scope, caller_tenant.as_deref()),
+        )
+        .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("retro_nano_ocsf", duration_ms, result.is_ok());
         let mut response = result?;

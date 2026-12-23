@@ -98,13 +98,77 @@ pub(crate) async fn reserve_query_owner(
 pub(crate) fn effective_scope(auth: &crate::AuthContext) -> nanosiem_core::auth::ScopeSet {
     nanosiem_core::auth::compose_viewer_scope(
         &auth.denied_sources,
-        auth.claims.has_permission(permissions::AUDIT_VIEW),
+        // P0-3: agent credentials (`agent_lane = true` or Desktop agent keys) NEVER see `audit`
+        // rows on ANY search or companion endpoint, even if `audit:view` were ever attached.
+        !auth.agent_credential && auth.claims.has_permission(permissions::AUDIT_VIEW),
     )
     // NAN-5612: same flag as `AuthContext::effective_viewer_scope`.
     .with_signals_denied(!auth.claims.has_permission(permissions::DETECTIONS_VIEW))
     // Fable rc15 P2-1: `dataset=risk` applies this tenant's watchlist weights,
     // exactly the tenant the Risk page reads and writes.
     .with_watch_tenant(nanosiem_core::auth::explicit_tenant_from_roles(&auth.claims.roles))
+}
+
+/// Companion endpoint admission priority: agent credentials always run at `Analytics`
+/// (background priority) so they can never consume `Interactive` analyst slots.
+#[inline]
+pub(crate) fn companion_query_priority(
+    auth: &crate::AuthContext,
+) -> nanosiem_core::search::QueryPriority {
+    if auth.agent_credential {
+        nanosiem_core::search::QueryPriority::Analytics
+    } else {
+        nanosiem_core::search::QueryPriority::Interactive
+    }
+}
+
+/// Acquire a background (`QueryPriority::Analytics`) admission permit for agent credentials
+/// on companion endpoints that otherwise skip explicit priority selection.
+pub(crate) async fn acquire_agent_companion_permit(
+    state: &SearchState,
+    auth: &crate::AuthContext,
+    prefix: &str,
+) -> Result<Option<nanosiem_core::search::AdmissionPermit>, SearchError> {
+    if !auth.agent_credential {
+        return Ok(None);
+    }
+    let Some(controller) = state.search.admission_controller() else {
+        return Ok(None);
+    };
+    let adm_id = format!("{prefix}-{}", uuid::Uuid::now_v7());
+    let permit = controller
+        .acquire(
+            &adm_id,
+            super::admission_user(auth)?,
+            nanosiem_core::search::QueryPriority::Analytics,
+        )
+        .await
+        .map_err(|e| SearchError::AdmissionDenied(e.to_string()))?;
+    Ok(Some(permit))
+}
+
+/// Ensure companion queries run under `QueryClass::Agent` (clamping `nano_ocsf` lanes to
+/// `QueryLane::Background`) whenever `auth.agent_credential` is `true`, even if invoked
+/// directly without HTTP middleware.
+pub(crate) async fn run_with_agent_class_if_needed<F: std::future::Future>(
+    auth: &crate::AuthContext,
+    fut: F,
+) -> F::Output {
+    if auth.agent_credential {
+        nanosiem_core::search::admission::with_query_class(
+            nanosiem_core::search::admission::QueryClass::Agent,
+            fut,
+        )
+        .await
+    } else {
+        fut.await
+    }
+}
+
+/// Caller scope honoring Agent Lane's unconditional `"audit"` exclusion (delegates directly
+/// to [`effective_scope`], which now enforces `!auth.agent_credential` everywhere).
+fn effective_scope_for_caller(auth: &crate::AuthContext) -> nanosiem_core::auth::ScopeSet {
+    effective_scope(auth)
 }
 
 /// Execute a piped query
@@ -800,7 +864,8 @@ pub async fn search(
     // gate) ONCE, before the cache lookup — the scope is folded into the cache
     // key, and the service injects the exclusion into the executed SQL. This
     // replaces the old H1 `enforce_non_audit_query` rewrite of request.query.
-    let scope = effective_scope(&auth);
+    // Agent credentials unconditionally exclude `audit` (matching `/api/agentlane/*`).
+    let scope = effective_scope_for_caller(&auth);
 
     // Priority 0 auth boundary: only constant-time authenticated internal/service
     // callers may enter Priority 0; untrusted user/UI requests specifying priority 0 /
@@ -838,8 +903,8 @@ pub async fn search(
 
         let accept_async = accept_async && request.offset.unwrap_or(0) == 0;
         let ai_search = !parsed_query.handoff_eligible();
-        let accept_async = accept_async && !ai_search;
-        if ai_search {
+        let accept_async = accept_async && !ai_search && !auth.agent_credential;
+        if ai_search || auth.agent_credential {
             request.async_mode = false;
         }
         if accept_async && !request.async_mode && request.request_id.is_none() {
@@ -880,6 +945,94 @@ pub async fn search(
             nano.lane_controller().record_elevation_denied();
         }
         let priority = resolved_lanes.admission_priority;
+
+        // Automatic Agent Lane routing: every `/api/search` nPL request from an agent
+        // credential on `nano/spool` executes unconditionally through the isolated
+        // `state.agentlane` pool (bounded per-principal QPM, concurrency, timeout,
+        // `max_rows`, and background lane) with unconditional `audit` exclusion — no
+        // `async_mode` or progressive-view flag can bypass Agent Lane isolation — while
+        // keeping `/api/search` response shape 100% compatible.
+        if auth.agent_credential {
+            let adm_started = Instant::now();
+            let _permit = if let Some(controller) = state.search.admission_controller() {
+                let adm_id = request
+                    .request_id
+                    .clone()
+                    .unwrap_or_else(|| format!("nano-agent-{}", uuid::Uuid::now_v7()));
+                Some(
+                    controller
+                        .acquire(
+                            &adm_id,
+                            admission_user,
+                            nanosiem_core::search::QueryPriority::Analytics,
+                        )
+                        .await
+                        .map_err(|e| SearchError::AdmissionDenied(e.to_string()))?,
+                )
+            } else {
+                None
+            };
+            let queue_wait_ms = adm_started.elapsed().as_millis() as u64;
+            let allow_identity_enrichment =
+                auth.claims.has_permission(permissions::ENRICHMENTS_VIEW);
+            let tenant_nano = nano
+                .for_tenant(caller_tenant.clone())
+                .with_identity_enrichment(allow_identity_enrichment);
+            let principal = auth.credential_principal_id().to_string();
+            let start = Instant::now();
+            let exec_res = nanosiem_core::search::request_actor::with_request_actor(
+                admission_user,
+                state.agentlane.execute_npl_search_response(
+                    &tenant_nano,
+                    &principal,
+                    &request,
+                    &scope,
+                    Some(std::sync::Arc::clone(&cancel_token)),
+                    None,
+                ),
+            )
+            .await;
+            let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+            record_search_query("nano_ocsf_agentlane", duration_ms, exec_res.is_ok());
+
+            let mut resp = exec_res.map_err(|err| match err {
+                crate::nano_ocsf::agentlane::AgentLaneError::BadRequest(m)
+                | crate::nano_ocsf::agentlane::AgentLaneError::SqlRejected(m) => {
+                    SearchError::BadRequest(m)
+                }
+                crate::nano_ocsf::agentlane::AgentLaneError::RateLimited { .. }
+                | crate::nano_ocsf::agentlane::AgentLaneError::PoolBusy { .. } => {
+                    SearchError::AdmissionDenied(err.to_string())
+                }
+                crate::nano_ocsf::agentlane::AgentLaneError::QueryTimeout { .. } => {
+                    SearchError::QueryTimeout(err.to_string())
+                }
+                crate::nano_ocsf::agentlane::AgentLaneError::QueryFailed(m) => {
+                    if cancel_token.is_cancelled() {
+                        SearchError::Cancelled
+                    } else {
+                        SearchError::QueryError(m)
+                    }
+                }
+                crate::nano_ocsf::agentlane::AgentLaneError::BackendUnavailable
+                | crate::nano_ocsf::agentlane::AgentLaneError::Internal(_) => {
+                    SearchError::InternalError(err.to_string())
+                }
+            })?;
+            nanosiem_core::search::external_executor::redact_search_response_for_tenant(
+                &mut resp,
+                caller_tenant.as_deref(),
+            )
+            .await;
+            apply_nano_response_truncated_flag(&mut resp, &request, &request_headers);
+            resp.server_wall_ms = Some(handler_started.elapsed().as_millis() as u64);
+            resp.queue_wait_ms = Some(queue_wait_ms);
+            return Ok((
+                StatusCode::OK,
+                cache_status_headers(false, None),
+                Json(SearchResultResponse::Sync(resp)),
+            ));
+        }
 
         if request.async_mode {
             let outcome = super::background_jobs::submit_job(
@@ -1771,7 +1924,7 @@ pub async fn search_sql(
             ));
         }
         request.time_range.validate().map_err(SearchError::from)?;
-        let scope = effective_scope(&auth);
+        let scope = effective_scope_for_caller(&auth);
         let allow_enrichment_views = auth.claims.has_permission(permissions::ENRICHMENTS_VIEW);
         if scope.signals_denied()
             && matches!(
@@ -1798,15 +1951,16 @@ pub async fn search_sql(
 
         let admission_user = super::admission_user(&auth)?;
         let adm_started = Instant::now();
+        let sql_priority = if auth.agent_credential {
+            nanosiem_core::search::QueryPriority::Analytics
+        } else {
+            nanosiem_core::search::QueryPriority::Interactive
+        };
         let _permit = if let Some(controller) = state.search.admission_controller() {
             let adm_id = format!("nano-sql-{}", uuid::Uuid::now_v7());
             Some(
                 controller
-                    .acquire(
-                        &adm_id,
-                        admission_user,
-                        nanosiem_core::search::QueryPriority::Interactive,
-                    )
+                    .acquire(&adm_id, admission_user, sql_priority)
                     .await
                     .map_err(|e| SearchError::AdmissionDenied(e.to_string()))?,
             )
@@ -1817,38 +1971,56 @@ pub async fn search_sql(
 
         let offset = request.offset.unwrap_or(0);
         let requested_limit = request.limit.unwrap_or(1_000).clamp(1, 10_000);
-        let fetch_limit = offset.saturating_add(requested_limit).min(10_000);
+        let fetch_limit = if auth.agent_credential {
+            offset
+                .saturating_add(requested_limit)
+                .min(state.agentlane.quota().max_rows)
+                .max(1)
+        } else {
+            offset.saturating_add(requested_limit).min(10_000)
+        };
         let caller_tenant = auth.explicit_tenant_id();
         let tenant_nano = nano.for_tenant(caller_tenant.clone());
-        let principal = format!("rawsql:{}", auth.credential_principal_id());
+        let principal = if auth.agent_credential {
+            auth.credential_principal_id().to_string()
+        } else {
+            format!("rawsql:{}", auth.credential_principal_id())
+        };
         let sql_req = crate::nano_ocsf::agentlane::AgentLaneSqlRequest {
             sql: request.sql.clone(),
             time_range: Some(request.time_range.clone()),
             limit: Some(fetch_limit),
         };
-        // Carbon #480 #1 + Wave 4 P2 #6: preserve explicit `state.agentlane` custom quotas/env
-        // overrides, and when `NANO_AGENTLANE_*` vars are unset (e.g. multi-VM `nano-search` pods),
-        // auto-size `MAX_CONCURRENT`, `MAX_MEMORY_MB`, `DUCKDB_THREADS`, and `MAX_SCAN_ROWS` from
-        // container cgroup sizing instead of inheriting the hardcoded 256 MiB `standard` tier.
-        let mut sql_quota = if state.agentlane.quota().tier_name == "custom" {
-            state.agentlane.quota().clone()
+        // Agent credentials stay strictly inside the isolated Agent Lane quota (QPM,
+        // concurrency, timeout, DuckDB memory cap, max_rows). Interactive human SQL
+        // queries continue using container-auto-sized interactive budgets.
+        let interactive_sql_quota = if auth.agent_credential {
+            None
         } else {
-            crate::nano_ocsf::agentlane::AgentLaneQuota::for_interactive_sql_from_env()
-        };
-        sql_quota.max_queries_per_minute = sql_quota.max_queries_per_minute.max(600);
-        sql_quota.max_rows = sql_quota.max_rows.max(fetch_limit.max(1_000));
-        // Align raw SQL timeout on `nano/spool` with the configured interactive search timeout
-        // budget (removing the ClickHouse-era `min(30s)` clamp while honoring higher explicit
-        // `NANO_AGENTLANE_TIMEOUT_SECS` / `NANO_SEARCH_QUERY_TIMEOUT_SECS` up to 300s).
-        let interactive_timeout_secs =
-            crate::nano_ocsf::backend::configured_interactive_search_timeout()
-                .as_secs()
+            // Carbon #480 #1 + Wave 4 P2 #6: preserve explicit `state.agentlane` custom quotas/env
+            // overrides, and when `NANO_AGENTLANE_*` vars are unset (e.g. multi-VM `nano-search` pods),
+            // auto-size `MAX_CONCURRENT`, `MAX_MEMORY_MB`, `DUCKDB_THREADS`, and `MAX_SCAN_ROWS` from
+            // container cgroup sizing instead of inheriting the hardcoded 256 MiB `standard` tier.
+            let mut sql_quota = if state.agentlane.quota().tier_name == "custom" {
+                state.agentlane.quota().clone()
+            } else {
+                crate::nano_ocsf::agentlane::AgentLaneQuota::for_interactive_sql_from_env()
+            };
+            sql_quota.max_queries_per_minute = sql_quota.max_queries_per_minute.max(600);
+            sql_quota.max_rows = sql_quota.max_rows.max(fetch_limit.max(1_000));
+            // Align raw SQL timeout on `nano/spool` with the configured interactive search timeout
+            // budget (removing the ClickHouse-era `min(30s)` clamp while honoring higher explicit
+            // `NANO_AGENTLANE_TIMEOUT_SECS` / `NANO_SEARCH_QUERY_TIMEOUT_SECS` up to 300s).
+            let interactive_timeout_secs =
+                crate::nano_ocsf::backend::configured_interactive_search_timeout()
+                    .as_secs()
+                    .clamp(1, 300);
+            sql_quota.timeout_secs = sql_quota
+                .timeout_secs
+                .max(interactive_timeout_secs)
                 .clamp(1, 300);
-        sql_quota.timeout_secs = sql_quota
-            .timeout_secs
-            .max(interactive_timeout_secs)
-            .clamp(1, 300);
-        let sql_quota = sql_quota.clamped_to_container_sizing();
+            Some(sql_quota.clamped_to_container_sizing())
+        };
         let start = Instant::now();
         let exec_res = state
             .agentlane
@@ -1857,7 +2029,7 @@ pub async fn search_sql(
                 &principal,
                 &sql_req,
                 &scope,
-                Some(&sql_quota),
+                interactive_sql_quota.as_ref(),
                 allow_enrichment_views,
             )
             .await;
@@ -1943,7 +2115,9 @@ pub async fn search_sql(
     // policy). The retired `inject_audit_filter` (and the pre-validation that
     // only guarded it) are gone — no in-app SQL rewriting. Never infer audit
     // visibility from scope (§3.3).
-    let audit_access = if auth.claims.has_permission(permissions::AUDIT_VIEW) {
+    let audit_access = if !auth.agent_credential
+        && auth.claims.has_permission(permissions::AUDIT_VIEW)
+    {
         nanosiem_core::search::RawSqlAuditAccess::Visible
     } else {
         nanosiem_core::search::RawSqlAuditAccess::Hidden
@@ -2218,12 +2392,14 @@ pub async fn fetch_log(
     // composed ScopeSet is applied at the SQL layer to match the rest of the
     // search surface.
     let scope = effective_scope(&auth);
+    let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-log").await?;
 
     if let Some(ref nano) = state.nano_ocsf {
         let start = Instant::now();
         let caller_tenant = auth.explicit_tenant_id();
-        let result = nano
-            .fetch_log_by_id_with_hints_for_tenant(
+        let result = run_with_agent_class_if_needed(
+            &auth,
+            nano.fetch_log_by_id_with_hints_for_tenant(
                 &request.id,
                 &scope,
                 caller_tenant.as_deref(),
@@ -2232,8 +2408,9 @@ pub async fn fetch_log(
                     .as_ref()
                     .map(|tr| (tr.start.timestamp_millis(), tr.end.timestamp_millis())),
                 source_type_hint,
-            )
-            .await;
+            ),
+        )
+        .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("fetch_log", duration_ms, result.is_ok());
         let mut event = result?;
@@ -2342,11 +2519,15 @@ pub async fn prevalence_artifacts(
         }
     }
 
+    let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-prevart").await?;
+
     if let Some(ref nano) = state.nano_ocsf {
         let start = Instant::now();
-        let result = nano
-            .prevalence_artifacts_for_tenant(&request, &scope, caller_tenant.as_deref())
-            .await;
+        let result = run_with_agent_class_if_needed(
+            &auth,
+            nano.prevalence_artifacts_for_tenant(&request, &scope, caller_tenant.as_deref()),
+        )
+        .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("prevalence_artifacts", duration_ms, result.is_ok());
         let mut response = result?;
@@ -2413,8 +2594,6 @@ pub async fn field_stats_for_query(
     crate::cache::CacheBypass(bypass): crate::cache::CacheBypass,
     Json(request): Json<FieldStatsRequest>,
 ) -> Result<(axum::http::HeaderMap, Json<FieldStatsResponse>), SearchError> {
-    use nanosiem_core::search::QueryPriority;
-
     // NAN-2028: runs a query over the log store — same search:execute gate.
     require_search_execute(&auth)?;
     // NAN-5612: dataset=signals also needs detections:view.
@@ -2469,6 +2648,7 @@ pub async fn field_stats_for_query(
     }
 
     if let Some(ref nano) = state.nano_ocsf {
+        let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-fstats").await?;
         let cancel_token =
             std::sync::Arc::new(crate::nano_ocsf::agentlane::AgentLaneCancelToken::new());
         let cancel_id = if let Some(rid) = request.request_id.clone() {
@@ -2484,14 +2664,16 @@ pub async fn field_stats_for_query(
             cancel_token: std::sync::Arc::clone(&cancel_token),
         };
         let start = Instant::now();
-        let result = nano
-            .field_stats_for_query_for_tenant_with_cancel(
+        let result = run_with_agent_class_if_needed(
+            &auth,
+            nano.field_stats_for_query_for_tenant_with_cancel(
                 &request,
                 &scope,
                 caller_tenant.as_deref(),
                 Some(cancel_token),
-            )
-            .await;
+            ),
+        )
+        .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("field_stats", duration_ms, result.is_ok());
         let mut response = result?;
@@ -2529,7 +2711,7 @@ pub async fn field_stats_for_query(
             request.columns.as_deref(),
             request.request_id.as_deref(),
             super::admission_user(&auth)?,
-            QueryPriority::Interactive,
+            companion_query_priority(&auth),
             request.dataset.as_deref(),
             &scope,
         )
@@ -2643,6 +2825,8 @@ pub async fn field_values(
         }
     }
 
+    let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-fvalues").await?;
+
     if let Some(ref nano) = state.nano_ocsf {
         let cancel_token =
             std::sync::Arc::new(crate::nano_ocsf::agentlane::AgentLaneCancelToken::new());
@@ -2653,14 +2837,16 @@ pub async fn field_values(
             cancel_id,
             cancel_token: std::sync::Arc::clone(&cancel_token),
         };
-        let result = nano
-            .field_values_for_tenant_with_cancel(
+        let result = run_with_agent_class_if_needed(
+            &auth,
+            nano.field_values_for_tenant_with_cancel(
                 &request,
                 &scope,
                 caller_tenant.as_deref(),
                 Some(cancel_token),
-            )
-            .await;
+            ),
+        )
+        .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("field_values", duration_ms, result.is_ok());
         let mut response = result?;
@@ -3056,7 +3242,6 @@ pub async fn field_inventory(
     crate::cache::CacheBypass(bypass): crate::cache::CacheBypass,
     Json(request): Json<FieldInventoryRequest>,
 ) -> Result<Json<nanosiem_core::search::service::DynamicFieldInventory>, SearchError> {
-    use nanosiem_core::search::QueryPriority;
     require_search_execute(&auth)?;
     // NAN-5612 / NAN-6084: dataset=signals requires detections:view on field-inventory too.
     super::require_dataset_access(&auth, request.dataset.as_deref(), &request.query)?;
@@ -3082,6 +3267,7 @@ pub async fn field_inventory(
                 }
             }
         }
+        let _agent_permit = acquire_agent_companion_permit(&state, &auth, "agent-finv").await?;
         let cancel_token =
             std::sync::Arc::new(crate::nano_ocsf::agentlane::AgentLaneCancelToken::new());
         let cancel_id = if let Some(rid) = request.request_id.clone() {
@@ -3101,14 +3287,16 @@ pub async fn field_inventory(
             cancel_token: std::sync::Arc::clone(&cancel_token),
         };
         let start = Instant::now();
-        let result = nano
-            .field_inventory_for_tenant_with_cancel(
+        let result = run_with_agent_class_if_needed(
+            &auth,
+            nano.field_inventory_for_tenant_with_cancel(
                 &request,
                 &scope,
                 caller_tenant.as_deref(),
                 Some(cancel_token),
-            )
-            .await;
+            ),
+        )
+        .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("field_inventory", duration_ms, result.is_ok());
         let inventory = result?;
@@ -3140,7 +3328,7 @@ pub async fn field_inventory(
             Some(&time_range),
             request.request_id.as_deref(),
             super::admission_user(&auth)?,
-            QueryPriority::Interactive,
+            companion_query_priority(&auth),
             request.dataset.as_deref(),
             &scope,
         )
@@ -3282,6 +3470,7 @@ mod effective_scope_split_tests {
             name: "effective-scope-split-test".to_string(),
             permissions: permissions.iter().map(|item| item.to_string()).collect(),
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         })
     }
 
@@ -3365,6 +3554,21 @@ mod effective_scope_split_tests {
             assert!(scope.deny_set().is_empty() && scope.artifact_deny_set().is_empty());
             assert!(scope.signals_denied());
         }
+    }
+
+    #[test]
+    fn p0_3_agent_credential_unconditionally_excludes_audit_in_effective_scope() {
+        let mut agent_auth = api_key_auth(&[SEARCH_EXECUTE_ID, AUDIT_VIEW_ID, "detections:view"]);
+        agent_auth.agent_credential = true;
+        let scope = super::effective_scope(&agent_auth);
+        assert!(
+            scope.deny_set().contains("audit"),
+            "agent credentials MUST exclude `audit` even with `audit:view`"
+        );
+        assert_eq!(
+            super::companion_query_priority(&agent_auth),
+            nanosiem_core::search::QueryPriority::Analytics
+        );
     }
 
     #[tokio::test]

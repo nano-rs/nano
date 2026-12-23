@@ -37,6 +37,7 @@ fn api_key_auth(values: &[&str]) -> AuthContext {
         user_id: Some(Uuid::now_v7()),
         name: "test".to_string(),
         permissions: values.iter().map(ToString::to_string).collect(),
+        agent_lane: false,
     })
 }
 

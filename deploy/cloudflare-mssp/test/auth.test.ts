@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  CF_CONTAINER_PLATFORM_LIMITS,
   MAX_INGEST_BODY_BYTES,
   constantTimeEqual,
   defaultSleepPolicyForTier,
@@ -12,6 +13,8 @@ import {
   parseSpiffeTenantUri,
   sanitizeForwardHeaders,
   sha256Hex,
+  validateContainerEnvBudget,
+  validateCustomContainerInstanceSpec,
   validateEnclaveSlug,
   validateSafeR2Key,
   verifyDriverAuth,
@@ -33,6 +36,45 @@ describe("auth & validation invariants", () => {
 
   it("caps ingest body safely below DO SQLite 2 MiB row limit", () => {
     expect(MAX_INGEST_BODY_BYTES).toBe(1024 * 1024);
+  });
+
+  it("enforces Dec 2026 Cloudflare Container single-instance and env var platform limits", () => {
+    expect(CF_CONTAINER_PLATFORM_LIMITS.maxInstanceVcpu).toBe(8);
+    expect(CF_CONTAINER_PLATFORM_LIMITS.maxInstanceMemoryMib).toBe(24 * 1024);
+    expect(CF_CONTAINER_PLATFORM_LIMITS.maxInstanceDiskMb).toBe(40_000);
+    expect(CF_CONTAINER_PLATFORM_LIMITS.maxAccountConcurrentVcpu).toBe(15_000);
+    expect(CF_CONTAINER_PLATFORM_LIMITS.maxAccountConcurrentMemoryGib).toBe(60 * 1024);
+    expect(CF_CONTAINER_PLATFORM_LIMITS.maxAccountConcurrentDiskGb).toBe(300_000);
+
+    // Max ceiling + disk-to-memory ratio removed (1 GiB RAM + 40 GB disk allowed)
+    expect(
+      validateCustomContainerInstanceSpec({ vcpu: 8, memoryMib: 24 * 1024, diskMb: 40_000 }),
+    ).toBeNull();
+    expect(
+      validateCustomContainerInstanceSpec({ vcpu: 1, memoryMib: 1024, diskMb: 40_000 }),
+    ).toBeNull();
+
+    // Out-of-bounds fail closed
+    expect(
+      validateCustomContainerInstanceSpec({ vcpu: 9, memoryMib: 4096, diskMb: 8000 }),
+    ).not.toBeNull();
+    expect(
+      validateCustomContainerInstanceSpec({ vcpu: 4, memoryMib: 24 * 1024 + 1, diskMb: 8000 }),
+    ).not.toBeNull();
+    expect(
+      validateCustomContainerInstanceSpec({ vcpu: 4, memoryMib: 4096, diskMb: 40_001 }),
+    ).not.toBeNull();
+
+    // Container env var budget (16,000 B/var, 640,000 B total)
+    expect(validateContainerEnvBudget({ FOO: "bar" })).toBeNull();
+    expect(
+      validateContainerEnvBudget({ A: "x".repeat(CF_CONTAINER_PLATFORM_LIMITS.maxEnvVarBytes) }),
+    ).not.toBeNull();
+    const bigEnv: Record<string, string> = {};
+    for (let i = 0; i < 45; i++) {
+      bigEnv[`VAR_${String(i).padStart(2, "0")}`] = "x".repeat(15_990);
+    }
+    expect(validateContainerEnvBudget(bigEnv)).not.toBeNull();
   });
 
   it("blocks /__internal, /internal, and /api/internal on public enclave paths (including percent-encoded & double-slash tricks)", () => {

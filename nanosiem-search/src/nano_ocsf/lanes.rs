@@ -1327,6 +1327,25 @@ impl QueryLaneController {
     /// blocking callers). Pass `timeout = None` for internal durable workers (e.g.
     /// `NanoBackgroundJobs`) that wait fairly with cancellation rather than failing on
     /// transient queue wait.
+    /// Clamp interactive lanes to `QueryLane::Background` whenever the active task runs under
+    /// `QueryClass::Agent`, guaranteeing agent credentials on companion endpoints (`field-stats`,
+    /// `field-values`, `field-inventory`, `retro`, `prevalence-artifacts`, `log`, `tree-page`,
+    /// `asset-events`, `cloud-events`) can never consume interactive analyst slots.
+    #[inline]
+    fn clamp_lane_for_query_class(lane: QueryLane) -> QueryLane {
+        if nanosiem_core::search::admission::current_query_class()
+            == nanosiem_core::search::admission::QueryClass::Agent
+            && matches!(
+                lane,
+                QueryLane::Interactive | QueryLane::InteractiveTierA | QueryLane::InteractiveFastWave
+            )
+        {
+            QueryLane::Background
+        } else {
+            lane
+        }
+    }
+
     pub async fn acquire_with_timeout(
         &self,
         lane: QueryLane,
@@ -1336,6 +1355,7 @@ impl QueryLaneController {
         if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
             return Err(SearchError::Cancelled);
         }
+        let lane = Self::clamp_lane_for_query_class(lane);
         let slot = self.slot(lane);
 
         // Single atomic lock: either admit immediately (zero allocs) or enqueue in FIFO order.
@@ -1458,6 +1478,7 @@ impl QueryLaneController {
         if cancel.is_some_and(AgentLaneCancelToken::is_cancelled) {
             return Err(SearchError::Cancelled);
         }
+        let lane = Self::clamp_lane_for_query_class(lane);
         let slot = self.slot(lane);
         let started = Instant::now();
         let (waiter, gate) = {

@@ -1262,6 +1262,7 @@ mod tests {
             name: "automation".to_string(),
             permissions: vec![],
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         });
 
         let err = require_session_auth(&api_key_ctx)

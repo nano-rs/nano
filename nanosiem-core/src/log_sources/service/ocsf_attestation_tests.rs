@@ -161,3 +161,51 @@ fn a_pipe_plan_is_recognised_without_compiling_it() {
     assert!(!is_stored_pipe_plan(".parsed = true"));
     assert!(!is_stored_pipe_plan(&format!("# a comment\n{header}")));
 }
+
+/// Interactive batch VRL testing compiles each stage ONCE across all samples
+/// and respects the optional `validate_ocsf` toggle.
+#[tokio::test]
+async fn interactive_batch_vrl_compiles_once_and_respects_validate_ocsf() {
+    use crate::parsers::test_sandbox::compile_counter;
+    let validator = crate::parsers::VrlValidator::new();
+    let parser = "# interactive-batch-parser-compile-once\nif .message == \"boom\" { abort }\n.parsed = string!(.message)";
+    let extension = "# interactive-batch-ext-compile-once\n.ext_tag = \"ok\"";
+    let mut samples: Vec<String> = (0..9).map(|i| format!("evt-{i}")).collect();
+    samples.push("boom".to_string());
+
+    let no_ocsf = run_vrl_chain_batch(&validator, parser, Some(extension), &samples, false)
+        .await
+        .expect("interactive batch without OCSF validation");
+    assert_eq!(no_ocsf.len(), 10);
+    assert_eq!(compile_counter::count(parser), 1, "parser compiled once for 10 samples");
+    assert_eq!(compile_counter::count(extension), 1, "extension compiled once for 9 passing samples");
+    for (i, res) in no_ocsf.iter().enumerate().take(9) {
+        assert!(res.success, "sample {i} should pass: {:?}", res.error);
+        assert!(res.schema_validation.is_none(), "validate_ocsf=false skips OCSF schema check");
+        let out = res.output.as_ref().expect("output");
+        assert_eq!(out["parsed"], format!("evt-{i}"));
+        assert_eq!(out["ext_tag"], "ok");
+    }
+    assert!(!no_ocsf[9].success);
+    assert!(
+        no_ocsf[9].error.as_deref().unwrap_or("").starts_with("stage 0:"),
+        "expected stage 0 failure: {:?}",
+        no_ocsf[9].error
+    );
+
+    let ocsf_parser = "# interactive-batch-ocsf-compile-once\n.parsed = string!(.message)";
+    let with_ocsf = run_vrl_chain_batch(&validator, ocsf_parser, None, &samples[..3], true)
+        .await
+        .expect("interactive batch with OCSF validation");
+    assert_eq!(compile_counter::count(ocsf_parser), 1);
+    assert_eq!(with_ocsf.len(), 3);
+    for res in &with_ocsf {
+        assert!(!res.success, "non-OCSF object should fail OCSF contract check");
+        assert!(res.schema_validation.is_some());
+        assert!(res
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("OCSF validation failed:"));
+    }
+}

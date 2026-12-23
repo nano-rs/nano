@@ -507,7 +507,7 @@ async fn resolve_mssp_enclave_jwt(
                 // Never allow an MSSP broker session to carry local `"admin"` role bypasses.
                 claims.roles.retain(|r| !r.eq_ignore_ascii_case("admin"));
                 claims.permissions = if sess.role_granted == "enclave_admin" {
-                    nanosiem_core::auth::mssp_enclave_admin_permissions()
+                    nanosiem_enterprise::mssp_enclave::sessions::mssp_enclave_admin_enterprise_permissions()
                 } else {
                     nanosiem_core::auth::mssp_soc_analyst_permissions()
                 };
@@ -755,8 +755,15 @@ pub async fn auth_middleware(
         }
     }
 
-    // Try API key (X-API-Key header)
-    if let Some(api_key) = extract_api_key(&request) {
+    // Try API key (X-API-Key header, or Bearer fallback on /api/agentlane/* for non-nal_ API keys)
+    let is_agentlane_route = path == "/api/agentlane" || path.starts_with("/api/agentlane/");
+    let api_key_candidate = extract_api_key(&request).or_else(|| {
+        is_agentlane_route
+            .then(|| extract_bearer_token(&request))
+            .flatten()
+            .filter(|t| !t.starts_with("nal_"))
+    });
+    if let Some(api_key) = api_key_candidate {
         if let Some(ref api_key_service) = auth_state.api_key_service {
             match api_key_service
                 .validate_key(&api_key, ip_address.as_deref())

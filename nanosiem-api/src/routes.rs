@@ -1206,6 +1206,10 @@ pub fn create_router(state: AppState) -> Router {
             post(handlers::log_sources::test_vrl),
         )
         .route(
+            "/api/log-sources/test-vrl-batch",
+            post(handlers::log_sources::test_vrl_batch),
+        )
+        .route(
             "/api/log-sources/test-live",
             post(handlers::log_sources::test_vrl_live),
         )
@@ -2815,6 +2819,48 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/admin/storage-migration/dismiss",
             post(handlers::storage_migration::dismiss_migration_banner),
+        )
+        // Resurrected Source Onboarding Tracker (`nano/spool` + OCSF 1.10)
+        .route(
+            "/api/source-onboarding",
+            get(handlers::source_onboarding::get_source_onboarding),
+        )
+        .route(
+            "/api/source-onboarding/{source_key}",
+            patch(handlers::source_onboarding::patch_source_onboarding),
+        )
+        .route(
+            "/api/source-onboarding/export.csv",
+            post(handlers::source_onboarding::export_source_onboarding_csv).layer(
+                axum_middleware::from_fn_with_state(
+                    state.pool.clone(),
+                    export_rate_limit_middleware,
+                ),
+            ),
+        )
+        // SIEM Migration Hub (read-only vendor rule pullers + 4-Gate Synthetic Proof Engine)
+        .route(
+            "/api/siem-migration/vendors",
+            get(handlers::siem_migration::list_siem_migration_vendors),
+        )
+        .route(
+            "/api/siem-migration/pull",
+            post(handlers::siem_migration::pull_siem_migration_rules)
+                .layer(DefaultBodyLimit::max(
+                    handlers::siem_migration::MIGRATION_PULL_BODY_LIMIT,
+                )),
+        )
+        .route(
+            "/api/siem-migration/convert",
+            post(handlers::siem_migration::convert_siem_migration_rules),
+        )
+        .route(
+            "/api/siem-migration/import",
+            post(handlers::siem_migration::import_siem_migration_rules),
+        )
+        .route(
+            "/api/siem-migration/sessions",
+            get(handlers::siem_migration::list_siem_migration_sessions),
         );
 
     // Playbooks, their repository sync and Active Hunter share the playbook
@@ -3931,13 +3977,14 @@ pub fn create_router(state: AppState) -> Router {
     if let (Some(ref rt), Some(ref search_state)) =
         (&state.mssp_enclave, &state.embedded_search_state)
     {
-        app = app.merge(
-            handlers::mssp_enclave_search::build_enclave_embedded_search_router(
+        let (search_router, agentlane_router) =
+            handlers::mssp_enclave_search::build_enclave_embedded_search_routers(
                 search_state.clone(),
                 rt.config.enclave_id,
                 state.auth_enabled,
-            ),
-        );
+                state.license_status.clone(),
+            );
+        app = app.merge(search_router).merge(agentlane_router);
     }
 
     #[cfg_attr(not(feature = "enterprise"), allow(unused_mut))]

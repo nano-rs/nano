@@ -170,6 +170,7 @@ fn credential_principal_separates_keys_from_their_owner() {
             name: "k".to_string(),
             permissions: vec![permissions::SEARCH_EXECUTE.to_string()],
             user_id: Some(owner),
+            agent_lane: false,
         })
     };
 

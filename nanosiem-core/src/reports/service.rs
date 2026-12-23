@@ -1691,6 +1691,115 @@ impl ReportService {
                 Utc::now(),
             )
             .await;
+
+        self.send_hosted_report_email_best_effort(def, row_count)
+            .await;
+    }
+
+    /// Best-effort zero-trust hosted scheduled report email notification.
+    ///
+    /// Dormant unless BOTH `NANO_HOSTED_REPORT_EMAIL_URL` and `NANO_HOSTED_REPORT_EMAIL_TOKEN`
+    /// are configured (never fails a report run and never logs the relay token).
+    async fn send_hosted_report_email_best_effort(
+        &self,
+        def: &ReportDefinition,
+        row_count: Option<i64>,
+    ) {
+        let Some(cfg) = HostedReportEmailConfig::from_env() else {
+            return;
+        };
+
+        let owner_email = match sqlx::query_scalar::<_, String>(
+            "SELECT email FROM users WHERE id = $1 AND status = 'active'",
+        )
+        .bind(def.owner_id)
+        .fetch_optional(&self.pool)
+        .await
+        {
+            Ok(Some(email)) => email,
+            Ok(None) => {
+                warn!(
+                    definition_id = %def.id,
+                    "Skipping hosted report email: report owner has no active user record"
+                );
+                return;
+            }
+            Err(e) => {
+                warn!(
+                    definition_id = %def.id,
+                    error = %e,
+                    "Failed to look up active report owner email for hosted report notification"
+                );
+                return;
+            }
+        };
+
+        let report_id = crate::typeid::encode(crate::typeid::report::PREFIX, &def.id);
+        let payload = match build_hosted_report_email_payload(
+            &report_id,
+            &def.name,
+            def.source_type.as_str(),
+            row_count,
+            &owner_email,
+        ) {
+            Ok(p) => p,
+            Err(reason) => {
+                warn!(
+                    definition_id = %def.id,
+                    reason,
+                    "Skipping hosted report email: invalid payload fields"
+                );
+                return;
+            }
+        };
+
+        let headers = match build_hosted_report_email_headers(&cfg) {
+            Ok(h) => h,
+            Err(reason) => {
+                warn!(
+                    definition_id = %def.id,
+                    reason,
+                    "Skipping hosted report email: invalid request headers"
+                );
+                return;
+            }
+        };
+
+        let client = match hosted_report_email_client() {
+            Ok(c) => c,
+            Err(reason) => {
+                warn!(
+                    definition_id = %def.id,
+                    reason,
+                    "Skipping hosted report email: HTTP client unavailable"
+                );
+                return;
+            }
+        };
+
+        match client
+            .post(&cfg.url)
+            .headers(headers)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {}
+            Ok(resp) => {
+                warn!(
+                    definition_id = %def.id,
+                    status = %resp.status(),
+                    "Hosted report email relay returned non-success status"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    definition_id = %def.id,
+                    error = %e,
+                    "Hosted report email delivery request failed"
+                );
+            }
+        }
     }
 
     // ==================== SCHEDULER LOOP ====================
@@ -2237,6 +2346,260 @@ fn artifact_basename(name: &str, at: DateTime<Utc>) -> String {
     format!("{}-{}", slug, at.format("%Y%m%d-%H%M%S"))
 }
 
+const HOSTED_REPORT_EMAIL_URL_ENV: &str = "NANO_HOSTED_REPORT_EMAIL_URL";
+const HOSTED_REPORT_EMAIL_TOKEN_ENV: &str = "NANO_HOSTED_REPORT_EMAIL_TOKEN";
+const HOSTED_REPORT_EMAIL_TIMEOUT_SECS: u64 = 8;
+const MAX_HOSTED_REPORT_EMAIL_LEN: usize = 254;
+const MAX_HOSTED_REPORT_ID_LEN: usize = 80;
+const MAX_HOSTED_REPORT_NAME_LEN: usize = 160;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct HostedReportEmailConfig {
+    pub(crate) url: String,
+    token: String,
+    pub(crate) enclave_slug: Option<String>,
+    pub(crate) enclave_id: Option<String>,
+}
+
+impl std::fmt::Debug for HostedReportEmailConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostedReportEmailConfig")
+            .field("url", &self.url)
+            .field("token", &"[REDACTED]")
+            .field("enclave_slug", &self.enclave_slug)
+            .field("enclave_id", &self.enclave_id)
+            .finish()
+    }
+}
+
+impl HostedReportEmailConfig {
+    pub(crate) fn from_env() -> Option<Self> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub(crate) fn from_lookup<F>(lookup: F) -> Option<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let raw_url = lookup(HOSTED_REPORT_EMAIL_URL_ENV)?;
+        let raw_token = lookup(HOSTED_REPORT_EMAIL_TOKEN_ENV)?;
+
+        if raw_url.chars().any(char::is_control) || raw_token.chars().any(char::is_control) {
+            return None;
+        }
+        let url = raw_url.trim().to_string();
+        let token = raw_token.trim().to_string();
+        if url.is_empty() || token.is_empty() {
+            return None;
+        }
+        let parsed = reqwest::Url::parse(&url).ok()?;
+        if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
+            return None;
+        }
+
+        let clean_opt = |key: &str| {
+            lookup(key)
+                .filter(|v| !v.chars().any(char::is_control))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+
+        Some(Self {
+            url,
+            token,
+            enclave_slug: clean_opt("NANO_ENCLAVE_SLUG"),
+            enclave_id: clean_opt("NANO_ENCLAVE_ID"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct HostedReportEmailPayload {
+    pub(crate) report_id: String,
+    pub(crate) report_name: String,
+    pub(crate) source_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) row_count: Option<u64>,
+    pub(crate) recipient_email: String,
+}
+
+pub(crate) fn validate_hosted_report_recipient_email(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() {
+        return Err("recipient_email is empty");
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';'))
+    {
+        return Err("recipient_email contains forbidden characters");
+    }
+    if raw.len() > MAX_HOSTED_REPORT_EMAIL_LEN {
+        return Err("recipient_email exceeds 254 characters");
+    }
+    let Some((local, domain)) = raw.split_once('@') else {
+        return Err("recipient_email missing '@'");
+    };
+    if domain.contains('@') {
+        return Err("recipient_email must contain exactly one '@'");
+    }
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'!'
+                        | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'/'
+                        | b'='
+                        | b'?'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'{'
+                        | b'|'
+                        | b'}'
+                        | b'~'
+                        | b'-'
+                )
+        })
+    {
+        return Err("recipient_email has invalid local part");
+    }
+    if domain.is_empty() || domain.len() > 253 || domain.starts_with('.') || domain.ends_with('.') {
+        return Err("recipient_email has invalid domain");
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return Err("recipient_email domain must include a TLD");
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("recipient_email domain contains invalid label");
+        }
+    }
+    let tld = labels.last().copied().unwrap_or("");
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err("recipient_email domain has invalid TLD");
+    }
+    Ok(raw.to_string())
+}
+
+pub(crate) fn build_hosted_report_email_payload(
+    report_id: &str,
+    report_name: &str,
+    source_type: &str,
+    row_count: Option<i64>,
+    recipient_email: &str,
+) -> Result<HostedReportEmailPayload, &'static str> {
+    let recipient_email = validate_hosted_report_recipient_email(recipient_email)?;
+
+    if report_id.chars().any(char::is_control) {
+        return Err("report_id contains control characters");
+    }
+    let report_id = report_id.trim();
+    if report_id.is_empty()
+        || report_id.len() > MAX_HOSTED_REPORT_ID_LEN
+        || !report_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("report_id must be 1..=80 ASCII alphanumeric, '_' or '-' characters");
+    }
+
+    let cleaned_name: String = report_name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_HOSTED_REPORT_NAME_LEN)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned_name.is_empty() {
+        return Err("report_name is empty");
+    }
+
+    if !matches!(source_type, "search" | "dashboard") {
+        return Err("source_type must be 'search' or 'dashboard'");
+    }
+
+    let row_count = match row_count {
+        None => None,
+        Some(n) if n >= 0 => Some(n as u64),
+        Some(_) => return Err("row_count must be non-negative"),
+    };
+
+    Ok(HostedReportEmailPayload {
+        report_id: report_id.to_string(),
+        report_name: cleaned_name,
+        source_type: source_type.to_string(),
+        row_count,
+        recipient_email,
+    })
+}
+
+pub(crate) fn build_hosted_report_email_headers(
+    cfg: &HostedReportEmailConfig,
+) -> Result<reqwest::header::HeaderMap, &'static str> {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+    let mut auth = HeaderValue::from_str(&format!("Bearer {}", cfg.token))
+        .map_err(|_| "invalid Authorization header value")?;
+    auth.set_sensitive(true);
+    headers.insert(AUTHORIZATION, auth);
+
+    if let Some(ref slug) = cfg.enclave_slug {
+        let val =
+            HeaderValue::from_str(slug).map_err(|_| "invalid X-Nano-Enclave-Slug header value")?;
+        headers.insert(HeaderName::from_static("x-nano-enclave-slug"), val);
+    }
+    if let Some(ref id) = cfg.enclave_id {
+        let val =
+            HeaderValue::from_str(id).map_err(|_| "invalid X-Nano-Enclave-Id header value")?;
+        headers.insert(HeaderName::from_static("x-nano-enclave-id"), val);
+    }
+
+    Ok(headers)
+}
+
+fn hosted_report_email_client() -> Result<&'static reqwest::Client, &'static str> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::db::tls_provider::install_default_crypto_provider();
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(HOSTED_REPORT_EMAIL_TIMEOUT_SECS))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|_| "failed to construct hosted report email HTTP client")
+}
+
 #[cfg(test)]
 #[path = "manifest_plan_tests.rs"]
 mod manifest_plan_tests;
@@ -2634,5 +2997,117 @@ mod memory_scaling_tests {
             &selective_intersecting,
             Some(&restricted)
         ));
+    }
+
+    #[test]
+    fn hosted_report_email_config_fails_closed_when_unset_or_invalid_and_redacts_token() {
+        // Missing either required env var -> None (dormant / fail-closed).
+        assert!(HostedReportEmailConfig::from_lookup(|_| None).is_none());
+        assert!(HostedReportEmailConfig::from_lookup(|k| match k {
+            "NANO_HOSTED_REPORT_EMAIL_URL" => Some("https://edge.cloud.nano.rs/internal/enclave-email/report-ready".into()),
+            _ => None,
+        })
+        .is_none());
+        assert!(HostedReportEmailConfig::from_lookup(|k| match k {
+            "NANO_HOSTED_REPORT_EMAIL_TOKEN" => Some("bridge-token-123".into()),
+            _ => None,
+        })
+        .is_none());
+        // Blank / non-http(s) / control-char values fail closed.
+        assert!(HostedReportEmailConfig::from_lookup(|k| match k {
+            "NANO_HOSTED_REPORT_EMAIL_URL" => Some("file:///etc/passwd".into()),
+            "NANO_HOSTED_REPORT_EMAIL_TOKEN" => Some("bridge-token-123".into()),
+            _ => None,
+        })
+        .is_none());
+        assert!(HostedReportEmailConfig::from_lookup(|k| match k {
+            "NANO_HOSTED_REPORT_EMAIL_URL" => Some("https://edge.cloud.nano.rs/internal/enclave-email/report-ready".into()),
+            "NANO_HOSTED_REPORT_EMAIL_TOKEN" => Some("bad\r\ntoken".into()),
+            _ => None,
+        })
+        .is_none());
+
+        let cfg = HostedReportEmailConfig::from_lookup(|k| match k {
+            "NANO_HOSTED_REPORT_EMAIL_URL" => Some("https://us-east-01.cloud.nano.rs/internal/enclave-email/report-ready".into()),
+            "NANO_HOSTED_REPORT_EMAIL_TOKEN" => Some("super-secret-bridge-token".into()),
+            "NANO_ENCLAVE_SLUG" => Some("acme".into()),
+            "NANO_ENCLAVE_ID" => Some("01945000-0000-7000-8000-000000000001".into()),
+            _ => None,
+        })
+        .expect("valid hosted report email config");
+
+        let debug_str = format!("{cfg:?}");
+        assert!(!debug_str.contains("super-secret-bridge-token"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        let headers = build_hosted_report_email_headers(&cfg).expect("headers should build");
+        let auth = headers.get(reqwest::header::AUTHORIZATION).unwrap();
+        assert!(auth.is_sensitive(), "Authorization header must be marked sensitive");
+        assert_eq!(auth.to_str().unwrap(), "Bearer super-secret-bridge-token");
+        assert_eq!(
+            headers.get("x-nano-enclave-slug").unwrap().to_str().unwrap(),
+            "acme"
+        );
+        assert_eq!(
+            headers.get("x-nano-enclave-id").unwrap().to_str().unwrap(),
+            "01945000-0000-7000-8000-000000000001"
+        );
+        assert_eq!(
+            headers.get(reqwest::header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "application/json"
+        );
+    }
+
+    #[test]
+    fn hosted_report_email_payload_validation_sanitizes_name_and_rejects_injection() {
+        let valid = build_hosted_report_email_payload(
+            "rpt_01945000000070008000000000000001",
+            "Daily Failed Logins\r\nX-Injected: yes",
+            "search",
+            Some(42),
+            "soc+alerts@acme.example.com",
+        )
+        .expect("valid payload");
+        assert_eq!(valid.report_id, "rpt_01945000000070008000000000000001");
+        assert_eq!(valid.report_name, "Daily Failed Logins X-Injected: yes");
+        assert_eq!(valid.source_type, "search");
+        assert_eq!(valid.row_count, Some(42));
+        assert_eq!(valid.recipient_email, "soc+alerts@acme.example.com");
+
+        // Long report names are clamped cleanly to 160 chars.
+        let long_name = "A".repeat(250);
+        let clamped = build_hosted_report_email_payload(
+            "rpt_123",
+            &long_name,
+            "dashboard",
+            None,
+            "analyst@acme.com",
+        )
+        .expect("long report name clamped");
+        assert_eq!(clamped.report_name.len(), 160);
+        assert_eq!(clamped.row_count, None);
+
+        // Reject CR/LF/angle brackets/commas/semicolons/overlength emails.
+        for bad_email in [
+            "a@b.com\r\nBcc: evil@x.com",
+            "a@b.com\n",
+            "Admin <a@b.com>",
+            "a@b.com,c@d.com",
+            "a@b.com;c@d.com",
+            "user@localhost",
+            "",
+        ] {
+            assert!(
+                build_hosted_report_email_payload("rpt_1", "Daily", "search", Some(1), bad_email)
+                    .is_err(),
+                "must reject invalid recipient email: {bad_email:?}"
+            );
+        }
+
+        // Reject invalid report_id, source_type, negative row_count, and empty name.
+        assert!(build_hosted_report_email_payload("../bad", "Daily", "search", None, "a@b.com").is_err());
+        assert!(build_hosted_report_email_payload("rpt_1", "\r\n\t", "search", None, "a@b.com").is_err());
+        assert!(build_hosted_report_email_payload("rpt_1", "Daily", "alert", None, "a@b.com").is_err());
+        assert!(build_hosted_report_email_payload("rpt_1", "Daily", "search", Some(-5), "a@b.com").is_err());
     }
 }

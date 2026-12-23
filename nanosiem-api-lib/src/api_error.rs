@@ -110,6 +110,12 @@ pub enum ApiError {
     #[error("{message}")]
     NotConfigured { code: &'static str, message: String },
 
+    /// A 403 Forbidden with a machine-readable `code` (for example `byo_ai_required`
+    /// when a hosted tenant using included Nano AI accesses an agent that requires
+    /// their own AI provider key).
+    #[error("{message}")]
+    ForbiddenWithCode { code: &'static str, message: String },
+
     /// NANO-SERVER-V / NANO-SERVER-K: a 503 for transient capacity backpressure (scratch
     /// quota busy, query lane / view memory budget busy). It is retryable, not a fault: logged
     /// at WARN, never ERROR; the response carries [`ExpectedServerError`] so the request log
@@ -131,6 +137,14 @@ pub const DEFAULT_BACKPRESSURE_RETRY_AFTER_SECS: u64 = 5;
 /// NAN-5877: the code for an AI feature called while AI is not set up.
 pub const AI_NOT_CONFIGURED: &str = "AI_NOT_CONFIGURED";
 
+/// Machine-readable 403 code returned when a hosted tenant in included-only AI mode
+/// attempts to use an AI feature outside Search query building and `nano/etch`.
+pub const BYO_AI_REQUIRED: &str = "byo_ai_required";
+
+/// User-facing 403 message returned for [`BYO_AI_REQUIRED`].
+pub const BYO_AI_REQUIRED_MESSAGE: &str =
+    "This AI feature requires your own AI provider key. Add a provider in Settings -> AI Providers. Included Nano AI covers Search query building and nano/etch.";
+
 impl ApiError {
     /// Retryable capacity backpressure 503 (see [`ApiError::Backpressure`]),
     /// with a `Retry-After` of [`DEFAULT_BACKPRESSURE_RETRY_AFTER_SECS`].
@@ -147,6 +161,15 @@ impl ApiError {
         ApiError::NotConfigured {
             code: AI_NOT_CONFIGURED,
             message: "AI isn't set up on this install yet. An admin can add an AI provider in Settings \u{2192} AI.".to_string(),
+        }
+    }
+
+    /// 403 Forbidden (`byo_ai_required`) returned when a hosted tenant using
+    /// zero-trust included Nano AI calls an agent that requires a BYO provider key.
+    pub fn byo_ai_required() -> Self {
+        ApiError::ForbiddenWithCode {
+            code: BYO_AI_REQUIRED,
+            message: BYO_AI_REQUIRED_MESSAGE.to_string(),
         }
     }
 }
@@ -190,6 +213,7 @@ impl ApiError {
             ApiError::BadRequestWithDetails { code, .. } => code,
             ApiError::ConflictWithDetails { code, .. } => code,
             ApiError::NotConfigured { code, .. } => code,
+            ApiError::ForbiddenWithCode { code, .. } => code,
             ApiError::Backpressure { .. } => "SERVICE_UNAVAILABLE",
         }
     }
@@ -217,6 +241,7 @@ impl ApiError {
             ApiError::BadRequestWithDetails { .. } => StatusCode::BAD_REQUEST,
             ApiError::ConflictWithDetails { .. } => StatusCode::CONFLICT,
             ApiError::NotConfigured { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::ForbiddenWithCode { .. } => StatusCode::FORBIDDEN,
             ApiError::Backpressure { .. } => StatusCode::SERVICE_UNAVAILABLE,
         }
     }

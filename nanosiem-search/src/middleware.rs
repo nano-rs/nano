@@ -143,7 +143,8 @@ impl AuthContext {
             api_key_id: Some(info.id),
             api_key_owner: info.user_id,
             denied_sources: nanosiem_core::auth::ScopeSet::default(),
-            agent_credential: nanosiem_core::search::admission::is_agent_api_key_name(&info.name),
+            agent_credential: info.agent_lane
+                || nanosiem_core::search::admission::is_agent_api_key_name(&info.name),
         }
     }
 
@@ -1073,9 +1074,14 @@ pub async fn auth_middleware(
     // P0-5 + NAN-6099: Dedicated Agent Lane data-plane gate on `/api/agentlane/{npl,sql,schema}`:
     // (a) always enforce fail-closed `license_suspended_at.is_none()`,
     // (b) authenticate `Bearer nal_<id>_<secret>` first so `purpose = "hunts"` succeeds even when
-    //     external Agent Lane (`settings.enabled`) is off, while external tokens & non-nal callers
-    //     still require `settings.enabled == true`.
-    if is_agentlane_path(&path) {
+    //     external Agent Lane (`settings.enabled`) is off,
+    // (c) `agent_lane = true` API keys (`X-API-Key` or `Authorization: Bearer`) work on
+    //     `/api/agentlane/*` with zero gateway/CIDR/toggle ceremony (still license-gated!),
+    //     while legacy external `nal_*` tokens, JWTs, and regular API keys still require
+    //     `settings.enabled == true`.
+    let agentlane_path = is_agentlane_path(&path);
+    let mut agentlane_settings: Option<AgentLaneSettingsState> = None;
+    if agentlane_path {
         if let Some(ref gate) = auth_state.agentlane_gate {
             let settings = match load_agentlane_settings(gate.as_ref()).await {
                 Ok(s) => s,
@@ -1111,9 +1117,7 @@ pub async fn auth_middleware(
                     );
                 }
             }
-            if !settings.enabled {
-                return Err(agentlane_disabled_response());
-            }
+            agentlane_settings = Some(settings);
         }
     }
 
@@ -1125,6 +1129,9 @@ pub async fn auth_middleware(
             .await
         {
             Ok(mut claims) => {
+                if agentlane_settings.as_ref().is_some_and(|s| !s.enabled) {
+                    return Err(agentlane_disabled_response());
+                }
                 if claims.purpose != "access" {
                     tracing::debug!("Rejected token with purpose={}", claims.purpose);
                     return Err((
@@ -1191,14 +1198,23 @@ pub async fn auth_middleware(
         }
     }
 
-    // Try API key (X-API-Key header)
-    if let Some(api_key) = extract_api_key(&request) {
+    // Try API key (X-API-Key header, or Authorization: Bearer fallback on /api/agentlane/*)
+    let api_key_candidate = extract_api_key(&request).or_else(|| {
+        agentlane_path
+            .then(|| extract_bearer_token(&request))
+            .flatten()
+            .filter(|t| !t.starts_with(crate::agentlane_gate::NAL_TOKEN_PREFIX))
+    });
+    if let Some(api_key) = api_key_candidate {
         if let Some(ref api_key_service) = auth_state.api_key_service {
             match api_key_service
                 .validate_key(&api_key, ip_address.as_deref())
                 .await
             {
                 Ok(info) => {
+                    if !info.agent_lane && agentlane_settings.as_ref().is_some_and(|s| !s.enabled) {
+                        return Err(agentlane_disabled_response());
+                    }
                     let mut auth_context = AuthContext::from_api_key(&info);
                     // Mythos f010: carry the key OWNER's tenant claim; the
                     // synthetic `["api_key"]` role set otherwise resolves to
@@ -1555,6 +1571,7 @@ mod tests {
             name: "automation".to_string(),
             permissions: vec![],
             user_id: owner,
+            agent_lane: false,
         }
     }
 

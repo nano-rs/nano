@@ -700,7 +700,7 @@ export function EtchSettings() {
                   ? 'Disabled'
                   : ingestConfigured
                     ? 'Active'
-                    : 'Inactive (no nanostore ingest)'}
+                    : 'Inactive (no nano/spool ingest)'}
               </div>
             </div>
             <div className="rounded border border-border bg-card/40 px-3 py-2">

@@ -13,7 +13,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { AlertTriangle, ChevronDown, Search as SearchIcon } from 'lucide-react';
+import { AlertTriangle, ChevronDown, Search as SearchIcon, SlidersHorizontal } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { catalogEmptyPhase } from '@/components/mitre/catalog-phase';
 
@@ -37,6 +37,10 @@ import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
@@ -225,13 +229,20 @@ const VIEW_LABEL: Record<CoverageView, string> = {
   detections: 'Detections',
   hunts: 'Hunts',
   both: 'Both',
-  gaps: 'Gaps',
+  gaps: 'Highlight gaps',
 };
+
+const DENSITY_OPTIONS: ReadonlyArray<{ value: Density; label: string }> = [
+  { value: 'compact', label: 'Compact' },
+  { value: 'default', label: 'Default' },
+  { value: 'roomy', label: 'Relaxed' },
+];
 
 const CHIP = 'h-[22px] px-[7px] rounded-[3px] border font-mono text-[10.5px] inline-flex items-center gap-1 transition-colors';
 const SELECT = 'h-6 rounded-[4px] border border-border bg-card px-1.5 text-[11.5px] text-foreground focus:outline-none focus:border-primary/50';
 
 interface FilterRowProps {
+  tab: CoverageTab;
   state: UnifiedCoverageState;
   view: CoverageView;
   huntLayer: boolean;
@@ -289,31 +300,36 @@ function toggled<T>(set: Set<T>, value: T): Set<T> {
   return next;
 }
 
-function FilterRow({ state, view, huntLayer, tactics, sourceTypes, density, onDensity, showIds, onShowIds, subsOpen, onSubsOpen, update }: FilterRowProps) {
+function FilterRow({ tab, state, view, huntLayer, tactics, sourceTypes, density, onDensity, showIds, onShowIds, subsOpen, onSubsOpen, update }: FilterRowProps) {
   const views: CoverageView[] = huntLayer ? ['detections', 'hunts', 'both', 'gaps'] : ['detections', 'gaps'];
+  const isGapsTab = tab === 'gaps';
   return (
     <div className="shrink-0 flex flex-wrap items-center gap-2 px-4 py-2 border-b border-border" data-testid="coverage-filters">
-      <span className="text-[10px] uppercase tracking-wider text-muted-foreground">View</span>
-      <div className="inline-flex h-6 border border-border rounded-[4px] overflow-hidden" role="radiogroup" aria-label="Coverage view">
-        {views.map((v) => (
-          <button
-            key={v}
-            type="button"
-            role="radio"
-            aria-checked={view === v}
-            data-testid={`coverage-view-${v}`}
-            onClick={() => update({ view: v })}
-            className={cn(
-              'px-2.5 text-[11.5px] border-r border-border last:border-r-0',
-              view === v ? 'bg-secondary text-foreground' : 'text-foreground/70 hover:text-foreground',
-            )}
-          >
-            {VIEW_LABEL[v]}
-          </button>
-        ))}
-      </div>
+      {!isGapsTab && (
+        <>
+          <span className="text-[10px] uppercase tracking-wider text-muted-foreground">View</span>
+          <div className="inline-flex h-6 border border-border rounded-[4px] overflow-hidden" role="radiogroup" aria-label="Coverage view">
+            {views.map((v) => (
+              <button
+                key={v}
+                type="button"
+                role="radio"
+                aria-checked={view === v}
+                data-testid={`coverage-view-${v}`}
+                onClick={() => update({ view: v })}
+                className={cn(
+                  'px-2.5 text-[11.5px] border-r border-border last:border-r-0',
+                  view === v ? 'bg-secondary text-foreground' : 'text-foreground/70 hover:text-foreground',
+                )}
+              >
+                {VIEW_LABEL[v]}
+              </button>
+            ))}
+          </div>
 
-      <span className="w-px h-[18px] bg-border" />
+          <span className="w-px h-[18px] bg-border" />
+        </>
+      )}
       <span className="text-[10px] uppercase tracking-wider text-muted-foreground">Mode</span>
       <div className="inline-flex gap-1" data-testid="coverage-filter-mode" role="group" aria-label="Rule mode">
         {RULE_MODES.map((m) => {
@@ -403,7 +419,7 @@ function FilterRow({ state, view, huntLayer, tactics, sourceTypes, density, onDe
         />
       </div>
 
-      {view === 'gaps' && (
+      {(isGapsTab || view === 'gaps') && (
         <>
           <span className="w-px h-[18px] bg-border" />
           <div className="inline-flex gap-1" role="group" aria-label="Gap kind">
@@ -426,35 +442,61 @@ function FilterRow({ state, view, huntLayer, tactics, sourceTypes, density, onDe
         </>
       )}
 
-      <div className="flex-1 min-w-[8px]" />
-      <div className="flex items-center gap-1">
-        {(['compact', 'default', 'roomy'] as Density[]).map((d) => (
-          <button
-            key={d}
-            type="button"
-            title={`${d} density`}
-            onClick={() => onDensity(d)}
-            className={cn(CHIP, density === d ? 'border-primary/60 text-foreground bg-primary/10' : 'border-border text-muted-foreground hover:text-foreground')}
-          >
-            {d[0]}
-          </button>
-        ))}
-        <button
-          type="button"
-          onClick={() => onShowIds(!showIds)}
-          className={cn(CHIP, showIds ? 'border-primary/60 text-foreground bg-primary/10' : 'border-border text-muted-foreground hover:text-foreground')}
-        >
-          IDs
-        </button>
-        <button
-          type="button"
-          aria-label={subsOpen ? 'Collapse sub-techniques' : 'Expand sub-techniques'}
-          onClick={() => onSubsOpen(!subsOpen)}
-          className={cn(CHIP, subsOpen ? 'border-primary/60 text-foreground bg-primary/10' : 'border-border text-muted-foreground hover:text-foreground')}
-        >
-          subs
-        </button>
-      </div>
+      {!isGapsTab && (
+        <>
+          <div className="flex-1 min-w-[8px]" />
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                data-testid="coverage-display-menu"
+                aria-label="Display options"
+                className={cn(SELECT, 'inline-flex items-center gap-1.5 text-[11.5px]')}
+              >
+                <SlidersHorizontal className="h-3 w-3 text-muted-foreground" strokeWidth={1.5} />
+                <span>Display</span>
+                <ChevronDown className="h-3 w-3 text-muted-foreground" strokeWidth={1.5} />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-[200px]">
+              <DropdownMenuLabel density="compact">Density</DropdownMenuLabel>
+              <DropdownMenuRadioGroup value={density} onValueChange={(v) => onDensity(v as Density)}>
+                {DENSITY_OPTIONS.map((opt) => (
+                  <DropdownMenuRadioItem
+                    key={opt.value}
+                    value={opt.value}
+                    data-testid={`coverage-density-${opt.value}`}
+                    onSelect={(e) => e.preventDefault()}
+                    className="text-[12px]"
+                  >
+                    {opt.label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel density="compact">Cells</DropdownMenuLabel>
+              <DropdownMenuCheckboxItem
+                checked={showIds}
+                data-testid="coverage-display-ids"
+                onSelect={(e) => e.preventDefault()}
+                onCheckedChange={() => onShowIds(!showIds)}
+                className="text-[12px]"
+              >
+                Show IDs
+              </DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem
+                checked={subsOpen}
+                data-testid="coverage-display-subs"
+                onSelect={(e) => e.preventDefault()}
+                onCheckedChange={() => onSubsOpen(!subsOpen)}
+                className="text-[12px]"
+              >
+                Expand sub-techniques
+              </DropdownMenuCheckboxItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </>
+      )}
     </div>
   );
 }
@@ -881,6 +923,7 @@ function MitreCoverageBody() {
               ideasReady={huntStats.ideas}
             />
             <FilterRow
+              tab={tab}
               state={state}
               view={view}
               huntLayer={huntLayer}

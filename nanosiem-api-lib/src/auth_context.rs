@@ -47,6 +47,8 @@ pub struct AuthContext {
     pub api_key_id: Option<Uuid>,
     /// API key display name if authenticated via API key
     pub api_key_name: Option<String>,
+    /// Whether this API key automatically routes through the isolated Agent Lane pool
+    pub api_key_agent_lane: bool,
     /// SOURCE-scope deny set for this caller (NAN-1799 / per-source RBAC).
     ///
     /// Populated by the auth middleware via `SourceScopeResolver::resolve`
@@ -76,6 +78,7 @@ impl AuthContext {
             is_api_key: false,
             api_key_id: None,
             api_key_name: None,
+            api_key_agent_lane: false,
             denied_sources: nanosiem_core::auth::ScopeSet::default(),
         }
     }
@@ -104,6 +107,7 @@ impl AuthContext {
             is_api_key: true,
             api_key_id: Some(info.id),
             api_key_name: Some(info.name.clone()),
+            api_key_agent_lane: info.agent_lane,
             denied_sources: nanosiem_core::auth::ScopeSet::default(),
         }
     }
@@ -111,6 +115,18 @@ impl AuthContext {
     /// Check if the context has a specific permission
     pub fn has_permission(&self, permission: &str) -> bool {
         self.claims.has_permission(permission)
+    }
+
+    /// True when this request authenticates via an Agent Lane API key (`agent_lane = true`) or a
+    /// Nano Desktop agent API key name. Agent credentials unconditionally exclude the `"audit"`
+    /// source even if `audit:view` were ever present on the underlying key record.
+    pub fn is_agent_credential(&self) -> bool {
+        self.is_api_key
+            && (self.api_key_agent_lane
+                || self
+                    .api_key_name
+                    .as_deref()
+                    .is_some_and(nanosiem_core::search::admission::is_agent_api_key_name))
     }
 
     /// Extract an explicit caller tenant from a `tenant:<id>` role claim
@@ -169,7 +185,8 @@ impl AuthContext {
     pub fn effective_viewer_scope(&self) -> nanosiem_core::auth::ScopeSet {
         nanosiem_core::auth::compose_viewer_scope(
             &self.denied_sources,
-            self.has_permission(nanosiem_core::auth::permissions::AUDIT_VIEW),
+            !self.is_agent_credential()
+                && self.has_permission(nanosiem_core::auth::permissions::AUDIT_VIEW),
         )
         // NAN-5612: the detections dataset needs `detections:view`; the search
         // service refuses `dataset=signals` for a scope carrying this flag.
@@ -428,6 +445,7 @@ mod tests {
             name: "k".to_string(),
             permissions: vec!["settings:ai".to_string()],
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         });
         assert!(ensure_not_demo_user(&auth).is_ok());
         auth.claims.roles.push(DEMO_ROLE.to_string());
@@ -446,6 +464,7 @@ mod tests {
             name: "k".to_string(),
             permissions: vec![],
             user_id: Some(user_id),
+            agent_lane: false,
         });
         assert!(matches!(
             ensure_interactive_session(&key),
@@ -475,6 +494,7 @@ mod tests {
             name: "test-key".to_string(),
             permissions: vec!["search:view".to_string(), "search:execute".to_string()],
             user_id: Some(user_id),
+            agent_lane: false,
         };
 
         let context = AuthContext::from_api_key(&info);
@@ -500,6 +520,7 @@ mod tests {
             name: "restricted-key".to_string(),
             permissions: vec!["search:execute".to_string()],
             user_id: Some(owner_id),
+            agent_lane: false,
         };
 
         let context = AuthContext::from_api_key(&info);
@@ -521,6 +542,7 @@ mod tests {
             name: "orphan-key".to_string(),
             permissions: vec!["search:execute".to_string()],
             user_id: None,
+            agent_lane: false,
         };
 
         let context = AuthContext::from_api_key(&info);
@@ -630,6 +652,7 @@ mod tests {
             name: "test-key".to_string(),
             permissions: perms,
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         };
         AuthContext::from_api_key(&info)
     }
@@ -795,5 +818,31 @@ mod tests {
             auth.effective_viewer_scope().deny_set(),
             &auth.effective_source_deny_set()
         );
+    }
+
+    #[test]
+    fn agent_credentials_always_exclude_audit_from_effective_viewer_scope() {
+        let agent_flag_auth = AuthContext::from_api_key(&nanosiem_core::auth::ApiKeyInfo {
+            id: Uuid::now_v7(),
+            name: "my-agent".to_string(),
+            permissions: vec!["search:execute".to_string(), "audit:view".to_string()],
+            user_id: Some(Uuid::now_v7()),
+            agent_lane: true,
+        });
+        assert!(agent_flag_auth.is_agent_credential());
+        assert!(agent_flag_auth.effective_viewer_scope().deny_set().contains("audit"));
+
+        let desktop_agent_auth = AuthContext::from_api_key(&nanosiem_core::auth::ApiKeyInfo {
+            id: Uuid::now_v7(),
+            name: format!(
+                "{}analyst-laptop",
+                nanosiem_core::search::admission::DESKTOP_AGENT_KEY_NAME_PREFIX
+            ),
+            permissions: vec!["search:execute".to_string(), "audit:view".to_string()],
+            user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
+        });
+        assert!(desktop_agent_auth.is_agent_credential());
+        assert!(desktop_agent_auth.effective_viewer_scope().deny_set().contains("audit"));
     }
 }

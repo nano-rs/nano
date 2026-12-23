@@ -115,11 +115,46 @@ pub fn profile_samples(samples: &[String]) -> FeedProfile {
                     profile_hints,
                 }]
             } else if let Some((pos_regex, pos_objs, pos_idxs)) =
-                try_profile_positional_unstructured(&unwrapped_samples).filter(|(_, objs, _)| {
+                try_profile_positional_unstructured(&unwrapped_samples).filter(|(pat, objs, _)| {
                     let anon_only = objs
                         .first()
                         .is_some_and(|m| m.keys().all(|k| k.starts_with("col_")));
-                    !(anon_only && try_profile_app_security_prose(&unwrapped_samples).is_some())
+                    if !anon_only {
+                        return true;
+                    }
+                    if try_profile_app_security_prose(&unwrapped_samples).is_some() {
+                        return false;
+                    }
+                    let is_tabular_or_http = pat.contains(r"\t")
+                        || pat.contains(r"\|")
+                        || pat.contains("http_method");
+                    if !is_tabular_or_http
+                        && !crate::prose_inducer::matches_existing_unstructured_domain_grammar(
+                            &unwrapped_samples,
+                        )
+                    {
+                        if let Some(ind) =
+                            crate::prose_inducer::induce_prose_templates(&unwrapped_samples)
+                        {
+                            let body_named = crate::prose_inducer::extracted_field_names(&ind)
+                                .keys()
+                                .filter(|k| {
+                                    !matches!(
+                                        k.as_str(),
+                                        "timestamp" | "hostname" | "appname" | "procid" | "message"
+                                    )
+                                })
+                                .count();
+                            if ind.coverage_ratio >= 0.80
+                                && ind.total_preposition_bound_slots >= 1
+                                && body_named >= 2
+                                && ind.templates.iter().any(|t| t.has_high_signal_entity)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    true
                 })
             {
                 let obj_refs: Vec<&JsonMap<String, JsonValue>> = pos_objs.iter().collect();
@@ -172,40 +207,139 @@ pub fn profile_samples(samples: &[String]) -> FeedProfile {
                     profile_hints,
                 }]
             } else {
-                let indices: Vec<usize> = (0..samples.len()).collect();
-                let (fields, candidate_classes) = if let Some(slot_fields) =
-                    try_profile_drain_capture_slots(&unwrapped_samples, &templates)
-                {
+                let is_known_domain_grammar =
+                    crate::prose_inducer::matches_existing_unstructured_domain_grammar(
+                        &unwrapped_samples,
+                    );
+                let induced_opt = crate::prose_inducer::induce_prose_templates(&unwrapped_samples);
+                if let Some(ind) = induced_opt.as_ref().filter(|ind| {
+                    !is_known_domain_grammar
+                        && ind.coverage_ratio >= 0.60
+                        && ind.total_preposition_bound_slots >= 1
+                        && ind.templates.iter().any(|t| t.has_high_signal_entity)
+                }) {
+                    let obj_refs: Vec<&JsonMap<String, JsonValue>> =
+                        ind.extracted_rows.iter().collect();
+                    let fields = profile_cluster_fields(&obj_refs);
+                    for tpl in &ind.templates {
+                        profile_hints.push(format!("positional_regex:{}", tpl.regex_pattern));
+                    }
+                    profile_hints.push("prose_induced".to_string());
                     profile_hints.push("drain_slot_profiled".to_string());
-                    let structured = rank_structured_candidates(
-                        &DetectedFormat::UnstructuredText,
-                        &slot_fields,
+                    let candidate_classes = rank_prose_induced_candidates(
+                        ind,
+                        &fields,
                         &unwrapped_samples,
                         &templates,
                     );
-                    let textual = rank_unstructured_candidates(&unwrapped_samples, &templates);
-                    (slot_fields, merge_candidate_lists(structured, textual))
+                    let representative_samples =
+                        collect_representative_samples(samples, &ind.matched_indices);
+                    vec![SubClusterProfile {
+                        cluster_id: "default".to_string(),
+                        discriminator_value: None,
+                        sample_count: samples.len(),
+                        sample_indices: ind.matched_indices.clone(),
+                        fields,
+                        candidate_classes,
+                        representative_samples,
+                        templates,
+                        profile_hints,
+                    }]
                 } else {
-                    (
-                        BTreeMap::new(),
-                        rank_unstructured_candidates(&unwrapped_samples, &templates),
-                    )
-                };
-                let representative_samples = collect_representative_samples(samples, &indices);
-                vec![SubClusterProfile {
-                    cluster_id: "default".to_string(),
-                    discriminator_value: None,
-                    sample_count: samples.len(),
-                    sample_indices: indices,
-                    fields,
-                    candidate_classes,
-                    representative_samples,
-                    templates,
-                    profile_hints,
-                }]
+                    let indices: Vec<usize> = (0..samples.len()).collect();
+                    let (mut fields, has_slots) = if let Some(slot_fields) =
+                        try_profile_drain_capture_slots(&unwrapped_samples, &templates)
+                    {
+                        (slot_fields, true)
+                    } else {
+                        (BTreeMap::new(), false)
+                    };
+                    // Enrich existing domain-grammar unstructured feeds (e.g. Java stacktraces,
+                    // Exim, Vaultwarden) with semantically named header/entity fields (like
+                    // `timestamp`) from `prose_inducer` WITHOUT emitting `positional_regex:` so
+                    // Stage-2 domain routers remain untouched and Stage-4 dead-time checks align.
+                    if let Some(ind) = induced_opt {
+                        let obj_refs: Vec<&JsonMap<String, JsonValue>> =
+                            ind.extracted_rows.iter().collect();
+                        let prose_fields = profile_cluster_fields(&obj_refs);
+                        for (k, v) in prose_fields {
+                            fields.entry(k).or_insert(v);
+                        }
+                    }
+                    let candidate_classes = if has_slots || !fields.is_empty() {
+                        if has_slots {
+                            profile_hints.push("drain_slot_profiled".to_string());
+                        }
+                        let structured = rank_structured_candidates(
+                            &DetectedFormat::UnstructuredText,
+                            &fields,
+                            &unwrapped_samples,
+                            &templates,
+                        );
+                        let textual = rank_unstructured_candidates(&unwrapped_samples, &templates);
+                        merge_candidate_lists(structured, textual)
+                    } else {
+                        rank_unstructured_candidates(&unwrapped_samples, &templates)
+                    };
+                    let representative_samples = collect_representative_samples(samples, &indices);
+                    vec![SubClusterProfile {
+                        cluster_id: "default".to_string(),
+                        discriminator_value: None,
+                        sample_count: samples.len(),
+                        sample_indices: indices,
+                        fields,
+                        candidate_classes,
+                        representative_samples,
+                        templates,
+                        profile_hints,
+                    }]
+                }
             }
         }
         _ => {
+            if matches!(format, DetectedFormat::Syslog) {
+                if let Some(ind) =
+                    try_fallback_syslog_to_prose_induction(&parsed_rows, &unwrapped_samples)
+                {
+                    let templates = mine_drain_templates(&unwrapped_samples);
+                    let mut profile_hints = extract_vendor_msg_id_hints(&unwrapped_samples);
+                    for tpl in &ind.templates {
+                        profile_hints.push(format!("positional_regex:{}", tpl.regex_pattern));
+                    }
+                    profile_hints.push("prose_induced".to_string());
+                    let obj_refs: Vec<&JsonMap<String, JsonValue>> =
+                        ind.extracted_rows.iter().collect();
+                    let fields = profile_cluster_fields(&obj_refs);
+                    let candidate_classes = rank_prose_induced_candidates(
+                        &ind,
+                        &fields,
+                        &unwrapped_samples,
+                        &templates,
+                    );
+                    let representative_samples =
+                        collect_representative_samples(samples, &ind.matched_indices);
+                    return FeedProfile {
+                        envelope,
+                        format: DetectedFormat::UnstructuredText,
+                        total_samples: samples.len(),
+                        discriminator_path: None,
+                        discriminator_mutual_info: 0.0,
+                        sub_clusters: vec![SubClusterProfile {
+                            cluster_id: "default".to_string(),
+                            discriminator_value: None,
+                            sample_count: samples.len(),
+                            sample_indices: ind.matched_indices,
+                            fields,
+                            candidate_classes,
+                            representative_samples,
+                            templates,
+                            profile_hints,
+                        }],
+                        unwrapped_samples,
+                        raw_samples: samples.to_vec(),
+                    };
+                }
+            }
             let syslog_has_structured_kv = matches!(format, DetectedFormat::Syslog)
                 && !parsed_rows.is_empty()
                 && parsed_rows
@@ -11801,6 +11935,248 @@ pub(crate) fn try_profile_drain_capture_slots(
         None
     } else {
         Some(fields)
+    }
+}
+
+/// Detect when native `DetectedFormat::Syslog` left the syslog message body unparsed (or missed
+/// body IP entities behind non-canonical keys like `rhost=`), and fall back to the general Drain
+/// prose template inducer so Stage-1 profiling and Stage-3 VRL `parse_regex` stay 100% in sync.
+fn try_fallback_syslog_to_prose_induction(
+    parsed_rows: &[JsonMap<String, JsonValue>],
+    unwrapped_samples: &[String],
+) -> Option<crate::prose_inducer::ProseInductionResult> {
+    if parsed_rows.is_empty() || unwrapped_samples.is_empty() {
+        return None;
+    }
+
+    // Preserve feeds already owned by dedicated Stage-2 syslog domain routers.
+    let handled_by_syslog_domain = unwrapped_samples.iter().any(|s| {
+        s.contains("%ASA-")
+            || s.contains("%PIX-")
+            || s.contains("%FWSM-")
+            || (s.contains("%FTD-") && !s.contains("SrcIP:") && !s.contains("DeviceUUID:"))
+            || s.contains("IKE_AUTH")
+            || s.contains("IKE_SA_INIT")
+            || s.contains("peer configs matching")
+            || s.contains("selected proposal: IKE:")
+            || ((s.contains("ACCEPT host=") || s.contains("CLOSE host=")) && s.contains("port="))
+            || s.contains("esxcli ")
+    }) || (unwrapped_samples.iter().any(|s| s.contains("Hostd["))
+        && unwrapped_samples.iter().any(|s| s.contains("logged in as ")));
+    if handled_by_syslog_domain {
+        return None;
+    }
+
+    let mut rows_with_body_fields = 0usize;
+    let mut rows_with_rich_kv = 0usize;
+    let mut raw_ip_lines = 0usize;
+    let mut rows_with_canonical_ip = 0usize;
+    let mut rows_with_auth_status = 0usize;
+    let mut rows_with_user = 0usize;
+
+    for row in parsed_rows {
+        let mut body_field_count = 0usize;
+        let mut has_canon_ip = false;
+        let mut has_auth_status = false;
+        let mut has_user = false;
+        if let Some(msg) = row.get("message").and_then(JsonValue::as_str) {
+            if crate::prose_inducer::body_contains_ip(msg) {
+                raw_ip_lines += 1;
+            }
+        }
+        for (k, v) in row {
+            let kl = k.to_ascii_lowercase();
+            let is_envelope = matches!(
+                kl.as_str(),
+                "appname"
+                    | "facility"
+                    | "hostname"
+                    | "message"
+                    | "procid"
+                    | "msgid"
+                    | "severity"
+                    | "timestamp"
+                    | "version"
+                    | "relay"
+            );
+            if !is_envelope {
+                body_field_count += 1;
+            }
+            if kl == "auth_status" {
+                has_auth_status = true;
+            }
+            if matches!(
+                kl.as_str(),
+                "user"
+                    | "username"
+                    | "user_name"
+                    | "account"
+                    | "acct"
+                    | "suser"
+                    | "duser"
+                    | "usrname"
+                    | "targetusername"
+                    | "target_user"
+                    | "actor"
+                    | "principal"
+                    | "login"
+                    | "email"
+            ) && v.as_str().is_some_and(|s| !s.trim().is_empty())
+            {
+                has_user = true;
+            }
+            let is_canon_ip_key = !is_envelope
+                && (kl.starts_with("col_")
+                    || kl.contains("ip")
+                    || kl.contains("addr")
+                    || matches!(
+                        kl.as_str(),
+                        "src"
+                            | "dst"
+                            | "client"
+                            | "remote"
+                            | "origin"
+                            | "orig_h"
+                            | "resp_h"
+                            | "id.orig_h"
+                            | "id.resp_h"
+                            | "id_orig_h"
+                            | "id_resp_h"
+                            | "host_address"
+                            | "target_host"
+                            | "tx"
+                            | "rx"
+                    ));
+            if is_canon_ip_key {
+                if let Some(sv) = v.as_str() {
+                    let s = sv.trim().strip_prefix("::ffff:").unwrap_or(sv.trim());
+                    if s.parse::<IpAddr>().is_ok() || is_ip_port_or_iface(s) {
+                        has_canon_ip = true;
+                    }
+                }
+            }
+        }
+        if body_field_count > 0 {
+            rows_with_body_fields += 1;
+        }
+        if body_field_count >= 6 {
+            rows_with_rich_kv += 1;
+        }
+        if has_canon_ip {
+            rows_with_canonical_ip += 1;
+        }
+        if has_auth_status {
+            rows_with_auth_status += 1;
+        }
+        if has_user {
+            rows_with_user += 1;
+        }
+    }
+
+    let not_rich_kv = rows_with_rich_kv * 2 < parsed_rows.len();
+    let native_auth_ip_active = rows_with_user >= 2
+        && rows_with_canonical_ip >= 2
+        && rows_with_user * 4 >= parsed_rows.len()
+        && rows_with_canonical_ip * 4 >= parsed_rows.len();
+    let unparsed_body = rows_with_body_fields * 2 < parsed_rows.len() && !native_auth_ip_active;
+    let missed_body_ip =
+        raw_ip_lines * 2 >= parsed_rows.len() && rows_with_canonical_ip == 0 && not_rich_kv;
+    let missed_auth_user = rows_with_auth_status > 0 && rows_with_user == 0 && not_rich_kv;
+    if !unparsed_body && !missed_body_ip && !missed_auth_user {
+        return None;
+    }
+
+    let ind = crate::prose_inducer::induce_prose_templates(unwrapped_samples)?;
+    if ind.coverage_ratio < 0.70
+        || ind.templates.is_empty()
+        || ind.total_preposition_bound_slots == 0
+        || !ind.templates.iter().any(|t| t.has_high_signal_entity)
+    {
+        return None;
+    }
+
+    let induced_ip_rows = ind
+        .extracted_rows
+        .iter()
+        .filter(|r| r.contains_key("src_ip") || r.contains_key("dst_ip"))
+        .count();
+    let induced_user_rows = ind
+        .extracted_rows
+        .iter()
+        .filter(|r| r.contains_key("user"))
+        .count();
+
+    if missed_body_ip && !unparsed_body && induced_ip_rows * 2 < raw_ip_lines {
+        return None;
+    }
+
+    if missed_auth_user && !unparsed_body && !missed_body_ip {
+        // Strict monotonic improvement guard when native auth prose missed all usernames.
+        if ind.coverage_ratio < 0.80
+            || induced_ip_rows < rows_with_canonical_ip
+            || induced_user_rows * 2 < parsed_rows.len()
+        {
+            return None;
+        }
+    }
+
+    Some(ind)
+}
+
+fn rank_prose_induced_candidates(
+    ind: &crate::prose_inducer::ProseInductionResult,
+    fields: &BTreeMap<String, FieldShapeProfile>,
+    unwrapped_samples: &[String],
+    templates: &[TextTemplate],
+) -> Vec<ClassCandidate> {
+    let structured = rank_structured_candidates(
+        &DetectedFormat::UnstructuredText,
+        fields,
+        unwrapped_samples,
+        templates,
+    );
+    let textual = rank_unstructured_candidates(unwrapped_samples, templates);
+    let mut bonus = Vec::new();
+
+    if fields.contains_key("sender") && fields.contains_key("recipient") {
+        bonus.push(ClassCandidate {
+            class_uid: 4009,
+            class_name: "Email Activity".to_string(),
+            score: 12.0,
+            rationale: "prose-induced email relay event (sender + recipient)".to_string(),
+        });
+    } else if ind.has_auth_cue
+        && !ind.has_network_flow_cue
+        && fields.contains_key("user")
+        && !fields.contains_key("dst_ip")
+    {
+        bonus.push(ClassCandidate {
+            class_uid: 3002,
+            class_name: "Authentication".to_string(),
+            score: 10.0,
+            rationale: "prose-induced authentication event (auth cue + user + single endpoint)"
+                .to_string(),
+        });
+    } else if fields.contains_key("src_ip")
+        && (fields.contains_key("dst_ip")
+            || fields.contains_key("src_mac")
+            || fields.contains_key("src_intf")
+            || fields.contains_key("protocol")
+            || fields.contains_key("rule_name"))
+    {
+        bonus.push(ClassCandidate {
+            class_uid: 4001,
+            class_name: "Network Activity".to_string(),
+            score: 6.0,
+            rationale: "prose-induced network/access-control event".to_string(),
+        });
+    }
+
+    let base = merge_candidate_lists(structured, textual);
+    if bonus.is_empty() {
+        base
+    } else {
+        merge_candidate_lists(base, bonus)
     }
 }
 

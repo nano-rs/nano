@@ -1,0 +1,1000 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use serde_json::json;
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::proof_engine::{
+    convert_and_prove_rule, convert_and_prove_rule_with_skill, run_gate1_compile_check,
+    RuleConversionLlm, MAX_CEGIS_ROUNDS,
+};
+use super::pullers::{
+    parse_pasted_rules, pull_vendor_rules_with_policy, LivePullRequest, PullCredentials, PullError,
+    PullNetworkPolicy, VendorPullOptions,
+};
+use super::skill::{
+    current_skill, install_skill_overlay, reset_skill_to_embedded, NanoDetectionSkill,
+    BUNDLE_SKILL_PATH, EMBEDDED_SKILL_VERSION,
+};
+use super::{ConversionClassification, RuleFormat, VendorKind, VendorRule};
+
+// =========================================================================
+// 1. SSRF & Credential Redaction Security Tests
+// =========================================================================
+
+#[tokio::test]
+async fn ssrf_rejects_http_private_loopback_link_local_and_cloud_metadata() {
+    let strict = PullNetworkPolicy::production_strict();
+    let bad_urls = [
+        "http://splunk.example.com:8089",
+        "https://127.0.0.1:8089",
+        "https://10.0.0.42:8089",
+        "https://192.168.1.10:55000",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://169.254.170.2/v2/credentials",
+        "https://168.63.129.16/machine/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+    ];
+
+    for bad in bad_urls {
+        let req = LivePullRequest {
+            vendor: VendorKind::Splunk,
+            endpoint_url: Some(bad.into()),
+            credentials: PullCredentials::bearer("super-secret-splunk-token"),
+            options: VendorPullOptions::default(),
+            max_rules: 10,
+        };
+        let err = pull_vendor_rules_with_policy(&req, &strict)
+            .await
+            .expect_err(&format!("expected SSRF block for {bad}"));
+        assert!(
+            matches!(err, PullError::SsrfBlocked(_)),
+            "expected SsrfBlocked for {bad}, got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("super-secret-splunk-token"),
+            "credential leaked into error message"
+        );
+    }
+
+    // Even when allow_private_networks=true (on-prem opt-in via explicit RFC1918/ULA CIDRs),
+    // loopback (127.0.0.0/8, ::1), link-local (169.254.0.0/16, fe80::/10), and IMDS MUST stay blocked!
+    let mut onprem = PullNetworkPolicy::production_with_private_networks();
+    onprem.max_response_bytes = 1024 * 1024;
+    onprem.max_pages = 5;
+    for still_blocked in [
+        "https://127.0.0.1:8089",
+        "https://[::1]:8089",
+        "https://169.254.1.1:8089",
+        "https://169.254.169.254",
+        "https://[fe80::1]:8089",
+    ] {
+        let req_blocked = LivePullRequest {
+            vendor: VendorKind::Splunk,
+            endpoint_url: Some(still_blocked.into()),
+            credentials: PullCredentials::bearer("tok"),
+            options: VendorPullOptions::default(),
+            max_rules: 10,
+        };
+        let err = pull_vendor_rules_with_policy(&req_blocked, &onprem)
+            .await
+            .expect_err(&format!("expected SSRF block for {still_blocked} even with private networks enabled"));
+        assert!(
+            matches!(err, PullError::SsrfBlocked(_)),
+            "expected SsrfBlocked for {still_blocked} under production_with_private_networks, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn sigma_yaml_rejects_billion_laughs_anchors_and_aliases_before_parsing() {
+    let billion_laughs = r#"
+title: YAML Bomb
+a: &a ["lol","lol","lol","lol","lol","lol","lol","lol","lol"]
+b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]
+c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]
+d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]
+e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]
+f: &f [*e,*e,*e,*e,*e,*e,*e,*e,*e]
+g: &g [*f,*f,*f,*f,*f,*f,*f,*f,*f]
+h: &h [*g,*g,*g,*g,*g,*g,*g,*g,*g]
+i: &i [*h,*h,*h,*h,*h,*h,*h,*h,*h]
+"#;
+    let err = parse_pasted_rules(RuleFormat::SigmaYaml, billion_laughs, None)
+        .expect_err("YAML bomb with anchors/aliases must be rejected before deserialization");
+    assert!(
+        matches!(err, PullError::ParseError(ref m) if m.contains("anchors")),
+        "expected anchor/alias ParseError, got {err:?}"
+    );
+
+    // A plain scalar ending in `|` MUST NOT trick the scanner into skipping a following anchor.
+    let fake_block_scalar = "title: decoy |\n  a: &bomb [1, 2]\n  b: [*bomb, *bomb]\n";
+    let err2 = parse_pasted_rules(RuleFormat::SigmaYaml, fake_block_scalar, None)
+        .expect_err("plain scalar ending in `|` must not bypass anchor/alias rejection");
+    assert!(
+        matches!(err2, PullError::ParseError(ref m) if m.contains("anchors")),
+        "expected anchor/alias ParseError for fake block scalar, got {err2:?}"
+    );
+
+    // Legitimate Sigma YAML with quoted wildcards, query strings containing `&`, and comments passes!
+    let legit_sigma = r#"
+# Comment mentioning &anchor and *alias is safe
+title: Suspicious PowerShell Download
+id: 11111111-2222-3333-4444-555555555555
+description: |
+  Detects curl & wget * downloads
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    Image|endswith: '*\powershell.exe'
+    CommandLine|contains:
+      - "https://example.invalid/a?x=1&y=2"
+      - "cmd /c echo * & whoami"
+  condition: selection
+level: high
+"#;
+    let parsed = parse_pasted_rules(RuleFormat::SigmaYaml, legit_sigma, None)
+        .expect("legitimate Sigma YAML with quoted wildcards and comments must parse");
+    assert_eq!(parsed.rules.len(), 1);
+    assert_eq!(parsed.rules[0].name, "Suspicious PowerShell Download");
+}
+
+#[test]
+fn credentials_debug_never_leaks_secrets_and_rejects_url_userinfo() {
+    let mut creds = PullCredentials::default();
+    creds.token = Some("tok-very-secret-123".into());
+    creds.username = Some("admin".into());
+    creds.password = Some("pass-very-secret-456".into());
+    creds.api_key = Some("dd-api-secret".into());
+    creds.app_key = Some("dd-app-secret".into());
+    creds.sec_token = Some("qradar-sec-secret".into());
+    creds.client_secret = Some("azure-client-secret".into());
+    let dbg = format!("{creds:?}");
+    for secret in [
+        "tok-very-secret-123",
+        "pass-very-secret-456",
+        "dd-api-secret",
+        "dd-app-secret",
+        "qradar-sec-secret",
+        "azure-client-secret",
+    ] {
+        assert!(!dbg.contains(secret), "Debug leaked secret: {secret}");
+    }
+    assert!(dbg.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn url_embedded_credentials_and_path_traversal_are_rejected() {
+    let policy = PullNetworkPolicy::loopback_test_only();
+    let req_userinfo = LivePullRequest {
+        vendor: VendorKind::Splunk,
+        endpoint_url: Some("http://user:pass@127.0.0.1:8089".into()),
+        credentials: PullCredentials::bearer("tok"),
+        options: VendorPullOptions::default(),
+        max_rules: 10,
+    };
+    assert!(matches!(
+        pull_vendor_rules_with_policy(&req_userinfo, &policy).await,
+        Err(PullError::InvalidRequest(_))
+    ));
+
+    let req_trav = LivePullRequest {
+        vendor: VendorKind::Sentinel,
+        endpoint_url: Some("http://127.0.0.1:9999".into()),
+        credentials: PullCredentials::bearer("tok"),
+        options: VendorPullOptions {
+            subscription_id: Some("../admin".into()),
+            resource_group: Some("rg".into()),
+            workspace_name: Some("ws".into()),
+            ..Default::default()
+        },
+        max_rules: 10,
+    };
+    assert!(matches!(
+        pull_vendor_rules_with_policy(&req_trav, &policy).await,
+        Err(PullError::InvalidRequest(_))
+    ));
+}
+
+// =========================================================================
+// 2. Loopback Mock HTTP Puller Tests (All 8 Vendor APIs + Pagination + Caps)
+// =========================================================================
+
+#[tokio::test]
+async fn pull_splunk_bearer_pagination_and_correlation_filter() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/services/saved/searches"))
+        .and(query_param("output_mode", "json"))
+        .and(header("authorization", "Bearer splunk-jwt-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "paging": { "total": 2, "perPage": 100, "offset": 0 },
+            "entry": [
+                {
+                    "name": "ES - Brute Force Access Behavior",
+                    "id": "https://splunk/services/saved/searches/es_brute_force",
+                    "acl": { "app": "SA-AccessProtection" },
+                    "content": {
+                        "search": "index=wineventlog EventCode=4625 | stats count by src_ip | where count > 5",
+                        "description": "Detects brute force logons",
+                        "disabled": false,
+                        "action.notable": "1",
+                        "action.notable.param.severity": "high"
+                    }
+                },
+                {
+                    "name": "Daily Capacity Report",
+                    "id": "https://splunk/services/saved/searches/capacity_report",
+                    "acl": { "app": "search" },
+                    "content": {
+                        "search": "index=_internal | stats count by host",
+                        "disabled": false,
+                        "action.notable": "0"
+                    }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let req = LivePullRequest {
+        vendor: VendorKind::Splunk,
+        endpoint_url: Some(server.uri()),
+        credentials: PullCredentials::bearer("splunk-jwt-token"),
+        options: VendorPullOptions {
+            correlation_only: true,
+            ..Default::default()
+        },
+        max_rules: 50,
+    };
+    let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
+        .await
+        .expect("splunk pull");
+    assert_eq!(res.rules.len(), 1);
+    assert_eq!(res.rules[0].name, "ES - Brute Force Access Behavior");
+    assert_eq!(res.rules[0].severity.as_deref(), Some("high"));
+}
+
+#[tokio::test]
+async fn pull_sentinel_arm_pagination_and_rejects_cross_origin_nextlink() {
+    let server = MockServer::start().await;
+    let base_path = "/subscriptions/sub-1/resourceGroups/rg-sec/providers/Microsoft.OperationalInsights/workspaces/ws-prod/providers/Microsoft.SecurityInsights/alertRules";
+
+    Mock::given(method("GET"))
+        .and(path(base_path))
+        .and(query_param("api-version", "2025-09-01"))
+        .and(header("authorization", "Bearer az-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {
+                    "id": "/subscriptions/sub-1/.../alertRules/r1",
+                    "name": "r1",
+                    "kind": "Scheduled",
+                    "properties": {
+                        "displayName": "Failed Logon Burst",
+                        "description": "Detects >5 failed logons",
+                        "severity": "High",
+                        "enabled": true,
+                        "query": "SecurityEvent | where EventID == 4625 | summarize count() by IpAddress | where count_ > 5",
+                        "tactics": ["CredentialAccess"],
+                        "techniques": ["T1110"]
+                    }
+                }
+            ],
+            "nextLink": format!("{}{}?api-version=2025-09-01&skipToken=page2", server.uri(), base_path)
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(base_path))
+        .and(query_param("skipToken", "page2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {
+                    "name": "r2",
+                    "kind": "NRT",
+                    "properties": {
+                        "displayName": "Encoded PowerShell NRT",
+                        "severity": "High",
+                        "enabled": true,
+                        "query": "DeviceProcessEvents | where FileName == \"powershell.exe\" and ProcessCommandLine contains \"-enc\""
+                    }
+                }
+            ]
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let req = LivePullRequest {
+        vendor: VendorKind::Sentinel,
+        endpoint_url: Some(server.uri()),
+        credentials: PullCredentials::bearer("az-token"),
+        options: VendorPullOptions {
+            subscription_id: Some("sub-1".into()),
+            resource_group: Some("rg-sec".into()),
+            workspace_name: Some("ws-prod".into()),
+            ..Default::default()
+        },
+        max_rules: 50,
+    };
+    let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
+        .await
+        .expect("sentinel pull");
+    assert_eq!(res.rules.len(), 2);
+    assert_eq!(res.rules[0].mitre_techniques, vec!["T1110"]);
+    assert_eq!(res.rules[1].name, "Encoded PowerShell NRT");
+
+    // Verify a malicious cross-origin nextLink is rejected!
+    let evil_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(base_path))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [],
+            "nextLink": "https://169.254.169.254/latest/meta-data/"
+        })))
+        .mount(&evil_server)
+        .await;
+    let evil_req = LivePullRequest {
+        endpoint_url: Some(evil_server.uri()),
+        ..req
+    };
+    assert!(matches!(
+        pull_vendor_rules_with_policy(&evil_req, &PullNetworkPolicy::loopback_test_only()).await,
+        Err(PullError::SsrfBlocked(_))
+    ));
+}
+
+#[tokio::test]
+async fn pull_chronicle_elastic_wazuh_datadog_sumo_and_qradar_mock_apis() {
+    let policy = PullNetworkPolicy::loopback_test_only();
+
+    // Chronicle
+    let chron = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1alpha/projects/proj1/locations/us/instances/inst1/rules"))
+        .and(query_param("view", "FULL"))
+        .and(header("authorization", "Bearer gcp-tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "rules": [{
+                "name": "projects/proj1/locations/us/instances/inst1/rules/ru_123",
+                "displayName": "Chronicle Encoded PowerShell",
+                "text": "rule encoded_ps { events: $e.metadata.event_type = \"PROCESS_LAUNCH\" $e.target.process.command_line = /powershell.*-enc/ nocase condition: $e }",
+                "severity": { "displayName": "High" },
+                "liveRuleEnabled": true
+            }]
+        })))
+        .mount(&chron)
+        .await;
+    let c_res = pull_vendor_rules_with_policy(
+        &LivePullRequest {
+            vendor: VendorKind::Chronicle,
+            endpoint_url: Some(chron.uri()),
+            credentials: PullCredentials::bearer("gcp-tok"),
+            options: VendorPullOptions {
+                project_id: Some("proj1".into()),
+                location: Some("us".into()),
+                instance_id: Some("inst1".into()),
+                ..Default::default()
+            },
+            max_rules: 10,
+        },
+        &policy,
+    )
+    .await
+    .expect("chronicle pull");
+    assert_eq!(c_res.rules.len(), 1);
+    assert_eq!(c_res.rules[0].vendor_rule_id, "ru_123");
+
+    // Elastic (with space + kbn-xsrf + ApiKey)
+    let elastic = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/s/secops/api/detection_engine/rules/_find"))
+        .and(header("kbn-xsrf", "true"))
+        .and(header("authorization", "ApiKey el-key-b64"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total": 1,
+            "page": 1,
+            "per_page": 100,
+            "data": [{
+                "rule_id": "elastic-001",
+                "name": "Elastic Certutil Download",
+                "severity": "high",
+                "enabled": true,
+                "type": "query",
+                "language": "kuery",
+                "query": "process.name: \"certutil.exe\" and process.command_line: \"*urlcache*\""
+            }]
+        })))
+        .mount(&elastic)
+        .await;
+    let e_res = pull_vendor_rules_with_policy(
+        &LivePullRequest {
+            vendor: VendorKind::Elastic,
+            endpoint_url: Some(elastic.uri()),
+            credentials: PullCredentials::api_key("el-key-b64"),
+            options: VendorPullOptions { space_id: Some("secops".into()), ..Default::default() },
+            max_rules: 10,
+        },
+        &policy,
+    )
+    .await
+    .expect("elastic pull");
+    assert_eq!(e_res.rules.len(), 1);
+    assert_eq!(e_res.rules[0].vendor_rule_id, "elastic-001");
+
+    // Wazuh (2-step Basic -> JWT -> GET /rules)
+    let wazuh = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/security/user/authenticate"))
+        .and(query_param("raw", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("wazuh-jwt-900s"))
+        .mount(&wazuh)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rules"))
+        .and(header("authorization", "Bearer wazuh-jwt-900s"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "total_affected_items": 1,
+                "affected_items": [{
+                    "id": 5763,
+                    "description": "sshd: brute force trying to get access to the system",
+                    "level": 10,
+                    "status": "enabled",
+                    "groups": ["sshd", "authentication_failures"],
+                    "mitre": { "id": ["T1110"], "tactic": ["Credential Access"] },
+                    "details": { "match": "Failed password" }
+                }]
+            }
+        })))
+        .mount(&wazuh)
+        .await;
+    let w_res = pull_vendor_rules_with_policy(
+        &LivePullRequest {
+            vendor: VendorKind::Wazuh,
+            endpoint_url: Some(wazuh.uri()),
+            credentials: PullCredentials::basic("wazuh", "secret"),
+            options: VendorPullOptions::default(),
+            max_rules: 10,
+        },
+        &policy,
+    )
+    .await
+    .expect("wazuh pull");
+    assert_eq!(w_res.rules.len(), 1);
+    assert_eq!(w_res.rules[0].mitre_techniques, vec!["T1110"]);
+
+    // Datadog Cloud SIEM
+    let dd = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/security_monitoring/rules"))
+        .and(header("dd-api-key", "dd-api"))
+        .and(header("dd-application-key", "dd-app"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "meta": { "page": { "totalCount": 1, "size": 100, "number": 0 } },
+            "data": [{
+                "id": "dd-rule-1",
+                "type": "security_rules",
+                "attributes": {
+                    "name": "Datadog IAM Access Key Created",
+                    "isEnabled": true,
+                    "queries": [{ "query": "@evt.name:CreateAccessKey", "groupByFields": ["@usr.name"] }],
+                    "cases": [{ "status": "high", "condition": "a > 0" }],
+                    "tags": ["technique:T1098"]
+                }
+            }]
+        })))
+        .mount(&dd)
+        .await;
+    let d_res = pull_vendor_rules_with_policy(
+        &LivePullRequest {
+            vendor: VendorKind::Datadog,
+            endpoint_url: Some(dd.uri()),
+            credentials: PullCredentials::datadog("dd-api", "dd-app"),
+            options: VendorPullOptions::default(),
+            max_rules: 10,
+        },
+        &policy,
+    )
+    .await
+    .expect("datadog pull");
+    assert_eq!(d_res.rules.len(), 1);
+    assert_eq!(d_res.rules[0].vendor_rule_id, "dd-rule-1");
+
+    // Sumo Logic CSE
+    let sumo = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/sec/v1/rules"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {
+                "hasNextPage": false,
+                "objects": [{
+                    "id": "MATCH-S001",
+                    "name": "Sumo Suspicious Login",
+                    "enabled": true,
+                    "severity": 7,
+                    "ruleType": "THRESHOLD",
+                    "limit": 5,
+                    "groupByFields": ["srcDevice_ip"],
+                    "expression": "success = false AND user_username = \"admin\""
+                }]
+            }
+        })))
+        .mount(&sumo)
+        .await;
+    let s_res = pull_vendor_rules_with_policy(
+        &LivePullRequest {
+            vendor: VendorKind::SumoLogic,
+            endpoint_url: Some(sumo.uri()),
+            credentials: PullCredentials::basic("access-id", "access-key"),
+            options: VendorPullOptions::default(),
+            max_rules: 10,
+        },
+        &policy,
+    )
+    .await
+    .expect("sumo pull");
+    assert_eq!(s_res.rules.len(), 1);
+    assert_eq!(s_res.rules[0].severity.as_deref(), Some("high"));
+
+    // IBM QRadar (SEC + Version + Range)
+    let qr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/analytics/rules"))
+        .and(header("sec", "qradar-sec-tok"))
+        .and(header("version", "20.0"))
+        .and(header("range", "items=0-49"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": 10042,
+                "identifier": "qr-uuid-1",
+                "name": "QRadar Suspicious PowerShell",
+                "type": "EVENT",
+                "enabled": true,
+                "aql": "SELECT sourceip, username FROM events WHERE \"CommandLine\" ILIKE '%-enc%'"
+            }
+        ])))
+        .mount(&qr)
+        .await;
+    let q_res = pull_vendor_rules_with_policy(
+        &LivePullRequest {
+            vendor: VendorKind::Qradar,
+            endpoint_url: Some(qr.uri()),
+            credentials: PullCredentials::sec_token("qradar-sec-tok"),
+            options: VendorPullOptions::default(),
+            max_rules: 10,
+        },
+        &policy,
+    )
+    .await
+    .expect("qradar pull");
+    assert_eq!(q_res.rules.len(), 1);
+    assert_eq!(q_res.rules[0].vendor_rule_id, "qr-uuid-1");
+}
+
+#[tokio::test]
+async fn response_size_cap_rejects_oversized_vendor_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/services/saved/searches"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(4096)))
+        .mount(&server)
+        .await;
+
+    let tiny_cap = PullNetworkPolicy::loopback_test_with_limits(512, 5);
+    let req = LivePullRequest {
+        vendor: VendorKind::Splunk,
+        endpoint_url: Some(server.uri()),
+        credentials: PullCredentials::bearer("tok"),
+        options: VendorPullOptions::default(),
+        max_rules: 10,
+    };
+    assert!(matches!(
+        pull_vendor_rules_with_policy(&req, &tiny_cap).await,
+        Err(PullError::ResponseTooLarge(_))
+    ));
+}
+
+// =========================================================================
+// 3. Signed `migrations.main` Skill Overlay Tests
+// =========================================================================
+
+#[test]
+fn skill_overlay_merges_bundle_updates_cleanly_over_embedded_baseline() {
+    let mut overlay = NanoDetectionSkill::embedded();
+    overlay.version = "2026.12.99-channel".into();
+    overlay.source_channel = "migrations.main".into();
+    overlay
+        .field_crosswalks
+        .entry("splunk".into())
+        .or_default()
+        .insert("custom_vendor_actor".into(), "actor.user.name".into());
+
+    let mut files = BTreeMap::new();
+    files.insert(
+        BUNDLE_SKILL_PATH.to_string(),
+        serde_json::to_vec(&overlay).unwrap(),
+    );
+
+    let installed_ver = install_skill_overlay(&files).expect("install overlay");
+    assert_eq!(installed_ver, "2026.12.99-channel");
+    let active = current_skill();
+    assert_eq!(active.version, "2026.12.99-channel");
+    assert_eq!(
+        active.map_vendor_field(VendorKind::Splunk, "custom_vendor_actor", Some(1007)).as_deref(),
+        Some("actor.user.name")
+    );
+    reset_skill_to_embedded();
+    assert_eq!(current_skill().version, EMBEDDED_SKILL_VERSION);
+}
+
+// =========================================================================
+// 4. End-to-End 4-Gate Synthetic Proof Engine Tests (All Major Vendors)
+// =========================================================================
+
+#[tokio::test]
+async fn proof_engine_verifies_splunk_spl_threshold_rule_end_to_end() {
+    let pull = parse_pasted_rules(
+        RuleFormat::Spl,
+        "index=wineventlog sourcetype=WinEventLog:Security EventCode=4625 action=failure | stats count by src_ip | where count > 5",
+        Some("Splunk Brute Force Logon"),
+    )
+    .expect("parse spl");
+
+    let out = convert_and_prove_rule(&pull.rules[0], None).await;
+    assert!(out.proof_bundle.gate1_compile.passed, "Gate 1 failed: {:?}", out.proof_bundle.gate1_compile);
+    assert!(out.proof_bundle.gate2_positive.passed, "Gate 2 failed: {:?}", out.proof_bundle.gate2_positive);
+    assert!(out.proof_bundle.gate3_negative.passed, "Gate 3 failed: {:?}", out.proof_bundle.gate3_negative);
+    assert_eq!(out.classification, ConversionClassification::VerifiedExact);
+    assert_eq!(out.detection_mode, "scheduled");
+    assert!(out.converted_npl.contains("class_uid=3002"));
+    assert!(out.converted_npl.contains("src_endpoint.ip"));
+    assert!(!out.converted_npl.contains("src_ip"));
+    assert!(out.required_ocsf_classes.contains(&3002));
+    assert!(out.required_log_sources.contains(&"windows_security".to_string()));
+    assert!(out.proof_bundle.gate2_positive.alert_preview.is_some());
+    assert_eq!(out.proof_bundle.gate3_negative.false_positive_count, 0);
+}
+
+#[tokio::test]
+async fn proof_engine_verifies_sentinel_kql_scheduled_rule_end_to_end() {
+    let pull = parse_pasted_rules(
+        RuleFormat::Kql,
+        "SecurityEvent | where EventID == 4625 and TargetUserName != \"svc_scanner\" | summarize count() by IpAddress | where count_ >= 4",
+        Some("Sentinel Brute Force KQL"),
+    )
+    .expect("parse kql");
+
+    let out = convert_and_prove_rule(&pull.rules[0], None).await;
+    assert!(out.proof_bundle.gate1_compile.passed, "{:?}", out.proof_bundle.gate1_compile);
+    assert!(out.proof_bundle.gate2_positive.passed, "{:?}", out.proof_bundle.gate2_positive);
+    assert!(out.proof_bundle.gate3_negative.passed, "{:?}", out.proof_bundle.gate3_negative);
+    assert_eq!(out.classification, ConversionClassification::VerifiedExact);
+    assert!(out.converted_npl.contains("user.name!=\"svc_scanner\""));
+    assert!(out.converted_npl.contains("src_endpoint.ip"));
+    assert!(out.required_ocsf_classes.contains(&3002));
+}
+
+#[tokio::test]
+async fn proof_engine_verifies_chronicle_yaral_rule_end_to_end() {
+    let yaral = r#"
+rule suspicious_encoded_powershell {
+  meta:
+    description = "Detects encoded PowerShell command line execution"
+    severity = "High"
+    technique = "T1059.001"
+  events:
+    $e.metadata.event_type = "PROCESS_LAUNCH"
+    $e.target.process.file.full_path = /powershell\.exe$/ nocase
+    re.regex($e.target.process.command_line, `-enc|-encodedcommand`)
+  condition:
+    $e
+}
+"#;
+    let pull = parse_pasted_rules(RuleFormat::Yaral, yaral, None).expect("parse yaral");
+    let out = convert_and_prove_rule(&pull.rules[0], None).await;
+    assert!(out.proof_bundle.gate1_compile.passed, "{:?}", out.proof_bundle.gate1_compile);
+    assert!(out.proof_bundle.gate2_positive.passed, "{:?}", out.proof_bundle.gate2_positive);
+    assert!(out.proof_bundle.gate3_negative.passed, "{:?}", out.proof_bundle.gate3_negative);
+    assert_eq!(out.detection_mode, "real-time");
+    assert!(out.converted_npl.contains("class_uid=1007"));
+    assert!(out.converted_npl.contains("process.cmd_line"));
+    assert!(out.mitre_techniques.contains(&"T1059.001".to_string()));
+}
+
+#[tokio::test]
+async fn proof_engine_verifies_elastic_kql_and_eql_rules_end_to_end() {
+    let elastic_json = serde_json::to_string(&json!([
+        {
+            "rule_id": "el-eql-1",
+            "name": "Elastic EQL Suspicious Certutil",
+            "severity": "high",
+            "type": "eql",
+            "language": "eql",
+            "query": "process where process.name == \"certutil.exe\" and process.command_line : \"*urlcache*\""
+        },
+        {
+            "rule_id": "el-thresh-2",
+            "name": "Elastic Auth Brute Force",
+            "severity": "high",
+            "type": "threshold",
+            "language": "kuery",
+            "query": "event.code: \"4625\" and event.outcome: \"failure\"",
+            "threshold": { "field": ["source.ip"], "value": 5 }
+        }
+    ]))
+    .unwrap();
+
+    let pull = parse_pasted_rules(RuleFormat::ElasticJson, &elastic_json, None).expect("parse elastic");
+    assert_eq!(pull.rules.len(), 2);
+
+    for rule in &pull.rules {
+        let out = convert_and_prove_rule(rule, None).await;
+        assert!(out.proof_bundle.gate1_compile.passed, "rule {}: {:?}", rule.name, out.proof_bundle.gate1_compile);
+        assert!(out.proof_bundle.gate2_positive.passed, "rule {}: {:?}", rule.name, out.proof_bundle.gate2_positive);
+        assert!(out.proof_bundle.gate3_negative.passed, "rule {}: {:?}", rule.name, out.proof_bundle.gate3_negative);
+    }
+}
+
+#[tokio::test]
+async fn proof_engine_verifies_wazuh_xml_custom_rule_with_frequency_and_if_sid_note() {
+    let xml = r#"
+<group name="local,sshd,">
+  <rule id="100501" level="10" frequency="4" timeframe="60">
+    <if_sid>5716</if_sid>
+    <same_source_ip />
+    <match>Failed password</match>
+    <description>Multiple SSH authentication failures from same source IP</description>
+    <mitre>
+      <id>T1110.001</id>
+    </mitre>
+  </rule>
+</group>
+"#;
+    let pull = parse_pasted_rules(RuleFormat::WazuhXml, xml, None).expect("parse wazuh xml");
+    assert_eq!(pull.rules.len(), 1);
+    let out = convert_and_prove_rule(&pull.rules[0], None).await;
+    assert!(out.proof_bundle.gate1_compile.passed, "{:?}", out.proof_bundle.gate1_compile);
+    assert!(out.proof_bundle.gate2_positive.passed, "{:?}", out.proof_bundle.gate2_positive);
+    assert!(out.proof_bundle.gate3_negative.passed, "{:?}", out.proof_bundle.gate3_negative);
+    assert_eq!(out.classification, ConversionClassification::AdaptedWithNotes);
+    assert!(out.adaptation_notes.iter().any(|n| n.contains("if_sid")));
+    assert!(out.converted_npl.contains("| stats count by src_endpoint.ip | where count >= 4"));
+    assert_eq!(out.mitre_techniques, vec!["T1110.001"]);
+}
+
+#[tokio::test]
+async fn proof_engine_verifies_sigma_yaml_with_selection_and_not_filter() {
+    let sigma = r#"
+title: Suspicious PowerShell Encoded Command Execution
+id: 6d3b2c4e-9f1a-4b2c-8e1a-1234567890ab
+status: test
+description: Detects PowerShell executing encoded commands excluding IT automation
+level: high
+tags:
+  - attack.execution
+  - attack.t1059.001
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_img:
+    Image|endswith:
+      - '\powershell.exe'
+      - '\pwsh.exe'
+  selection_cmd:
+    CommandLine|contains:
+      - '-enc'
+      - '-EncodedCommand'
+  filter_automation:
+    User: 'svc_ansible'
+  condition: selection_img and selection_cmd and not filter_automation
+"#;
+    let pull = parse_pasted_rules(RuleFormat::SigmaYaml, sigma, None).expect("parse sigma");
+    assert_eq!(pull.rules.len(), 1);
+    let out = convert_and_prove_rule(&pull.rules[0], None).await;
+    assert!(out.proof_bundle.gate1_compile.passed, "{:?}", out.proof_bundle.gate1_compile);
+    assert!(out.proof_bundle.gate2_positive.passed, "{:?}", out.proof_bundle.gate2_positive);
+    assert!(out.proof_bundle.gate3_negative.passed, "{:?}", out.proof_bundle.gate3_negative);
+    assert_eq!(out.classification, ConversionClassification::VerifiedExact);
+    assert_eq!(out.detection_mode, "real-time");
+    assert!(out.converted_npl.contains("class_uid=1007"));
+    assert!(out.converted_npl.contains("process.file.path ENDSWITH"));
+    assert!(out.converted_npl.contains("process.cmd_line CONTAINS"));
+    assert!(out.converted_npl.contains("NOT"));
+    assert!(out
+        .proof_bundle
+        .gate3_negative
+        .fixtures
+        .iter()
+        .any(|f| f.label.contains("Allowlisted") && !f.actual_match));
+    assert!(out.mitre_techniques.contains(&"T1059.001".to_string()));
+}
+
+// =========================================================================
+// 5. Gate 1 Schema Catch + Gate 4 CEGIS Multi-Round Repair Tests
+// =========================================================================
+
+struct FlakyThenFixedLlm {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl RuleConversionLlm for FlakyThenFixedLlm {
+    async fn complete(&self, _system_prompt: &str, user_prompt: &str) -> Result<String, String> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            // Round 1: intentionally emit legacy UDM `src_ip`, wrong `actor.user.name` on 3002,
+            // and a hallucinated column `fake.hallucinated_col`!
+            Ok(json!({
+                "converted_npl": "class_uid=3002 AND status_id=2 AND actor.user.name=\"admin\" AND src_ip=\"198.51.100.5\" AND fake.hallucinated_col=\"yes\"",
+                "title": "Admin Failed Logon",
+                "severity": "high"
+            })
+            .to_string())
+        } else {
+            // Confirm Gate 4 fed exact Gate 1 errors back into the repair prompt!
+            assert!(
+                user_prompt.contains("fake.hallucinated_col")
+                    && user_prompt.contains("user.name")
+                    && user_prompt.contains("src_ip"),
+                "CEGIS prompt missing exact Gate 1 error trace: {user_prompt}"
+            );
+            Ok(json!({
+                "converted_npl": "class_uid=3002 AND status_id=2 AND user.name=\"admin\" AND src_endpoint.ip=\"198.51.100.5\"",
+                "title": "Admin Failed Logon",
+                "severity": "high",
+                "adaptation_notes": []
+            })
+            .to_string())
+        }
+    }
+
+    fn label(&self) -> &str {
+        "mock_cegis_llm"
+    }
+}
+
+#[tokio::test]
+async fn gate4_cegis_catches_hallucinated_fields_and_repairs_on_round_2() {
+    let skill = NanoDetectionSkill::embedded();
+
+    // Direct Gate 1 unit verification first:
+    let bad_g1 = run_gate1_compile_check(
+        "class_uid=3002 AND actor.user.name=\"admin\" AND src_ip=\"1.2.3.4\" AND bogus.col=\"x\"",
+        &skill,
+    );
+    assert!(!bad_g1.passed);
+    assert!(!bad_g1.legacy_udm_violations.is_empty());
+    assert!(!bad_g1.unknown_fields.is_empty());
+    assert!(!bad_g1.semantic_errors.is_empty());
+
+    let rule = VendorRule {
+        vendor: VendorKind::Splunk,
+        format: RuleFormat::Spl,
+        vendor_rule_id: "r-cegis-1".into(),
+        name: "Admin Failed Logon".into(),
+        description: Some("Detect failed admin login".into()),
+        severity: Some("high".into()),
+        enabled: true,
+        raw_rule: "index=win EventCode=4625 user=admin src_ip=198.51.100.5".into(),
+        metadata: json!({}),
+        mitre_tactics: vec!["Credential Access".into()],
+        mitre_techniques: vec!["T1110".into()],
+        tags: vec![],
+    };
+
+    let mock_llm = FlakyThenFixedLlm {
+        calls: AtomicUsize::new(0),
+    };
+    let out = convert_and_prove_rule_with_skill(&rule, &skill, Some(&mock_llm)).await;
+    assert_eq!(out.proof_bundle.gate4_cegis.rounds_executed, 2);
+    assert!(out.proof_bundle.gate4_cegis.repaired);
+    assert!(!out.proof_bundle.gate4_cegis.history[0].gate1_passed);
+    assert!(out.proof_bundle.gate4_cegis.history[1].gate1_passed);
+    assert!(out.proof_bundle.gate2_positive.passed);
+    assert!(out.proof_bundle.gate3_negative.passed);
+    assert_eq!(out.classification, ConversionClassification::VerifiedExact);
+    assert!(out.converted_npl.contains("user.name=\"admin\""));
+    assert!(out.converted_npl.contains("src_endpoint.ip=\"198.51.100.5\""));
+}
+
+struct AlwaysBrokenLlm;
+
+#[async_trait]
+impl RuleConversionLlm for AlwaysBrokenLlm {
+    async fn complete(&self, _system_prompt: &str, _user_prompt: &str) -> Result<String, String> {
+        Ok(json!({
+            "converted_npl": "class_uid=999999 AND ||| invalid syntax ===",
+            "title": "Broken Rule"
+        })
+        .to_string())
+    }
+    fn label(&self) -> &str {
+        "broken_llm"
+    }
+}
+
+#[tokio::test]
+async fn gate4_honestly_marks_unrepairable_rules_as_needs_review_after_3_rounds() {
+    let skill = NanoDetectionSkill::embedded();
+    let rule = VendorRule {
+        vendor: VendorKind::Qradar,
+        format: RuleFormat::QradarAql,
+        vendor_rule_id: "broken-1".into(),
+        name: "Opaque Proprietary Rule".into(),
+        description: None,
+        severity: Some("medium".into()),
+        enabled: true,
+        raw_rule: "".into(),
+        metadata: json!({}),
+        mitre_tactics: vec![],
+        mitre_techniques: vec![],
+        tags: vec![],
+    };
+
+    let out = convert_and_prove_rule_with_skill(&rule, &skill, Some(&AlwaysBrokenLlm)).await;
+    assert_eq!(out.proof_bundle.gate4_cegis.rounds_executed, MAX_CEGIS_ROUNDS);
+    assert!(!out.proof_bundle.gate1_compile.passed);
+    assert_eq!(out.classification, ConversionClassification::NeedsReview);
+}
+
+#[tokio::test]
+async fn vendor_region_and_site_allowlists_prevent_credential_exfiltration() {
+    let strict = PullNetworkPolicy::production_strict();
+
+    let bad_dd = LivePullRequest {
+        vendor: VendorKind::Datadog,
+        endpoint_url: None,
+        credentials: PullCredentials::datadog("dd-api", "dd-app"),
+        options: VendorPullOptions {
+            datadog_site: Some("attacker.example.com".into()),
+            ..Default::default()
+        },
+        max_rules: 10,
+    };
+    assert!(matches!(
+        pull_vendor_rules_with_policy(&bad_dd, &strict).await,
+        Err(PullError::InvalidRequest(_))
+    ));
+
+    let bad_sumo = LivePullRequest {
+        vendor: VendorKind::SumoLogic,
+        endpoint_url: None,
+        credentials: PullCredentials::basic("id", "key"),
+        options: VendorPullOptions {
+            sumo_region: Some("evil.attacker".into()),
+            ..Default::default()
+        },
+        max_rules: 10,
+    };
+    assert!(matches!(
+        pull_vendor_rules_with_policy(&bad_sumo, &strict).await,
+        Err(PullError::InvalidRequest(_))
+    ));
+
+    let bad_chron = LivePullRequest {
+        vendor: VendorKind::Chronicle,
+        endpoint_url: None,
+        credentials: PullCredentials::bearer("tok"),
+        options: VendorPullOptions {
+            project_id: Some("p1".into()),
+            location: Some("us.evil.com".into()),
+            instance_id: Some("i1".into()),
+            ..Default::default()
+        },
+        max_rules: 10,
+    };
+    assert!(matches!(
+        pull_vendor_rules_with_policy(&bad_chron, &strict).await,
+        Err(PullError::InvalidRequest(_))
+    ));
+}

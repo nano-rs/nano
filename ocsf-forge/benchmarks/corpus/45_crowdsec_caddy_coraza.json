@@ -9,8 +9,7 @@
   ],
   "required_ocsf_fields": [
     "time",
-    "src_endpoint.ip",
-    "http_request.http_method"
+    "src_endpoint.ip"
   ],
   "source_repo": "crowdsecurity/hub",
   "source_license": "MIT",

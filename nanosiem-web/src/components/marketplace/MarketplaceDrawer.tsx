@@ -35,6 +35,7 @@ import { executionBackendLabel, humanizeEnum } from '@/lib/marketplace-labels';
 import { VaultConnectionSelect } from '@/components/credentials/VaultConnectionSelect';
 import { StateBadge, getIntegrationState, IpInfoCredit } from './IntegrationCard';
 import { BundleFeedStatus } from './BundleFeedStatus';
+import { openPlatformFeedsImport } from './MarketplaceShell';
 import { bundleProvisions, platformFeedForEntry, type BundleProvision } from '@/lib/api/marketplace-inventory';
 import { useCapabilitiesOptional } from '@/hooks/use-capabilities';
 import { Term } from '@/components/ui/term';
@@ -538,6 +539,17 @@ export function MarketplaceDrawer({
     }
   };
 
+  const handleImportBundle = () => {
+    const opened = openPlatformFeedsImport();
+    onOpenChange(false);
+    if (!opened) {
+      toast({
+        title: 'Import file unavailable',
+        description: 'Open Platform feeds on Marketplace to import a signed feed bundle.',
+      });
+    }
+  };
+
   return (
     <>
       <Sheet open={open} onOpenChange={onOpenChange}>
@@ -565,6 +577,7 @@ export function MarketplaceDrawer({
               generateToken={generateToken}
               handleToggleEnabled={handleToggleEnabled}
               handleSync={handleSync}
+              onImportBundle={handleImportBundle}
               onRequestUninstall={() => setUninstallOpen(true)}
               prepareCustomCollectorDelete={prepareCustomCollectorDelete}
               canDeleteCustomCollector={canDeleteCustomCollector}
@@ -686,6 +699,7 @@ interface DrawerInnerProps {
   generateToken: () => void;
   handleToggleEnabled: (enabled: boolean) => Promise<void>;
   handleSync: () => Promise<void>;
+  onImportBundle: () => void;
   onRequestUninstall: () => void;
   prepareCustomCollectorDelete: () => Promise<void>;
   canDeleteCustomCollector: boolean;
@@ -718,7 +732,7 @@ function DrawerInner(props: DrawerInnerProps) {
     entry, canViewCode, airGap, tab, setTab,
     credentials, setCredentials, credsDirty, markCredsDirty,
     showSecrets, setShowSecrets, generateToken,
-    handleToggleEnabled, handleSync, onRequestUninstall, prepareCustomCollectorDelete,
+    handleToggleEnabled, handleSync, onImportBundle, onRequestUninstall, prepareCustomCollectorDelete,
     handleUpdate, handleExport, handleSaveCredentials,
     bulkConnectionId, setBulkConnectionId, bulkReplaceIpGeo, setBulkReplaceIpGeo,
     bulkConfigDirty, savingBulkConfig, handleSaveBulkFeedConfig,
@@ -824,6 +838,7 @@ function DrawerInner(props: DrawerInnerProps) {
             generateToken={generateToken}
             handleToggleEnabled={handleToggleEnabled}
             handleSync={handleSync}
+            onImportBundle={onImportBundle}
             onRequestUninstall={onRequestUninstall}
             prepareCustomCollectorDelete={prepareCustomCollectorDelete}
             canDeleteCustomCollector={canDeleteCustomCollector}
@@ -965,6 +980,7 @@ interface ConfigTabProps {
   generateToken: () => void;
   handleToggleEnabled: (enabled: boolean) => Promise<void>;
   handleSync: () => Promise<void>;
+  onImportBundle: () => void;
   onRequestUninstall: () => void;
   prepareCustomCollectorDelete: () => Promise<void>;
   canDeleteCustomCollector: boolean;
@@ -989,7 +1005,7 @@ function ConfigTab(props: ConfigTabProps) {
   const {
     entry, airGap, credentials, setCredentials, credsDirty, markCredsDirty,
     showSecrets, setShowSecrets, generateToken,
-    handleToggleEnabled, handleSync, onRequestUninstall, prepareCustomCollectorDelete,
+    handleToggleEnabled, handleSync, onImportBundle, onRequestUninstall, prepareCustomCollectorDelete,
     handleSaveCredentials, canConfigure, canDeleteCustomCollector, checkingDelete,
     bulkConnectionId, setBulkConnectionId, bulkReplaceIpGeo, setBulkReplaceIpGeo,
     bulkConfigDirty, savingBulkConfig, handleSaveBulkFeedConfig,
@@ -1319,16 +1335,16 @@ function ConfigTab(props: ConfigTabProps) {
             )}
             {isDataFeed(entry) && (
               egressBlocked ? (
-                <Link to="/settings/airgap-import">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-8 rounded-md"
-                    title="Live sync needs internet access. Import a signed data bundle instead."
-                  >
-                    <FileDown className="w-3.5 h-3.5" /> Import bundle
-                  </Button>
-                </Link>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 rounded-md"
+                  onClick={onImportBundle}
+                  disabled={!canConfigure}
+                  title="Live sync needs internet access. Import a signed feed bundle instead."
+                >
+                  <FileDown className="w-3.5 h-3.5" /> Import file
+                </Button>
               ) : (
                 <Button variant="outline" size="sm" className="h-8 rounded-md" onClick={handleSync} disabled={!canConfigure || syncing}>
                   {syncing ? <LoadingIcon className="w-3.5 h-3.5" /> : <RefreshCw className="w-3.5 h-3.5" />}

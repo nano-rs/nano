@@ -267,12 +267,26 @@ pub struct ParseErrorDetails {
     pub formatted: String,
 }
 
+const AGENT_ENDPOINT_RESTRICTED_PREFIX: &str = "[AGENT_ENDPOINT_RESTRICTED] ";
+
 impl SearchError {
+    /// Construct a `403 Forbidden` error whose HTTP error code serializes as
+    /// `AGENT_ENDPOINT_RESTRICTED` without adding a new enum variant to `SearchError`.
+    pub fn agent_endpoint_restricted(message: impl Into<String>) -> Self {
+        SearchError::Forbidden(format!(
+            "{AGENT_ENDPOINT_RESTRICTED_PREFIX}{}",
+            message.into()
+        ))
+    }
+
     /// Get the error code
     pub fn code(&self) -> &'static str {
         match self {
             SearchError::BadRequest(_) => "BAD_REQUEST",
             SearchError::NotFound(_) => "NOT_FOUND",
+            SearchError::Forbidden(msg) if msg.starts_with(AGENT_ENDPOINT_RESTRICTED_PREFIX) => {
+                "AGENT_ENDPOINT_RESTRICTED"
+            }
             SearchError::Forbidden(_) => "FORBIDDEN",
             SearchError::ParseError(_) => "PARSE_ERROR",
             SearchError::StructuredParseError { .. } => "PARSE_ERROR",
@@ -354,6 +368,17 @@ impl IntoResponse for SearchError {
                             suggestions,
                             formatted,
                         },
+                    }
+                }
+                SearchError::Forbidden(msg)
+                    if msg.starts_with(AGENT_ENDPOINT_RESTRICTED_PREFIX) =>
+                {
+                    ErrorDetail::Simple {
+                        code: "AGENT_ENDPOINT_RESTRICTED".to_string(),
+                        message: msg
+                            .strip_prefix(AGENT_ENDPOINT_RESTRICTED_PREFIX)
+                            .unwrap_or(&msg)
+                            .to_string(),
                     }
                 }
                 _ => {

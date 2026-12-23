@@ -193,7 +193,8 @@ export function useNavReadouts({
   const canAiTuning = enabled && Boolean(capabilities.aiTuning) && hasPermission('detections:view') && !isDemoUser;
   const canLogSources = enabled && hasPermission(SHELL_READ_PERMISSIONS.ingestionHistory);
   const canSiemHealth = enabled && hasPermission(SHELL_READ_PERMISSIONS.siemHealth);
-  const canAutomation = enabled && automationEnabled;
+  const canAutomation =
+    enabled && automationEnabled && Boolean(capabilities.soar) && hasPermission('soar:view');
 
   // 1) Lightweight shell-wide readouts (Alerts chip, yellow action counts for
   //    closed groups, and Platform warning status). Runs after paint, refreshes

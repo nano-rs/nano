@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // NAN-484 — bottom tray. Collapsed one-line status strip (always visible)
-// expands on click into three side-by-side cards: Validation / Impact &
-// baseline / Version history. Mirrors `design-ref/shadcn/editor-tray.jsx`.
+// expands on click into two side-by-side cards: Validation and Impact &
+// baseline (full version history lives in the Inspector Versions tab).
 
 import { Term } from '@/components/ui/term';
 import { useMemo, useState } from 'react';
@@ -11,7 +11,6 @@ import {
   AlertCircle,
   Circle,
   Layers,
-  Play,
   ChevronUp,
   BarChart3,
   TrendingUp,
@@ -47,9 +46,6 @@ interface BottomTrayProps {
   /** Short relative label ("12m ago") pulled from `last_run_at`. */
   lastSavedLabel?: string;
   versions?: RuleVersionSummary[];
-  /** Set when the version history request failed — shown in place of the
-   *  "no history" empty state so a failure never reads as "no versions". */
-  versionsError?: string | null;
   /** 28-day history used for the 7-day sparkline + trend in ImpactCard. */
   dailyStats?: DailyStat[];
   /** Rule ID — when present, Tune settings popover opens against it. */
@@ -60,8 +56,8 @@ interface BottomTrayProps {
    * on a dataset that supports the MV path. When set and the backend reports
    * the query real-time eligible, ValidateCard shows a one-click nudge. */
   onSwitchToRealtime?: () => void;
-  onOpenTest?: () => void;
-  onOpenVersion?: (version: RuleVersionSummary) => void;
+  /** Opens the validation details sheet from ValidateCard. */
+  onOpenValidationDetails?: () => void;
 }
 
 export function BottomTray({
@@ -69,13 +65,11 @@ export function BottomTray({
   matchCount,
   lastSavedLabel,
   versions,
-  versionsError,
   dailyStats,
   ruleId,
   readOnly,
   onSwitchToRealtime,
-  onOpenTest,
-  onOpenVersion,
+  onOpenValidationDetails,
 }: BottomTrayProps) {
   const [open, setOpen] = useState(true);
   const { capabilities } = useCapabilities();
@@ -102,11 +96,11 @@ export function BottomTray({
 
   return (
     // NAN-5783: sized by the editor column, not the viewport. With pivt open
-    // the column can be ~410px: the header wraps (Tune settings and Test rule
-    // used to run under the inspector rail) and the cards stack.
+    // the column can be ~410px: the header wraps (Tune settings used to run
+    // under the inspector rail) and the cards stack.
     <div className="@container/tray border-t border-border bg-[var(--panel)] shrink-0">
       {/* The header row holds several controls (tune settings popover, the
-          real-time nudge, Test rule), so it is a plain row with a separate
+          collapsed real-time nudge), so it is a plain row with a separate
           toggle button — never a <button> wrapping other buttons. */}
       <div className="w-full min-h-9 py-1.5 flex flex-wrap items-center px-4 gap-x-4 gap-y-1 text-[11.5px] font-mono hover:bg-[color-mix(in_srgb,var(--foreground)_3%,transparent)] transition-colors">
       <button
@@ -162,7 +156,7 @@ export function BottomTray({
         )}
       </button>
 
-        {showRealtimeNudge && (
+        {showRealtimeNudge && !open && (
           <>
             <Separator orientation="vertical" className="h-4" />
             <button
@@ -180,39 +174,24 @@ export function BottomTray({
         <div className="flex-1" />
 
         {/* NAN-2356: AutoTuneSettingsPopover is enterprise (aiTuning) and renders
-            null in open builds — without the capability check the separator was
-            left behind as a stray divider with nothing beside it. */}
+            null in open builds. */}
         {ruleId && capabilities.aiTuning && (
-          <>
-            <AutoTuneSettingsPopover ruleId={ruleId} disabled={readOnly} />
-            <Separator orientation="vertical" className="h-4" />
-          </>
-        )}
-
-        {onOpenTest && (
-          <button
-            type="button"
-            onClick={onOpenTest}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap text-[var(--primary)] font-semibold hover:underline cursor-pointer"
-          >
-            <Play className="w-3 h-3" strokeWidth={1.75} />
-            Test rule
-          </button>
+          <AutoTuneSettingsPopover ruleId={ruleId} disabled={readOnly} />
         )}
       </div>
 
       {open && (
         <div
           id="rule-editor-bottom-tray-body"
-          className="px-4 pb-3 pt-1 grid grid-cols-1 @[40rem]/tray:grid-cols-3 gap-3"
+          className="px-4 pb-3 pt-1 grid grid-cols-1 @[40rem]/tray:grid-cols-2 gap-3"
         >
           <ValidateCard
             validation={validation}
             showRealtimeNudge={showRealtimeNudge}
             onSwitchToRealtime={onSwitchToRealtime}
+            onOpenValidationDetails={onOpenValidationDetails}
           />
           <ImpactCard matchCount={matchCount} lastSavedLabel={lastSavedLabel} dailyStats={dailyStats} />
-          <VersionsCard versions={versions} error={versionsError} onOpenVersion={onOpenVersion} />
         </div>
       )}
     </div>
@@ -223,10 +202,12 @@ function ValidateCard({
   validation,
   showRealtimeNudge,
   onSwitchToRealtime,
+  onOpenValidationDetails,
 }: {
   validation: ValidationState | null;
   showRealtimeNudge?: boolean;
   onSwitchToRealtime?: () => void;
+  onOpenValidationDetails?: () => void;
 }) {
   const valStatus: 'valid' | 'invalid' | 'unchecked' = validation
     ? validation.valid
@@ -246,25 +227,38 @@ function ValidateCard({
         <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] font-semibold text-foreground/80">
           Validation
         </div>
-        <span
-          className="ml-auto inline-flex items-center gap-1 px-1.5 h-5 rounded-[3px] text-[10px] font-mono font-semibold tracking-[0.08em] uppercase"
-          style={{
-            background:
-              valStatus === 'valid'
-                ? 'color-mix(in srgb, var(--success) 15%, transparent)'
-                : valStatus === 'invalid'
-                  ? 'color-mix(in srgb, var(--destructive) 15%, transparent)'
-                  : 'color-mix(in srgb, var(--foreground) 8%, transparent)',
-            color:
-              valStatus === 'valid'
-                ? 'var(--success)'
-                : valStatus === 'invalid'
-                  ? 'var(--destructive)'
-                  : 'var(--muted-foreground)',
-          }}
-        >
-          {valStatus}
-        </span>
+        {valStatus !== 'unchecked' && (
+          onOpenValidationDetails ? (
+            <button
+              type="button"
+              onClick={onOpenValidationDetails}
+              title={valStatus === 'invalid' ? 'Click to see why' : 'Validation details'}
+              className="ml-auto inline-flex items-center gap-1 px-1.5 h-5 rounded-[3px] text-[10px] font-mono font-semibold tracking-[0.08em] uppercase cursor-pointer hover:opacity-85 transition-opacity"
+              style={{
+                background:
+                  valStatus === 'valid'
+                    ? 'color-mix(in srgb, var(--success) 15%, transparent)'
+                    : 'color-mix(in srgb, var(--destructive) 15%, transparent)',
+                color: valStatus === 'valid' ? 'var(--success)' : 'var(--destructive)',
+              }}
+            >
+              {valStatus}
+            </button>
+          ) : (
+            <span
+              className="ml-auto inline-flex items-center gap-1 px-1.5 h-5 rounded-[3px] text-[10px] font-mono font-semibold tracking-[0.08em] uppercase"
+              style={{
+                background:
+                  valStatus === 'valid'
+                    ? 'color-mix(in srgb, var(--success) 15%, transparent)'
+                    : 'color-mix(in srgb, var(--destructive) 15%, transparent)',
+                color: valStatus === 'valid' ? 'var(--success)' : 'var(--destructive)',
+              }}
+            >
+              {valStatus}
+            </span>
+          )
+        )}
       </div>
       <div className="space-y-1 text-[11.5px]">
         {validation?.error && (
@@ -470,101 +464,6 @@ function ImpactCard({
         </div>
       ) : (
         <div className="text-[10px] font-mono text-muted-foreground mt-2">no activity data yet</div>
-      )}
-    </div>
-  );
-}
-
-function VersionsCard({
-  versions,
-  error,
-  onOpenVersion,
-}: {
-  versions?: RuleVersionSummary[];
-  error?: string | null;
-  onOpenVersion?: (version: RuleVersionSummary) => void;
-}) {
-  const slice = (versions || []).slice(0, 4);
-  return (
-    <div className="rounded-lg border border-border bg-card p-3 flex flex-col">
-      <div className="flex items-center gap-2 mb-2">
-        <Layers className="w-3.5 h-3.5 text-[var(--warning)]" strokeWidth={1.75} />
-        <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] font-semibold text-foreground/80">
-          Version history
-        </div>
-        {versions && versions.length > 0 && (
-          <span className="ml-auto text-[10.5px] font-mono text-muted-foreground">
-            {versions.length} {versions.length === 1 ? 'version' : 'versions'}
-          </span>
-        )}
-      </div>
-      {error ? (
-        <div role="alert" className="text-[11px] text-[var(--destructive)]">
-          Could not load version history: <span className="font-mono">{error}</span>
-        </div>
-      ) : slice.length === 0 ? (
-        <div className="text-[11px] text-muted-foreground">No version history yet.</div>
-      ) : (
-        <div className="space-y-1.5">
-          {slice.map((v, i) => {
-            const rowContent = (
-              <>
-                <div className="flex flex-col items-center shrink-0 pt-0.5">
-                  <div
-                    className={cn(
-                      'w-1.5 h-1.5 rounded-full',
-                      i === 0
-                        ? 'bg-[var(--primary)] ring-2 ring-[color-mix(in_srgb,var(--primary)_30%,transparent)]'
-                        : 'bg-muted-foreground',
-                    )}
-                  />
-                  {i < slice.length - 1 && <div className="w-px h-4 bg-border mt-0.5" />}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-baseline gap-1.5">
-                    <span className="font-mono text-foreground font-semibold">{v.label || `#${v.id}`}</span>
-                    {v.when && (
-                      <>
-                        <span className="text-muted-foreground/60 text-[10px]">·</span>
-                        <span className="font-mono text-muted-foreground text-[10.5px]">{v.when}</span>
-                      </>
-                    )}
-                    {v.by && (
-                      <>
-                        <span className="text-muted-foreground/60 text-[10px]">·</span>
-                        <span className="font-mono text-muted-foreground text-[10.5px] truncate">{v.by}</span>
-                      </>
-                    )}
-                  </div>
-                  {v.msg && <div className="text-[11px] text-foreground/80 truncate">{v.msg}</div>}
-                </div>
-                {onOpenVersion && (
-                  <span
-                    aria-hidden="true"
-                    className="opacity-0 group-hover:opacity-100 text-muted-foreground text-[10.5px] shrink-0 self-center"
-                  >
-                    →
-                  </span>
-                )}
-              </>
-            );
-            return onOpenVersion ? (
-              <button
-                key={v.id}
-                type="button"
-                onClick={() => onOpenVersion(v)}
-                aria-label={`Open ${v.label || `version ${v.id}`} in inspector`}
-                className="w-full text-left flex items-start gap-2 text-[11px] group rounded-md px-1.5 py-1 -mx-1.5 hover:bg-foreground/[0.04] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--primary)]/60 transition-colors cursor-pointer"
-              >
-                {rowContent}
-              </button>
-            ) : (
-              <div key={v.id} className="flex items-start gap-2 text-[11px] group">
-                {rowContent}
-              </div>
-            );
-          })}
-        </div>
       )}
     </div>
   );

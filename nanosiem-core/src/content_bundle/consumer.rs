@@ -62,6 +62,9 @@ const MAX_LICENSE_BYTES: u64 = 9216;
 const DEFAULT_POLL_SECS: u64 = 3600;
 const MIN_POLL_SECS: u64 = 300;
 const RETRY_SECS: u64 = 300;
+/// Short backoff before a single retry when a content bundle DB install/apply hits a
+/// transient PostgreSQL disconnect (e.g. PlanetScale proxy `57P01` recycle).
+const TRANSIENT_PG_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 pub const SOURCE_ONLINE: &str = "online";
 pub const SOURCE_OFFLINE: &str = "offline";
@@ -770,6 +773,35 @@ impl ContentConsumer {
         Ok(out)
     }
 
+    /// Check a single subscribed channel and install any newer signed bundle
+    /// from `app.nano.rs` (or the configured mirror) WITHOUT running the
+    /// background applier. Used when a repository sync handler is about to
+    /// sync + deliver the repository synchronously right after, avoiding a
+    /// duplicate background sync race while still serving 100% from the
+    /// Ed25519-verified content channel snapshot.
+    pub async fn refresh_channel_snapshot(&self, channel_id: &str) -> Result<ChannelOutcome, ChannelError> {
+        if !self.config.auto_update {
+            return Err(ChannelError::Disabled);
+        }
+        let ch = self
+            .config
+            .channels
+            .iter()
+            .copied()
+            .find(|c| c.id == channel_id)
+            .ok_or_else(|| ChannelError::Refused(format!("unsubscribed content channel {channel_id}")))?;
+        let lease = self.lease().await?;
+        let credential = if ch.route == Route::Enterprise {
+            Some(self.enterprise_credential().await)
+        } else {
+            None
+        };
+        let result = self.check_channel_locked(ch, credential.as_ref(), false).await;
+        self.record(ch, &result).await;
+        lease.release().await;
+        result
+    }
+
     /// Check every subscribed channel under an already-held lease.
     pub async fn check_all_with(&self, lease: InstallLease) -> Vec<(String, Result<ChannelOutcome, String>)> {
         let credential = if self.has_enterprise_channels() { Some(self.enterprise_credential().await) } else { None };
@@ -791,7 +823,7 @@ impl ContentConsumer {
             if enterprise_only && ch.route != Route::Enterprise {
                 continue;
             }
-            let result = self.check_channel_locked(ch, credential.as_ref()).await;
+            let result = self.check_channel_locked(ch, credential.as_ref(), true).await;
             self.record(ch, &result).await;
             if ch.route == Route::Enterprise {
                 enterprise_ok &= result.is_ok();
@@ -837,8 +869,17 @@ impl ContentConsumer {
         &self,
         ch: &'static Channel,
         credential: Option<&Result<(DistributionCredential, CredentialOrigin), String>>,
+        run_applier: bool,
     ) -> Result<ChannelOutcome, ChannelError> {
-        let row = self.store.get(ch.id).await.map_err(db)?;
+        let row = retry_once_on_transient_pg_disconnect(
+            TRANSIENT_PG_RETRY_DELAY,
+            || self.store.get(ch.id),
+            |e| e.to_string(),
+            ch.id,
+            "get",
+        )
+        .await
+        .map_err(db)?;
         if row.as_ref().is_some_and(|r| !r.enabled) {
             return Ok(ChannelOutcome::Skipped { reason: "opted out on this install".into() });
         }
@@ -879,7 +920,7 @@ impl ContentConsumer {
         let d = &release.signed.descriptor;
         let installed = row.as_ref().and_then(|r| installed_from(r.signed_descriptor.as_ref()));
         if installed.as_ref() == Some(&release.signed) && row.as_ref().is_some_and(|r| r.tree_sha256.is_some()) {
-            if row.as_ref().is_some_and(needs_apply) || self.applier.needs_reapply(ch).await {
+            if run_applier && (row.as_ref().is_some_and(needs_apply) || self.applier.needs_reapply(ch).await) {
                 return self.reapply_installed(ch, release.signed.clone()).await;
             }
             return Ok(ChannelOutcome::Current { sequence: d.sequence });
@@ -905,7 +946,7 @@ impl ContentConsumer {
             .map_err(ChannelError::Fetch)?;
         let bytes = read_bounded(&dest)?;
         let via = if self.config.mirror { "mirror" } else { ch.route.as_str() };
-        self.install_bytes(bytes, SOURCE_ONLINE, via, Some(&release.signed), Some(ch)).await
+        self.install_bytes(bytes, SOURCE_ONLINE, via, Some(&release.signed), Some(ch), run_applier).await
     }
 
     /// Verify, accept, install and apply a container. Caller holds the lease.
@@ -916,6 +957,7 @@ impl ContentConsumer {
         via: &str,
         expected: Option<&SignedContentDescriptor>,
         expected_channel: Option<&'static Channel>,
+        run_applier: bool,
     ) -> Result<ChannelOutcome, ChannelError> {
         let ring = self.ring.clone();
         let verified = tokio::task::spawn_blocking(move || contract::verify_bytes(&bytes, &ring))
@@ -934,21 +976,45 @@ impl ContentConsumer {
             return Err(ChannelError::Refused("bundle is for another channel".into()));
         }
         let now = Utc::now();
-        let installed = self.store.installed_descriptor(ch.id).await.map_err(db)?;
+        let installed = retry_once_on_transient_pg_disconnect(
+            TRANSIENT_PG_RETRY_DELAY,
+            || self.store.installed_descriptor(ch.id),
+            |e| e.to_string(),
+            ch.id,
+            "installed_descriptor",
+        )
+        .await
+        .map_err(db)?;
         verified.accept_after(installed.as_ref().map(|s| &s.descriptor), now, source == SOURCE_OFFLINE)?;
         if d.produced_at > now + PRODUCED_AT_SKEW {
             return Err(ChannelError::Refused("bundle was produced in the future (check this host's clock)".into()));
         }
-        let row = self.store.get(ch.id).await.map_err(db)?;
+        let row = retry_once_on_transient_pg_disconnect(
+            TRANSIENT_PG_RETRY_DELAY,
+            || self.store.get(ch.id),
+            |e| e.to_string(),
+            ch.id,
+            "get",
+        )
+        .await
+        .map_err(db)?;
         let apply_pending = row.as_ref().is_some_and(needs_apply);
         if installed.as_ref() == Some(verified.signed()) && row.as_ref().is_some_and(|r| r.tree_sha256.is_some()) {
-            if apply_pending || self.applier.needs_reapply(ch).await {
+            if run_applier && (apply_pending || self.applier.needs_reapply(ch).await) {
                 self.run_apply(ch, &verified, true).await?;
                 return Ok(ChannelOutcome::Reapplied { sequence: d.sequence });
             }
             return Ok(ChannelOutcome::Current { sequence: d.sequence });
         }
-        let tree_changed = self.store.install(&verified, source, via).await.map_err(db)?;
+        let tree_changed = retry_once_on_transient_pg_disconnect(
+            TRANSIENT_PG_RETRY_DELAY,
+            || self.store.install(&verified, source, via),
+            |e| e.to_string(),
+            ch.id,
+            "install",
+        )
+        .await
+        .map_err(db)?;
         tracing::info!(
             channel = ch.id, sequence = d.sequence, commit = %d.upstream.commit, files = d.tree.files,
             signer = %d.signer_key_id, source, via, tree_changed, "content channel installed"
@@ -956,7 +1022,9 @@ impl ContentConsumer {
         // An unchanged tree still re-applies when the previous apply never
         // completed (e.g. a re-sealed descriptor over an extension catalog whose
         // import failed): the applier must not skip it as "unchanged".
-        self.run_apply(ch, &verified, tree_changed || apply_pending).await?;
+        if run_applier {
+            self.run_apply(ch, &verified, tree_changed || apply_pending).await?;
+        }
         Ok(ChannelOutcome::Installed {
             sequence: d.sequence,
             commit: d.upstream.commit.clone(),
@@ -969,8 +1037,27 @@ impl ContentConsumer {
     /// failure is returned (the snapshot stays installed; `apply_error` marks
     /// it, and the next check or import of the same bundle retries it).
     async fn run_apply(&self, ch: &'static Channel, verified: &VerifiedContent, force: bool) -> Result<String, ChannelError> {
-        let applied = self.applier.apply(ch, verified, force).await;
-        let _ = self.store.record_apply(ch.id, applied.as_ref().map(String::as_str).map_err(String::as_str)).await;
+        let applied = retry_once_on_transient_pg_disconnect(
+            TRANSIENT_PG_RETRY_DELAY,
+            || self.applier.apply(ch, verified, force),
+            |e| e.clone(),
+            ch.id,
+            "apply",
+        )
+        .await;
+        let _ = retry_once_on_transient_pg_disconnect(
+            TRANSIENT_PG_RETRY_DELAY,
+            || {
+                self.store.record_apply(
+                    ch.id,
+                    applied.as_ref().map(String::as_str).map_err(String::as_str),
+                )
+            },
+            |e| e.to_string(),
+            ch.id,
+            "record_apply",
+        )
+        .await;
         match applied {
             Ok(summary) => {
                 tracing::info!(channel = ch.id, %summary, "content channel applied");
@@ -1003,7 +1090,7 @@ impl ContentConsumer {
             return Err(ChannelError::Refused("bundle exceeds the container size bound".into()));
         }
         let lease = self.lease().await?;
-        let result = self.install_bytes(bytes, SOURCE_OFFLINE, "file", None, None).await;
+        let result = self.install_bytes(bytes, SOURCE_OFFLINE, "file", None, None, true).await;
         if let Err(e) = &result {
             if !matches!(e, ChannelError::Busy) {
                 tracing::warn!(error = %e, "content bundle import refused or failed");
@@ -1026,7 +1113,7 @@ impl ContentConsumer {
             let bytes = tokio::task::spawn_blocking(move || read_bounded(&path))
                 .await
                 .map_err(|e| ChannelError::Install(format!("upload worker failed: {e}")))??;
-            self.install_bytes(bytes, SOURCE_OFFLINE, "file", None, None).await
+            self.install_bytes(bytes, SOURCE_OFFLINE, "file", None, None, true).await
         }
         .await;
         if let Err(error) = &result {
@@ -1175,6 +1262,53 @@ impl ContentConsumer {
         );
         if !ok && fp.is_some() {
             *next = (*next).min(now + Duration::from_secs(RETRY_SECS));
+        }
+    }
+}
+
+/// Returns `true` when an error message indicates a transient PostgreSQL proxy/socket
+/// disconnect (e.g. PlanetScale `57P01: terminating connection due to administrator command`,
+/// idle socket close, or TCP reset) where retrying once on a fresh pooled connection
+/// can self-heal.
+pub(crate) fn is_transient_pg_disconnect(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("terminating connection")
+        || lower.contains("57p01")
+        || lower.contains("connection closed")
+        || lower.contains("unexpected eof")
+        || lower.contains("broken pipe")
+        || lower.contains("reset by peer")
+}
+
+/// Runs an async install/apply step, retrying ONCE after `backoff` if the first attempt
+/// fails with a transient PostgreSQL disconnect.
+async fn retry_once_on_transient_pg_disconnect<T, E, F, Fut>(
+    backoff: Duration,
+    mut op: F,
+    error_text: impl Fn(&E) -> String,
+    channel_id: &str,
+    stage: &str,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    match op().await {
+        Ok(value) => Ok(value),
+        Err(first_err) => {
+            let text = error_text(&first_err);
+            if !is_transient_pg_disconnect(&text) {
+                return Err(first_err);
+            }
+            tracing::warn!(
+                channel = channel_id,
+                stage,
+                error = %text,
+                retry_after_ms = backoff.as_millis() as u64,
+                "transient PostgreSQL disconnect during content bundle operation; retrying once"
+            );
+            tokio::time::sleep(backoff).await;
+            op().await
         }
     }
 }

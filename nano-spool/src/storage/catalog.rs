@@ -9013,6 +9013,9 @@ pub struct CompactorGcConfig {
     /// Canonical credential-free URI base (e.g. `"rustfs://bucket/prefix"` or `"file:///dir"`).
     pub uri_base: String,
     /// Minimum L1 segments per `(tenant_key, class_uid, ocsf_version, utc_day)` group to compact.
+    /// Setting `1` promotes single L1 segments to L2 once (folding prevalence & entity-directory
+    /// sidecars on the first cycle for low-volume enclaves) while small-L2 re-compaction always
+    /// requires `>= 2` segments so it never loops.
     pub min_segments_to_compact: usize,
     /// Maximum rows per emitted L2 segment file.
     pub max_rows_per_l2: usize,
@@ -12174,7 +12177,12 @@ impl DistributedCompactorGc {
         type GroupKey = (Vec<String>, u32, OcsfVersion, i64);
 
         let max_rows = target_rows.max(1);
-        let min_segs = min_segs.max(2);
+        // `min_segs == 1` explicitly opts into single-segment L1 -> L2 promotion (used by
+        // single-enclave embedded compactors so low-volume enclaves fold prevalence & entity
+        // directory sidecars after even 1 flushed L1 segment). Small-L2 re-compaction MUST ALWAYS
+        // require `>= 2` segments so a single L2 segment can NEVER infinite-loop!
+        let l1_min_segs = if min_segs == 0 { 2 } else { min_segs };
+        let l2_min_segs = l1_min_segs.max(2);
         let small_l2_row_ceiling = (max_rows / 4) as u64;
         let small_l2_wire_ceiling = if max_batch_wire_bytes > 0 {
             (max_batch_wire_bytes / 2).max(1)
@@ -12208,10 +12216,13 @@ impl DistributedCompactorGc {
         }
 
         let build_chunks =
-            |groups: BTreeMap<GroupKey, Vec<CatalogSegmentRecord>>| -> Vec<(GroupKey, Vec<CatalogSegmentRecord>)> {
+            |groups: BTreeMap<GroupKey, Vec<CatalogSegmentRecord>>,
+             chunk_min_segs: usize|
+             -> Vec<(GroupKey, Vec<CatalogSegmentRecord>)> {
                 let mut out = Vec::new();
+                let split_min = chunk_min_segs.min(2);
                 for (key, mut segs) in groups {
-                    if segs.len() < min_segs {
+                    if segs.len() < chunk_min_segs {
                         continue;
                     }
                     // Deterministic oldest-first ordering across all ingest nodes.
@@ -12249,8 +12260,8 @@ impl DistributedCompactorGc {
                                 max_batch_raw_bytes,
                                 "skipping single oversized segment in compaction planner to prevent compactor OOM loop"
                             );
-                            if cur_chunk.len() >= min_segs
-                                || (emitted_cap_split && cur_chunk.len() >= 2)
+                            if cur_chunk.len() >= chunk_min_segs
+                                || (emitted_cap_split && cur_chunk.len() >= split_min)
                             {
                                 emitted_cap_split = true;
                                 out.push((key.clone(), std::mem::take(&mut cur_chunk)));
@@ -12267,10 +12278,12 @@ impl DistributedCompactorGc {
                         let exceeds_raw = max_batch_raw_bytes > 0
                             && cur_raw_bytes.saturating_add(seg_raw) > max_batch_raw_bytes;
                         // Close the current chunk whenever adding `seg` would breach ANY memory or
-                        // row cap once at least 2 segments are accumulated (making guaranteed
-                        // forward compaction progress without allowing `min_segs` to pile up an
-                        // unbounded batch!).
-                        if cur_chunk.len() >= 2 && (exceeds_wire || exceeds_raw || exceeds_rows) {
+                        // row cap once at least `split_min` segments are accumulated (making
+                        // guaranteed forward compaction progress without allowing `chunk_min_segs`
+                        // to pile up an unbounded batch!).
+                        if cur_chunk.len() >= split_min
+                            && (exceeds_wire || exceeds_raw || exceeds_rows)
+                        {
                             emitted_cap_split = true;
                             out.push((key.clone(), std::mem::take(&mut cur_chunk)));
                             cur_rows = 0;
@@ -12282,12 +12295,12 @@ impl DistributedCompactorGc {
                         cur_raw_bytes = cur_raw_bytes.saturating_add(seg_raw);
                         cur_chunk.push(seg);
                     }
-                    // Flush trailing chunk if it meets `min_segs`, OR if we already split a
-                    // cap-bounded group and still have >= 2 remaining segments, OR if >= 2
-                    // segments already meet a byte/row cap.
-                    if cur_chunk.len() >= min_segs
-                        || (emitted_cap_split && cur_chunk.len() >= 2)
-                        || (cur_chunk.len() >= 2
+                    // Flush trailing chunk if it meets `chunk_min_segs`, OR if we already split a
+                    // cap-bounded group and still have >= `split_min` remaining segments, OR if
+                    // >= `split_min` segments already meet a byte/row cap.
+                    if cur_chunk.len() >= chunk_min_segs
+                        || (emitted_cap_split && cur_chunk.len() >= split_min)
+                        || (cur_chunk.len() >= split_min
                             && ((max_batch_wire_bytes > 0 && cur_wire_bytes >= max_batch_wire_bytes)
                                 || (max_batch_raw_bytes > 0 && cur_raw_bytes >= max_batch_raw_bytes)
                                 || cur_rows >= max_rows as u64))
@@ -12298,7 +12311,10 @@ impl DistributedCompactorGc {
                 out
             };
 
-        (build_chunks(l1_groups), build_chunks(small_l2_groups))
+        (
+            build_chunks(l1_groups, l1_min_segs),
+            build_chunks(small_l2_groups, l2_min_segs),
+        )
     }
 
     async fn compact_l1_cross_node_sharded(
@@ -12308,7 +12324,12 @@ impl DistributedCompactorGc {
         use_shard_locks: bool,
         report: &mut CompactorCycleReport,
     ) -> Result<()> {
-        let min_segs = self.cfg.min_segments_to_compact.max(2);
+        let l1_min_segs = if self.cfg.min_segments_to_compact == 0 {
+            2
+        } else {
+            self.cfg.min_segments_to_compact
+        };
+        let l2_min_segs = l1_min_segs.max(2);
         let max_rows = if self.cfg.max_batch_rows > 0 {
             self.cfg.max_rows_per_l2.min(self.cfg.max_batch_rows).max(1)
         } else {
@@ -12346,7 +12367,7 @@ impl DistributedCompactorGc {
         let (mut l1_chunks, _) = Self::select_compaction_candidates_bounded_with_raw_cap(
             l1_segments,
             max_rows,
-            min_segs,
+            l1_min_segs,
             max_wire,
             max_raw,
         );
@@ -12410,7 +12431,7 @@ impl DistributedCompactorGc {
             let (_, mut small_l2_chunks) = Self::select_compaction_candidates_bounded_with_raw_cap(
                 l2_segments,
                 max_rows,
-                min_segs,
+                l2_min_segs,
                 max_wire,
                 max_raw,
             );
@@ -13752,7 +13773,11 @@ impl DistributedCompactorGc {
             usize::MAX
         };
         if remaining_cold > 0 && !self.is_shutdown_requested() {
-            let min_segs = self.cfg.min_segments_to_compact.max(2);
+            let min_segs = if self.cfg.min_segments_to_compact == 0 {
+                2
+            } else {
+                self.cfg.min_segments_to_compact
+            };
             let l1_scan_limit = if max_cold > 0 {
                 Some(
                     remaining_cold
@@ -24501,6 +24526,55 @@ mod tests {
                 64 * 1024 * 1024,
             );
         assert!(l2_chunks.is_empty(), "L2 segments >= target_rows/4 must not loop-compact");
+
+        // Phase 0 single-enclave L1 promotion (`min_segs = 1`): promotes a single L1 segment once,
+        // while small-L2 re-compaction MUST still require `>= 2` segments (zero infinite-loop!).
+        let (single_l1_chunks, single_l2_chunks) =
+            DistributedCompactorGc::select_compaction_candidates_bounded_with_raw_cap(
+                vec![
+                    mk_l1(40, 1_000, 10_000, 1, 100),
+                    mk_l1(41, 1_000, 10_000, 2, 100),
+                ],
+                65_536,
+                1,
+                16 * 1024 * 1024,
+                64 * 1024 * 1024,
+            );
+        assert_eq!(single_l1_chunks.len(), 1, "min_segs=1 must select 1 L1 segment");
+        assert_eq!(single_l1_chunks[0].1.len(), 1);
+        assert!(
+            single_l2_chunks.is_empty(),
+            "min_segs=1 must NEVER select a single L2 segment for re-compaction"
+        );
+        let (_, two_small_l2_chunks) =
+            DistributedCompactorGc::select_compaction_candidates_bounded_with_raw_cap(
+                vec![
+                    mk_l1(42, 1_000, 10_000, 2, 100),
+                    mk_l1(43, 1_000, 10_000, 2, 100),
+                ],
+                65_536,
+                1,
+                16 * 1024 * 1024,
+                64 * 1024 * 1024,
+            );
+        assert_eq!(
+            two_small_l2_chunks.len(),
+            1,
+            "2 small L2 segments must still merge under min_segs=1"
+        );
+        assert_eq!(two_small_l2_chunks[0].1.len(), 2);
+        let (zero_l1_chunks, _) =
+            DistributedCompactorGc::select_compaction_candidates_bounded_with_raw_cap(
+                vec![mk_l1(44, 1_000, 10_000, 1, 100)],
+                65_536,
+                0,
+                16 * 1024 * 1024,
+                64 * 1024 * 1024,
+            );
+        assert!(
+            zero_l1_chunks.is_empty(),
+            "min_segs=0 must safely fall back to >= 2"
+        );
 
         // Opus MEDIUM #3: A single oversized L1 segment exceeding `max_batch_raw_bytes` must NEVER
         // be paired with another segment (preventing compactor OOM crash loops!).

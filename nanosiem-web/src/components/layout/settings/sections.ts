@@ -44,7 +44,6 @@ import {
   Cpu,
   MessageSquare,
   Zap,
-  PackageOpen,
   Link2,
   Crosshair,
   ScrollText,
@@ -83,7 +82,6 @@ export interface SettingsSection {
   /** Build-time capability gate — hides the section in open-core builds when off. */
   capability?: keyof Capabilities;
   status?: SectionStatus;
-  attentionMsg?: string;
   /** Set to true if the page hasn't been built yet — rail still shows it; clicking lands on a stub. */
   comingSoon?: boolean;
   /**
@@ -102,6 +100,13 @@ export interface SettingsSection {
    * that fix the license itself reachable when nothing is licensed.
    */
   enterpriseOnly?: boolean;
+  /**
+   * Only show this section when the deployment is confirmed to run on ClickHouse
+   * (`storage_engine === 'clickhouse'`). Fails closed while `/api/system/deployment`
+   * is loading so `nano/spool` deployments never flicker ClickHouse-only settings
+   * (e.g. standalone Agent Lane, which lives under Settings -> API Keys on nano/spool).
+   */
+  onlyOnClickHouse?: boolean;
   children?: SettingsSectionChild[];
 }
 
@@ -110,6 +115,8 @@ export interface SectionVisibilityContext {
   edition: BuildEdition;
   isDemoUser: boolean;
   isAirGap: boolean;
+  /** Active storage engine (`"nanostore"` | `"clickhouse"`), or undefined when unknown. */
+  storageEngine?: string;
   hasPermission: (p: string) => boolean;
   hasAnyPermission: (p: string[]) => boolean;
 }
@@ -118,6 +125,7 @@ export interface SectionVisibilityContext {
 export function isSectionVisible(s: SettingsSection, ctx: SectionVisibilityContext): boolean {
   if (s.capability && !ctx.capabilities[s.capability]) return false;
   if (s.enterpriseOnly && ctx.edition !== 'enterprise') return false;
+  if (s.onlyOnClickHouse && ctx.storageEngine !== 'clickhouse') return false;
   if (s.demoHidden && ctx.isDemoUser) return false;
   if (s.airgapOnly && !ctx.isAirGap) return false;
   return !s.permissions
@@ -265,7 +273,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
         label: 'Providers',
         href: '/settings/ai?tab=providers',
         icon: Cloud,
-        permissions: 'settings:ai_providers',
+        permissions: ['settings:ai_providers', 'settings:system'],
       },
       {
         id: 'ai-models',
@@ -295,13 +303,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
         icon: Activity,
         permissions: 'settings:ai',
       },
-      {
-        id: 'ai-monitoring',
-        label: 'Monitoring',
-        href: '/settings/ai?tab=monitoring',
-        icon: Shield,
-        permissions: 'settings:system',
-      },
     ],
   },
   {
@@ -314,17 +315,8 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     permissions: 'prevalence:configure',
     status: 'ok',
   },
-  {
-    id: 'soar',
-    label: 'SOAR',
-    group: 'workspace',
-    icon: Zap,
-    desc: 'Response automation switch, AI budget, notifications, private-network egress.',
-    href: '/settings/soar',
-    permissions: ['settings:system', 'soar:view'],
-    capability: 'soar',
-    status: 'ok',
-  },
+  // SOAR & AI Case Triage settings moved under Automation → Settings
+  // (`/automation/settings`). `/settings/soar` redirects there in App.tsx.
   // NAN-5850: hunt runners, install defaults and the default charter (were
   // under the Hunts "Hunt settings" entry; /hunts/runners redirects here).
   {
@@ -418,22 +410,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     href: '/settings/storage',
     permissions: 'settings:retention',
     status: 'ok',
-    children: [
-      {
-        id: 'storage-nanostore',
-        label: 'nanostore · OCSF Logs',
-        href: '/settings/storage?tab=nanostore',
-        icon: Zap,
-        permissions: 'settings:retention',
-      },
-      {
-        id: 'storage-postgres',
-        label: 'PostgreSQL · Metadata',
-        href: '/settings/storage?tab=postgres',
-        icon: Database,
-        permissions: 'settings:retention',
-      },
-    ],
   },
 
   // ------- Administration -------
@@ -527,6 +503,11 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     // Paused state, where tokens can still be revoked and the lane switched
     // off, so the entry stays reachable in the enterprise build.
     enterpriseOnly: true,
+    // On nano/spool, Agent Lane is carved directly under Settings -> API Keys
+    // with zero gateway/TLS/CIDR setup ceremony; keep /settings/agentlane alive
+    // for bookmarks/legacy nal_* revocation, but only show the standalone nav
+    // item once ClickHouse is confirmed (fail-closed while deployment flags load).
+    onlyOnClickHouse: true,
   },
   {
     id: 'audit',
@@ -575,17 +556,6 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     // NAN-5310: the license page is how an unlicensed enterprise install gets
     // licensed, so it can't hide behind air-gap mode or a license capability.
     enterpriseOnly: true,
-    status: 'ok',
-  },
-  {
-    id: 'airgap-import',
-    label: 'Air-gapped Import',
-    group: 'admin',
-    icon: PackageOpen,
-    desc: 'Apply signed offline bundles (parsers, enrichment, license) without internet.',
-    href: '/settings/airgap-import',
-    permissions: 'settings:system',
-    airgapOnly: true,
     status: 'ok',
   },
 ];

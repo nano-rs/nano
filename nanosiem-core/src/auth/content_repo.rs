@@ -63,6 +63,10 @@ pub enum TargetEffect {
     /// creates the same first-class rows (`playbooks` + `playbook_versions`),
     /// so the repository alias must demand the same capability.
     PlaybookCreate,
+    /// Publishes an imported response playbook directly as `status = 'live'`,
+    /// matching the canonical `playbooks:publish` capability required to
+    /// transition a playbook to `live` via review/promotion.
+    PlaybookPublish,
     /// Materializes a repository file that declares `kind: hunt` into a hunt —
     /// a `playbooks` row of `kind = 'hunt'` plus its `hunt_specs` extension
     /// (NAN-2238).
@@ -95,6 +99,7 @@ impl TargetEffect {
             TargetEffect::SourceConfigEdit => permissions::SOURCE_CONFIGS_EDIT,
             TargetEffect::ParserEdit => permissions::PARSERS_EDIT,
             TargetEffect::PlaybookCreate => permissions::PLAYBOOKS_MANAGE,
+            TargetEffect::PlaybookPublish => permissions::PLAYBOOKS_PUBLISH,
             TargetEffect::HuntCreate => permissions::HUNTS_MANAGE,
         }
     }
@@ -102,7 +107,7 @@ impl TargetEffect {
     /// Every effect this policy knows about. Used to snapshot which target
     /// capabilities a principal actually holds before entering a service that
     /// may branch between create and update.
-    pub const ALL: [TargetEffect; 13] = [
+    pub const ALL: [TargetEffect; 14] = [
         TargetEffect::DetectionView,
         TargetEffect::DetectionCreate,
         TargetEffect::DetectionEdit,
@@ -115,6 +120,7 @@ impl TargetEffect {
         TargetEffect::SourceConfigEdit,
         TargetEffect::ParserEdit,
         TargetEffect::PlaybookCreate,
+        TargetEffect::PlaybookPublish,
         TargetEffect::HuntCreate,
     ];
 }
@@ -234,6 +240,10 @@ mod tests {
         assert_eq!(
             TargetEffect::PlaybookCreate.permission(),
             "playbooks:manage"
+        );
+        assert_eq!(
+            TargetEffect::PlaybookPublish.permission(),
+            "playbooks:publish"
         );
         assert_eq!(TargetEffect::HuntCreate.permission(), "hunts:manage");
     }

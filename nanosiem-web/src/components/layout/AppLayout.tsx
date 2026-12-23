@@ -76,6 +76,7 @@ import { INSTANCE_SETUP_PERMISSION } from '@/lib/onboarding-access';
 import { useOnboardingProgress } from '@/hooks/use-api';
 import { VersionBadge } from '@/components/VersionBadge';
 import { ScrollContainerProvider } from '@/contexts/ScrollContainerContext';
+import { SidebarCollapsedProvider } from '@/contexts/SidebarContext';
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext';
 import { DemoBanner } from '@/components/DemoBanner';
 import { LicenseBanner } from '@/components/LicenseBanner';
@@ -93,6 +94,7 @@ import { useHuntsNavCounts, type HuntsNavCounts } from '@/enterprise/hooks/use-h
 import { PivtSummon } from '@/enterprise/components/pivt/PivtSummon';
 import { PivtShellOverlay } from '@/enterprise/components/pivt/PivtShellOverlay';
 import { useCapabilities, type Capabilities } from '@/hooks/use-capabilities';
+import { useDeploymentFlags } from '@/hooks/use-air-gap';
 import { NotificationBell } from '@/components/NotificationBell';
 import { HelpMenu } from '@/components/support/HelpMenu';
 
@@ -661,11 +663,11 @@ const navigation: NavItem[] = [
   { name: 'Observability', href: '/observability', icon: NavActivity, permissions: 'search:execute' },
 ];
 
-// Cases is an expandable group with Investigate (SignalInbox) + Case search + Playbooks.
+// Cases is an expandable group with Investigate (SignalInbox) + Case search.
+// Playbooks live under Automation alongside Flows, Runs, Approvals, and Capabilities.
 const casesNavigation: NavItem[] = [
   { name: 'Investigate', href: '/inbox', icon: Inbox, permissions: 'cases:view', capability: 'cases' },
   { name: 'Case search', href: '/cases/search', icon: NavSearch, permissions: 'cases:view', capability: 'cases' },
-  { name: 'Playbooks', href: '/playbooks', icon: List, permissions: 'playbooks:view', capability: 'playbooks' },
 ];
 
 /**
@@ -725,6 +727,14 @@ function isDetectionItemActive(pathname: string, item: NavItem): boolean {
 }
 
 function isAutomationItemActive(pathname: string, item: NavItem): boolean {
+  if (item.href === '/playbooks') {
+    return (
+      pathname === '/playbooks' ||
+      pathname.startsWith('/playbooks/') ||
+      pathname === '/automation/playbooks' ||
+      pathname.startsWith('/automation/playbooks/')
+    );
+  }
   return pathname === item.href || pathname.startsWith(item.href + '/');
 }
 
@@ -771,14 +781,17 @@ function TopBar({
         <Menu className="h-[15px] w-[15px]" />
       </Button>
 
-      {/* Breadcrumb: current page title + trail */}
-      <div className="text-[13px] flex items-center gap-2 whitespace-nowrap min-w-0 overflow-hidden">
+      {/* Breadcrumb: ancestor trail then current page title (matching SettingsTopbar & CLAUDE.md) */}
+      <div
+        className="text-[13px] flex items-center gap-2 whitespace-nowrap min-w-0 overflow-hidden"
+        data-testid="topbar-breadcrumb"
+      >
+        <div className="hidden md:flex empty:hidden items-center gap-2 min-w-0 text-muted-foreground">
+          <AppBreadcrumbs />
+        </div>
         <span aria-current="page" className="font-medium text-foreground truncate shrink-0">
           {currentTitle}
         </span>
-        <div className="hidden md:flex items-center gap-2.5 min-w-0 text-muted-foreground">
-          <AppBreadcrumbs />
-        </div>
       </div>
 
       <div className="flex-1 min-w-0" />
@@ -894,6 +907,7 @@ function MainAppShell({ children }: AppLayoutProps) {
   const desktopNavRef = useRef<HTMLElement>(null);
   const pivt = usePivtState();
   const { capabilities, edition } = useCapabilities();
+  const { storageEngine } = useDeploymentFlags();
 
   // ── PIVT keyboard shortcuts (⌘. / ⌘⇧.) ────────────────────────────────
   useEffect(() => {
@@ -959,11 +973,12 @@ function MainAppShell({ children }: AppLayoutProps) {
           edition,
           isDemoUser,
           isAirGap: false,
+          storageEngine,
           hasPermission,
           hasAnyPermission,
         }),
       ),
-    [capabilities, edition, isDemoUser, hasPermission, hasAnyPermission],
+    [capabilities, edition, isDemoUser, storageEngine, hasPermission, hasAnyPermission],
   );
 
   const automationNav = useAutomationNav();
@@ -1011,11 +1026,12 @@ function MainAppShell({ children }: AppLayoutProps) {
   const canSearch = hasPermission('search:view');
   const isCasesActive =
     location.pathname.startsWith('/inbox') ||
-    location.pathname.startsWith('/cases') ||
-    location.pathname.startsWith('/playbooks');
+    location.pathname.startsWith('/cases');
   const isDetectionActive = location.pathname.startsWith('/rules');
   const isHuntsActive = isUnder(location.pathname, '/hunts');
-  const isAutomationActive = location.pathname.startsWith('/automation');
+  const isAutomationActive =
+    location.pathname.startsWith('/automation') ||
+    location.pathname.startsWith('/playbooks');
   const isIngestionActive = filteredIngestionNavigation.some((item) =>
     location.pathname.startsWith(item.href),
   );
@@ -1107,7 +1123,7 @@ function MainAppShell({ children }: AppLayoutProps) {
     hasPermission,
     capabilities,
     openSection,
-    automationEnabled: automationItems.length > 0,
+    automationEnabled: Boolean(automationNav.soarEnabled),
     isDemoUser,
     enabled: Boolean(user),
   });
@@ -1162,6 +1178,13 @@ function MainAppShell({ children }: AppLayoutProps) {
         warn: true,
         testId: 'nav-count',
         accessibleText: `${huntsCounts['/hunts/escalations']} unacknowledged`,
+      };
+    }
+    if (huntsCounts['/hunts/actors']) {
+      map['/hunts/actors'] = {
+        text: huntsCounts['/hunts/actors'],
+        testId: 'nav-count',
+        accessibleText: `${huntsCounts['/hunts/actors']} active`,
       };
     }
     return map;
@@ -1658,6 +1681,7 @@ function MainAppShell({ children }: AppLayoutProps) {
                           isActive={isAutomationActive}
                           location={location}
                           handleNavClick={handleNavClick}
+                          isItemActive={isAutomationItemActive}
                           badges={automationBadges}
                           readouts={automationReadouts}
                           hasAlertDot={Boolean(automationClosedWarn)}
@@ -1862,7 +1886,9 @@ function MainAppShell({ children }: AppLayoutProps) {
                       className="flex-1 overflow-y-auto overflow-x-hidden md:[overflow-x:clip] p-3 min-w-0"
                     >
                       <ScrollContainerProvider value={scrollContainerRef}>
-                        {children}
+                        <SidebarCollapsedProvider value={sidebarCollapsed}>
+                          {children}
+                        </SidebarCollapsedProvider>
                       </ScrollContainerProvider>
                     </div>
                   </main>

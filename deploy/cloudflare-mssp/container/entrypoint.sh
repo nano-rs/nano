@@ -11,8 +11,10 @@ mkdir -p \
   "${NANO_LICENSE_WITNESS_DIR:-/tmp/nano-license-witness}" \
   "${CONTENT_CHANNELS_WORK_DIR:-/tmp/nano-content-channels}" \
   "${PLATFORM_FEEDS_WORK_DIR:-/tmp/nano-platform-feeds}" \
+  /tmp/nano-connector \
   /tmp/nano-secrets
 chmod 700 \
+  /tmp/nano-connector \
   /tmp/nano-secrets \
   "${CONTENT_CHANNELS_WORK_DIR:-/tmp/nano-content-channels}" \
   "${PLATFORM_FEEDS_WORK_DIR:-/tmp/nano-platform-feeds}"
@@ -63,6 +65,7 @@ SPOOL_PID=""
 MIRROR_PID=""
 API_PID=""
 JOBS_PID=""
+CONNECTOR_PID=""
 NGINX_PID=""
 CLEANED_UP=0
 
@@ -107,10 +110,10 @@ cleanup() {
     return 0
   fi
   CLEANED_UP=1
-  echo "SIGTERM/exit received — draining nginx, nanosiem-jobs & nanosiem-api in parallel before flushing nano-spool" >&2
+  echo "SIGTERM/exit received — draining nginx, nano-connector-runner, nanosiem-jobs & nanosiem-api in parallel before flushing nano-spool" >&2
   # Stop front-end & worker processes concurrently with a bounded grace window so
   # Cloudflare scale-to-zero / env-refresh restarts finish in seconds instead of hanging.
-  stop_pids_bounded 5 "${NGINX_PID}" "${JOBS_PID}" "${API_PID}" "${MIRROR_PID}"
+  stop_pids_bounded 5 "${NGINX_PID}" "${CONNECTOR_PID}" "${JOBS_PID}" "${API_PID}" "${MIRROR_PID}"
   stop_pids_bounded 5 "${SPOOL_PID}"
 }
 trap cleanup TERM INT
@@ -120,13 +123,17 @@ trap cleanup TERM INT
 # PostgreSQL migrations under an advisory lock (no-op in ~20ms on subsequent scale-to-zero wakes).
 export NANO_OCSF_DATA_DIR="${NANO_OCSF_DATA_DIR:-/tmp/nano-spool-data}"
 export NANO_SCHEMA_PROFILE="${NANO_SCHEMA_PROFILE:-ocsf}"
-# Keep combined api + jobs + spool Postgres pool sizes strictly below per-enclave ROLE CONNECTION LIMIT
-# while releasing idle sockets within 60s so PlanetScale cluster capacity stays lean across enclaves.
-export PG_MAX_CONNECTIONS="${PG_MAX_CONNECTIONS:-6}"
+# Keep combined spool (5) + api (7) + jobs (12) + connector-runner (4) = 28 <= 28 per-enclave
+# ROLE CONNECTION LIMIT. PG_TEST_BEFORE_ACQUIRE=false avoids a synchronous SELECT 1 round-trip
+# to PlanetScale before every pool.acquire(), while PG_IDLE_TIMEOUT recycles idle sockets.
+export PG_MAX_CONNECTIONS="${PG_MAX_CONNECTIONS:-5}"
 export PG_MIN_CONNECTIONS="${PG_MIN_CONNECTIONS:-0}"
-export PG_IDLE_TIMEOUT="${PG_IDLE_TIMEOUT:-60}"
-export DATABASE_MAX_CONNECTIONS="${DATABASE_MAX_CONNECTIONS:-6}"
-export DATABASE_IDLE_TIMEOUT="${DATABASE_IDLE_TIMEOUT:-60}"
+export PG_IDLE_TIMEOUT="${PG_IDLE_TIMEOUT:-30}"
+export PG_TEST_BEFORE_ACQUIRE="${PG_TEST_BEFORE_ACQUIRE:-false}"
+export DATABASE_MAX_CONNECTIONS="${DATABASE_MAX_CONNECTIONS:-5}"
+export DATABASE_MIN_CONNECTIONS="${DATABASE_MIN_CONNECTIONS:-0}"
+export DATABASE_IDLE_TIMEOUT="${DATABASE_IDLE_TIMEOUT:-30}"
+export DATABASE_TEST_BEFORE_ACQUIRE="${DATABASE_TEST_BEFORE_ACQUIRE:-false}"
 export NANO_CATALOG_MAX_CONNECTIONS="${NANO_CATALOG_MAX_CONNECTIONS:-2}"
 export NANO_SHARED_STATE_MAX_CONNECTIONS="${NANO_SHARED_STATE_MAX_CONNECTIONS:-1}"
 
@@ -137,7 +144,21 @@ fi
 # Start nano-spool in Multi-VM ingest role (binds 0.0.0.0:18080 inside Cloudflare's private
 # zero-public-IP container network; accepts authenticated POST /internal/wal/ingest-batch from
 # EnclaveContainerDO and writes immutable .seg objects directly to per-enclave R2 + PgSegmentCatalog).
-NANO_CATALOG_MAX_CONNECTIONS=2 NANO_SHARED_STATE_MAX_CONNECTIONS=1 \
+# Single-enclave hosted containers enable NANO_EMBEDDED_COMPACTOR=true (NANO_COMPACT_MIN_SEGMENTS=1)
+# so even a low-volume enclave promotes L1->L2, folds prevalence/entity-directory sidecars, and
+# publishes prevalence/prevalence.snap for PrevalenceSyncLoop.
+# NANO_CATALOG_MAX_CONNECTIONS=3 + NANO_SHARED_STATE_MAX_CONNECTIONS=1 + PgListener(1) = 5 (matches
+# the 5-connection spool budget in the 28-connection per-enclave role cap and avoids pool contention
+# between the compactor leader lease, concurrent GDPR erasure lock, and catalog queries).
+SPOOL_PREVALENCE_SYNC_SECS="${NANO_PREVALENCE_SYNC_SECS:-30}"
+NANO_CATALOG_MAX_CONNECTIONS=3 \
+NANO_SHARED_STATE_MAX_CONNECTIONS=1 \
+NANO_EMBEDDED_COMPACTOR="${NANO_EMBEDDED_COMPACTOR:-true}" \
+NANO_COMPACT_MIN_SEGMENTS="${NANO_COMPACT_MIN_SEGMENTS:-1}" \
+NANO_COMPACTOR_INTERVAL_SECS="${NANO_COMPACTOR_INTERVAL_SECS:-30}" \
+NANO_PREVALENCE_PUBLISH_SECS="${NANO_PREVALENCE_PUBLISH_SECS:-60}" \
+NANO_PREVALENCE_SYNC_SECS="${SPOOL_PREVALENCE_SYNC_SECS}" \
+NANO_PREVALENCE_SYNC_INTERVAL_SECS="${NANO_PREVALENCE_SYNC_INTERVAL_SECS:-${SPOOL_PREVALENCE_SYNC_SECS}}" \
 /usr/local/bin/nano-spool serve \
   --role ingest \
   --node-id "${NANO_ENCLAVE_SLUG:-enclave}-cf-0" \
@@ -170,7 +191,7 @@ export PORT="8081"
 export NANO_OCSF_URL="http://127.0.0.1:18081"
 export NANO_SPOOL_INGEST_URL="http://127.0.0.1:18081"
 export NANO_CATALOG_URL="${NANO_CATALOG_URL:-$DATABASE_URL}"
-PG_MAX_CONNECTIONS=6 DATABASE_MAX_CONNECTIONS=6 PG_MIN_CONNECTIONS=0 PG_IDLE_TIMEOUT=60 DATABASE_IDLE_TIMEOUT=60 NANO_CATALOG_MAX_CONNECTIONS=1 NANO_SHARED_STATE_MAX_CONNECTIONS=1 \
+PG_MAX_CONNECTIONS=5 DATABASE_MAX_CONNECTIONS=5 PG_MIN_CONNECTIONS=1 DATABASE_MIN_CONNECTIONS=1 PG_IDLE_TIMEOUT=45 DATABASE_IDLE_TIMEOUT=45 PG_TEST_BEFORE_ACQUIRE=false DATABASE_TEST_BEFORE_ACQUIRE=false NANO_CATALOG_MAX_CONNECTIONS=1 NANO_SHARED_STATE_MAX_CONNECTIONS=1 \
 /usr/local/bin/nanosiem-api &
 API_PID=$!
 
@@ -216,24 +237,73 @@ fi
 
 # Start single-node background jobs (MITRE ATT&CK sync, app.nano.rs content channels for
 # rules/parsers/playbooks/feeds, scheduled detection engine, headroom monitor, and real-time signal processor).
-# Combined worst-case burst Postgres connections across spool (5) + api (9) + jobs (10) = 24 <= 28 role limit,
-# with PG_MIN_CONNECTIONS=0 + PG_IDLE_TIMEOUT=60 keeping steady-state open sockets around ~3-5 per enclave.
-# Sizing nanosiem-jobs to 8 prevents normal 3-way background scheduler overlaps from hitting 100% CRITICAL headroom.
+# Combined worst-case burst Postgres connections across spool (5) + api (7) + jobs (12) + connector-runner (4) = 28 <= 28 role limit.
+# nanosiem-api keeps 1 warm socket (PG_MIN_CONNECTIONS=1, PG_IDLE_TIMEOUT=45) to stay below PlanetScale's ~60s proxy recycle while avoiding cold TLS+SCRAM reconnects on UI navigation,
+# while background workers use PG_MIN_CONNECTIONS=0 + PG_IDLE_TIMEOUT=30, and PG_TEST_BEFORE_ACQUIRE=false avoids SELECT 1 per acquire.
+# Sizing nanosiem-jobs to 10 prevents first-boot PG pool bursts (NANO-SERVER-1T) and scheduler overlaps from hitting 100% CRITICAL headroom.
 if [ -x /usr/local/bin/nanosiem-jobs ]; then
   JOBS_PORT=3003 \
   LEADER_ELECTION_ENABLED=false \
   JOBS_SINGLE_NODE=true \
+  NANO_HUNTS_LANE_MODE=in_process \
   NANO_JOBS_WORKER_THREADS="${NANO_JOBS_WORKER_THREADS:-2}" \
   NANO_JOBS_MAX_BLOCKING_THREADS="${NANO_JOBS_MAX_BLOCKING_THREADS:-8}" \
-  PG_MAX_CONNECTIONS=8 \
+  PG_MAX_CONNECTIONS=10 \
   PG_MIN_CONNECTIONS=0 \
-  PG_IDLE_TIMEOUT=60 \
-  DATABASE_MAX_CONNECTIONS=8 \
-  DATABASE_IDLE_TIMEOUT=60 \
+  PG_IDLE_TIMEOUT=30 \
+  PG_TEST_BEFORE_ACQUIRE=false \
+  DATABASE_MAX_CONNECTIONS=10 \
+  DATABASE_MIN_CONNECTIONS=0 \
+  DATABASE_IDLE_TIMEOUT=30 \
+  DATABASE_TEST_BEFORE_ACQUIRE=false \
   NANO_CATALOG_MAX_CONNECTIONS=1 \
   NANO_SHARED_STATE_MAX_CONNECTIONS=1 \
   /usr/local/bin/nanosiem-jobs &
   JOBS_PID=$!
+fi
+
+# Start hosted cloud/SaaS pull connector runner (AWS S3/SQS, GCP Pub/Sub, Azure Event Hubs,
+# Kafka, SaaS APIs). Scrubs unrelated enclave secrets (R2 S3 creds, JWT signing secret, bridge
+# tokens, license material) so connector workers run least-privilege and cannot inherit ambient
+# R2 credentials as AWS creds. Kept out of `wait -n` so core SIEM availability is unaffected
+# if container sandbox/seccomp differs across runtimes.
+if [ -x /usr/local/bin/nano-connector-runner ] && [ -n "${NANO_INGEST_TOKEN:-}" ]; then
+  env \
+    -u AWS_ACCESS_KEY_ID \
+    -u AWS_SECRET_ACCESS_KEY \
+    -u NANO_COLD_TIER_ACCESS_KEY_ID \
+    -u NANO_COLD_TIER_SECRET_ACCESS_KEY \
+    -u NANO_R2_UPLOAD_BRIDGE_TOKEN \
+    -u NANO_R2_BRIDGE_TOKEN \
+    -u NANO_HOSTED_INCLUDED_AI_URL \
+    -u NANO_HOSTED_REPORT_EMAIL_TOKEN \
+    -u JWT_SECRET \
+    -u NANO_SETUP_TOKEN \
+    -u NANO_INTERNAL_CONTROL_TOKEN \
+    -u NANO_CHILD_LEASE_JWT \
+    -u NANO_PARENT_LICENSE_JSON \
+    NANO_OCSF_URL="http://127.0.0.1:18080" \
+    NANO_CLOUD_PULL_ENABLED="true" \
+    CONNECTOR_ALLOW_HTTP_INGEST="1" \
+    NANO_CONNECTOR_SECCOMP="prefer" \
+    NANO_CONNECTOR_CGROUP="prefer" \
+    CONNECTOR_EGRESS_DENY_HOSTS="${NANO_SSRF_BLOCKED_DOMAINS:-}" \
+    PG_MAX_CONNECTIONS=4 \
+    PG_MIN_CONNECTIONS=0 \
+    PG_IDLE_TIMEOUT=30 \
+    PG_TEST_BEFORE_ACQUIRE=false \
+    DATABASE_MAX_CONNECTIONS=4 \
+    DATABASE_MIN_CONNECTIONS=0 \
+    DATABASE_IDLE_TIMEOUT=30 \
+    DATABASE_TEST_BEFORE_ACQUIRE=false \
+    CONNECTOR_MAX_CONCURRENT=2 \
+    CONNECTOR_VRL_MAX_WORKERS=2 \
+    CONNECTOR_VRL_WORKER_AS_BYTES=134217728 \
+    CONNECTOR_POLL_INTERVAL_SECS=15 \
+    NANO_CLOUD_PULL_POLL_SECS=5 \
+    CONNECTOR_HEALTH_FILE="/tmp/nano-connector/healthy" \
+    /usr/local/bin/nano-connector-runner serve &
+  CONNECTOR_PID=$!
 fi
 
 nginx -c /etc/nano/enclave-nginx.conf -g "daemon off;" &

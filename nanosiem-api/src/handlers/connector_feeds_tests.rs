@@ -65,6 +65,7 @@ fn key_with(perms: &[&str]) -> AuthContext {
         name: "fixture".into(),
         permissions: perms.iter().map(|p| p.to_string()).collect(),
         user_id: Some(Uuid::now_v7()),
+        agent_lane: false,
     })
 }
 

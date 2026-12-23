@@ -220,36 +220,38 @@ fn is_ocsf_deployment() -> Result<bool, LogSourceServiceError> {
     Ok(profile.id() == crate::schema::SchemaId::Ocsf)
 }
 
-/// Run the parser (+ extension) over `samples` with OCSF validation.
-/// Results are index-aligned with `samples`. Each stage is compiled ONCE
-/// for every sample (a 1k-line OCSF parser costs seconds per compile, so
-/// per-sample compiles made a 38-sample bundled set take minutes): the
-/// parser runs as one batch, then the extension runs as one batch over
-/// the parser outputs, which is the order Vector applies them in.
-///
-/// This is the publish/deploy gate, so its worker jobs run under the deploy
-/// gate budget (NAN-5406): more compile CPU and wall clock than an
-/// interactive test, and they wait for a worker slot rather than answering
-/// 429 while someone is testing a parser.
-pub async fn run_ocsf_samples(
+/// Run `parser_vrl` (and optional `extension_vrl`) over `samples`, compiling
+/// each stage ONCE for the whole batch. Optionally validates each passing
+/// output against the embedded OCSF contract when `validate_ocsf` is true.
+async fn run_vrl_chain_batch_inner(
     validator: &crate::parsers::VrlValidator,
     parser_vrl: &str,
     extension_vrl: Option<&str>,
     samples: &[String],
+    validate_ocsf: bool,
+    for_deploy_gate: bool,
 ) -> Result<Vec<ParserTestResult>, LogSourceServiceError> {
-    let validator = &validator.clone().for_deploy_gate();
+    if samples.is_empty() {
+        return Ok(Vec::new());
+    }
     let inputs: Vec<String> = samples
         .iter()
         .map(|sample| serde_json::json!({ "message": sample }).to_string())
         .collect();
-    let parsed = ocsf_batch(validator, parser_vrl, &inputs).await?;
+    let parsed = batch_vrl_stage(validator, parser_vrl, &inputs, for_deploy_gate).await?;
+    let finish = |sample: &String, result: crate::parsers::ParserTestResult| {
+        let live = super::validation::live_parser_result(sample, result);
+        if validate_ocsf {
+            apply_ocsf_validation(live)
+        } else {
+            live
+        }
+    };
     let Some(extension) = extension_vrl.filter(|ext| !ext.trim().is_empty()) else {
         return Ok(samples
             .iter()
             .zip(parsed)
-            .map(|(sample, result)| {
-                apply_ocsf_validation(super::validation::live_parser_result(sample, result))
-            })
+            .map(|(sample, result)| finish(sample, result))
             .collect());
     };
     // Stage 2 only for samples the parser handled; a parser failure keeps
@@ -275,7 +277,8 @@ pub async fn run_ocsf_samples(
         })
         .collect();
     if !stage_inputs.is_empty() {
-        let extended = ocsf_batch(validator, extension, &stage_inputs).await?;
+        let extended =
+            batch_vrl_stage(validator, extension, &stage_inputs, for_deploy_gate).await?;
         for (index, mut result) in stage_index.into_iter().zip(extended) {
             result.input = finals[index].input.clone();
             if !result.success {
@@ -290,17 +293,59 @@ pub async fn run_ocsf_samples(
     Ok(samples
         .iter()
         .zip(finals)
-        .map(|(sample, result)| {
-            apply_ocsf_validation(super::validation::live_parser_result(sample, result))
-        })
+        .map(|(sample, result)| finish(sample, result))
         .collect())
 }
 
-/// One compile of `vrl` over every input (see [`run_ocsf_samples`]).
-async fn ocsf_batch(
+/// Interactive single-compile batch execution of `parser_vrl` (+ optional
+/// `extension_vrl`) over `samples` using the caller's interactive validator
+/// budget.
+pub async fn run_vrl_chain_batch(
+    validator: &crate::parsers::VrlValidator,
+    parser_vrl: &str,
+    extension_vrl: Option<&str>,
+    samples: &[String],
+    validate_ocsf: bool,
+) -> Result<Vec<ParserTestResult>, LogSourceServiceError> {
+    run_vrl_chain_batch_inner(
+        validator,
+        parser_vrl,
+        extension_vrl,
+        samples,
+        validate_ocsf,
+        false,
+    )
+    .await
+}
+
+/// Run the parser (+ extension) over `samples` with OCSF validation.
+/// Results are index-aligned with `samples`. Each stage is compiled ONCE
+/// for every sample (a 1k-line OCSF parser costs seconds per compile, so
+/// per-sample compiles made a 38-sample bundled set take minutes): the
+/// parser runs as one batch, then the extension runs as one batch over
+/// the parser outputs, which is the order Vector applies them in.
+///
+/// This is the publish/deploy gate, so its worker jobs run under the deploy
+/// gate budget (NAN-5406): more compile CPU and wall clock than an
+/// interactive test, and they wait for a worker slot rather than answering
+/// 429 while someone is testing a parser.
+pub async fn run_ocsf_samples(
+    validator: &crate::parsers::VrlValidator,
+    parser_vrl: &str,
+    extension_vrl: Option<&str>,
+    samples: &[String],
+) -> Result<Vec<ParserTestResult>, LogSourceServiceError> {
+    let validator = validator.clone().for_deploy_gate();
+    run_vrl_chain_batch_inner(&validator, parser_vrl, extension_vrl, samples, true, true).await
+}
+
+/// One compile of `vrl` over every input (see [`run_ocsf_samples`] and
+/// [`run_vrl_chain_batch`]).
+async fn batch_vrl_stage(
     validator: &crate::parsers::VrlValidator,
     vrl: &str,
     inputs: &[String],
+    for_deploy_gate: bool,
 ) -> Result<Vec<crate::parsers::ParserTestResult>, LogSourceServiceError> {
     validator
         .test_vrl_batch(vrl, inputs)
@@ -309,7 +354,10 @@ async fn ocsf_batch(
             crate::parsers::VrlValidatorError::Busy(message) => {
                 LogSourceServiceError::ParserTestBusy(message)
             }
-            other => LogSourceServiceError::OcsfValidationFailed(other.to_string()),
+            other if for_deploy_gate => {
+                LogSourceServiceError::OcsfValidationFailed(other.to_string())
+            }
+            other => LogSourceServiceError::InvalidVrl(format!("VRL execution error: {other}")),
         })
 }
 
@@ -339,6 +387,30 @@ impl LogSourceService {
             return Ok(result);
         }
         Ok(apply_ocsf_validation(result))
+    }
+
+    /// `POST /api/log-sources/test-vrl-batch`: test `parser_vrl` (plus
+    /// optional `extension_vrl`) against multiple raw sample logs with ONE
+    /// VRL compile per stage under the interactive worker budget. When
+    /// `validate_ocsf` is true on an OCSF deployment, each passing sample is
+    /// validated against the embedded OCSF contract; off an OCSF deployment
+    /// the flag is a no-op.
+    pub async fn test_vrl_chain_batch(
+        &self,
+        parser_vrl: &str,
+        extension_vrl: Option<&str>,
+        samples: &[String],
+        validate_ocsf: bool,
+    ) -> Result<Vec<ParserTestResult>, LogSourceServiceError> {
+        let apply_ocsf = validate_ocsf && is_ocsf_deployment()?;
+        run_vrl_chain_batch(
+            &self.vrl_validator,
+            parser_vrl,
+            extension_vrl,
+            samples,
+            apply_ocsf,
+        )
+        .await
     }
 
     /// Write a 1-sample receipt after an interactive test passed, but only

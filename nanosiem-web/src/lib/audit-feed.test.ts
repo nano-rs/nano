@@ -2,7 +2,13 @@
 
 import { describe, expect, it } from 'vitest';
 import type { AuditLogEntry } from '@/lib/api/types';
-import { auditActorLabel, isRoutineAuditEntry, meaningfulAuditEntries } from './audit-feed';
+import {
+  AUTH_DENIED_SUMMARY_ID,
+  auditActorLabel,
+  isAuthDeniedSummaryEntry,
+  isRoutineAuditEntry,
+  meaningfulAuditEntries,
+} from './audit-feed';
 
 function entry(id: string, action: string, success = true): AuditLogEntry {
   return { id, timestamp: '2026-09-29T11:00:00Z', action, success } as AuditLogEntry;
@@ -31,9 +37,34 @@ describe('audit feed filtering', () => {
       entry('d', 'auth_denied', false),
       entry('e', 'webhook_updated'),
     ];
-    expect(meaningfulAuditEntries(rows, 2).map((r) => r.id)).toEqual(['b', 'd']);
-    expect(meaningfulAuditEntries(rows, 10).map((r) => r.id)).toEqual(['b', 'd', 'e']);
+    expect(meaningfulAuditEntries(rows, 2).map((r) => r.id)).toEqual(['b', AUTH_DENIED_SUMMARY_ID]);
+    expect(meaningfulAuditEntries(rows, 10).map((r) => r.id)).toEqual(['b', AUTH_DENIED_SUMMARY_ID, 'e']);
+    expect(meaningfulAuditEntries(rows, 10)[1].message).toBe('1 blocked request');
     expect(meaningfulAuditEntries([entry('x', 'apikey_authenticated')], 6)).toEqual([]);
+  });
+
+  it('collapses auth_denied floods into a single summary row so real config changes stay visible (UI-021)', () => {
+    const deniedBurst = Array.from({ length: 46 }, (_, i) => ({
+      ...entry(`denied-${i}`, 'auth_denied', false),
+      timestamp: `2026-09-29T12:${String(46 - i).padStart(2, '0')}:00Z`,
+    }));
+    const realChanges = [
+      entry('c1', 'rule_created'),
+      entry('c2', 'webhook_updated'),
+      entry('c3', 'user_created'),
+      entry('c4', 'retention_updated'),
+      entry('c5', 'oidc_updated'),
+      entry('c6', 'role_updated'),
+    ];
+    const result = meaningfulAuditEntries([...deniedBurst, ...realChanges], 6);
+
+    expect(result).toHaveLength(6);
+    expect(isAuthDeniedSummaryEntry(result[0])).toBe(true);
+    expect(result[0].id).toBe(AUTH_DENIED_SUMMARY_ID);
+    expect(result[0].message).toBe('46 blocked requests');
+    expect(result[0].timestamp).toBe(deniedBurst[0].timestamp);
+    expect(result[0].resource_type).toBe('audit_log');
+    expect(result.slice(1).map((r) => r.id)).toEqual(['c1', 'c2', 'c3', 'c4', 'c5']);
   });
 });
 

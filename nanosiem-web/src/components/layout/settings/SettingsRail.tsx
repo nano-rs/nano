@@ -130,7 +130,9 @@ export function SettingsRail({ onBackToApp, onNavigate, inDrawer = false, classN
   const { capabilities, edition } = useCapabilities();
   // NAN-5724: any signed-in user may read the air-gap flag; a settings:system
   // role without settings:view still gets the Air-Gap Import section.
-  const isAirGap = useDeploymentFlags().airGap === true;
+  const deploymentFlags = useDeploymentFlags();
+  const isAirGap = deploymentFlags.airGap === true;
+  const storageEngine = deploymentFlags.storageEngine;
   const [query, setQuery] = useState('');
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({ access: true });
   const inputRef = useRef<HTMLInputElement>(null);
@@ -154,7 +156,7 @@ export function SettingsRail({ onBackToApp, onNavigate, inDrawer = false, classN
   const visibleSections = useMemo(() => {
     return SETTINGS_SECTIONS
       .map((s): SettingsSection | null => {
-        if (!isSectionVisible(s, { capabilities, edition, isDemoUser, isAirGap, hasPermission, hasAnyPermission })) return null;
+        if (!isSectionVisible(s, { capabilities, edition, isDemoUser, isAirGap, storageEngine, hasPermission, hasAnyPermission })) return null;
         const children = (s.children || []).filter(c => {
           if (c.capability && !capabilities[c.capability]) return false;
           return hasAny(c.permissions, checkPerm);
@@ -163,7 +165,7 @@ export function SettingsRail({ onBackToApp, onNavigate, inDrawer = false, classN
       })
       .filter((s): s is SettingsSection => s !== null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasPermission, hasAnyPermission, isDemoUser, capabilities, edition, isAirGap]);
+  }, [hasPermission, hasAnyPermission, isDemoUser, capabilities, edition, isAirGap, storageEngine]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -185,9 +187,16 @@ export function SettingsRail({ onBackToApp, onNavigate, inDrawer = false, classN
     return out;
   }, [filtered]);
 
-  // ⌘K focuses search (desktop rail only; drawer instance doesn't duplicate listener).
+  const isLanding = location.pathname === '/settings' || location.pathname === '/settings/';
+
+  // Clear sidebar search when entering /settings landing where the box is hidden (UI-022).
   useEffect(() => {
-    if (inDrawer) return;
+    if (isLanding) setQuery('');
+  }, [isLanding]);
+
+  // ⌘K focuses search on settings sub-pages (desktop rail only; /settings landing owns ⌘K — UI-022).
+  useEffect(() => {
+    if (inDrawer || isLanding) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
         // Only steal ⌘K when the user is inside the settings shell. Other
@@ -200,7 +209,7 @@ export function SettingsRail({ onBackToApp, onNavigate, inDrawer = false, classN
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [inDrawer, location.pathname]);
+  }, [inDrawer, isLanding, location.pathname]);
 
   const initials = useMemo(() => {
     const name = user?.name?.trim() || user?.email?.trim() || '';
@@ -236,27 +245,29 @@ export function SettingsRail({ onBackToApp, onNavigate, inDrawer = false, classN
         </div>
       </div>
 
-      {/* Search */}
-      <div className="shrink-0 px-2.5 pt-2 pb-1">
-        <div className="h-7 rounded-md border border-border bg-card flex items-center gap-1.5 px-2 focus-within:border-foreground/30">
-          <SearchIcon className="w-[12px] h-[12px] text-muted-foreground" />
-          <input
-            ref={inputRef}
-            type="text"
-            value={query}
-            onChange={e => setQuery(e.target.value)}
-            placeholder="Search settings…"
-            className="flex-1 bg-transparent outline-none text-[12px] text-foreground placeholder:text-muted-foreground/70"
-          />
-          {query ? (
-            <button onClick={() => setQuery('')} className="text-muted-foreground/60 hover:text-muted-foreground">
-              <X className="w-[11px] h-[11px]" />
-            </button>
-          ) : (
-            <span className="font-mono text-[10px] text-muted-foreground/60">⌘K</span>
-          )}
+      {/* Search (hidden on /settings landing where LandingSearch owns search + ⌘K — UI-022) */}
+      {!isLanding && (
+        <div className="shrink-0 px-2.5 pt-2 pb-1">
+          <div className="h-7 rounded-md border border-border bg-card flex items-center gap-1.5 px-2 focus-within:border-foreground/30">
+            <SearchIcon className="w-[12px] h-[12px] text-muted-foreground" />
+            <input
+              ref={inputRef}
+              type="text"
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              placeholder="Search settings…"
+              className="flex-1 bg-transparent outline-none text-[12px] text-foreground placeholder:text-muted-foreground/70"
+            />
+            {query ? (
+              <button onClick={() => setQuery('')} className="text-muted-foreground/60 hover:text-muted-foreground">
+                <X className="w-[11px] h-[11px]" />
+              </button>
+            ) : (
+              <span className="font-mono text-[10px] text-muted-foreground/60">⌘K</span>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Body — grouped sections */}
       <div className="flex-1 overflow-y-auto overflow-x-hidden scrollbar-thin px-2 py-1.5">

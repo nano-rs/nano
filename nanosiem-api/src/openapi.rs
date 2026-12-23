@@ -79,6 +79,8 @@ use crate::handlers;
         (name = "gdpr", description = "GDPR data subject anonymization"),
         (name = "ip_allowlist", description = "IP allowlist management for access control"),
         (name = "onboarding", description = "Onboarding wizard progress and status"),
+        (name = "source_onboarding", description = "Source onboarding tracker (nano/spool + OCSF 1.10 readiness, planning, and CSV export)"),
+        (name = "siem_migration", description = "SIEM Migration Hub (read-only vendor rule pullers, 4-Gate Synthetic Proof Engine, and verified rule import)"),
         (name = "siem_health", description = "SIEM health check reports and analysis"),
         (name = "system", description = "System overview and metrics"),
         (name = "system_health", description = "Durable system health lifecycles and external delivery"),
@@ -220,6 +222,8 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         // nano/etch parser change proposals, downstream impact analysis, and verified migrations (open + enterprise).
         handlers::etch_impact::EtchImpactApiDoc::openapi(),
         handlers::storage_migration::StorageMigrationApiDoc::openapi(),
+        handlers::source_onboarding::SourceOnboardingApiDoc::openapi(),
+        handlers::siem_migration::SiemMigrationApiDoc::openapi(),
     ];
 
     // Enterprise-only sub-docs. Their handler modules (`melod`, `notebooks`,
@@ -1023,8 +1027,15 @@ mod tests {
         // POST /api/mssp-enclave/exchange, GET /api/mssp-enclave/session,
         // POST /api/mssp-enclave/session/end, GET /api/mssp-enclave/sessions,
         // POST /api/mssp-enclave/sessions/{grant_id}/revoke: +5 -> enterprise 855.
+        // Single-compile batch VRL test (LogSourcesApiDoc, both editions):
+        // POST /api/log-sources/test-vrl-batch: +1 -> enterprise 856 / open 465.
+        // Source Onboarding Tracker (SourceOnboardingApiDoc, both editions):
+        // /api/source-onboarding, /{source_key}, /export.csv (+3).
+        // SIEM Migration Hub (SiemMigrationApiDoc, both editions):
+        // /api/siem-migration/{vendors,pull,convert,import,sessions} (+5).
+        // Total +8 -> enterprise 864 / open 473.
         #[cfg(feature = "enterprise")]
-        let min_paths = 855;
+        let min_paths = 864;
         #[cfg(not(feature = "enterprise"))]
         // Open core excludes the hunts, playbooks and AI tuning surfaces along
         // with their enterprise-only relations (481 -> 415), plus NAN-5044's
@@ -1053,7 +1064,9 @@ mod tests {
         // EtchImpactApiDoc registers 8 /api/parsers/forge/proposals* paths in both editions (+8): 461.
         // DashboardsApiDoc adds POST /api/dashboards/panels/batch-query in both editions (+1): 462.
         // ParsersForgeApiDoc adds /api/parsers/forge/compile-ir & /schema in both editions (+2): 464.
-        let min_paths = 464;
+        // LogSourcesApiDoc adds POST /api/log-sources/test-vrl-batch in both editions (+1): 465.
+        // SourceOnboardingApiDoc (+3) & SiemMigrationApiDoc (+5) in both editions (+8): 473.
+        let min_paths = 473;
 
         assert!(
             path_count >= min_paths,

@@ -8,6 +8,17 @@ import {
   verifyInternalDoSecret,
 } from "./auth.js";
 import { getRegionalDoStub } from "./do-placement.js";
+import {
+  HOSTED_INCLUDED_AI_RATE_LIMIT_WINDOW_MS,
+  MAX_INCLUDED_AI_DAILY_LIMIT,
+  resolveHostedIncludedAiConfig,
+  resolveHostedIncludedAiDailyLimit,
+} from "./hosted-ai.js";
+import {
+  REPORT_EMAIL_RATE_LIMIT_MAX,
+  REPORT_EMAIL_RATE_LIMIT_WINDOW_MS,
+  resolveHostedReportEmailConfig,
+} from "./report-email.js";
 import { resolveHostedSentryEnv } from "./sentry.js";
 import type {
   CloudflareWorkerEnv,
@@ -15,6 +26,7 @@ import type {
   ContainerStatusSnapshot,
   EnclaveSleepPolicy,
   PersistedContainerConfig,
+  WatchdogProbeResult,
 } from "./types.js";
 import { renderWakingEnclaveHtml } from "./waking-page.js";
 
@@ -36,6 +48,33 @@ export const FIRST_BOOT_PORT_READY_TIMEOUT_MS = 300_000;
 export const WARM_PORT_READY_TIMEOUT_MS = 60_000;
 /** Minimum interval between steady-state awake lease refreshes sent to EnclaveWalDO. */
 const WAL_AWAKE_NOTIFY_THROTTLE_MS = 30_000;
+/** Minimum interval between persisting interactive console activity timestamps to SQLite. */
+export const CONSOLE_ACTIVITY_PERSIST_THROTTLE_MS = 30_000;
+/** Watchdog `/health` probe timeout for already-running containers. */
+export const WATCHDOG_HEALTH_TIMEOUT_MS = 5_000;
+/** Minimum cooldown between automatic self-heal container recycles (15 minutes). */
+export const SELF_HEAL_COOLDOWN_MS = 15 * 60 * 1000;
+/** Rolling window for maximum automatic self-heal recycles (1 hour). */
+export const SELF_HEAL_WINDOW_MS = 60 * 60 * 1000;
+/** Maximum automatic self-heal recycles per enclave per hour before escalating. */
+export const SELF_HEAL_MAX_PER_HOUR = 3;
+/** Default per-enclave hosted outbound SSRF-guarded egress cap (requests/min). */
+export const DEFAULT_HOSTED_OUTBOUND_EGRESS_RPM = 240;
+/** Default per-enclave hosted outbound egress burst capacity. */
+export const DEFAULT_HOSTED_OUTBOUND_EGRESS_BURST = 60;
+/** Default per-enclave hosted SOAR concurrent vendor exchanges cap. */
+export const DEFAULT_HOSTED_SOAR_MAX_CONCURRENT_EXCHANGES = 8;
+
+function clampIntEnv(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const n = Number(raw?.trim());
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
 
 /**
  * Per-enclave Cloudflare Container Durable Object (`idFromName("enclave:" + enclave_id)`).
@@ -66,9 +105,16 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
   private lastWakeMs: number | null = null;
   private lastActivityMs: number | null = null;
   private lastConsoleActivityMs: number | null = null;
+  private lastConsoleActivityPersistedMs: number | null = null;
   private lastWalAwakeNotifyMs = 0;
+  private configVersion = 0;
+  private cachedConfig: PersistedContainerConfig | null | undefined = undefined;
+  private cachedDesiredEnv: { envVars: Record<string, string>; hash: string } | null = null;
+  private cachedAppliedEnvHash: string | null | undefined = undefined;
   private runtimeState: "sleeping" | "waking" | "awake" | "shredded" = "sleeping";
+  private shredding = false;
   private wakePromise: Promise<number> | null = null;
+  private watchdogPromise: Promise<WatchdogProbeResult> | null = null;
 
   constructor(ctx: DurableObjectState<{}>, env: CloudflareWorkerEnv) {
     super(ctx, env);
@@ -83,7 +129,10 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
     const lastWake = this.getMeta("last_wake_ms");
     this.lastWakeMs = lastWake ? Number(lastWake) : null;
     const lastConsole = this.getMeta("last_console_activity_ms");
-    this.lastConsoleActivityMs = lastConsole ? Number(lastConsole) : null;
+    const parsedLastConsole = lastConsole ? Number(lastConsole) : NaN;
+    this.lastConsoleActivityMs = Number.isFinite(parsedLastConsole) ? parsedLastConsole : null;
+    this.lastConsoleActivityPersistedMs = this.lastConsoleActivityMs;
+    this.cachedAppliedEnvHash = this.getMeta("last_applied_env_hash");
     const cfg = this.loadConfig();
     if (cfg) {
       this.applySleepPolicyFields(cfg.sleep_policy, false);
@@ -123,13 +172,40 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
   }
 
   private loadConfig(): PersistedContainerConfig | null {
+    if (this.cachedConfig !== undefined) {
+      return this.cachedConfig;
+    }
     const raw = this.getMeta("config_json");
-    if (!raw) return null;
-    try {
-      return JSON.parse(raw) as PersistedContainerConfig;
-    } catch {
+    if (!raw) {
+      this.cachedConfig = null;
       return null;
     }
+    try {
+      this.cachedConfig = JSON.parse(raw) as PersistedContainerConfig;
+      return this.cachedConfig;
+    } catch {
+      this.cachedConfig = null;
+      return null;
+    }
+  }
+
+  private setConfig(cfg: PersistedContainerConfig): void {
+    this.setMeta("config_json", JSON.stringify(cfg));
+    this.configVersion += 1;
+    this.cachedConfig = cfg;
+    this.cachedDesiredEnv = null;
+  }
+
+  private getAppliedEnvHash(): string | null {
+    if (this.cachedAppliedEnvHash === undefined) {
+      this.cachedAppliedEnvHash = this.getMeta("last_applied_env_hash");
+    }
+    return this.cachedAppliedEnvHash;
+  }
+
+  private setAppliedEnvHash(hash: string): void {
+    this.setMeta("last_applied_env_hash", hash);
+    this.cachedAppliedEnvHash = hash;
   }
 
   private isConsoleSessionActive(policy: EnclaveSleepPolicy, nowMs = Date.now()): boolean {
@@ -205,7 +281,15 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
     }
   }
 
+  private isShredded(): boolean {
+    return this.shredding || this.runtimeState === "shredded";
+  }
+
   override async onStart(): Promise<void> {
+    if (this.isShredded()) {
+      await this.destroy().catch(() => {});
+      return;
+    }
     this.runtimeState = "awake";
     this.lastActivityMs = Date.now();
   }
@@ -242,10 +326,13 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
       NANO_SCHEMA_PROFILE: "ocsf",
       NANO_OCSF_DATA_DIR: "/tmp/nano-spool-data",
       PG_MAX_CONNECTIONS: "8",
-      PG_MIN_CONNECTIONS: "0",
+      PG_MIN_CONNECTIONS: "1",
       DATABASE_MAX_CONNECTIONS: "8",
-      PG_IDLE_TIMEOUT: "60",
-      DATABASE_IDLE_TIMEOUT: "60",
+      DATABASE_MIN_CONNECTIONS: "1",
+      PG_IDLE_TIMEOUT: "45",
+      DATABASE_IDLE_TIMEOUT: "45",
+      PG_TEST_BEFORE_ACQUIRE: "false",
+      DATABASE_TEST_BEFORE_ACQUIRE: "false",
       NANO_CATALOG_MAX_CONNECTIONS: "2",
       NANO_SHARED_STATE_MAX_CONNECTIONS: "1",
       NANO_ENCLAVE_ID: cfg.enclave_id,
@@ -285,7 +372,17 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
       envVars.NANO_CATALOG_URL = cfg.pg_database_url;
     }
     if (cfg.jwt_secret) envVars.JWT_SECRET = cfg.jwt_secret;
-    if (cfg.encryption_key) envVars.NANOSIEM_ENCRYPTION_KEY = cfg.encryption_key;
+    if (cfg.encryption_key) {
+      envVars.NANOSIEM_ENCRYPTION_KEY = cfg.encryption_key;
+      // Split-key defense on Cloudflare R2: derive a per-enclave 256-bit SSE-C key inside
+      // nano-spool via HKDF-SHA256(NANOSIEM_ENCRYPTION_KEY, enclave_id) so a leaked R2 bucket
+      // token alone cannot decrypt any newly written .seg object, while keeping pre-upgrade
+      // unencrypted legacy segments readable during rollout.
+      if (cfg.r2_bucket && cfg.r2_upload_mode === "direct") {
+        envVars.NANO_COLD_TIER_SSE_C_MODE = "enclave_hkdf";
+        envVars.NANO_COLD_TIER_SSE_C_ALLOW_LEGACY_UNENCRYPTED_READS = "true";
+      }
+    }
     if (cfg.setup_token) envVars.NANO_SETUP_TOKEN = cfg.setup_token;
     if (cfg.spool_ingest_token) {
       envVars.NANO_SPOOL_INGEST_TOKEN = cfg.spool_ingest_token;
@@ -340,23 +437,98 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
     const rawEdgePublicUrl = cfg.edge_public_url?.trim() || this.env.EDGE_PUBLIC_URL?.trim() || "";
     if (rawEdgePublicUrl) {
       const trimmedEdge = rawEdgePublicUrl.replace(/\/+$/, "");
+      let validEdgeOrigin: string | null = null;
       try {
         const edgeUrl = new URL(trimmedEdge);
-        const edgeOrigin = `${edgeUrl.protocol}//${edgeUrl.host}`;
-        envVars.BASE_URL = `${edgeOrigin}/t/${cfg.slug}`;
-        envVars.NANO_INGEST_PUBLIC_BASE_URL = `${edgeUrl.protocol}//${cfg.slug}.${edgeUrl.host}`;
-        envVars.NANO_INGEST_HEC_SCHEME = edgeUrl.protocol === "http:" ? "http" : "https";
-        envVars.NANO_INGEST_HEC_PORT = edgeUrl.protocol === "http:" ? "80" : "443";
-        envVars.NANO_HOSTED_INGEST_MODE = "https_edge";
-        envVars.NANO_EDGE_TOKEN_SYNC_URL = `${edgeOrigin}/internal/enclave-sync/${cfg.enclave_id}/ingest-tokens`;
+        if (edgeUrl.protocol === "https:" || edgeUrl.protocol === "http:") {
+          validEdgeOrigin = `${edgeUrl.protocol}//${edgeUrl.host}`;
+          envVars.BASE_URL = `${validEdgeOrigin}/t/${cfg.slug}`;
+          envVars.NANO_INGEST_PUBLIC_BASE_URL = `${edgeUrl.protocol}//${cfg.slug}.${edgeUrl.host}`;
+          envVars.NANO_INGEST_HEC_SCHEME = edgeUrl.protocol === "http:" ? "http" : "https";
+          envVars.NANO_INGEST_HEC_PORT = edgeUrl.protocol === "http:" ? "80" : "443";
+          envVars.NANO_HOSTED_INGEST_MODE = "https_edge";
+          envVars.NANO_EDGE_TOKEN_SYNC_URL = `${validEdgeOrigin}/internal/enclave-sync/${cfg.enclave_id}/ingest-tokens`;
+        }
       } catch {
         // Ignore malformed edge_public_url override.
       }
       if (cfg.r2_bridge_token_plaintext) {
         envVars.NANO_R2_UPLOAD_BRIDGE_URL = `${trimmedEdge}/internal/r2-upload/${cfg.enclave_id}`;
         envVars.NANO_R2_UPLOAD_BRIDGE_TOKEN = cfg.r2_bridge_token_plaintext;
+        // Zero-trust hosted scheduled report email: pass ONLY the Worker relay URL + per-enclave
+        // bridge token into the container — Cloudflare Email credentials NEVER enter containers.
+        if (validEdgeOrigin && resolveHostedReportEmailConfig(this.env)) {
+          envVars.NANO_HOSTED_REPORT_EMAIL_URL = `${validEdgeOrigin}/internal/enclave-email/report-ready`;
+          envVars.NANO_HOSTED_REPORT_EMAIL_TOKEN = cfg.r2_bridge_token_plaintext;
+        }
+        // Zero-trust hosted included AI (Search query building + nano/etch only):
+        // pass ONLY the Worker bridge URL into the container (container reuses its existing
+        // NANO_R2_UPLOAD_BRIDGE_TOKEN, NANO_ENCLAVE_ID, NANO_ENCLAVE_SLUG — zero new secrets!).
+        // CF_AIG_AUTH_TOKEN and CLOUDFLARE_AI_GATEWAY_URL NEVER enter customer containers.
+        if (validEdgeOrigin && resolveHostedIncludedAiConfig(this.env)) {
+          envVars.NANO_HOSTED_INCLUDED_AI_URL = `${validEdgeOrigin}/internal/enclave-ai/v1`;
+        }
       }
     }
+    const ssrfBlocked = new Set<string>();
+    const addBlockedHost = (rawUrlOrHost: string | undefined): void => {
+      const trimmed = rawUrlOrHost?.trim();
+      if (!trimmed) return;
+      try {
+        const parsed = trimmed.includes("://") ? new URL(trimmed) : new URL(`https://${trimmed}`);
+        const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+        if (host && host !== "localhost" && host !== "127.0.0.1" && host !== "::1") {
+          ssrfBlocked.add(host);
+          const r2AcctMatch = host.match(
+            /^([a-f0-9]{32})(?:\.[a-z0-9-]+)?\.r2\.cloudflarestorage\.com$/,
+          );
+          if (r2AcctMatch) {
+            const acct = r2AcctMatch[1];
+            ssrfBlocked.add(`${acct}.r2.cloudflarestorage.com`);
+            ssrfBlocked.add(`${acct}.eu.r2.cloudflarestorage.com`);
+            ssrfBlocked.add(`${acct}.fedramp.r2.cloudflarestorage.com`);
+          }
+        }
+      } catch {
+        // Ignore malformed optional URL/host inputs.
+      }
+    };
+    addBlockedHost(this.env.SPIFFE_TRUST_DOMAIN);
+    addBlockedHost(rawEdgePublicUrl);
+    addBlockedHost(cfg.r2_endpoint);
+    addBlockedHost(cfg.pg_database_url);
+    addBlockedHost(cfg.mssp_control_plane_url);
+    if (ssrfBlocked.size > 0) {
+      const blockedCsv = [...ssrfBlocked].sort().join(",");
+      envVars.NANO_SSRF_BLOCKED_DOMAINS = blockedCsv;
+      envVars.CONNECTOR_EGRESS_DENY_HOSTS = blockedCsv;
+    }
+    envVars.NANO_CLOUD_PULL_ENABLED = "true";
+    // Hosted outbound egress abuse caps (customer webhooks, inputlookup, SOAR, AI, custom feeds).
+    envVars.NANO_OUTBOUND_EGRESS_RPM = String(
+      clampIntEnv(
+        this.env.NANO_OUTBOUND_EGRESS_RPM,
+        DEFAULT_HOSTED_OUTBOUND_EGRESS_RPM,
+        30,
+        10_000,
+      ),
+    );
+    envVars.NANO_OUTBOUND_EGRESS_BURST = String(
+      clampIntEnv(
+        this.env.NANO_OUTBOUND_EGRESS_BURST,
+        DEFAULT_HOSTED_OUTBOUND_EGRESS_BURST,
+        5,
+        1_000,
+      ),
+    );
+    envVars.SOAR_MAX_CONCURRENT_EXCHANGES = String(
+      clampIntEnv(
+        this.env.SOAR_MAX_CONCURRENT_EXCHANGES,
+        DEFAULT_HOSTED_SOAR_MAX_CONCURRENT_EXCHANGES,
+        1,
+        64,
+      ),
+    );
     const cellId = this.env.CELL_ID?.trim() || "";
     if (cellId) {
       envVars.NANO_CELL_ID = cellId;
@@ -383,6 +555,9 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
       }
       return false;
     }
+    if (runtimeContainer && runtimeContainer.running === true && this.runtimeState === "awake") {
+      return true;
+    }
     try {
       const state = await this.getState();
       const running = state.status === "running" || state.status === "healthy";
@@ -406,9 +581,24 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
     return sha256Hex(canonical);
   }
 
+  private async getDesiredEnv(
+    cfg: PersistedContainerConfig,
+  ): Promise<{ envVars: Record<string, string>; hash: string }> {
+    if (cfg === this.cachedConfig && this.cachedDesiredEnv !== null) {
+      return this.cachedDesiredEnv;
+    }
+    const version = this.configVersion;
+    const envVars = this.buildContainerEnvVars(cfg);
+    const hash = await this.computeEnvVarsHash(envVars);
+    if (cfg === this.cachedConfig && this.configVersion === version) {
+      this.cachedDesiredEnv = { envVars, hash };
+    }
+    return { envVars, hash };
+  }
+
   private async isRunningEnvStale(cfg: PersistedContainerConfig): Promise<boolean> {
-    const applied = this.getMeta("last_applied_env_hash");
-    const desired = await this.computeEnvVarsHash(this.buildContainerEnvVars(cfg));
+    const applied = this.getAppliedEnvHash();
+    const { hash: desired } = await this.getDesiredEnv(cfg);
     return applied !== desired;
   }
 
@@ -454,11 +644,28 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
     cfg: PersistedContainerConfig,
     forBackgroundWalFlush: boolean,
   ): Promise<number> {
+    const startVersion = this.configVersion;
+    if (this.isShredded()) {
+      throw new Error("enclave shredded");
+    }
     this.applySleepPolicyFields(cfg.sleep_policy, forBackgroundWalFlush);
-    const desiredEnvVars = this.buildContainerEnvVars(cfg);
-    const desiredEnvHash = await this.computeEnvVarsHash(desiredEnvVars);
+    const { envVars: desiredEnvVars, hash: desiredEnvHash } = await this.getDesiredEnv(cfg);
+    if (this.isShredded() || this.configVersion !== startVersion) {
+      throw new Error(
+        this.isShredded()
+          ? "enclave shredded during wake"
+          : "enclave configuration changed during wake",
+      );
+    }
     const alreadyRunning = await this.isContainerRunning();
-    const appliedEnvHash = this.getMeta("last_applied_env_hash");
+    if (this.isShredded() || this.configVersion !== startVersion) {
+      throw new Error(
+        this.isShredded()
+          ? "enclave shredded during wake"
+          : "enclave configuration changed during wake",
+      );
+    }
+    const appliedEnvHash = this.getAppliedEnvHash();
     if (alreadyRunning && appliedEnvHash === desiredEnvHash) {
       this.lastActivityMs = Date.now();
       this.renewActivityTimeout();
@@ -489,14 +696,29 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
           }
           await this.waitForContainerStopped();
         }
+        if (this.isShredded() || this.configVersion !== startVersion) {
+          throw new Error(
+            this.isShredded()
+              ? "enclave shredded before container start"
+              : "enclave configuration changed before container start",
+          );
+        }
         await this.startAndWaitForPorts(
           waitPort,
           { portReadyTimeoutMS, waitInterval: 250 },
           {
-            envVars: desiredEnvVars,
+            envVars: { ...desiredEnvVars },
             enableInternet: true,
           },
         );
+        if (this.isShredded() || this.configVersion !== startVersion) {
+          await this.destroy().catch(() => {});
+          throw new Error(
+            this.isShredded()
+              ? "enclave shredded during container start"
+              : "enclave configuration changed during container start",
+          );
+        }
         const wakeMs = Math.max(1, Date.now() - startedAt);
         this.runtimeState = "awake";
         this.wakeCount += 1;
@@ -506,7 +728,7 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
         this.setMeta("wake_count", String(this.wakeCount));
         this.setMeta("first_boot_ready", "1");
         this.setMeta("last_wake_ms", String(wakeMs));
-        this.setMeta("last_applied_env_hash", desiredEnvHash);
+        this.setAppliedEnvHash(desiredEnvHash);
         this.applySleepPolicyFields(cfg.sleep_policy, forBackgroundWalFlush);
         this.renewActivityTimeout();
         if (!forBackgroundWalFlush) {
@@ -516,7 +738,9 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
         }
         return wakeMs;
       } catch (err) {
-        this.runtimeState = "sleeping";
+        if (!this.isShredded()) {
+          this.runtimeState = "sleeping";
+        }
         throw err;
       } finally {
         this.wakePromise = null;
@@ -594,7 +818,7 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
           sleep_policy: sleepPolicy,
           edge_public_url: body.edge_public_url ?? existing?.edge_public_url,
         };
-        this.setMeta("config_json", JSON.stringify(merged));
+        this.setConfig(merged);
         if (!existing) {
           this.firstBootReady = false;
           this.setMeta("first_boot_ready", "0");
@@ -681,13 +905,18 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
       }
 
       if (request.method === "POST" && path === "/__internal/sleep") {
+        if (this.isShredded()) {
+          return Response.json({ ok: true, state: "shredded" });
+        }
         try {
           await this.stop("SIGTERM");
         } catch {
           // Already stopped.
         }
-        this.runtimeState = "sleeping";
-        this.notifyWalContainerState(this.loadConfig(), false, false, true);
+        if (!this.isShredded()) {
+          this.runtimeState = "sleeping";
+          this.notifyWalContainerState(this.loadConfig(), false, false, true);
+        }
         return Response.json({ ok: true, state: this.runtimeState });
       }
 
@@ -695,39 +924,54 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
         const existingCfg = this.loadConfig();
         let stopped = false;
         let destroyErr: string | null = null;
+        this.shredding = true;
         try {
-          const running = await this.isContainerRunning();
-          if (running) {
+          // Always invoke destroy() unconditionally even if runtimeState === "waking" and
+          // ctx.container.running is still false; already-stopped errors are handled below.
+          try {
             await this.destroy();
-          }
-          stopped = true;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          // Treat explicit already-stopped runtime errors as stopped; fail closed on any other error!
-          if (/not running|already stopped|stopped/i.test(msg)) {
             stopped = true;
-          } else {
-            destroyErr = msg;
-            stopped = false;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            // Treat explicit already-stopped runtime errors as stopped; fail closed on any other error!
+            if (/not running|already stopped|stopped/i.test(msg)) {
+              stopped = true;
+            } else {
+              destroyErr = msg;
+              stopped = false;
+            }
           }
+          if (!stopped) {
+            return Response.json(
+              {
+                shredded: false,
+                container_stopped: false,
+                error: destroyErr ?? "failed to destroy enclave container",
+              },
+              { status: 500 },
+            );
+          }
+          this.ensureConfigTable();
+          this.cfgSql.exec("DELETE FROM nano_enclave_container_cfg");
+          if (typeof this.ctx.storage?.deleteAll === "function") {
+            await this.ctx.storage.deleteAll();
+            this.tableInitialized = false;
+          }
+          this.configVersion += 1;
+          this.cachedConfig = null;
+          this.cachedDesiredEnv = null;
+          this.cachedAppliedEnvHash = null;
+          this.wakeCount = 0;
+          this.firstBootReady = false;
+          this.initialKeepAliveUntilMs = null;
+          this.lastWakeMs = null;
+          this.lastActivityMs = null;
+          this.lastConsoleActivityMs = null;
+          this.lastConsoleActivityPersistedMs = null;
+          this.runtimeState = "shredded";
+        } finally {
+          this.shredding = false;
         }
-        if (!stopped) {
-          return Response.json(
-            {
-              shredded: false,
-              container_stopped: false,
-              error: destroyErr ?? "failed to destroy enclave container",
-            },
-            { status: 500 },
-          );
-        }
-        this.ensureConfigTable();
-        this.cfgSql.exec("DELETE FROM nano_enclave_container_cfg");
-        if (typeof this.ctx.storage?.deleteAll === "function") {
-          await this.ctx.storage.deleteAll();
-          this.tableInitialized = false;
-        }
-        this.runtimeState = "shredded";
         if (!existingCfg) {
           return Response.json({
             shredded: true,
@@ -736,6 +980,138 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
           });
         }
         return Response.json({ shredded: true, container_stopped: true });
+      }
+
+      if (request.method === "POST" && path === "/__internal/consume-report-email-quota") {
+        const cfg = this.loadConfig();
+        if (!cfg || this.runtimeState === "shredded") {
+          return Response.json(
+            { code: "enclave_not_found", message: "enclave container is not provisioned" },
+            { status: 404 },
+          );
+        }
+        const body = (await request.json().catch(() => null)) as {
+          enclave_id?: string;
+          now_ms?: number;
+        } | null;
+        if (!body || body.enclave_id !== cfg.enclave_id) {
+          return Response.json({ code: "forbidden", message: "enclave_id mismatch" }, { status: 403 });
+        }
+        const nowMs =
+          typeof body.now_ms === "number" && Number.isFinite(body.now_ms) && body.now_ms > 0
+            ? Math.floor(body.now_ms)
+            : Date.now();
+        const recent = this.loadRecentReportEmailTimestamps(nowMs);
+        if (recent.length >= REPORT_EMAIL_RATE_LIMIT_MAX) {
+          const oldestMs = recent[0]!;
+          const retryAfterSecs = Math.max(
+            1,
+            Math.ceil((oldestMs + REPORT_EMAIL_RATE_LIMIT_WINDOW_MS - nowMs) / 1000),
+          );
+          return Response.json(
+            {
+              allowed: false,
+              count: recent.length,
+              limit: REPORT_EMAIL_RATE_LIMIT_MAX,
+              retry_after_secs: retryAfterSecs,
+            },
+            {
+              status: 429,
+              headers: { "retry-after": String(retryAfterSecs) },
+            },
+          );
+        }
+        const updated = [...recent, nowMs];
+        this.setMeta("report_email_timestamps_json", JSON.stringify(updated));
+        return Response.json({
+          allowed: true,
+          count: updated.length,
+          limit: REPORT_EMAIL_RATE_LIMIT_MAX,
+          remaining: REPORT_EMAIL_RATE_LIMIT_MAX - updated.length,
+        });
+      }
+
+      if (request.method === "POST" && path === "/__internal/consume-hosted-ai-quota") {
+        const cfg = this.loadConfig();
+        if (!cfg || this.runtimeState === "shredded") {
+          return Response.json(
+            { code: "enclave_not_found", message: "enclave container is not provisioned" },
+            { status: 404 },
+          );
+        }
+        const body = (await request.json().catch(() => null)) as {
+          enclave_id?: string;
+          now_ms?: number;
+          limit?: number;
+        } | null;
+        if (!body || body.enclave_id !== cfg.enclave_id) {
+          return Response.json({ code: "forbidden", message: "enclave_id mismatch" }, { status: 403 });
+        }
+        const nowMs =
+          typeof body.now_ms === "number" && Number.isFinite(body.now_ms) && body.now_ms > 0
+            ? Math.floor(body.now_ms)
+            : Date.now();
+        const dailyLimit =
+          typeof body.limit === "number" &&
+          Number.isSafeInteger(body.limit) &&
+          body.limit >= 1 &&
+          body.limit <= MAX_INCLUDED_AI_DAILY_LIMIT
+            ? body.limit
+            : resolveHostedIncludedAiDailyLimit(this.env.HOSTED_INCLUDED_AI_DAILY_LIMIT);
+        const recent = this.loadRecentHostedAiTimestamps(nowMs);
+        if (recent.length >= dailyLimit) {
+          const oldestMs = recent[0]!;
+          const retryAfterSecs = Math.max(
+            1,
+            Math.ceil((oldestMs + HOSTED_INCLUDED_AI_RATE_LIMIT_WINDOW_MS - nowMs) / 1000),
+          );
+          return Response.json(
+            {
+              allowed: false,
+              count: recent.length,
+              limit: dailyLimit,
+              retry_after_secs: retryAfterSecs,
+            },
+            {
+              status: 429,
+              headers: { "retry-after": String(retryAfterSecs) },
+            },
+          );
+        }
+        const updated = [...recent, nowMs];
+        this.setMeta("hosted_ai_timestamps_json", JSON.stringify(updated));
+        return Response.json({
+          allowed: true,
+          count: updated.length,
+          limit: dailyLimit,
+          remaining: dailyLimit - updated.length,
+        });
+      }
+
+      if (request.method === "POST" && path === "/__internal/watchdog-probe") {
+        const cfg = this.loadConfig();
+        if (!cfg || this.runtimeState === "shredded") {
+          return Response.json(
+            { code: "enclave_not_found", message: "enclave container is not provisioned" },
+            { status: 404 },
+          );
+        }
+        const body = (await request.json().catch(() => ({}))) as {
+          wal_stuck?: boolean;
+          wal_last_error?: string | null;
+          now_ms?: number;
+        };
+        const nowMs =
+          typeof body.now_ms === "number" && Number.isFinite(body.now_ms)
+            ? body.now_ms
+            : Date.now();
+        const result = await this.runWatchdogProbe(
+          cfg,
+          Boolean(body.wal_stuck),
+          body.wal_last_error ?? null,
+          nowMs,
+        );
+        return Response.json(result);
       }
 
       if (request.method === "POST" && path === "/__internal/wal-flush") {
@@ -750,7 +1126,24 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
         if (headerEnclaveId !== cfg.enclave_id) {
           return Response.json({ code: "forbidden", message: "enclave_id mismatch" }, { status: 403 });
         }
-        const wakeMs = await this.ensureAwake(cfg, true);
+        let wakeMs: number;
+        try {
+          wakeMs = await this.ensureAwake(cfg, true);
+        } catch (err) {
+          if (this.isShredded()) {
+            return Response.json(
+              { code: "enclave_not_found", message: "enclave container is not provisioned" },
+              { status: 404 },
+            );
+          }
+          throw err;
+        }
+        if (this.isShredded()) {
+          return Response.json(
+            { code: "enclave_not_found", message: "enclave container is not provisioned" },
+            { status: 404 },
+          );
+        }
         const walPort = cfg.wal_flush_port ?? this.defaultPort;
         const bodyText = await request.text();
         const headers: Record<string, string> = {
@@ -849,7 +1242,14 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
     const now = Date.now();
     if (!isControlPlaneRpc) {
       this.lastConsoleActivityMs = now;
-      this.setMeta("last_console_activity_ms", String(now));
+      if (
+        this.lastConsoleActivityPersistedMs === null ||
+        now < this.lastConsoleActivityPersistedMs ||
+        now - this.lastConsoleActivityPersistedMs >= CONSOLE_ACTIVITY_PERSIST_THROTTLE_MS
+      ) {
+        this.setMeta("last_console_activity_ms", String(now));
+        this.lastConsoleActivityPersistedMs = now;
+      }
     }
     try {
       const wakeMs = await this.ensureAwake(cfg, false);
@@ -890,6 +1290,12 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
           throw new Error(bodyText || "container not running during rollout");
         }
       }
+      if (this.isShredded()) {
+        return Response.json(
+          { code: "enclave_not_found", message: "enclave container is not provisioned" },
+          { status: 404 },
+        );
+      }
       this.lastActivityMs = Date.now();
       this.applySleepPolicyFields(cfg.sleep_policy, false);
       this.renewActivityTimeout();
@@ -904,6 +1310,12 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
       }
       return new Response(resp.body, { status: resp.status, headers: outHeaders });
     } catch (err) {
+      if (this.isShredded()) {
+        return Response.json(
+          { code: "enclave_not_found", message: "enclave container is not provisioned" },
+          { status: 404 },
+        );
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (!isControlPlaneRpc && /not listening|not running|consider calling start|failed to start container|port .* ready/i.test(msg)) {
         const accept = request.headers.get("accept") ?? "";
@@ -940,6 +1352,305 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
         );
       }
       throw err;
+    }
+  }
+
+  private loadRecentHealTimestamps(nowMs: number): number[] {
+    const raw = this.getMeta("self_heal_timestamps_json");
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      const cutoff = nowMs - SELF_HEAL_WINDOW_MS;
+      return parsed
+        .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= cutoff)
+        .sort((a, b) => a - b);
+    } catch {
+      return [];
+    }
+  }
+
+  private loadRecentReportEmailTimestamps(nowMs: number): number[] {
+    const raw = this.getMeta("report_email_timestamps_json");
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      const cutoff = nowMs - REPORT_EMAIL_RATE_LIMIT_WINDOW_MS;
+      return parsed
+        .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= cutoff)
+        .sort((a, b) => a - b);
+    } catch {
+      return [];
+    }
+  }
+
+  private loadRecentHostedAiTimestamps(nowMs: number): number[] {
+    const raw = this.getMeta("hosted_ai_timestamps_json");
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      const cutoff = nowMs - HOSTED_INCLUDED_AI_RATE_LIMIT_WINDOW_MS;
+      return parsed
+        .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= cutoff)
+        .sort((a, b) => a - b);
+    } catch {
+      return [];
+    }
+  }
+
+  private async probeContainerHealth(): Promise<{ ok: boolean; reason?: string }> {
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const healthUrl = `http://container:${this.defaultPort}/health`;
+      // Prefer raw `ctx.container.getTcpPort().fetch()` so the 5-minute watchdog never
+      // invokes `@cloudflare/containers`'s `containerFetch()` -> `renewActivityTimeout()`
+      // (which would keep idle 5m scale-to-zero containers permanently awake) or passes an
+      // unsupported AbortSignal across the workerd container TCP bridge.
+      const runtimeContainer = (
+        this.ctx as unknown as {
+          container?: {
+            running?: boolean;
+            getTcpPort?: (port: number) => { fetch: (url: string, init?: RequestInit) => Promise<Response> };
+          };
+        }
+      ).container;
+      const fetchPromise: Promise<Response> =
+        runtimeContainer && typeof runtimeContainer.getTcpPort === "function"
+          ? runtimeContainer.getTcpPort(this.defaultPort).fetch(healthUrl, { method: "GET" })
+          : this.containerFetch(new Request(healthUrl, { method: "GET" }), this.defaultPort);
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timerId = setTimeout(
+          () => reject(new Error(`health probe timed out after ${WATCHDOG_HEALTH_TIMEOUT_MS}ms`)),
+          WATCHDOG_HEALTH_TIMEOUT_MS,
+        );
+      });
+      const resp = await Promise.race([fetchPromise, timeoutPromise]);
+      if (resp.ok) {
+        await resp.body?.cancel().catch(() => undefined);
+        return { ok: true };
+      }
+      const text = await resp.text().catch(() => "");
+      return { ok: false, reason: `HTTP ${resp.status}${text ? `: ${text.slice(0, 120)}` : ""}` };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, reason: msg.slice(0, 160) };
+    } finally {
+      if (timerId !== undefined) clearTimeout(timerId);
+    }
+  }
+
+  /**
+   * Proactive enclave health check & bounded self-healer:
+   * - NEVER wakes an idle sleeping ($0) container unless WAL reports a stuck/failing backlog.
+   * - Probes `/health` on already-running containers without extending interactive console lease.
+   * - Recycles wedged containers after 2 consecutive unhealthy probes (or stuck WAL backlog),
+   *   strictly bounded by a 15-minute cooldown and max 3 auto-heals per rolling hour.
+   */
+  private async runWatchdogProbe(
+    cfg: PersistedContainerConfig,
+    walStuck: boolean,
+    walLastError: string | null,
+    nowMs: number,
+  ): Promise<WatchdogProbeResult> {
+    if (this.watchdogPromise) {
+      return this.watchdogPromise;
+    }
+    const promise = this.executeWatchdogProbe(cfg, walStuck, walLastError, nowMs).finally(() => {
+      this.watchdogPromise = null;
+    });
+    this.watchdogPromise = promise;
+    return promise;
+  }
+
+  private async executeWatchdogProbe(
+    cfg: PersistedContainerConfig,
+    walStuck: boolean,
+    walLastError: string | null,
+    nowMs: number,
+  ): Promise<WatchdogProbeResult> {
+    const startVersion = this.configVersion;
+    const isStaleOrShredded = (): boolean =>
+      this.isShredded() || this.configVersion !== startVersion;
+    const shreddedResult = (recentHealCount: number): WatchdogProbeResult => ({
+      enclave_id: cfg.enclave_id,
+      slug: cfg.slug,
+      status: "sleeping",
+      action: "none",
+      consecutive_failures: 0,
+      heals_last_hour: recentHealCount,
+      reason: "enclave shredded or reconfigured during watchdog probe",
+    });
+
+    if (isStaleOrShredded()) {
+      return shreddedResult(0);
+    }
+
+    const recentHeals = this.loadRecentHealTimestamps(nowMs);
+
+    // Never kill or mark unhealthy a container that is actively booting/migrating.
+    if (this.wakePromise !== null || this.runtimeState === "waking") {
+      return {
+        enclave_id: cfg.enclave_id,
+        slug: cfg.slug,
+        status: "healthy",
+        action: "none",
+        consecutive_failures: 0,
+        heals_last_hour: recentHeals.length,
+        reason: "container currently waking/initializing",
+      };
+    }
+
+    const running = await this.isContainerRunning();
+    if (isStaleOrShredded()) {
+      return shreddedResult(recentHeals.length);
+    }
+
+    if (!running && !walStuck) {
+      this.setMeta("consecutive_health_failures", "0");
+      return {
+        enclave_id: cfg.enclave_id,
+        slug: cfg.slug,
+        status: "sleeping",
+        action: "none",
+        consecutive_failures: 0,
+        heals_last_hour: recentHeals.length,
+      };
+    }
+
+    let failureReason: string | undefined;
+    if (running) {
+      const health = await this.probeContainerHealth();
+      if (isStaleOrShredded()) {
+        return shreddedResult(recentHeals.length);
+      }
+      if (health.ok && !walStuck) {
+        this.setMeta("consecutive_health_failures", "0");
+        return {
+          enclave_id: cfg.enclave_id,
+          slug: cfg.slug,
+          status: "healthy",
+          action: "none",
+          consecutive_failures: 0,
+          heals_last_hour: recentHeals.length,
+        };
+      }
+      if (!health.ok) {
+        failureReason = `health probe failed: ${health.reason ?? "unhealthy"}`;
+      } else if (walStuck) {
+        failureReason = `WAL flush backlog stuck${walLastError ? `: ${walLastError.slice(0, 120)}` : ""}`;
+      }
+    } else if (walStuck) {
+      failureReason = `container down with stuck WAL backlog${walLastError ? `: ${walLastError.slice(0, 120)}` : ""}`;
+    }
+
+    const prevFailures = Number(this.getMeta("consecutive_health_failures") ?? "0") || 0;
+    const consecutiveFailures = prevFailures + 1;
+    this.setMeta("consecutive_health_failures", String(consecutiveFailures));
+
+    // Require 2 consecutive unhealthy probes before recycling an interactive container
+    // (unless WAL is explicitly stuck in a failure loop).
+    if (consecutiveFailures < 2 && !walStuck) {
+      return {
+        enclave_id: cfg.enclave_id,
+        slug: cfg.slug,
+        status: "degraded",
+        action: "observe",
+        consecutive_failures: consecutiveFailures,
+        heals_last_hour: recentHeals.length,
+        reason: failureReason,
+      };
+    }
+
+    const lastHealMs = recentHeals.length > 0 ? recentHeals[recentHeals.length - 1]! : null;
+    if (recentHeals.length >= SELF_HEAL_MAX_PER_HOUR) {
+      return {
+        enclave_id: cfg.enclave_id,
+        slug: cfg.slug,
+        status: "unhealthy",
+        action: "escalate_throttled",
+        consecutive_failures: consecutiveFailures,
+        heals_last_hour: recentHeals.length,
+        reason: `${failureReason ?? "unhealthy"} (self-heal hourly cap ${SELF_HEAL_MAX_PER_HOUR}/hr reached)`,
+      };
+    }
+    if (lastHealMs !== null && nowMs - lastHealMs < SELF_HEAL_COOLDOWN_MS) {
+      const remainingSecs = Math.ceil((SELF_HEAL_COOLDOWN_MS - (nowMs - lastHealMs)) / 1000);
+      return {
+        enclave_id: cfg.enclave_id,
+        slug: cfg.slug,
+        status: "unhealthy",
+        action: "escalate_throttled",
+        consecutive_failures: consecutiveFailures,
+        heals_last_hour: recentHeals.length,
+        reason: `${failureReason ?? "unhealthy"} (self-heal cooldown active, ${remainingSecs}s remaining)`,
+      };
+    }
+
+    // Record heal attempt BEFORE restarting so crash loops cannot bypass the cap.
+    const updatedHeals = [...recentHeals, nowMs];
+    this.setMeta("self_heal_timestamps_json", JSON.stringify(updatedHeals));
+    this.setMeta("last_self_heal_ms", String(nowMs));
+
+    try {
+      if (running) {
+        try {
+          await this.stop("SIGTERM");
+        } catch {
+          // Container may already have exited; verify stopped next.
+        }
+        await this.waitForContainerStopped();
+      }
+      if (isStaleOrShredded()) {
+        return shreddedResult(updatedHeals.length);
+      }
+      const wakeMs = await this.ensureAwake(cfg, !running && walStuck);
+      if (isStaleOrShredded()) {
+        return shreddedResult(updatedHeals.length);
+      }
+      const verify = await this.probeContainerHealth();
+      if (isStaleOrShredded()) {
+        return shreddedResult(updatedHeals.length);
+      }
+      if (verify.ok) {
+        this.setMeta("consecutive_health_failures", "0");
+        return {
+          enclave_id: cfg.enclave_id,
+          slug: cfg.slug,
+          status: "recovered",
+          action: "self_healed",
+          consecutive_failures: 0,
+          heals_last_hour: updatedHeals.length,
+          wake_ms: wakeMs,
+          reason: failureReason,
+        };
+      }
+      return {
+        enclave_id: cfg.enclave_id,
+        slug: cfg.slug,
+        status: "unhealthy",
+        action: "escalate_heal_failed",
+        consecutive_failures: consecutiveFailures,
+        heals_last_hour: updatedHeals.length,
+        wake_ms: wakeMs,
+        reason: `post-recycle health check still failing: ${verify.reason ?? "unhealthy"} (trigger: ${failureReason ?? "unknown"})`,
+      };
+    } catch (err) {
+      if (isStaleOrShredded()) {
+        return shreddedResult(updatedHeals.length);
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        enclave_id: cfg.enclave_id,
+        slug: cfg.slug,
+        status: "unhealthy",
+        action: "escalate_heal_failed",
+        consecutive_failures: consecutiveFailures,
+        heals_last_hour: updatedHeals.length,
+        reason: `self-heal restart threw: ${msg.slice(0, 160)} (trigger: ${failureReason ?? "unknown"})`,
+      };
     }
   }
 

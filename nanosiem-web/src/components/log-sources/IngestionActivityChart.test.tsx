@@ -4,7 +4,7 @@
  * NAN-3194: Log Sources ingestion chart — unscaled axis text, hover tooltip,
  * legend toggles that restack and recompute the peak.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import {
   INGEST_CHART_HIDDEN_STORAGE_KEY,
@@ -108,5 +108,27 @@ describe('IngestionActivityChart', () => {
     const tip = screen.getByTestId('ingest-chart-tooltip');
     expect(within(tip).queryByText('windows_sysmon')).toBeNull();
     expect(within(tip).getByText('apache_access')).toBeTruthy();
+  });
+
+  it('renders a loading skeleton while loading and never shows the empty outage message (UI-005)', () => {
+    render(<IngestionActivityChart history={[]} loading />);
+    expect(screen.getByTestId('ingest-chart-loading')).toBeTruthy();
+    expect(screen.queryByText(/No ingestion activity/i)).toBeNull();
+  });
+
+  it('renders an error alert with Retry on failure and only shows empty copy after a successful empty response (UI-005)', () => {
+    const onRetry = vi.fn();
+    const { rerender } = render(
+      <IngestionActivityChart history={[]} error={new Error('ClickHouse timeout')} onRetry={onRetry} />,
+    );
+    const alert = screen.getByTestId('ingest-chart-error');
+    expect(alert.textContent).toContain('ClickHouse timeout');
+    expect(screen.queryByText(/No ingestion activity/i)).toBeNull();
+
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(<IngestionActivityChart history={[]} loading={false} error={null} />);
+    expect(screen.getByText('No ingestion activity in the last 24 hours.')).toBeTruthy();
   });
 });

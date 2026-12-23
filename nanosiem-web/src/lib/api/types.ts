@@ -2163,7 +2163,11 @@ export interface GenerationDeliveryStatus {
 export interface AiAvailability {
   connected: boolean;
   model_available: boolean;
+  included_only?: boolean;
+  included_agents?: string[];
 }
+
+export type AiAvailabilityResponse = AiAvailability;
 
 export interface ProviderCredentials {
   provider: string;
@@ -4159,6 +4163,8 @@ export interface ApiKeySummary {
    * time when the owner clamp is `enforce`; only reported in `audit` mode.
    */
   withheld_permissions?: string[];
+  /** Whether queries using this key automatically route through the isolated Agent Lane pool. */
+  agent_lane?: boolean;
 }
 
 export type ApiKeyOwnerClampMode = 'enforce' | 'audit';
@@ -4179,8 +4185,10 @@ export interface CreateApiKeyRequest {
   permissions: string[];
   expires_at?: string;
   rate_limit?: number;
-  /** NAN-5900: `'admin'` = every permission that exists now. Needs `expires_at`. */
-  preset?: 'admin';
+  /** NAN-5900: `'admin'` = all permissions; `'agent'` = read-only telemetry + DuckDB SQL in Agent Lane. Needs `expires_at`. */
+  preset?: 'admin' | 'agent';
+  /** Mark key for automatic Agent Lane pool isolation (always set server-side for `preset: 'agent'`). */
+  agent_lane?: boolean;
 }
 
 // Tri-state partial update: omit a field to leave it unchanged, send `null`
@@ -4198,7 +4206,9 @@ export interface ApiKeyCreatedResponse {
   id: string;
   key: string;
   name: string;
+  key_prefix?: string;
   created_at: string;
+  agent_lane?: boolean;
 }
 
 /** One UTC day's count of audited actions for a key. */

@@ -163,6 +163,7 @@ fn api_key_auth(perms: &[&str]) -> AuthContext {
         user_id: Some(Uuid::now_v7()),
         name: "rc15-p2-5".into(),
         permissions: perms.iter().map(ToString::to_string).collect(),
+        agent_lane: false,
     })
 }
 

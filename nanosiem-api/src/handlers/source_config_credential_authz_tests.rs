@@ -37,6 +37,7 @@ fn api_key_auth(values: &[&str]) -> AuthContext {
         name: "nan-2125-probe".to_string(),
         permissions: values.iter().map(ToString::to_string).collect(),
         user_id: Some(Uuid::now_v7()),
+        agent_lane: false,
     })
 }
 

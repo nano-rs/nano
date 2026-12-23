@@ -11,7 +11,8 @@
 //! - Non-HTTP(S) schemes
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use url::Url;
 
@@ -69,6 +70,14 @@ pub enum SsrfError {
     /// than sent direct.
     #[error("Egress proxy setting is invalid ({0}); the request was refused")]
     EgressProxyMisconfigured(String),
+
+    /// Process-wide hosted outbound egress rate limit (`NANO_OUTBOUND_EGRESS_RPM`)
+    /// exceeded. Protects hosted enclaves from abusive outbound scanning/flooding.
+    #[error("Outbound egress rate limit exceeded ({limit_rpm} req/min); retry in {retry_after_secs}s")]
+    RateLimited {
+        limit_rpm: u32,
+        retry_after_secs: u64,
+    },
 }
 
 /// An IPv4/IPv6 CIDR block used for the SSRF egress allowlist. Parsed from
@@ -158,6 +167,17 @@ pub struct SsrfConfig {
     /// unspecified/broadcast/multicast stay blocked regardless (a resolved IP in
     /// one of those classes is never legitimate). Empty = no exceptions.
     pub allowed_cidrs: Vec<IpCidr>,
+    /// Bypass the deployment-wide `NANO_SSRF_BLOCKED_DOMAINS` denylist and the
+    /// customer outbound egress rate limiter (`NANO_OUTBOUND_EGRESS_RPM`).
+    ///
+    /// Default `false` (strictly enforced for all customer-controlled outbound
+    /// egress: `inputlookup`, SOAR, webhooks, AI providers, OIDC, WASM).
+    /// Set `true` ONLY for trusted first-party signed platform bundle downloads
+    /// (e.g. `ReqwestFeedHttp` downloading Ed25519-verified content/enrichment
+    /// bundles from `api.nano.rs` -> presigned R2 in the same Cloudflare account).
+    /// HTTPS-only, private/loopback/IMDS/link-local IP blocks, DNS pinning, and
+    /// explicit `config.blocked_domains` remain enforced regardless.
+    pub allow_env_blocked_domains: bool,
 }
 
 impl Default for SsrfConfig {
@@ -169,6 +189,7 @@ impl Default for SsrfConfig {
             dns_timeout: None,
             allow_private_networks: false,
             allowed_cidrs: Vec::new(),
+            allow_env_blocked_domains: false,
         }
     }
 }
@@ -358,6 +379,10 @@ impl SsrfValidator {
         let url = self.validate_url(url_str)?;
 
         let host = url.host_str().ok_or(SsrfError::MissingHostname)?;
+
+        if !self.config.allow_env_blocked_domains {
+            check_outbound_egress_rate_limit(host)?;
+        }
 
         // If it's already an IP, we validated it in validate_url
         if self.parse_ip_from_host(host).is_some() {
@@ -650,15 +675,28 @@ impl SsrfValidator {
         Ok(())
     }
 
-    /// Check if hostname matches a blocked domain pattern
+    /// Check if hostname matches a blocked domain pattern (both validator-local
+    /// `config.blocked_domains` and deployment-wide `NANO_SSRF_BLOCKED_DOMAINS`).
     fn check_blocked_domain(&self, host: &str) -> Result<(), SsrfError> {
         let host_lower = host.trim_end_matches('.').to_lowercase();
 
         for blocked in &self.config.blocked_domains {
-            let blocked_lower = blocked.trim_end_matches('.').to_lowercase();
-            // Exact match or subdomain match
-            if host_lower == blocked_lower || host_lower.ends_with(&format!(".{}", blocked_lower)) {
+            if hostname_matches_blocked_entry(&host_lower, blocked) {
                 return Err(SsrfError::DomainBlocked(host.to_string()));
+            }
+        }
+
+        if !self.config.allow_env_blocked_domains {
+            if let Ok(env_blocked) = std::env::var(SSRF_BLOCKED_DOMAINS_ENV) {
+                if env_blocked_domains_match(&host_lower, &env_blocked) {
+                    tracing::warn!(
+                        target: "nano_security_egress",
+                        event_type = "ssrf_domain_blocked",
+                        blocked_host = %host_lower,
+                        "Blocked outbound request matching deployment SSRF domain denylist"
+                    );
+                    return Err(SsrfError::DomainBlocked(host.to_string()));
+                }
             }
         }
 
@@ -705,6 +743,135 @@ impl SsrfValidator {
 
         Ok(())
     }
+}
+
+/// Env var listing comma/whitespace-separated domain suffixes blocked across EVERY
+/// [`SsrfValidator`] instance (e.g. `cloud.nano.rs,<acct>.r2.cloudflarestorage.com`
+/// injected by hosted enclaves to prevent customer SOAR/pull-feed/webhook egress from
+/// targeting peer hosted enclaves or shared platform endpoints).
+pub const SSRF_BLOCKED_DOMAINS_ENV: &str = "NANO_SSRF_BLOCKED_DOMAINS";
+
+/// Optional process-wide outbound SSRF-guarded egress rate limit (requests per minute).
+/// Unset or `0` disables rate limiting (default for self-run installs).
+/// Hosted enclaves set this (e.g. `240` RPM) to cap abusive outbound scanning/flooding
+/// from webhooks, inputlookup, SOAR, and custom feeds without disrupting normal SOC work.
+pub const OUTBOUND_EGRESS_RPM_ENV: &str = "NANO_OUTBOUND_EGRESS_RPM";
+
+/// Optional burst capacity paired with [`OUTBOUND_EGRESS_RPM_ENV`].
+/// Defaults to `max(10, min(60, rpm / 4))` when unset or invalid.
+pub const OUTBOUND_EGRESS_BURST_ENV: &str = "NANO_OUTBOUND_EGRESS_BURST";
+
+#[derive(Debug)]
+struct EgressTokenBucket {
+    rpm: u32,
+    burst: f64,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl EgressTokenBucket {
+    fn new(rpm: u32, burst: u32, now: Instant) -> Self {
+        let cap = (burst.max(1)) as f64;
+        Self {
+            rpm,
+            burst: cap,
+            tokens: cap,
+            last_refill: now,
+        }
+    }
+
+    fn reconfigure_if_needed(&mut self, rpm: u32, burst: u32, now: Instant) {
+        let cap = (burst.max(1)) as f64;
+        if self.rpm != rpm || (self.burst - cap).abs() > f64::EPSILON {
+            self.rpm = rpm;
+            self.burst = cap;
+            self.tokens = cap;
+            self.last_refill = now;
+        }
+    }
+
+    fn try_acquire(&mut self, now: Instant) -> Result<(), u64> {
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        let rate_per_sec = (self.rpm as f64) / 60.0;
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * rate_per_sec).min(self.burst);
+            self.last_refill = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Ok(())
+        } else {
+            let needed = 1.0 - self.tokens;
+            let retry_secs = (needed / rate_per_sec).ceil().max(1.0) as u64;
+            Err(retry_secs)
+        }
+    }
+}
+
+fn parse_outbound_egress_limits() -> Option<(u32, u32)> {
+    let rpm = std::env::var(OUTBOUND_EGRESS_RPM_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)?;
+    let default_burst = (rpm / 4).clamp(10, 60).min(rpm);
+    let burst = std::env::var(OUTBOUND_EGRESS_BURST_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default_burst)
+        .min(rpm.max(1));
+    Some((rpm, burst))
+}
+
+static OUTBOUND_EGRESS_BUCKET: Mutex<Option<EgressTokenBucket>> = Mutex::new(None);
+
+fn check_outbound_egress_rate_limit(host: &str) -> Result<(), SsrfError> {
+    let Some((rpm, burst)) = parse_outbound_egress_limits() else {
+        return Ok(());
+    };
+    let now = Instant::now();
+    let mut guard = OUTBOUND_EGRESS_BUCKET
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let bucket = guard.get_or_insert_with(|| EgressTokenBucket::new(rpm, burst, now));
+    bucket.reconfigure_if_needed(rpm, burst, now);
+    if let Err(retry_after_secs) = bucket.try_acquire(now) {
+        let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+        tracing::warn!(
+            target: "nano_security_egress",
+            event_type = "egress_rate_limited",
+            target_host = %host_lower,
+            limit_rpm = rpm,
+            burst,
+            retry_after_secs,
+            "Blocked outbound request exceeding hosted egress rate cap"
+        );
+        return Err(SsrfError::RateLimited {
+            limit_rpm: rpm,
+            retry_after_secs,
+        });
+    }
+    Ok(())
+}
+
+fn hostname_matches_blocked_entry(host_lower: &str, raw_entry: &str) -> bool {
+    let trimmed = raw_entry.trim();
+    // Strip optional leading wildcard (`*.cloud.nano.rs` -> `cloud.nano.rs`) and dots.
+    let without_wildcard = trimmed
+        .strip_prefix("*.")
+        .or_else(|| trimmed.strip_prefix('.'))
+        .unwrap_or(trimmed);
+    let blocked_lower = without_wildcard.trim_end_matches('.').to_ascii_lowercase();
+    if blocked_lower.is_empty() || blocked_lower == "*" {
+        return false;
+    }
+    host_lower == blocked_lower || host_lower.ends_with(&format!(".{}", blocked_lower))
+}
+
+fn env_blocked_domains_match(host_lower: &str, raw_list: &str) -> bool {
+    raw_list
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .any(|entry| hostname_matches_blocked_entry(host_lower, entry))
 }
 
 /// Env var that opts an operator into private/loopback AI provider endpoints.
@@ -1908,5 +2075,119 @@ mod tests {
             !cross_req.contains("authorization") && !cross_req.contains("top-secret"),
             "cross-origin redirect MUST strip Authorization: {cross_req}"
         );
+    }
+
+    #[test]
+    fn test_env_blocked_domains_match_hosted_edge_and_r2_endpoints() {
+        let denylist = "cloud.nano.rs, *.us-east-01.cloud.nano.rs, 156f6c44a634420513a63a3929ea201d.r2.cloudflarestorage.com , ";
+        assert!(env_blocked_domains_match("cloud.nano.rs", denylist));
+        assert!(env_blocked_domains_match("us-east-01.cloud.nano.rs", denylist));
+        assert!(env_blocked_domains_match("customer2.us-east-01.cloud.nano.rs", denylist));
+        assert!(env_blocked_domains_match("cp-us-east-01.cloud.nano.rs", denylist));
+        assert!(env_blocked_domains_match(
+            "156f6c44a634420513a63a3929ea201d.r2.cloudflarestorage.com",
+            denylist
+        ));
+        // Unrelated external domains and customer-owned R2 accounts remain allowed.
+        assert!(!env_blocked_domains_match("api.nano.rs", denylist));
+        assert!(!env_blocked_domains_match("evilcloud.nano.rs", denylist));
+        assert!(!env_blocked_domains_match(
+            "ffffffffffffffffffffffffffffffff.r2.cloudflarestorage.com",
+            denylist
+        ));
+        // Malformed wildcard-only entries must not block the whole internet.
+        assert!(!env_blocked_domains_match("example.com", "*, . , "));
+    }
+
+    #[test]
+    fn test_ssrf_validator_enforces_nano_ssrf_blocked_domains_env_across_all_validators() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        struct EnvReset(Option<String>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(SSRF_BLOCKED_DOMAINS_ENV, v),
+                    None => std::env::remove_var(SSRF_BLOCKED_DOMAINS_ENV),
+                }
+            }
+        }
+        let _reset = EnvReset(std::env::var(SSRF_BLOCKED_DOMAINS_ENV).ok());
+        std::env::set_var(
+            SSRF_BLOCKED_DOMAINS_ENV,
+            "cloud.nano.rs,acct123.r2.cloudflarestorage.com",
+        );
+
+        let validators = [
+            SsrfValidator::default_secure(),
+            SsrfValidator::http_allowed_validator(),
+            ai_base_url_validator(),
+            SsrfValidator::new(SsrfConfig {
+                allow_http: true,
+                allow_private_networks: true,
+                ..Default::default()
+            }),
+        ];
+        for v in &validators {
+            assert!(matches!(
+                v.validate_url("https://us-east-01.cloud.nano.rs/t/customer2/api/v1/health"),
+                Err(SsrfError::DomainBlocked(_))
+            ));
+            assert!(matches!(
+                v.validate_url("https://customer2.us-east-01.cloud.nano.rs./ingest"),
+                Err(SsrfError::DomainBlocked(_))
+            ));
+            assert!(matches!(
+                v.validate_url("https://ACCT123.r2.cloudflarestorage.com/nano-mssp-customer2/a.seg"),
+                Err(SsrfError::DomainBlocked(_))
+            ));
+            assert!(v.validate_url("https://api.github.com/repos").is_ok());
+        }
+
+        // Trusted first-party signed bundle fetcher (`allow_env_blocked_domains: true`)
+        // bypasses ONLY the deployment env denylist (e.g. presigned R2 bundles in our own
+        // account), while still enforcing HTTPS-only, IMDS, localhost, and explicit config blocks.
+        let platform_feed_validator = SsrfValidator::new(SsrfConfig {
+            allow_env_blocked_domains: true,
+            blocked_domains: vec!["explicit-block.example".to_string()],
+            ..Default::default()
+        });
+        assert!(
+            platform_feed_validator
+                .validate_url("https://acct123.r2.cloudflarestorage.com/content/bundle.tar.zst")
+                .is_ok(),
+            "platform signed feed validator must allow presigned R2 URLs"
+        );
+        assert!(matches!(
+            platform_feed_validator.validate_url("http://acct123.r2.cloudflarestorage.com/bundle"),
+            Err(SsrfError::HttpNotAllowed)
+        ));
+        assert!(matches!(
+            platform_feed_validator.validate_url("https://169.254.169.254/latest/meta-data"),
+            Err(SsrfError::MetadataEndpointBlocked(_))
+        ));
+        assert!(matches!(
+            platform_feed_validator.validate_url("https://explicit-block.example/foo"),
+            Err(SsrfError::DomainBlocked(_))
+        ));
+    }
+
+    #[test]
+    fn test_egress_token_bucket_enforces_burst_and_refills() {
+        let start = Instant::now();
+        let mut bucket = EgressTokenBucket::new(60, 3, start);
+        assert!(bucket.try_acquire(start).is_ok());
+        assert!(bucket.try_acquire(start).is_ok());
+        assert!(bucket.try_acquire(start).is_ok());
+        // 4th immediate request must be rejected with >= 1s retry.
+        let retry = bucket
+            .try_acquire(start)
+            .expect_err("burst exhausted should reject");
+        assert!(retry >= 1);
+        // After 1 second at 60 RPM (1 req/sec), 1 token has refilled.
+        let later = start + Duration::from_secs(1);
+        assert!(bucket.try_acquire(later).is_ok());
+        assert!(bucket.try_acquire(later).is_err());
     }
 }

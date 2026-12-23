@@ -38,6 +38,29 @@ import {
   resolveDoPlacement,
   verifyExpectedJurisdiction,
 } from "./do-placement.js";
+import {
+  emitEdgeOpsEvents,
+  sendOpsSlackAlert,
+  type EdgeOpsEvent,
+} from "./ops-telemetry.js";
+import {
+  MAX_HOSTED_AI_BODY_BYTES,
+  forwardHostedAiCompletion,
+  parseHostedIncludedAiAgent,
+  resolveEffectiveHostedAiPolicy,
+  resolveHostedIncludedAiConfig,
+  sanitizeHostedAiRequestPayload,
+  validateIncludedAiDailyLimit,
+  validateIncludedAiModel,
+} from "./hosted-ai.js";
+import {
+  MAX_REPORT_EMAIL_BODY_BYTES,
+  renderReportReadyEmail,
+  resolveCanonicalReportsUrl,
+  resolveHostedReportEmailConfig,
+  sendCloudflareReportEmail,
+  validateReportEmailPayload,
+} from "./report-email.js";
 import { captureWorkerExceptionToSentry } from "./sentry.js";
 import type {
   CloudflareWorkerEnv,
@@ -45,9 +68,12 @@ import type {
   EnclaveConsoleAccessPolicy,
   EnclaveIngestCredential,
   EnclaveRouteRecord,
+  FleetIncludedAiConfig,
   PersistedContainerConfig,
   PolicyUpdateRequest,
   RegisterEnclaveRequest,
+  WatchdogCellSummary,
+  WatchdogProbeResult,
 } from "./types.js";
 
 export { EnclaveRegistryDO } from "./enclave-registry-do.js";
@@ -76,11 +102,15 @@ const routeCacheById = new Map<string, { fetchedAtMs: number; route: EnclaveRout
 /** Per-isolate throttle for interactive awake heartbeats sent to EnclaveWalDO. */
 const WAL_AWAKE_SYNC_THROTTLE_MS = 30_000;
 const lastWalAwakeSyncByEnclave = new Map<string, number>();
+/** Per-isolate throttle for edge console-access deny ops telemetry to prevent scanner floods. */
+const CONSOLE_DENY_TELEMETRY_THROTTLE_MS = 10_000;
+const lastConsoleDenyTelemetryByEnclave = new Map<string, { sentAtMs: number; suppressed: number }>();
 
 export function clearRouteCacheForTest(): void {
   routeCacheBySlug.clear();
   routeCacheById.clear();
   lastWalAwakeSyncByEnclave.clear();
+  lastConsoleDenyTelemetryByEnclave.clear();
 }
 
 function invalidateRouteCache(slug?: string, enclaveId?: string): void {
@@ -270,6 +300,52 @@ async function handleDriverAdmin(
     return new Response(resp.body, { status: resp.status, headers: resp.headers });
   }
 
+  if ((request.method === "GET" || request.method === "POST") && path === "/internal/cf-driver/watchdog") {
+    const summary = await runCellWatchdogPass(env, { runWalFlush: request.method === "POST" });
+    return Response.json(summary, { headers: { "cache-control": "no-store" } });
+  }
+
+  if (path === "/internal/cf-driver/config/included-ai") {
+    if (request.method === "GET") {
+      const resp = await registryStub(env).fetch("https://registry.internal/config/included-ai");
+      return new Response(resp.body, {
+        status: resp.status,
+        headers: { "content-type": "application/json", "cache-control": "no-store" },
+      });
+    }
+    if (request.method === "PUT") {
+      const body = (await request.json().catch(() => null)) as FleetIncludedAiConfig | null;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return jsonError(400, "invalid_json", "expected JSON included-ai config body");
+      }
+      const patch: FleetIncludedAiConfig = {};
+      if (body.default_model !== undefined) {
+        const v = validateIncludedAiModel(body.default_model);
+        if (!v.ok) {
+          return jsonError(400, "invalid_included_ai_model", v.error);
+        }
+        patch.default_model = v.value;
+      }
+      if (body.default_daily_limit !== undefined) {
+        const v = validateIncludedAiDailyLimit(body.default_daily_limit);
+        if (!v.ok) {
+          return jsonError(400, "invalid_included_ai_daily_limit", v.error);
+        }
+        patch.default_daily_limit = v.value;
+      }
+      const resp = await registryStub(env).fetch("https://registry.internal/config/included-ai", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      return new Response(resp.body, {
+        status: resp.status,
+        headers: { "content-type": "application/json", "cache-control": "no-store" },
+      });
+    }
+    return jsonError(405, "method_not_allowed", "config/included-ai accepts GET and PUT only");
+  }
+
   const enclaveMatch = path.match(/^\/internal\/cf-driver\/enclaves\/([^/]+)(?:\/(.*))?$/);
   if (!enclaveMatch) {
     return jsonError(404, "not_found", "unknown cf-driver endpoint");
@@ -340,6 +416,29 @@ async function handleDriverAdmin(
     if ("error" in accessValidation) {
       return jsonError(400, "invalid_console_access", accessValidation.error);
     }
+    let validatedIncludedAiModel: string | null | undefined;
+    if (body.included_ai_model !== undefined) {
+      const v = validateIncludedAiModel(body.included_ai_model);
+      if (!v.ok) {
+        return jsonError(400, "invalid_included_ai_model", v.error);
+      }
+      validatedIncludedAiModel = v.value;
+    }
+    let validatedIncludedAiDailyLimit: number | null | undefined;
+    if (body.included_ai_daily_limit !== undefined) {
+      const v = validateIncludedAiDailyLimit(body.included_ai_daily_limit);
+      if (!v.ok) {
+        return jsonError(400, "invalid_included_ai_daily_limit", v.error);
+      }
+      validatedIncludedAiDailyLimit = v.value;
+    }
+    if (
+      body.included_ai_enabled !== undefined &&
+      typeof body.included_ai_enabled !== "boolean"
+    ) {
+      return jsonError(400, "invalid_included_ai_enabled", "included_ai_enabled must be a boolean");
+    }
+
     const epsCap = Math.max(1, Math.floor(body.eps_cap));
     const bpsCap = Math.max(1, Math.floor(body.bytes_per_sec_cap));
     const retentionDays =
@@ -378,6 +477,15 @@ async function handleDriverAdmin(
       })),
       api_image: body.api_image,
       spool_image: body.spool_image,
+      ...(validatedIncludedAiModel !== undefined
+        ? { included_ai_model: validatedIncludedAiModel }
+        : {}),
+      ...(validatedIncludedAiDailyLimit !== undefined
+        ? { included_ai_daily_limit: validatedIncludedAiDailyLimit }
+        : {}),
+      ...(typeof body.included_ai_enabled === "boolean"
+        ? { included_ai_enabled: body.included_ai_enabled }
+        : {}),
       updated_at: new Date().toISOString(),
     };
 
@@ -748,6 +856,27 @@ async function handleDriverAdmin(
       validatedConsoleAccess = accessValidation.policy;
     }
 
+    if (patch.included_ai_model !== undefined) {
+      const v = validateIncludedAiModel(patch.included_ai_model);
+      if (!v.ok) {
+        return jsonError(400, "invalid_included_ai_model", v.error);
+      }
+      patch.included_ai_model = v.value;
+    }
+    if (patch.included_ai_daily_limit !== undefined) {
+      const v = validateIncludedAiDailyLimit(patch.included_ai_daily_limit);
+      if (!v.ok) {
+        return jsonError(400, "invalid_included_ai_daily_limit", v.error);
+      }
+      patch.included_ai_daily_limit = v.value;
+    }
+    if (
+      patch.included_ai_enabled !== undefined &&
+      typeof patch.included_ai_enabled !== "boolean"
+    ) {
+      return jsonError(400, "invalid_included_ai_enabled", "included_ai_enabled must be a boolean");
+    }
+
     const nextPlanTier =
       typeof patch.plan_tier === "string" && patch.plan_tier.trim().length > 0
         ? patch.plan_tier
@@ -797,6 +926,15 @@ async function handleDriverAdmin(
       sleep_policy: nextSleepPolicy,
       api_image: patch.api_image ?? route.api_image,
       spool_image: patch.spool_image ?? route.spool_image,
+      ...(patch.included_ai_model !== undefined
+        ? { included_ai_model: patch.included_ai_model }
+        : {}),
+      ...(patch.included_ai_daily_limit !== undefined
+        ? { included_ai_daily_limit: patch.included_ai_daily_limit }
+        : {}),
+      ...(typeof patch.included_ai_enabled === "boolean"
+        ? { included_ai_enabled: patch.included_ai_enabled }
+        : {}),
     };
 
     const oldNs = resolveContainerNamespace(env, route.container_instance_type);
@@ -1747,6 +1885,341 @@ async function handleEnclaveAppTokenSync(
 }
 
 /**
+ * Zero-trust hosted scheduled report email relay (`POST /internal/enclave-email/report-ready`).
+ *
+ * Security invariants:
+ * - Cloudflare Email Sending credentials (`CLOUDFLARE_EMAIL_ACCOUNT_ID`, `CLOUDFLARE_EMAIL_API_TOKEN`,
+ *   `EMAIL_FROM`) live exclusively on this Edge Worker and never enter customer enclave containers.
+ * - Authenticated by `X-Nano-Enclave-Slug` (or `X-Nano-Enclave-Id`) + `Authorization: Bearer <r2_bridge_token>`
+ *   verified constant-time against `EnclaveRegistryDO`'s `r2_bridge_token_sha256` for an `active` enclave.
+ * - Enforces a strict persistent per-enclave rolling rate limit (20 emails / 60 minutes -> 429).
+ * - Renders a fixed HTML-escaped body on the Worker linking strictly to `${EDGE_PUBLIC_URL}/t/${slug}/reports`.
+ */
+async function handleEnclaveReportEmail(
+  request: Request,
+  env: CloudflareWorkerEnv,
+  url: URL,
+): Promise<Response> {
+  if (url.pathname !== "/internal/enclave-email/report-ready") {
+    return jsonError(404, "not_found", "unknown enclave email endpoint");
+  }
+  if (request.method !== "POST") {
+    return jsonError(405, "method_not_allowed", "enclave report email accepts POST only");
+  }
+
+  const emailConfig = resolveHostedReportEmailConfig(env);
+  if (!emailConfig) {
+    return jsonError(
+      503,
+      "report_email_disabled",
+      "hosted report email delivery is not configured or is restricted for this jurisdiction",
+    );
+  }
+  const edgePublicUrl = env.EDGE_PUBLIC_URL?.trim() ?? "";
+  if (!resolveCanonicalReportsUrl(edgePublicUrl, "check")) {
+    return jsonError(
+      503,
+      "report_email_unconfigured",
+      "EDGE_PUBLIC_URL must be configured for hosted report email links",
+    );
+  }
+
+  const providedToken = extractBearerToken(request.headers);
+  if (!providedToken) {
+    return jsonError(401, "unauthorized", "missing Bearer enclave report email token");
+  }
+
+  const rawSlug = request.headers.get("x-nano-enclave-slug");
+  const rawEnclaveId = request.headers.get("x-nano-enclave-id");
+  if ((rawSlug && rawSlug.includes(",")) || (rawEnclaveId && rawEnclaveId.includes(","))) {
+    return jsonError(400, "invalid_enclave_header", "duplicate enclave identity headers are not allowed");
+  }
+  const slugHeader = rawSlug?.trim() || null;
+  const enclaveIdHeader = rawEnclaveId?.trim() || null;
+  if (!slugHeader && !enclaveIdHeader) {
+    return jsonError(
+      400,
+      "missing_enclave_identity",
+      "X-Nano-Enclave-Slug or X-Nano-Enclave-Id header is required",
+    );
+  }
+  if (slugHeader && validateEnclaveSlug(slugHeader) !== null) {
+    return jsonError(400, "invalid_enclave_slug", "invalid X-Nano-Enclave-Slug header");
+  }
+  if (enclaveIdHeader && !isValidUuid(enclaveIdHeader)) {
+    return jsonError(400, "invalid_enclave_id", "invalid X-Nano-Enclave-Id header");
+  }
+
+  // Always bypass isolate route cache so revoked/suspended enclaves or rotated bridge tokens fail closed immediately.
+  const route = enclaveIdHeader
+    ? await fetchRouteByCustomerId(env, enclaveIdHeader, true)
+    : await fetchRouteBySlug(env, slugHeader!, true);
+  if (!route) {
+    return jsonError(403, "forbidden", "enclave not authorized for report email delivery");
+  }
+  if (slugHeader && route.slug !== slugHeader) {
+    return jsonError(403, "forbidden", "enclave slug mismatch");
+  }
+  if (enclaveIdHeader && route.enclave_id !== enclaveIdHeader) {
+    return jsonError(403, "forbidden", "enclave id mismatch");
+  }
+  if (route.status !== "active") {
+    return jsonError(403, "enclave_not_active", "enclave must be active to send report emails");
+  }
+  const expectedHash = route.r2_bridge_token_sha256?.trim().toLowerCase() ?? "";
+  if (!isValidSha256Hex(expectedHash)) {
+    return jsonError(403, "forbidden", "enclave bridge credential is not configured");
+  }
+  const providedHash = await sha256Hex(providedToken);
+  if (!constantTimeEqual(providedHash, expectedHash)) {
+    return jsonError(403, "forbidden", "invalid enclave report email credential");
+  }
+
+  const contentLengthRaw = request.headers.get("content-length");
+  if (contentLengthRaw && Number(contentLengthRaw) > MAX_REPORT_EMAIL_BODY_BYTES) {
+    return jsonError(413, "payload_too_large", "report email payload exceeds 16 KiB cap");
+  }
+  const rawBody = await request.text();
+  if (new TextEncoder().encode(rawBody).byteLength > MAX_REPORT_EMAIL_BODY_BYTES) {
+    return jsonError(413, "payload_too_large", "report email payload exceeds 16 KiB cap");
+  }
+
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(rawBody);
+  } catch {
+    return jsonError(400, "invalid_json", "request body must be valid JSON");
+  }
+
+  const validated = validateReportEmailPayload(parsedBody);
+  if (!validated.ok) {
+    return jsonError(400, "invalid_payload", validated.error);
+  }
+
+  // Enforce persistent per-enclave rate limit (20 report emails / rolling 60m window) in DO SQLite.
+  const quotaResp = await containerStub(
+    env,
+    route.enclave_id,
+    route.container_instance_type,
+  ).fetch("https://container.internal/__internal/consume-report-email-quota", {
+    method: "POST",
+    headers: internalDoHeaders(env, { "content-type": "application/json" }),
+    body: JSON.stringify({ enclave_id: route.enclave_id }),
+  });
+  if (quotaResp.status === 429) {
+    const retryAfter = quotaResp.headers.get("retry-after") ?? "60";
+    return jsonError(
+      429,
+      "rate_limited",
+      "enclave report email hourly rate limit (20/hour) exceeded",
+      { "retry-after": retryAfter },
+    );
+  }
+  if (!quotaResp.ok) {
+    return jsonError(503, "quota_unavailable", "unable to verify enclave report email quota");
+  }
+
+  const rendered = renderReportReadyEmail({
+    edgePublicUrl,
+    slug: route.slug,
+    payload: validated.payload,
+  });
+  const delivery = await sendCloudflareReportEmail(
+    emailConfig,
+    validated.payload.recipient_email,
+    rendered,
+  );
+  if (!delivery.ok) {
+    return jsonError(delivery.status, "email_delivery_failed", delivery.error);
+  }
+
+  return Response.json({
+    ok: true,
+    delivered: true,
+    report_id: validated.payload.report_id,
+  });
+}
+
+/**
+ * Zero-trust hosted included AI bridge (`POST /internal/enclave-ai/v1/chat/completions`).
+ *
+ * Security invariants:
+ * - `CF_AIG_AUTH_TOKEN` and `CLOUDFLARE_AI_GATEWAY_URL` live exclusively on this Edge Worker
+ *   and NEVER enter customer enclave containers.
+ * - Authenticated strictly by `Authorization: Bearer <r2_bridge_token>` + `X-Nano-Enclave-Id`
+ *   + `X-Nano-Enclave-Slug` verified constant-time against `EnclaveRegistryDO` (cache bypassed)
+ *   for an `active` enclave.
+ * - Strict edge agent allowlist (fail-closed): ONLY `query`, `query_correction`, `parser`, and
+ *   `parser_edit` are admitted; missing or any other `X-Nano-Ai-Agent` returns 403 before
+ *   consuming quota or calling Cloudflare AI Gateway.
+ * - Server-side model pinning overwrites `payload.model`, clamps `max_tokens` /
+ *   `max_completion_tokens`, rejects bodies > 256 KiB (413), disables DeepSeek thinking mode
+ *   when pinned to `workers-ai/@cf/deepseek-ai/*`, and enforces per-enclave rolling 24h quota
+ *   in `EnclaveContainerDO` SQLite.
+ */
+async function handleEnclaveIncludedAi(
+  request: Request,
+  env: CloudflareWorkerEnv,
+  url: URL,
+): Promise<Response> {
+  if (url.pathname !== "/internal/enclave-ai/v1/chat/completions") {
+    return jsonError(404, "not_found", "unknown enclave AI endpoint");
+  }
+  if (request.method !== "POST") {
+    return jsonError(405, "method_not_allowed", "enclave AI bridge accepts POST only");
+  }
+
+  const aiConfig = resolveHostedIncludedAiConfig(env);
+  if (!aiConfig) {
+    return jsonError(
+      503,
+      "hosted_ai_unconfigured",
+      "hosted included AI bridge is not configured",
+    );
+  }
+
+  const providedToken = extractBearerToken(request.headers);
+  if (!providedToken) {
+    return jsonError(401, "unauthorized", "missing Bearer enclave bridge token");
+  }
+
+  const rawEnclaveId = request.headers.get("x-nano-enclave-id");
+  const rawSlug = request.headers.get("x-nano-enclave-slug");
+  if ((rawEnclaveId && rawEnclaveId.includes(",")) || (rawSlug && rawSlug.includes(","))) {
+    return jsonError(400, "invalid_enclave_header", "duplicate enclave identity headers are not allowed");
+  }
+  const enclaveIdHeader = rawEnclaveId?.trim() || null;
+  const slugHeader = rawSlug?.trim() || null;
+  if (!enclaveIdHeader || !slugHeader) {
+    return jsonError(
+      400,
+      "missing_enclave_identity",
+      "X-Nano-Enclave-Id and X-Nano-Enclave-Slug headers are required",
+    );
+  }
+  if (!isValidUuid(enclaveIdHeader)) {
+    return jsonError(400, "invalid_enclave_id", "invalid X-Nano-Enclave-Id header");
+  }
+  if (validateEnclaveSlug(slugHeader) !== null) {
+    return jsonError(400, "invalid_enclave_slug", "invalid X-Nano-Enclave-Slug header");
+  }
+
+  // Always bypass isolate route cache so revoked/suspended enclaves or rotated bridge tokens fail closed immediately.
+  const route = await fetchRouteByCustomerId(env, enclaveIdHeader, true);
+  if (!route) {
+    return jsonError(403, "forbidden", "enclave not authorized for hosted included AI");
+  }
+  if (route.enclave_id !== enclaveIdHeader || route.slug !== slugHeader) {
+    return jsonError(403, "forbidden", "enclave identity mismatch");
+  }
+  if (route.status !== "active") {
+    return jsonError(403, "enclave_not_active", "enclave must be active to use hosted included AI");
+  }
+  const expectedHash = route.r2_bridge_token_sha256?.trim().toLowerCase() ?? "";
+  if (!isValidSha256Hex(expectedHash)) {
+    return jsonError(403, "forbidden", "enclave bridge credential is not configured");
+  }
+  const providedHash = await sha256Hex(providedToken);
+  if (!constantTimeEqual(providedHash, expectedHash)) {
+    return jsonError(403, "forbidden", "invalid enclave bridge credential");
+  }
+
+  // Per-enclave kill-switch: MSSP can disable included AI for a single tenant
+  // without suspending their enclave.
+  if (route.included_ai_enabled === false) {
+    return jsonError(
+      403,
+      "hosted_ai_disabled",
+      "Included Nano AI is disabled for this enclave. Connect your own AI provider key in Settings -> AI Providers.",
+    );
+  }
+
+  // Strict fail-closed agent allowlist BEFORE payload processing, quota consumption, or gateway call.
+  const agent = parseHostedIncludedAiAgent(request.headers.get("x-nano-ai-agent"));
+  if (!agent) {
+    return jsonError(
+      403,
+      "hosted_ai_agent_not_included",
+      "Requested AI agent is not covered by included Nano AI. Add your own AI provider key in Settings -> AI Providers. Included Nano AI covers Search query building and nano/etch.",
+    );
+  }
+
+  // Resolve fleet-wide defaults from EnclaveRegistryDO + per-enclave overrides in strict priority order:
+  //   Model:       route.included_ai_model || fleetConfig.default_model || env.HOSTED_INCLUDED_AI_MODEL || default
+  //   Daily limit: route.included_ai_daily_limit ?? fleetConfig.default_daily_limit ?? env.HOSTED_INCLUDED_AI_DAILY_LIMIT ?? 200
+  let fleetConfig: FleetIncludedAiConfig | null = null;
+  const fleetResp = await registryStub(env)
+    .fetch("https://registry.internal/config/included-ai")
+    .catch(() => null);
+  if (fleetResp && fleetResp.ok) {
+    fleetConfig = (await fleetResp.json().catch(() => null)) as FleetIncludedAiConfig | null;
+  }
+  const effectivePolicy = resolveEffectiveHostedAiPolicy(aiConfig, fleetConfig, route);
+  if (!effectivePolicy.enabled) {
+    return jsonError(
+      403,
+      "hosted_ai_disabled",
+      "Included Nano AI is disabled for this enclave. Connect your own AI provider key in Settings -> AI Providers.",
+    );
+  }
+  const effectiveAiConfig = effectivePolicy.config;
+
+  const contentLengthRaw = request.headers.get("content-length");
+  if (contentLengthRaw && Number(contentLengthRaw) > MAX_HOSTED_AI_BODY_BYTES) {
+    return jsonError(413, "payload_too_large", "AI request payload exceeds 256 KiB cap");
+  }
+  const rawBytes = new Uint8Array(await request.arrayBuffer());
+  if (rawBytes.byteLength > MAX_HOSTED_AI_BODY_BYTES) {
+    return jsonError(413, "payload_too_large", "AI request payload exceeds 256 KiB cap");
+  }
+
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(new TextDecoder().decode(rawBytes));
+  } catch {
+    return jsonError(400, "invalid_json", "request body must be valid JSON");
+  }
+
+  const sanitized = sanitizeHostedAiRequestPayload(parsedBody, agent, effectiveAiConfig);
+  if (!sanitized.ok) {
+    return jsonError(400, "invalid_payload", sanitized.error);
+  }
+
+  // Enforce persistent per-enclave rolling 24h rate limit in EnclaveContainerDO SQLite.
+  const quotaResp = await containerStub(
+    env,
+    route.enclave_id,
+    route.container_instance_type,
+  ).fetch("https://container.internal/__internal/consume-hosted-ai-quota", {
+    method: "POST",
+    headers: internalDoHeaders(env, { "content-type": "application/json" }),
+    body: JSON.stringify({
+      enclave_id: route.enclave_id,
+      limit: effectiveAiConfig.dailyLimit,
+    }),
+  });
+  if (quotaResp.status === 429) {
+    const retryAfter = quotaResp.headers.get("retry-after") ?? "60";
+    return jsonError(
+      429,
+      "hosted_ai_daily_limit_exceeded",
+      `Daily included Nano AI limit (${effectiveAiConfig.dailyLimit}/day) reached. Add your own AI provider key in Settings -> AI Providers.`,
+      { "retry-after": retryAfter },
+    );
+  }
+  if (!quotaResp.ok) {
+    return jsonError(503, "quota_unavailable", "unable to verify enclave hosted AI quota");
+  }
+
+  return forwardHostedAiCompletion(effectiveAiConfig, sanitized.payload, {
+    enclaveId: route.enclave_id,
+    enclaveSlug: route.slug,
+    agent,
+    stream: sanitized.stream,
+  });
+}
+
+/**
  * Proxies customer console/API traffic (`/t/<slug>/*`) and internal Control Plane RPCs
  * (`/internal/enclaves/<slug>/*`) strictly to that customer's own `EnclaveContainerDO`.
  */
@@ -1803,6 +2276,32 @@ async function handleEnclaveProxy(
     // AT THE EDGE BEFORE waking the customer's Firecracker container ($0 scanner wake cost!).
     const decision = await evaluateConsoleAccess(request, route.console_access);
     if (!decision.allowed) {
+      if (ctx) {
+        const nowMs = Date.now();
+        const prev = lastConsoleDenyTelemetryByEnclave.get(route.enclave_id);
+        if (!prev || nowMs - prev.sentAtMs >= CONSOLE_DENY_TELEMETRY_THROTTLE_MS) {
+          const suppressedSinceLast = prev?.suppressed ?? 0;
+          lastConsoleDenyTelemetryByEnclave.set(route.enclave_id, {
+            sentAtMs: nowMs,
+            suppressed: 0,
+          });
+          const denyEvent: EdgeOpsEvent = {
+            event_type: "console_access_denied",
+            severity: "warn",
+            message: decision.reason ?? "console access denied by enclave private access policy",
+            enclave_id: route.enclave_id,
+            enclave_slug: route.slug,
+            details: {
+              mode: route.console_access.mode,
+              method: request.method,
+              suppressed_since_last: suppressedSinceLast,
+            },
+          };
+          ctx.waitUntil(emitEdgeOpsEvents(env, [denyEvent]).catch(() => false));
+        } else {
+          prev.suppressed += 1;
+        }
+      }
       return jsonError(
         403,
         "console_access_denied",
@@ -2001,7 +2500,7 @@ export async function handleWorkerFetch(
     return Response.json({
       status: "ok",
       service: "nano-cf-mssp-edge",
-      version: "2.7.1",
+      version: "2.7.2",
       runtime: "cloudflare-workers-do-containers",
       jurisdiction: placement.jurisdiction ?? "default",
       ...(placement.locationHint ? { location_hint: placement.locationHint } : {}),
@@ -2032,6 +2531,14 @@ export async function handleWorkerFetch(
 
   if (path.startsWith("/internal/enclave-sync/")) {
     return handleEnclaveAppTokenSync(request, env, url);
+  }
+
+  if (path === "/internal/enclave-email" || path.startsWith("/internal/enclave-email/")) {
+    return handleEnclaveReportEmail(request, env, url);
+  }
+
+  if (path === "/internal/enclave-ai" || path.startsWith("/internal/enclave-ai/")) {
+    return handleEnclaveIncludedAi(request, env, url);
   }
 
   if (path.startsWith("/internal/enclaves/")) {
@@ -2081,6 +2588,241 @@ function isTransientDoDisconnectError(err: unknown): boolean {
   return /network connection lost|durable object .* reset|code has been updated/i.test(msg);
 }
 
+/**
+ * Runs one bounded proactive health & WAL watchdog sweep across all active enclaves in the cell.
+ * - Preserves $0 scale-to-zero: sleeping enclaves without stuck WAL backlogs are never woken.
+ * - Auto-recycles wedged containers (bounded by 15m cooldown & 3/hr cap inside EnclaveContainerDO).
+ * - Ships zero-PII operational telemetry to Kestrel (`ops_cf_mssp_edge`) and escalates failed or
+ *   throttled self-heals to both Sentry and Slack (`OPS_SLACK_WEBHOOK_URL`).
+ */
+export async function runCellWatchdogPass(
+  env: CloudflareWorkerEnv,
+  options: { runWalFlush?: boolean; nowMs?: number } = {},
+): Promise<WatchdogCellSummary> {
+  const runWalFlush = options.runWalFlush ?? true;
+  const now = options.nowMs ?? Date.now();
+  const cellId = env.CELL_ID?.trim() || "unknown-cell";
+  const resp = await registryStub(env).fetch("https://registry.internal/routes");
+  if (!resp.ok) {
+    throw new Error(`watchdog registry lookup failed HTTP ${resp.status}`);
+  }
+  const { routes } = (await resp.json()) as { routes: EnclaveRouteRecord[] };
+  const activeRoutes = routes.filter((r) => r.status === "active" && !r.ingest_paused);
+
+  const opsEvents: EdgeOpsEvent[] = [];
+  const results: WatchdogProbeResult[] = [];
+  let healthy = 0;
+  let sleeping = 0;
+  let degraded = 0;
+  let selfHealed = 0;
+  let escalated = 0;
+  let totalPendingWalBatches = 0;
+  let totalDeadLetterBatches = 0;
+
+  await Promise.allSettled(
+    activeRoutes.map(async (r) => {
+      const stResp = await walStub(env, r.enclave_id).fetch("https://wal.internal/status", {
+        headers: internalDoHeaders(env, { "x-nano-enclave-id": r.enclave_id }),
+      });
+      let pendingBatches = 0;
+      let deadLetterBatches = 0;
+      let lastError: string | null = null;
+      let lastFlushAtMs: number | null = null;
+      let nextRetryAtMs: number | null = null;
+      if (stResp.ok) {
+        const st = (await stResp.json()) as {
+          pending_batches?: number;
+          dead_letter_batches?: number;
+          dead_letter_count?: number;
+          last_flush_at_ms?: number | null;
+          next_retry_at_ms?: number | null;
+          last_error?: string | null;
+        };
+        pendingBatches = Number(st.pending_batches ?? 0) || 0;
+        deadLetterBatches = Number(st.dead_letter_batches ?? st.dead_letter_count ?? 0) || 0;
+        lastFlushAtMs = st.last_flush_at_ms ?? null;
+        nextRetryAtMs = st.next_retry_at_ms ?? null;
+        lastError = st.last_error ?? null;
+        totalPendingWalBatches += pendingBatches;
+        totalDeadLetterBatches += deadLetterBatches;
+
+        if (runWalFlush && pendingBatches > 0) {
+          const retryReady = nextRetryAtMs === null || now >= nextRetryAtMs;
+          const intervalMs = Math.max(1000, r.sleep_policy.wal_flush_interval_secs * 1000);
+          const due = lastFlushAtMs === null || now - lastFlushAtMs >= intervalMs;
+          if (retryReady && due) {
+            await walStub(env, r.enclave_id).fetch("https://wal.internal/flush", {
+              method: "POST",
+              headers: internalDoHeaders(env, { "x-nano-enclave-id": r.enclave_id }),
+            });
+          }
+        }
+      }
+
+      const walStuck = pendingBatches > 0 && lastError !== null;
+      let probeResp: Response;
+      try {
+        probeResp = await containerStub(
+          env,
+          r.enclave_id,
+          r.container_instance_type,
+        ).fetch("https://container.internal/__internal/watchdog-probe", {
+          method: "POST",
+          headers: internalDoHeaders(env, {
+            "content-type": "application/json",
+            "x-nano-enclave-id": r.enclave_id,
+          }),
+          body: JSON.stringify({
+            wal_stuck: walStuck,
+            wal_last_error: lastError,
+            now_ms: now,
+          }),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        degraded += 1;
+        results.push({
+          enclave_id: r.enclave_id,
+          slug: r.slug,
+          status: "degraded",
+          action: "observe",
+          consecutive_failures: 0,
+          heals_last_hour: 0,
+          reason: `watchdog DO fetch error: ${msg.slice(0, 160)}`,
+        });
+        return;
+      }
+      if (!probeResp.ok) {
+        const errBody = await probeResp.text().catch(() => "");
+        degraded += 1;
+        results.push({
+          enclave_id: r.enclave_id,
+          slug: r.slug,
+          status: "degraded",
+          action: "observe",
+          consecutive_failures: 0,
+          heals_last_hour: 0,
+          reason: `watchdog DO HTTP ${probeResp.status}${errBody ? `: ${errBody.slice(0, 120)}` : ""}`,
+        });
+        return;
+      }
+      const probe = (await probeResp.json()) as WatchdogProbeResult;
+      results.push(probe);
+
+      if (probe.status === "healthy") healthy += 1;
+      else if (probe.status === "sleeping") sleeping += 1;
+      else if (probe.status === "degraded") degraded += 1;
+      else if (probe.action === "self_healed") selfHealed += 1;
+      else if (
+        probe.action === "escalate_throttled" ||
+        probe.action === "escalate_heal_failed"
+      ) {
+        escalated += 1;
+      }
+
+      if (probe.action === "self_healed") {
+        opsEvents.push({
+          event_type: "enclave_self_healed",
+          severity: "warn",
+          message: `Auto-recycled wedged enclave '${r.slug}' (${probe.reason ?? "unhealthy"})`,
+          enclave_id: r.enclave_id,
+          enclave_slug: r.slug,
+          details: {
+            wake_ms: probe.wake_ms ?? null,
+            heals_last_hour: probe.heals_last_hour,
+            pending_wal_batches: pendingBatches,
+            dead_letter_batches: deadLetterBatches,
+          },
+        });
+        await sendOpsSlackAlert(env, {
+          title: "Enclave auto-healed",
+          severity: "warn",
+          enclaveSlug: r.slug,
+          enclaveId: r.enclave_id,
+          summary: `Recycled wedged container and verified /health (wake ${probe.wake_ms ?? 0}ms, heals/hr=${probe.heals_last_hour}). Trigger: ${probe.reason ?? "unhealthy"}`,
+        });
+      } else if (
+        probe.action === "escalate_throttled" ||
+        probe.action === "escalate_heal_failed"
+      ) {
+        const errMsg = `Hosted enclave '${r.slug}' requires operator attention (${probe.action}): ${probe.reason ?? "unhealthy"}`;
+        opsEvents.push({
+          event_type: "enclave_watchdog_escalated",
+          severity: "critical",
+          message: errMsg,
+          enclave_id: r.enclave_id,
+          enclave_slug: r.slug,
+          details: {
+            action: probe.action,
+            consecutive_failures: probe.consecutive_failures,
+            heals_last_hour: probe.heals_last_hour,
+            pending_wal_batches: pendingBatches,
+            dead_letter_batches: deadLetterBatches,
+          },
+        });
+        await Promise.allSettled([
+          captureWorkerExceptionToSentry(env, new Error(errMsg), {
+            operation: "scheduled",
+            routePrefix: "/watchdog",
+          }),
+          sendOpsSlackAlert(env, {
+            title: "Hosted enclave unhealthy — self-heal escalation",
+            severity: "critical",
+            enclaveSlug: r.slug,
+            enclaveId: r.enclave_id,
+            summary: `${probe.action}: ${probe.reason ?? "unhealthy"} (failures=${probe.consecutive_failures}, heals/hr=${probe.heals_last_hour}, wal_pending=${pendingBatches}, wal_dlq=${deadLetterBatches})`,
+          }),
+        ]);
+      } else if (probe.status === "degraded" || deadLetterBatches > 0) {
+        opsEvents.push({
+          event_type: probe.status === "degraded" ? "enclave_health_degraded" : "enclave_wal_dead_letter",
+          severity: "warn",
+          message: probe.reason ?? `Enclave '${r.slug}' has ${deadLetterBatches} dead-letter WAL batches`,
+          enclave_id: r.enclave_id,
+          enclave_slug: r.slug,
+          details: {
+            consecutive_failures: probe.consecutive_failures,
+            pending_wal_batches: pendingBatches,
+            dead_letter_batches: deadLetterBatches,
+          },
+        });
+      }
+    }),
+  );
+
+  opsEvents.push({
+    event_type: "cell_watchdog_cycle",
+    severity: escalated > 0 ? "error" : selfHealed > 0 || degraded > 0 ? "warn" : "info",
+    message: `Watchdog cycle complete: active=${activeRoutes.length} healthy=${healthy} sleeping=${sleeping} degraded=${degraded} self_healed=${selfHealed} escalated=${escalated}`,
+    details: {
+      total_active_enclaves: activeRoutes.length,
+      healthy,
+      sleeping,
+      degraded,
+      self_healed: selfHealed,
+      escalated,
+      total_pending_wal_batches: totalPendingWalBatches,
+      total_dead_letter_batches: totalDeadLetterBatches,
+    },
+  });
+
+  await emitEdgeOpsEvents(env, opsEvents);
+
+  return {
+    cell_id: cellId,
+    checked_at: new Date(now).toISOString(),
+    total_active_enclaves: activeRoutes.length,
+    healthy,
+    sleeping,
+    degraded,
+    self_healed: selfHealed,
+    escalated,
+    total_pending_wal_batches: totalPendingWalBatches,
+    total_dead_letter_batches: totalDeadLetterBatches,
+    results,
+  };
+}
+
 const worker: ExportedHandler<CloudflareWorkerEnv> = {
   async fetch(request, env, ctx) {
     try {
@@ -2113,11 +2855,21 @@ const worker: ExportedHandler<CloudflareWorkerEnv> = {
         );
       }
       ctx.waitUntil(
-        captureWorkerExceptionToSentry(env, err, {
-          operation: "fetch",
-          method: request.method,
-          routePrefix,
-        }),
+        Promise.allSettled([
+          captureWorkerExceptionToSentry(env, err, {
+            operation: "fetch",
+            method: request.method,
+            routePrefix,
+          }),
+          emitEdgeOpsEvents(env, [
+            {
+              event_type: "worker_unhandled_error",
+              severity: "error",
+              message: err instanceof Error ? err.message : String(err),
+              details: { method: request.method, route_prefix: routePrefix },
+            },
+          ]),
+        ]),
       );
       return jsonError(500, "internal_error", "unexpected edge worker error");
     }
@@ -2133,36 +2885,7 @@ const worker: ExportedHandler<CloudflareWorkerEnv> = {
             console.error("scheduled skipped due to invalid DO placement:", err);
             return;
           }
-          const resp = await registryStub(env).fetch("https://registry.internal/routes");
-          if (!resp.ok) return;
-          const { routes } = (await resp.json()) as { routes: EnclaveRouteRecord[] };
-          const now = Date.now();
-          await Promise.allSettled(
-            routes
-              .filter((r) => r.status === "active" && !r.ingest_paused)
-              .map(async (r) => {
-                const stResp = await walStub(env, r.enclave_id).fetch("https://wal.internal/status", {
-                  headers: internalDoHeaders(env, { "x-nano-enclave-id": r.enclave_id }),
-                });
-                if (!stResp.ok) return;
-                const st = (await stResp.json()) as {
-                  pending_batches: number;
-                  last_flush_at_ms: number | null;
-                  next_retry_at_ms: number | null;
-                };
-                if (st.next_retry_at_ms !== null && now < st.next_retry_at_ms) {
-                  return;
-                }
-                const intervalMs = Math.max(1000, r.sleep_policy.wal_flush_interval_secs * 1000);
-                const due = st.last_flush_at_ms === null || now - st.last_flush_at_ms >= intervalMs;
-                if (st.pending_batches > 0 && due) {
-                  await walStub(env, r.enclave_id).fetch("https://wal.internal/flush", {
-                    method: "POST",
-                    headers: internalDoHeaders(env, { "x-nano-enclave-id": r.enclave_id }),
-                  });
-                }
-              }),
-          );
+          await runCellWatchdogPass(env, { runWalFlush: true });
         } catch (err) {
           await captureWorkerExceptionToSentry(env, err, { operation: "scheduled" });
           throw err;

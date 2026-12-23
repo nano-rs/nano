@@ -319,7 +319,7 @@ export function buildForgeAgentBundle(input: ForgeAgentBundleInput): ForgeAgentB
     `  -H "Content-Type: application/json" \\`,
     `  -d '{"parser_yaml": "<contents of parser.yaml>"}'`,
     ``,
-    `# 2. Promote live (hot-swaps nanostore and activates the log source)`,
+    `# 2. Promote live (hot-swaps nano/spool and activates the log source)`,
     `curl -sS --fail-with-body -X POST "${baseUrl}/api/parsers/forge/promote" \\`,
     `  -H "Authorization: Bearer <NANO_API_TOKEN>" \\`,
     `  -H "Content-Type: application/json" \\`,

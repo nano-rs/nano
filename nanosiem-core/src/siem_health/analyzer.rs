@@ -106,7 +106,7 @@ pub fn fallback_report(metrics: &CollectedMetrics) -> AnalysisResult {
             // framing for the edition actually running.
             "{}\n\n\
              - **Ingestion**: {} source types active, {} events in last 24h, {} silent sources\n\
-             - **Parsing**: {} source types analyzed, {} with high ext usage\n\
+             - **Parsing**: {} source types analyzed, {} sources with many unmapped fields\n\
              - **Enrichment**: GeoIP {:.0}% · ASN {:.0}% · IOC {:.0}% · identity {:.0}%\n\
              - **Detection**: {} enabled rules, {} stale, {}\n\
              - **Alerting**: {} alerts in 24h, {} active webhooks, {} routing rules",

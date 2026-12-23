@@ -13,7 +13,7 @@
  */
 
 import { useEffect, useState } from 'react';
-import { KeyRound, ShieldAlert } from 'lucide-react';
+import { KeyRound, Route, ShieldAlert } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
@@ -34,8 +34,16 @@ import {
 } from '@/components/ui/sheet';
 import { ScopeSelector } from './ScopeSelector';
 import { useAuth } from '@/contexts/AuthContext';
+import { useCapabilities } from '@/hooks/use-capabilities';
+import { useDeploymentFlags } from '@/hooks/use-air-gap';
 import { Term } from '@/components/ui/term';
-import { ADMIN_PRESET_ID, adminPresetMissing } from './admin-preset';
+import {
+  ADMIN_PRESET_ID,
+  AGENT_PRESET_ID,
+  adminPresetMissing,
+  agentPresetGranted,
+  agentPresetMissing,
+} from './admin-preset';
 
 interface CreateApiKeyDialogProps {
   open: boolean;
@@ -51,15 +59,18 @@ const EXPIRES_OPTIONS = [
   { id: 'never', label: 'Never', days: null },
 ] as const;
 
-/** NAN-5900: an admin key must expire, so "Never" is not offered for it. */
-const ADMIN_EXPIRES_OPTIONS = EXPIRES_OPTIONS.filter(o => o.days != null);
+/** NAN-5900: preset keys (admin & Agent Lane) must expire, so "Never" is not offered for them. */
+const PRESET_EXPIRES_OPTIONS = EXPIRES_OPTIONS.filter(o => o.days != null);
 
-type AccessMode = 'scopes' | typeof ADMIN_PRESET_ID;
+type AccessMode = 'scopes' | typeof AGENT_PRESET_ID | typeof ADMIN_PRESET_ID;
 
 export function CreateApiKeyDialog({ open, permissions, onClose, onCreated }: CreateApiKeyDialogProps) {
   const { toast } = useToast();
   // NAN-5329: only permissions the creator holds are grantable.
   const { hasPermission } = useAuth();
+  const { capabilities } = useCapabilities();
+  const { storageEngine } = useDeploymentFlags();
+  const showAgentPreset = Boolean(capabilities.agentLane) && storageEngine === 'nanostore';
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [scopes, setScopes] = useState<string[]>([]);
@@ -80,21 +91,37 @@ export function CreateApiKeyDialog({ open, permissions, onClose, onCreated }: Cr
     setAdminConfirmed(false);
   }, [open]);
 
+  useEffect(() => {
+    if (!showAgentPreset && mode === AGENT_PRESET_ID) {
+      setMode('scopes');
+    }
+  }, [showAgentPreset, mode]);
+
   const isAdmin = mode === ADMIN_PRESET_ID;
-  // The server refuses the preset unless the creator holds every permission.
+  const isAgent = showAgentPreset && mode === AGENT_PRESET_ID;
+  const isPreset = isAdmin || isAgent;
+  // The server refuses a preset unless the creator holds every permission it grants.
   const adminMissing = adminPresetMissing(permissions, hasPermission);
   const adminAllowed = permissions.length > 0 && adminMissing.length === 0;
-  const expiresOptions = isAdmin ? ADMIN_EXPIRES_OPTIONS : EXPIRES_OPTIONS;
+  const agentGranted = agentPresetGranted(permissions);
+  const agentMissing = agentPresetMissing(permissions, hasPermission);
+  const agentAllowed = showAgentPreset && agentGranted.length > 0 && agentMissing.length === 0;
+  const expiresOptions = isPreset ? PRESET_EXPIRES_OPTIONS : EXPIRES_OPTIONS;
 
   const chooseMode = (next: AccessMode) => {
     if (next === ADMIN_PRESET_ID && !adminAllowed) return;
+    if (next === AGENT_PRESET_ID && (!showAgentPreset || !agentAllowed)) return;
     setMode(next);
     setAdminConfirmed(false);
-    if (next === ADMIN_PRESET_ID && expiresId === 'never') setExpiresId('90');
+    if ((next === ADMIN_PRESET_ID || next === AGENT_PRESET_ID) && expiresId === 'never') setExpiresId('90');
   };
 
   const nameValid = name.trim().length >= 2;
-  const scopeValid = isAdmin ? adminAllowed && adminConfirmed : scopes.length > 0;
+  const scopeValid = isAdmin
+    ? adminAllowed && adminConfirmed
+    : isAgent
+      ? agentAllowed
+      : scopes.length > 0;
   const canSubmit = nameValid && scopeValid && !saving;
 
   const handleSubmit = async () => {
@@ -109,9 +136,9 @@ export function CreateApiKeyDialog({ open, permissions, onClose, onCreated }: Cr
       const res = await api.createApiKey({
         name: name.trim(),
         description: description.trim() || undefined,
-        // NAN-5900: the server resolves the admin preset; send no list with it.
-        permissions: isAdmin ? [] : scopes,
-        ...(isAdmin ? { preset: ADMIN_PRESET_ID } : {}),
+        // NAN-5900: the server resolves presets; send no permissions list with a preset.
+        permissions: isPreset ? [] : scopes,
+        ...(isAdmin ? { preset: ADMIN_PRESET_ID } : isAgent ? { preset: AGENT_PRESET_ID } : {}),
         expires_at,
         rate_limit: rl && !Number.isNaN(rl) && rl > 0 ? rl : undefined,
       });
@@ -119,7 +146,9 @@ export function CreateApiKeyDialog({ open, permissions, onClose, onCreated }: Cr
         title: 'Key created',
         description: isAdmin
           ? `${name.trim()} · admin (all ${permissions.length} permissions)`
-          : `${name.trim()} · ${scopes.length} scope(s)`,
+          : isAgent
+            ? `${name.trim()} · Agent Lane (${agentGranted.length} read-only scopes)`
+            : `${name.trim()} · ${scopes.length} scope(s)`,
       });
       await onCreated(res);
     } catch (err) {
@@ -174,20 +203,54 @@ export function CreateApiKeyDialog({ open, permissions, onClose, onCreated }: Cr
 
           <div>
             <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">Access</label>
-            <div className="grid grid-cols-2 gap-2 mb-2" role="radiogroup" aria-label="Access">
+            <div
+              className={cn('grid gap-2 mb-2', showAgentPreset ? 'grid-cols-3' : 'grid-cols-2')}
+              role="radiogroup"
+              aria-label="Access"
+            >
               <button
                 type="button"
                 role="radio"
-                aria-checked={!isAdmin}
+                aria-checked={mode === 'scopes'}
+                data-testid="scopes-preset"
                 onClick={() => chooseMode('scopes')}
                 className={cn(
                   'text-left px-2.5 py-2 rounded-md border transition-colors',
-                  !isAdmin ? 'border-primary/50 bg-primary/5' : 'border-border bg-card hover:border-foreground/20',
+                  mode === 'scopes' ? 'border-primary/50 bg-primary/5' : 'border-border bg-card hover:border-foreground/20',
                 )}
               >
-                <div className={cn('text-[11.5px] font-medium', !isAdmin ? 'text-primary' : 'text-foreground')}>Pick scopes</div>
+                <div className={cn('text-[11.5px] font-medium', mode === 'scopes' ? 'text-primary' : 'text-foreground')}>Pick scopes</div>
                 <div className="text-[10.5px] text-muted-foreground leading-tight mt-0.5">only what this key needs</div>
               </button>
+              {showAgentPreset && (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={isAgent}
+                  aria-disabled={!agentAllowed || undefined}
+                  disabled={!agentAllowed}
+                  data-testid="agent-preset"
+                  title={
+                    agentAllowed
+                      ? 'Read-only nPL + raw DuckDB SQL routed automatically through the isolated Agent Lane pool.'
+                      : `Requires ${agentMissing.join(', ')} to mint an Agent Lane key.`
+                  }
+                  onClick={() => chooseMode(AGENT_PRESET_ID)}
+                  className={cn(
+                    'text-left px-2.5 py-2 rounded-md border transition-colors',
+                    isAgent ? 'border-emerald-500/50 bg-emerald-500/5' : 'border-border bg-card hover:border-foreground/20',
+                    !agentAllowed && 'opacity-45 cursor-not-allowed hover:border-border',
+                  )}
+                >
+                  <div className={cn('flex items-center gap-1 text-[11.5px] font-medium', isAgent ? 'text-emerald-600 dark:text-emerald-400' : 'text-foreground')}>
+                    <Route className="w-[12px] h-[12px] shrink-0" strokeWidth={1.5} />
+                    <span className="truncate">Agent Lane (AI)</span>
+                  </div>
+                  <div className="text-[10.5px] text-muted-foreground leading-tight mt-0.5">
+                    read-only nPL + SQL · isolated pool
+                  </div>
+                </button>
+              )}
               <button
                 type="button"
                 role="radio"
@@ -209,6 +272,13 @@ export function CreateApiKeyDialog({ open, permissions, onClose, onCreated }: Cr
                 </div>
               </button>
             </div>
+
+            {showAgentPreset && !agentAllowed && agentGranted.length > 0 && (
+              <div className="text-[10.5px] text-muted-foreground mb-1.5" data-testid="agent-preset-unavailable">
+                Agent Lane keys need read-only search and SQL access. You&apos;re missing{' '}
+                <span className="font-mono">{agentMissing.join(', ')}</span>.
+              </div>
+            )}
 
             {!adminAllowed && permissions.length > 0 && (
               <div className="text-[10.5px] text-muted-foreground mb-2" data-testid="admin-preset-unavailable">
@@ -243,6 +313,38 @@ export function CreateApiKeyDialog({ open, permissions, onClose, onCreated }: Cr
                   />
                   <span className="text-foreground">I understand this key can do anything an admin can.</span>
                 </label>
+              </div>
+            ) : isAgent ? (
+              <div className="rounded-md border border-emerald-500/40 bg-emerald-500/5 px-3 py-2.5 text-[11px] leading-snug space-y-2" data-testid="agent-preset-summary">
+                <div className="flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400">
+                  <Route className="w-[13px] h-[13px]" strokeWidth={1.5} />
+                  Read-only analytical access · isolated Agent Lane pool
+                </div>
+                <ul className="space-y-1 text-foreground/80 list-disc pl-4">
+                  <li>
+                    Grants read-only search (<span className="font-mono text-[10.5px]">nPL</span> + raw DuckDB{' '}
+                    <span className="font-mono text-[10.5px]">SQL</span>), detections, enrichments, dashboards, and log source
+                    metadata — never write/admin permissions, and never audit logs.
+                  </li>
+                  <li>
+                    Automatically routes queries through the isolated Agent Lane pool so runaway agents never starve analysts.
+                  </li>
+                  <li>
+                    Works with <span className="font-mono text-[10.5px]">/api/agentlane/&#123;npl,sql,schema&#125;</span> and{' '}
+                    <span className="font-mono text-[10.5px]">/api/search&#123;,/sql&#125;</span> using{' '}
+                    <span className="font-mono text-[10.5px]">X-API-Key</span>.
+                  </li>
+                </ul>
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {agentGranted.map(id => (
+                    <span
+                      key={id}
+                      className="inline-flex items-center h-5 px-1.5 rounded-sm border border-border bg-card text-[10px] font-mono text-foreground/80"
+                    >
+                      {id}
+                    </span>
+                  ))}
+                </div>
               </div>
             ) : (
               <>

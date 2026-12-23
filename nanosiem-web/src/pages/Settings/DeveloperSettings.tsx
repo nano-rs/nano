@@ -26,7 +26,7 @@ const SCHEDULERS: SchedulerRow[] = [
     key: 'detection_scheduler_enabled',
     name: 'Detection Scheduler',
     interval: '5s',
-    storageImpact: 'Queries nanostore for rule execution',
+    storageImpact: 'Queries nano/spool for rule execution',
   },
   {
     key: 'tuning_scheduler_enabled',
@@ -212,7 +212,7 @@ export function DeveloperSettings() {
             </p>
             <p className="text-[11.5px] text-muted-foreground mt-0.5">
               {disabledCount === SCHEDULERS.length
-                ? 'Background query load on nanostore will stay idle until schedulers are resumed.'
+                ? 'Background query load on nano/spool will stay idle until schedulers are resumed.'
                 : 'Some background tasks are paused. This may affect detection execution, tuning, or enrichment updates.'}
             </p>
           </div>
@@ -223,7 +223,7 @@ export function DeveloperSettings() {
         <div className="border-b border-border px-4 py-3 flex items-center justify-between bg-card/50">
           <div>
             <span className="text-[13px] font-semibold text-foreground"><Term id="background-scheduler">Background Schedulers</Term></span>
-            <span className="text-[11.5px] text-muted-foreground ml-2">Pause them to reduce nanostore query activity while you develop</span>
+            <span className="text-[11.5px] text-muted-foreground ml-2">Pause them to reduce nano/spool query activity while you develop</span>
           </div>
           {selected.size > 0 && (
             <div className="flex items-center gap-2">

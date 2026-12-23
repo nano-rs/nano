@@ -313,13 +313,6 @@ export function ConnectorFeeds() {
                 <RefreshCw className="h-3 w-3" strokeWidth={1.5} /> Refresh
               </Button>
             )}
-            {canViewCredentials && (
-              <Button size="sm" variant="outline" className="h-7 gap-1.5 text-[11.5px]" asChild>
-                <Link to={`${INGEST_CREDENTIALS_PATH}?tab=secrets`}>
-                  <KeyRound className="h-3 w-3" strokeWidth={1.5} /> Saved credentials
-                </Link>
-              </Button>
-            )}
             {canCreate && (
               <Button
                 size="sm"
@@ -446,9 +439,19 @@ export function ConnectorFeeds() {
                     {feed.credential_id ? (
                       <span className="inline-flex items-center gap-1.5">
                         <KeyRound className="h-3 w-3 text-muted-foreground" strokeWidth={1.5} />
-                        <span className="truncate max-w-[160px]" title={feed.credential_id}>
-                          {credentialById.get(feed.credential_id)?.name ?? feed.credential_id}
-                        </span>
+                        {canViewCredentials ? (
+                          <Link
+                            to={`${INGEST_CREDENTIALS_PATH}?cred=${encodeURIComponent(feed.credential_id)}`}
+                            className="truncate max-w-[160px] text-foreground hover:text-primary hover:underline"
+                            title={feed.credential_id}
+                          >
+                            {credentialById.get(feed.credential_id)?.name ?? feed.credential_id}
+                          </Link>
+                        ) : (
+                          <span className="truncate max-w-[160px]" title={feed.credential_id}>
+                            {credentialById.get(feed.credential_id)?.name ?? feed.credential_id}
+                          </span>
+                        )}
                         <span className="text-muted-foreground" aria-label="Secret hidden">••••</span>
                         {canRotate && credentialById.get(feed.credential_id) && (
                           <Button

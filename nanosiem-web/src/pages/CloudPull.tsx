@@ -521,19 +521,6 @@ export function CloudPull() {
                 Refresh
               </Button>
             )}
-            {canCredentials && (
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-7 gap-1.5 text-[11.5px]"
-                asChild
-              >
-                <Link to={`${INGEST_CREDENTIALS_PATH}?tab=secrets`}>
-                  <KeyRound className="w-3 h-3" strokeWidth={1.5} />
-                  Saved credentials
-                </Link>
-              </Button>
-            )}
             {canCreate && (
               <Button
                 size="sm"
@@ -778,12 +765,23 @@ export function CloudPull() {
                                   className="w-3 h-3 text-muted-foreground shrink-0"
                                   strokeWidth={1.5}
                                 />
-                                <span
-                                  className="truncate max-w-[130px] text-foreground/90"
-                                  title={cred?.name ?? config.credential_id}
-                                >
-                                  {cred?.name ?? config.credential_id}
-                                </span>
+                                {canCredentials ? (
+                                  <Link
+                                    to={`${INGEST_CREDENTIALS_PATH}?cred=${encodeURIComponent(config.credential_id)}`}
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="truncate max-w-[130px] text-foreground/90 hover:text-primary hover:underline"
+                                    title={cred?.name ?? config.credential_id}
+                                  >
+                                    {cred?.name ?? config.credential_id}
+                                  </Link>
+                                ) : (
+                                  <span
+                                    className="truncate max-w-[130px] text-foreground/90"
+                                    title={cred?.name ?? config.credential_id}
+                                  >
+                                    {cred?.name ?? config.credential_id}
+                                  </span>
+                                )}
                                 <span
                                   className="text-muted-foreground"
                                   aria-label="Secret hidden"

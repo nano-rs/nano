@@ -437,6 +437,7 @@ mod scope_tests {
             name: "prevalence-scope-probe".to_string(),
             permissions: permissions.iter().map(|value| value.to_string()).collect(),
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         });
         auth.denied_sources = denied(denied_sources);
         auth

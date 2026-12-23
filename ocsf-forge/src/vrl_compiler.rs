@@ -1476,9 +1476,10 @@ impl<'a> Codegen<'a> {
     }
 
     /// Emit event-level `time` computation into `dest_var` (`> 0` epoch ms or `0` on parse error).
-    /// When the source timestamp field is genuinely absent/null/empty (NOT a malformed string),
-    /// falls back honestly to ingest time (`to_unix_timestamp(_ref_ts, unit: "milliseconds")`).
-    fn emit_event_time_ms(&mut self, dest_var: &str, time_op: &TransformOp) {
+    /// When `fallback_syslog_ts` is true (SyslogPrefix envelope), parses `p._syslog_ts` BEFORE
+    /// falling back to ingest time (`_ref_ts`) so syslog-wrapped KV/JSON feeds (e.g. iptables)
+    /// always preserve their wire syslog timestamp rather than stamping `now()`.
+    fn emit_event_time_ms(&mut self, dest_var: &str, time_op: &TransformOp, fallback_syslog_ts: bool) {
         match time_op {
             TransformOp::ParseTimestamp { input, format_hint } => {
                 let (inv, ink) = self.emit_transform(input, 1);
@@ -1486,9 +1487,6 @@ impl<'a> Codegen<'a> {
                 self.emit_parse_timestamp_from_input("_v0", &inv, ink, format_hint);
                 self.line(&format!(
                     "if is_integer(_v0) {{ _t = int!(_v0); if _t > 0 {{ {dest_var} = _t }} }}"
-                ));
-                self.line(&format!(
-                    "if {dest_var} <= 0 && _ts_missing {{ {dest_var} = to_unix_timestamp(_ref_ts, unit: \"milliseconds\") }}"
                 ));
             }
             other => {
@@ -1505,11 +1503,24 @@ impl<'a> Codegen<'a> {
                     }
                     _ => {}
                 }
-                self.line(&format!(
-                    "if {dest_var} <= 0 && _ts_missing {{ {dest_var} = to_unix_timestamp(_ref_ts, unit: \"milliseconds\") }}"
-                ));
             }
         }
+        if fallback_syslog_ts {
+            self.line(&format!(
+                "if {dest_var} <= 0 && get!(p, [\"_syslog_ts\"]) != null {{"
+            ));
+            self.push_indent();
+            self.line("_sts_fb = get!(p, [\"_syslog_ts\"])");
+            self.emit_parse_timestamp_from_input("_sv0", "_sts_fb", VrlKind::Any, &None);
+            self.line(&format!(
+                "if is_integer(_sv0) {{ _st = int!(_sv0); if _st > 0 {{ {dest_var} = _st; _ts_missing = false }} }}"
+            ));
+            self.pop_indent();
+            self.line("}");
+        }
+        self.line(&format!(
+            "if {dest_var} <= 0 && _ts_missing {{ {dest_var} = to_unix_timestamp(_ref_ts, unit: \"milliseconds\") }}"
+        ));
     }
 }
 
@@ -2947,21 +2958,7 @@ fn emit_lenient_kv_parse(cg: &mut Codegen<'_>, framing: &FramingSpec) {
     cg.line("_aid = get!(_aud, [\"audit_id\"])");
     cg.line("if is_string(_aid) && string!(_aid) != \"\" { _kv_extra.audit_id = string!(_aid) }");
     cg.line("_ar = get!(_aud, [\"rest\"])");
-    cg.line("if is_string(_ar) && string!(_ar) != \"\" {");
-    cg.push_indent();
-    cg.line("_kv_work = string!(_ar)");
-    // Linux auditd USER_AUTH / USER_LOGIN / USER_CMD / ADD_USER / SERVICE_* records wrap nested
-    // KV attributes inside `msg='op=... acct="root" addr=1.2.3.4 res=failed'`. Unwrap the inner
-    // KV pairs BEFORE the generic `='...'` -> `="..."` normalization (which would otherwise break
-    // inner double quotes and drop `acct`, `addr`, `exe`, `res`, etc.).
-    cg.line(r#"_amsg, _amsg_err = parse_regex(_kv_work, r'(?P<before>.*?)(?:^|\s)msg=\x27(?P<inner>[^\x27]*)\x27(?P<after>.*)$')"#);
-    cg.line("if _amsg_err == null && contains(string!(_amsg.inner), \"=\") {");
-    cg.push_indent();
-    cg.line("_kv_work = strip_whitespace(string!(_amsg.before) + \" \" + string!(_amsg.inner) + \" \" + string!(_amsg.after))");
-    cg.pop_indent();
-    cg.line("}");
-    cg.pop_indent();
-    cg.line("}");
+    cg.line("if is_string(_ar) && string!(_ar) != \"\" { _kv_work = string!(_ar) }");
     cg.pop_indent();
     cg.line("} else {");
     cg.push_indent();
@@ -3006,49 +3003,45 @@ fn emit_lenient_kv_parse(cg: &mut Codegen<'_>, framing: &FramingSpec) {
             vrl_regex_lit(&rule.pattern)
         ));
     }
-    cg.line("if contains(_kv_work, \" | \") { _kv_work = replace(_kv_work, r'\\s+\\|\\s+', \" \") }");
+    // Normalize unquoted ` | ` delimiters while preserving literal ` | ` inside double- or single-quoted values.
+    cg.line(r#"if contains(_kv_work, " | ") { _kv_work = replace_with(_kv_work, r'(?P<q>"(?:\\.|[^"\\])*"|=\x27(?:\\\\|\\\x27|[^\x27])*\x27)|\s+\|\s+', count: 512) -> |_pm| { if _pm.q != null { string!(_pm.q) } else { " " } } }"#);
     // Unwrap bracketed `Audit:[k=v, k2='v2']` (Splunk AuditLogger) or `<Title Prefix>: k=v` (Stealthwatch/Forescout).
     cg.line("_kvab, _kvabe = parse_regex(_kv_work, r'^(?:(?P<ts>\\d{2,4}[-/]\\d{2}[-/]\\d{2,4}\\s+\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:\\s+[+-]\\d{4})?)\\s+)?[^\\n]*?\\b[A-Za-z][A-Za-z0-9_.-]*:\\[(?P<inner>[^\\]]+)\\]\\s*$')");
     cg.line("if _kvabe == null && contains(string!(_kvab.inner), \"=\") { _ats2 = get!(_kvab, [\"ts\"]); if is_string(_ats2) && string!(_ats2) != \"\" { _kv_extra.timestamp = string!(_ats2) }; _kv_work = string!(_kvab.inner) }");
     cg.line("_kvti, _kvtie = parse_regex(_kv_work, r'^[A-Za-z][A-Za-z0-9 _-]{2,48}:\\s+(?P<rest>[A-Za-z_][A-Za-z0-9_.-]*=.*)$')");
     cg.line("if _kvtie == null { _kv_work = string!(_kvti.rest) }");
     // Peel common trailing prose clauses from KV streams (e.g. Meraki `request: GET https://...`,
-    // `message: ...`, `pattern: allow all`) and normalize single-quoted KV values `key='val'`.
+    // `message: ...`, `pattern: allow all`), skipping matches that would split an open quoted value.
     cg.line("_kvrq, _kvrqe = parse_regex(_kv_work, r'^(?P<head>.+?)\\s+request:\\s+(?P<m>GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT)\\s+(?P<u>\\S+)\\s*$')");
-    cg.line("if _kvrqe == null { _kv_extra.http_method = string!(_kvrq.m); _kv_extra.url = string!(_kvrq.u); _kv_work = string!(_kvrq.head) }");
+    cg.line("if _kvrqe == null {");
+    cg.push_indent();
+    cg.line(r#"_rq_chk = replace(replace(string!(_kvrq.head), r'"(?:\\.|[^"\\])*"', ""), r'=\x27(?:\\\\|\\\x27|[^\x27])*\x27', "=")"#);
+    cg.line("if !contains(_rq_chk, \"=\\\"\") && !contains(_rq_chk, \"='\") { _kv_extra.http_method = string!(_kvrq.m); _kv_extra.url = string!(_kvrq.u); _kv_work = string!(_kvrq.head) }");
+    cg.pop_indent();
+    cg.line("}");
     cg.line("_kvms, _kvmse = parse_regex(_kv_work, r'^(?P<head>.+?)\\s+message:\\s+(?P<msg>.+)$')");
-    cg.line("if _kvmse == null && contains(string!(_kvms.head), \"=\") { _kv_extra.message = string!(_kvms.msg); _kv_work = string!(_kvms.head) }");
+    cg.line("if _kvmse == null && contains(string!(_kvms.head), \"=\") {");
+    cg.push_indent();
+    cg.line(r#"_ms_chk = replace(replace(string!(_kvms.head), r'"(?:\\.|[^"\\])*"', ""), r'=\x27(?:\\\\|\\\x27|[^\x27])*\x27', "=")"#);
+    cg.line("if !contains(_ms_chk, \"=\\\"\") && !contains(_ms_chk, \"='\") { _kv_extra.message = string!(_kvms.msg); _kv_work = string!(_kvms.head) }");
+    cg.pop_indent();
+    cg.line("}");
     cg.line("_kvpt, _kvpte = parse_regex(_kv_work, r'^(?P<head>.+?)\\s+pattern:\\s+(?P<pat>.+)$')");
-    cg.line("if _kvpte == null && contains(string!(_kvpt.head), \"=\") { _kv_extra.action_pattern = string!(_kvpt.pat); _kv_work = string!(_kvpt.head) }");
-    cg.line(r#"if contains(_kv_work, "='") { _kv_work = replace(_kv_work, r'=\x27([^\x27]*)\x27', "=\"$1\"") }"#);
-    cg.line("if contains(_kv_work, \"\\\\\") {");
+    cg.line("if _kvpte == null && contains(string!(_kvpt.head), \"=\") {");
     cg.push_indent();
-    cg.line("_kv_prot = replace(_kv_work, \"\\\\\\\"\", \"__NANO_ESC_Q__\")");
-    cg.line("_qparts = split(_kv_prot, \"\\\"\")");
-    cg.line("if length(_qparts) >= 3 {");
-    cg.push_indent();
-    cg.line("_qout = []");
-    cg.line("_in_q = false");
-    cg.line("for_each(_qparts) -> |_qi, _qp| {");
-    cg.push_indent();
-    cg.line("_qv = if _in_q { replace(_qp, \"\\\\\", \"\\\\\\\\\") } else { _qp }");
-    cg.line("_qout = push(_qout, _qv)");
-    cg.line("_in_q = !_in_q");
+    cg.line(r#"_pt_chk = replace(replace(string!(_kvpt.head), r'"(?:\\.|[^"\\])*"', ""), r'=\x27(?:\\\\|\\\x27|[^\x27])*\x27', "=")"#);
+    cg.line("if !contains(_pt_chk, \"=\\\"\") && !contains(_pt_chk, \"='\") { _kv_extra.action_pattern = string!(_kvpt.pat); _kv_work = string!(_kvpt.head) }");
     cg.pop_indent();
     cg.line("}");
-    cg.line("_kv_work = replace(join(_qout, \"\\\"\"), \"__NANO_ESC_Q__\", \"\\\\\\\"\")");
-    cg.pop_indent();
-    cg.line("}");
-    cg.pop_indent();
-    cg.line("}");
+    emit_kv_quote_and_delim_normalize(cg);
     cg.line("_parsed = {}; _err = null");
-    cg.line("_kv_pipe = !contains(_kv_work, \" | \") && contains(_kv_work, \"|\") && match(_kv_work, r'^[A-Za-z_][A-Za-z0-9_.-]*=[^|]*\\|[A-Za-z_][A-Za-z0-9_.-]*=')");
     cg.line("if _kv_pipe { _parsed, _err = parse_key_value(_kv_work, field_delimiter: \"|\") } else { _parsed, _err = parse_key_value(_kv_work) }");
     cg.line("_kv_clean = {}");
     cg.line("if _err == null {");
     cg.push_indent();
-    cg.line("_kv_comma = match(_kv_work, r'[A-Za-z0-9_.-]+=(?:\"[^\"]*\"|[^\\s,]+),\\s+[A-Za-z_][A-Za-z0-9_.-]*=')");
-    cg.line("_kv_semi = match(_kv_work, r'[A-Za-z0-9_.-]+=(?:\"[^\"]*\"|[^\\s;]+);\\s+[A-Za-z_][A-Za-z0-9_.-]*=')");
+    cg.line(r#"_kv_nq = if contains(_kv_work, "\"") { replace(_kv_work, r'"(?:\\.|[^"\\])*"', "\"\"") } else { _kv_work }"#);
+    cg.line("_kv_comma = match(_kv_nq, r'[A-Za-z0-9_.-]+=(?:\"[^\"]*\"|[^\\s,]+),\\s+[A-Za-z_][A-Za-z0-9_.-]*=')");
+    cg.line("_kv_semi = match(_kv_nq, r'[A-Za-z0-9_.-]+=(?:\"[^\"]*\"|[^\\s;]+);\\s+[A-Za-z_][A-Za-z0-9_.-]*=')");
     cg.line("for_each(_parsed) -> |_kk, _kv| {");
     cg.push_indent();
     cg.line("if is_string(_kv) {");
@@ -3069,10 +3062,189 @@ fn emit_lenient_kv_parse(cg: &mut Codegen<'_>, framing: &FramingSpec) {
     cg.pop_indent();
     cg.line("}");
     cg.line("if _kv_extra != {} { if is_string(get!(_kv_extra, [\"timestamp\"])) && contains(string!(_kv_extra.timestamp), \":\") && is_string(get!(_kv_clean, [\"timestamp\"])) && !contains(string!(_kv_clean.timestamp), \":\") { _kv_clean.timestamp = _kv_extra.timestamp }; _kv_clean = merge(_kv_extra, _kv_clean) }");
+    // Parse strictly allowlisted single-quoted nested-KV container payloads separately and merge
+    // UNDER `_kv_clean` (`merge(_np_clean, _kv_clean)`) so inner keys can ONLY backfill absent
+    // top-level keys and can NEVER overwrite or hijack top-level `src`/`dst`/`action`/`user`.
+    cg.line("if length(_kv_nested) > 0 {");
+    cg.push_indent();
+    cg.line("_kv_nstr = join(_kv_nested, \" \")");
+    cg.line("if contains(_kv_nstr, \"\\\\\") {");
+    cg.push_indent();
+    cg.line("_kvn_prot = replace(replace(_kv_nstr, \"\\\\\\\\\", \"__NANO_ESC_BS__\"), \"\\\\\\\"\", \"__NANO_ESC_Q__\")");
+    cg.line(r#"_kvn_prot = replace_with(_kvn_prot, r'"[^"]*"') -> |_nqm| { if contains(_nqm.string, "\\") { replace(_nqm.string, "\\", "\\\\") } else { _nqm.string } }"#);
+    cg.line("_kv_nstr = replace(replace(_kvn_prot, \"__NANO_ESC_Q__\", \"\\\\\\\"\"), \"__NANO_ESC_BS__\", \"\\\\\\\\\")");
+    cg.pop_indent();
+    cg.line("}");
+    cg.line("_np, _nerr = parse_key_value(_kv_nstr)");
+    cg.line("if _nerr == null {");
+    cg.push_indent();
+    cg.line("_np_clean = {}");
+    cg.line("for_each(_np) -> |_nk, _nv| {");
+    cg.push_indent();
+    cg.line("if is_string(_nv) {");
+    cg.push_indent();
+    cg.line("_nvs = string!(_nv)");
+    cg.line("if starts_with(_nvs, \"\\\"\") && ends_with(_nvs, \"\\\"\") && length(_nvs) >= 2 { _nvs = replace(replace(slice!(_nvs, 1, -1), \"\\\\\\\"\", \"\\\"\"), \"\\\\\\\\\", \"\\\\\") }");
+    cg.line("if starts_with(_nvs, \"<\") && ends_with(_nvs, \">\") && length(_nvs) >= 3 && !contains(_nvs, \" \") { _nvs = slice!(_nvs, 1, -1) }");
+    cg.line("_np_clean = set!(_np_clean, [_nk], _nvs)");
+    cg.pop_indent();
+    cg.line("} else if !is_boolean(_nv) {");
+    cg.push_indent();
+    cg.line("_np_clean = set!(_np_clean, [_nk], _nv)");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    cg.line("_kv_clean = merge(_np_clean, _kv_clean)");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
     cg.line("if length(keys(_kv_clean)) > 0 {");
     cg.push_indent();
     cg.line("p = _kv_clean");
     cg.line("parse_ok = true");
+    cg.pop_indent();
+    cg.line("}");
+}
+
+/// Normalize single-quoted KV values (strictly allowlisted container keys with genuine nested
+/// `key=val` payloads are extracted into `_kv_nested` so they never overwrite top-level keys,
+/// while all other single-quoted values have embedded quotes/backslashes safely escaped),
+/// bracketed values with spaces, double-quoted backslashes (O(n) single-pass), and trailing
+/// `,`/`;` delimiters after closing double quotes.
+fn emit_kv_quote_and_delim_normalize(cg: &mut Codegen<'_>) {
+    cg.line("_kv_pipe = !contains(_kv_work, \" | \") && contains(_kv_work, \"|\") && match(_kv_work, r'^[A-Za-z_][A-Za-z0-9_.-]*=[^|]*\\|[A-Za-z_][A-Za-z0-9_.-]*=')");
+    cg.line("_kv_nested = []");
+    // Generic single-quoted KV handler with STRICT container-key allowlist (prevents attacker-
+    // controlled fields like `ua`, `user`, `referer`, `url`, `cmd`, `note`, `cookie` from ever
+    // injecting or hijacking top-level security fields). Double-quoted values are skipped verbatim.
+    cg.line("if contains(_kv_work, \"='\") {");
+    cg.push_indent();
+    cg.line(r#"_kv_work = replace_with(_kv_work, r'(?P<dq>"(?:\\.|[^"\\])*")|(?P<pre>^|[\s,;|])(?P<k>[A-Za-z_][A-Za-z0-9_.-]*)=\x27(?P<v>(?:\\\\|\\\x27|[^\x27])*)\x27', count: 512) -> |_sqm| {"#);
+    cg.push_indent();
+    cg.line("if _sqm.dq != null {");
+    cg.push_indent();
+    cg.line("string!(_sqm.dq)");
+    cg.pop_indent();
+    cg.line("} else {");
+    cg.push_indent();
+    cg.line("_sqp = string!(_sqm.pre)");
+    cg.line("_sqk = string!(_sqm.k)");
+    cg.line("_sqv = string!(_sqm.v)");
+    cg.line("_sqt = strip_whitespace(_sqv)");
+    cg.line("_sqkl = downcase(_sqk)");
+    cg.line("_sq_unwrap = false");
+    cg.line("if !_kv_pipe && contains(_sqt, \"=\") && includes([\"msg\", \"message\", \"payload\", \"data\", \"detail\", \"details\", \"body\", \"audit\", \"event_data\", \"extra\", \"raw\", \"log\", \"text\", \"meta\", \"attrs\"], _sqkl) {");
+    cg.push_indent();
+    cg.line(r#"if match(_sqt, r'^[A-Za-z_][A-Za-z0-9_.-]{0,47}=(?:"(?:\\.|[^"\\])*"|[^=\s"\x27,;](?:[^\s"\x27]*[^\s"\x27,;])?)(?:\s+[A-Za-z_][A-Za-z0-9_.-]{0,47}=(?:"(?:\\.|[^"\\])*"|[^=\s"\x27,;](?:[^\s"\x27]*[^\s"\x27,;])?))+$') {"#);
+    cg.push_indent();
+    cg.line("_sq_unwrap = true");
+    cg.pop_indent();
+    cg.line(r#"} else if match(_sqt, r'^[A-Za-z_][A-Za-z0-9_.-]{0,47}=(?:"(?:\\.|[^"\\])*"|[^=\s"\x27,;&](?:[^\s"\x27=&]*[^\s"\x27,;&=])?)$') {"#);
+    cg.push_indent();
+    cg.line("_sq_unwrap = true");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    cg.line("if _sq_unwrap {");
+    cg.push_indent();
+    cg.line("_squ = _sqt");
+    cg.line("if contains(_squ, \"\\\\'\") {");
+    cg.push_indent();
+    cg.line("_squ = replace(_squ, \"\\\\\\\\\", \"__NANO_SQ_BS__\")");
+    cg.line("_squ = replace(_squ, \"\\\\'\", \"'\")");
+    cg.line("_squ = replace(_squ, \"__NANO_SQ_BS__\", \"\\\\\\\\\")");
+    cg.pop_indent();
+    cg.line("}");
+    cg.line("_kv_nested = push(_kv_nested, _squ)");
+    cg.line("_sqp");
+    cg.pop_indent();
+    cg.line("} else if !contains(_sqv, \"\\\\\") {");
+    cg.push_indent();
+    cg.line("_sqe = if contains(_sqv, \"\\\"\") { replace(_sqv, \"\\\"\", \"\\\\\\\"\") } else { _sqv }");
+    cg.line("_sqp + _sqk + \"=\\\"\" + _sqe + \"\\\"\"");
+    cg.pop_indent();
+    cg.line("} else {");
+    cg.push_indent();
+    cg.line("_sqe = replace(_sqv, \"\\\\\\\\\", \"__NANO_SQ_BS__\")");
+    cg.line("_sqe = replace(_sqe, \"\\\\'\", \"'\")");
+    cg.line("_sqe = replace(_sqe, \"\\\\\\\"\", \"__NANO_SQ_EQ__\")");
+    cg.line("_sqe = replace(_sqe, \"\\\\\", \"\\\\\\\\\")");
+    cg.line("_sqe = replace(_sqe, \"\\\"\", \"\\\\\\\"\")");
+    cg.line("_sqe = replace(_sqe, \"__NANO_SQ_EQ__\", \"\\\\\\\"\")");
+    cg.line("_sqe = replace(_sqe, \"__NANO_SQ_BS__\", \"\\\\\\\\\")");
+    cg.line("_sqp + _sqk + \"=\\\"\" + _sqe + \"\\\"\"");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    // Quote bracketed KV values containing spaces (e.g. `tags=["web", "prod"]`, `time=[22/Dec/2026:10:15:30 +0000]`)
+    // without touching IPv6 `[addr]:port` or double-quoted strings.
+    cg.line("if !_kv_pipe && contains(_kv_work, \"=[\") {");
+    cg.push_indent();
+    cg.line(r#"_kv_work = replace_with(_kv_work, r'(?P<dq>="(?:\\.|[^"\\])*")|(?P<pre>^|[\s,;|])(?P<k>[A-Za-z_][A-Za-z0-9_.-]*)=\[(?P<bv>[^\[\]]*\s[^\[\]]*)\]', count: 512) -> |_brm| {"#);
+    cg.push_indent();
+    cg.line("if _brm.dq != null {");
+    cg.push_indent();
+    cg.line("string!(_brm.dq)");
+    cg.pop_indent();
+    cg.line("} else {");
+    cg.push_indent();
+    cg.line("_brp = string!(_brm.pre)");
+    cg.line("_brk = string!(_brm.k)");
+    cg.line("_brv = string!(_brm.bv)");
+    cg.line("if !contains(_brv, \"\\\\\") {");
+    cg.push_indent();
+    cg.line("_bre = if contains(_brv, \"\\\"\") { replace(_brv, \"\\\"\", \"\\\\\\\"\") } else { _brv }");
+    cg.line("_brp + _brk + \"=\\\"[\" + _bre + \"]\\\"\"");
+    cg.pop_indent();
+    cg.line("} else {");
+    cg.push_indent();
+    cg.line("_bre = replace(_brv, \"\\\\\\\\\", \"__NANO_BR_BS__\")");
+    cg.line("_bre = replace(_bre, \"\\\\\\\"\", \"__NANO_BR_EQ__\")");
+    cg.line("_bre = replace(_bre, \"\\\\\", \"\\\\\\\\\")");
+    cg.line("_bre = replace(_bre, \"\\\"\", \"\\\\\\\"\")");
+    cg.line("_bre = replace(_bre, \"__NANO_BR_EQ__\", \"\\\\\\\"\")");
+    cg.line("_bre = replace(_bre, \"__NANO_BR_BS__\", \"\\\\\\\\\")");
+    cg.line("_brp + _brk + \"=\\\"[\" + _bre + \"]\\\"\"");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    cg.pop_indent();
+    cg.line("}");
+    // Protect already-escaped `\\` before `\"` so a trailing escaped backslash (`"C:\\dir\\"`)
+    // never masquerades as an escaped closing quote and lone `\` inside `"..."` is doubled in
+    // strictly O(n) single-pass linear time (never quadratic `for_each` + `push` cloning).
+    cg.line("if contains(_kv_work, \"\\\\\") {");
+    cg.push_indent();
+    cg.line("_kv_prot = replace(_kv_work, \"\\\\\\\\\", \"__NANO_ESC_BS__\")");
+    cg.line("_kv_prot = replace(_kv_prot, \"\\\\\\\"\", \"__NANO_ESC_Q__\")");
+    cg.line("if contains(_kv_prot, \"\\\"\") && contains(_kv_prot, \"\\\\\") {");
+    cg.push_indent();
+    cg.line(r#"_kv_prot = replace_with(_kv_prot, r'"[^"]*"') -> |_qm| { if contains(_qm.string, "\\") { replace(_qm.string, "\\", "\\\\") } else { _qm.string } }"#);
+    cg.pop_indent();
+    cg.line("}");
+    cg.line("_kv_work = replace(replace(_kv_prot, \"__NANO_ESC_Q__\", \"\\\\\\\"\"), \"__NANO_ESC_BS__\", \"\\\\\\\\\")");
+    cg.pop_indent();
+    cg.line("}");
+    // Strip `,` / `;` separators immediately following a double-quoted value before the next `key=`
+    // so `parse_key_value` (space-delimited) keeps quoted values with embedded spaces intact.
+    cg.line("if !_kv_pipe && (contains(_kv_work, \"\\\",\") || contains(_kv_work, \"\\\";\")) {");
+    cg.push_indent();
+    cg.line(r#"_kv_work = replace_with(_kv_work, r'(?P<dq>"(?:\\.|[^"\\])*")(?:(?P<sep>[,;])(?P<next>\s*[A-Za-z_][A-Za-z0-9_.-]*=))?', count: 512) -> |_qm| {"#);
+    cg.push_indent();
+    cg.line("if _qm.sep != null { string!(_qm.dq) + \" \" + strip_whitespace(string!(_qm.next)) } else { _qm.string }");
+    cg.pop_indent();
+    cg.line("}");
     cg.pop_indent();
     cg.line("}");
 }
@@ -5107,6 +5279,7 @@ fn emit_branch(
     // 1. Time (reuse program-level hoisted `time_ms` whenever identical across branches,
     // or when a non-Base branch omitted `time` in a partial-timestamp shard while the feed
     // has a canonical hoisted timestamp).
+    let has_syslog_prefix = ir.framing.envelope == EnvelopeKind::SyslogPrefix;
     if hoisted_time.is_some()
         && (branch.time.as_ref() == hoisted_time
             || (branch.time.is_none() && branch.class_uid != 0))
@@ -5115,29 +5288,16 @@ fn emit_branch(
     } else {
         cg.line("time_ms = 0");
         if let Some(time_op) = &branch.time {
-            cg.emit_event_time_ms("time_ms", time_op);
-        } else if ir.framing.envelope == EnvelopeKind::SyslogPrefix {
+            cg.emit_event_time_ms("time_ms", time_op, has_syslog_prefix);
+        } else if has_syslog_prefix {
             let syslog_ts_op = TransformOp::ParseTimestamp {
                 input: Box::new(TransformOp::Path {
                     segments: vec!["_syslog_ts".to_string()],
                 }),
                 format_hint: None,
             };
-            cg.emit_event_time_ms("time_ms", &syslog_ts_op);
+            cg.emit_event_time_ms("time_ms", &syslog_ts_op, false);
         }
-    }
-    if ir.framing.envelope == EnvelopeKind::SyslogPrefix && branch.time.is_some() {
-        cg.line("if time_ms <= 0 && get!(p, [\"_syslog_ts\"]) != null {");
-        cg.push_indent();
-        let syslog_ts_op = TransformOp::ParseTimestamp {
-            input: Box::new(TransformOp::Path {
-                segments: vec!["_syslog_ts".to_string()],
-            }),
-            format_hint: None,
-        };
-        cg.emit_event_time_ms("time_ms", &syslog_ts_op);
-        cg.pop_indent();
-        cg.line("}");
     }
 
     // 2. Activity & type_uid
@@ -5281,7 +5441,7 @@ fn emit_branch(
                 for b in bindings {
                     if top_key == "time" && branch.time.is_none() {
                         cg.line("_bt_ms = 0");
-                        cg.emit_event_time_ms("_bt_ms", &b.transform);
+                        cg.emit_event_time_ms("_bt_ms", &b.transform, false);
                         cg.line("if _bt_ms > 0 { .time = _bt_ms }");
                         continue;
                     }
@@ -5932,7 +6092,11 @@ fn compile_ir_to_vrl_inner(
     };
     if let Some(ref ht) = hoisted_time {
         cg.line("_hoisted_time_ms = 0");
-        cg.emit_event_time_ms("_hoisted_time_ms", ht);
+        cg.emit_event_time_ms(
+            "_hoisted_time_ms",
+            ht,
+            ir.framing.envelope == EnvelopeKind::SyslogPrefix,
+        );
     }
 
     let has_disc = ir.router.discriminator_path.is_some();

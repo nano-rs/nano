@@ -71,12 +71,16 @@ it('renders every feed row with state, revision, formatted records and a compact
   expect(getByTestId('platform-feed-threatfox').textContent).toContain('169');
   const meta = getByTestId('platform-feeds-meta').textContent!;
   expect(meta).toMatch(/nano open feed/);
-  expect(meta).toMatch(/seq 1793728874855/);
+  expect(meta).toMatch(/installed /);
   expect(meta).toMatch(/checked .* · current/);
-  // Hash is truncated inline; the full value is in its tooltip.
-  const hash = getByTestId('platform-feeds-hash');
-  expect(hash.textContent).toBe('ab'.repeat(6));
-  expect(tooltipText(hash)).toContain('ab'.repeat(32));
+  // UI-031: raw sequence number and hash are tucked inside the Details popover, not dumped inline.
+  expect(meta).not.toMatch(/seq 1793728874855/);
+  expect(meta).not.toContain('ab'.repeat(6));
+  expect(screen.queryByTestId('platform-feeds-details')).toBeNull();
+  fireEvent.click(getByTestId('platform-feeds-details-trigger'));
+  const details = getByTestId('platform-feeds-details');
+  expect(within(details).getByTestId('platform-feeds-sequence').textContent).toBe('1793728874855');
+  expect(within(details).getByTestId('platform-feeds-hash').textContent).toBe('ab'.repeat(32));
   // No attribution or explanatory paragraph is dumped inline.
   expect(getByTestId('platform-feeds-card').textContent).not.toMatch(/Creative Commons|stops stamping/);
 });

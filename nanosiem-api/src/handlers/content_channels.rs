@@ -287,6 +287,10 @@ impl ContentApplier for AppContentApplier {
         if tree_changed && matches!(channel.kind, Kind::Parsers | Kind::Rules) {
             crate::state::schedulers::reconcile_first_party_catalogs(&self.state).await;
         }
+        #[cfg(feature = "enterprise")]
+        if tree_changed && channel.kind == Kind::Playbooks {
+            nanosiem_enterprise::handlers::content_follow::reconcile_playbook_catalog(&self.state).await;
+        }
         let marked = self.rows.apply(channel, verified, tree_changed).await?;
         if !tree_changed {
             return Ok(marked);
@@ -307,6 +311,49 @@ pub(crate) fn consumer(state: &AppState) -> ContentConsumer {
         ),
         Arc::new(AppContentApplier::new(state.clone())),
     )
+}
+
+/// Best-effort refresh of the installed content-channel snapshot for a
+/// first-party repository (e.g. `nano-rs/playbooks` → `playbooks.main`) before
+/// a manual repository sync runs.
+///
+/// Ensures syncing the official repository immediately pulls the latest signed
+/// bundle from `app.nano.rs` instead of failing with `NotInstalled` when the
+/// background consumer has not run yet. If another check already holds the
+/// install lease or online updates are disabled, returns the matched channel
+/// so the caller still reads whatever snapshot is already installed.
+#[cfg(feature = "enterprise")]
+pub(crate) async fn refresh_channel_for_repo_url(
+    state: &AppState,
+    url: &str,
+    branch: &str,
+) -> Option<&'static Channel> {
+    let (owner, repo_name) = nanosiem_core::schema::github_owner_repo(url)?;
+    let ch = channels::for_repo(&owner, &repo_name, branch)?;
+    match consumer(state).refresh_channel_snapshot(ch.id).await {
+        Ok(outcome) => {
+            tracing::info!(channel = ch.id, ?outcome, "Refreshed content channel snapshot for repository sync");
+        }
+        Err(ChannelError::Busy | ChannelError::Disabled) => {
+            tracing::debug!(channel = ch.id, "Content channel refresh skipped (busy or disabled); using installed snapshot");
+        }
+        Err(error) => {
+            tracing::warn!(channel = ch.id, %error, "Content channel refresh failed; falling back to installed snapshot if present");
+        }
+    }
+    Some(ch)
+}
+
+/// Record that a channel snapshot refreshed via [`refresh_channel_for_repo_url`]
+/// has been applied by the repository sync that followed it.
+#[cfg(feature = "enterprise")]
+pub(crate) async fn record_repo_sync_applied(state: &AppState, channel: &Channel) {
+    if let Err(error) = ContentStore::new(state.pool.clone())
+        .record_apply(channel.id, Ok("synced and delivered via repository sync"))
+        .await
+    {
+        tracing::warn!(channel = channel.id, %error, "Could not record content channel apply timestamp");
+    }
 }
 
 fn channel_error(error: ChannelError) -> ApiError {

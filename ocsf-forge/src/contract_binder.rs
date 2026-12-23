@@ -1364,6 +1364,56 @@ pub(crate) fn bind_remaining_from_ocsf_contract(
     }
 
     // =========================================================================
+    // TIER A10: General Security-Telemetry Key-Stemming & Abbreviation Binder
+    // with Strict Value-Shape Disambiguation (zero vendor hardcoding)
+    // =========================================================================
+    let has_w3c_client = cluster_has_w3c_client_fields(&cluster.fields);
+    let has_local_ep = cluster_has_local_endpoint_fields(&cluster.fields);
+    let mut stemmed_entries: Vec<(u8, u8, CanonicalStemmedKey, &FieldShapeProfile)> = Vec::new();
+    for &f in &sorted_fields {
+        if f.non_empty_count == 0
+            || is_sentinel_only(f)
+            || f.path_segments
+                .first()
+                .is_some_and(|s| s.eq_ignore_ascii_case("_envelope"))
+            || f.path_segments.iter().any(|s| s == "*")
+        {
+            continue;
+        }
+        let key_lc = f.path.to_ascii_lowercase();
+        if claimed_sources.contains(&key_lc) {
+            continue;
+        }
+        let stemmed = canonicalize_telemetry_key(f, has_w3c_client, has_local_ep);
+        if stemmed.concept_without_dir.is_empty() && stemmed.expanded_tokens.is_empty() {
+            continue;
+        }
+        let (pass_prio, sub_prio) = stemmed_pass_priority(&stemmed, class_uid);
+        stemmed_entries.push((pass_prio, sub_prio, stemmed, f));
+    }
+    stemmed_entries.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.3.path_segments.len().cmp(&b.3.path_segments.len()))
+            .then_with(|| b.3.non_empty_count.cmp(&a.3.non_empty_count))
+            .then_with(|| a.3.path.cmp(&b.3.path))
+    });
+    for (_, _, stemmed, f) in stemmed_entries {
+        bind_stemmed_field_candidate(
+            contract,
+            class_uid,
+            &stemmed,
+            f,
+            branch,
+            &leaf_by_path,
+            &existing_targets,
+            &source_consumers,
+            &mut candidates,
+            &mut claimed_sources,
+        );
+    }
+
+    // =========================================================================
     // TIER B: Generic Full-Schema Contract-Driven Direct-Match (All ~1,000+ Leaves)
     // =========================================================================
     let mut tier_b_scored: Vec<(f64, &str, &FieldShapeProfile)> = Vec::new();
@@ -1494,6 +1544,24 @@ pub(crate) fn bind_remaining_from_ocsf_contract(
         }
         try_insert(target_path, f, &mut candidates, &mut claimed_sources);
     }
+
+    // =========================================================================
+    // TIER C: Value-Shape Fallback Binder (unmapped IP, embedded structured IP,
+    //         email, MAC, cryptographic hash, timestamp — strictly shape-verified)
+    // =========================================================================
+    bind_value_shape_fallbacks(
+        contract,
+        class_uid,
+        &sorted_fields,
+        has_w3c_client,
+        has_local_ep,
+        branch,
+        &leaf_by_path,
+        &existing_targets,
+        &source_consumers,
+        &mut candidates,
+        &mut claimed_sources,
+    );
 
     if candidates.is_empty() {
         return;
@@ -2472,7 +2540,8 @@ fn cross_standard_shape_compatible(
         return false;
     }
     if leaf.info.is_ip {
-        return f.ip_ratio >= 0.5;
+        return has_valid_ip_value(f)
+            && !looks_like_version_or_mask_key(&collect_field_raw_tokens(f));
     }
     if leaf.info.is_hostname {
         if !is_hostname_guard_compatible(f) {
@@ -2512,7 +2581,7 @@ fn cross_standard_shape_compatible(
         return f.http_status_ratio >= 0.5 && f.int_ratio >= 0.5;
     }
     if target_path == "http_request.http_method" {
-        return f.http_method_ratio >= 0.5;
+        return is_http_method_shaped(f);
     }
     if target_path == "http_request.url.path" {
         return f.ip_ratio < 0.5
@@ -3181,8 +3250,26 @@ fn coerce_for_leaf(
     if leaf.path == "http_response.code" && f.http_status_ratio < 0.5 {
         return None;
     }
-    if leaf.path == "http_request.http_method" && f.http_method_ratio < 0.5 {
-        return None;
+    if leaf.path == "http_request.http_method" {
+        if !is_http_method_shaped(f) {
+            return None;
+        }
+        let scalar_op = if f.is_array && !leaf.info.is_array {
+            if let TransformOp::Path { mut segments } = base_op {
+                segments.push("0".to_string());
+                TransformOp::Path { segments }
+            } else {
+                return None;
+            }
+        } else {
+            base_op
+        };
+        return Some((
+            TransformOp::Uppercase {
+                input: Box::new(scalar_op),
+            },
+            None,
+        ));
     }
 
     // If source is an array and target is scalar, avoid emitting raw array into scalar field.
@@ -3198,7 +3285,10 @@ fn coerce_for_leaf(
     };
 
     if leaf.info.is_ip {
-        if f.ip_ratio > 0.0 {
+        if looks_like_version_or_mask_key(&collect_field_raw_tokens(f)) {
+            return None;
+        }
+        if f.ip_ratio > 0.0 || has_bare_ip_sample(f) {
             return Some((
                 TransformOp::IpGuard {
                     input: Box::new(scalar_op),
@@ -3206,7 +3296,7 @@ fn coerce_for_leaf(
                 None,
             ));
         }
-        if f.ip_port_ratio > 0.0 {
+        if f.ip_port_ratio > 0.0 || has_ip_port_sample(f) {
             return Some((
                 TransformOp::IpGuard {
                     input: Box::new(TransformOp::SplitHostPort {
@@ -3958,6 +4048,2387 @@ fn looks_like_mac(s: &str) -> bool {
         && parts
             .iter()
             .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+// =============================================================================
+// General Security-Telemetry Key Stemmer, Abbreviation Expander & Value-Shape
+// Disambiguator (shared by Layer-1 `deterministic_synth` and Layer-2 Tier A10/C)
+// =============================================================================
+
+/// Directional role extracted from key prefixes or enclosing path segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyDirection {
+    None,
+    Src,
+    Dst,
+    Device,
+    Parent,
+    /// W3C client-to-server (`cs_*`): request / outbound / source context.
+    ClientToServer,
+    /// W3C server-to-client (`sc_*`): response / inbound / server context.
+    ServerToClient,
+}
+
+/// Canonicalized & abbreviation-expanded representation of a raw telemetry field key.
+#[derive(Debug, Clone)]
+pub(crate) struct CanonicalStemmedKey {
+    /// Original lowercased tokens across all path segments (after XML `@Name=` unwrap).
+    pub raw_tokens: Vec<String>,
+    /// Expanded semantic tokens across the leaf (noise stripped, abbreviations expanded).
+    pub expanded_tokens: Vec<String>,
+    /// Expanded parent segment tokens (noise stripped, abbreviations expanded).
+    pub parent_tokens: Vec<String>,
+    /// Preserved directional prefix (`src`/`dst`/`device`/`parent`/`cs`/`sc`).
+    pub direction: KeyDirection,
+    /// Canonical concept string without direction prefix (e.g. `src_adr` -> `"ip"`,
+    /// `x_acct_nm` -> `"account_name"`, `cs_uri_qry` -> `"url_query"`).
+    pub concept_without_dir: String,
+}
+
+/// Collect raw lowercased identifier tokens across all segments of `f` (unwrapping XML `@Name=`).
+fn collect_field_raw_tokens(f: &FieldShapeProfile) -> Vec<String> {
+    let mut out = Vec::new();
+    for seg in &f.path_segments {
+        if let Some(attr) = unwrap_xml_name_segment(seg) {
+            out.extend(split_ident_tokens(&canonical_snake_ident(attr)));
+        } else if seg != "text" {
+            out.extend(split_ident_tokens(&canonical_snake_ident(seg)));
+        }
+    }
+    if out.is_empty() {
+        out.extend(split_ident_tokens(&canonical_snake_ident(&f.leaf_name)));
+    }
+    out
+}
+
+fn unwrap_xml_name_segment(seg: &str) -> Option<&str> {
+    let start = seg.find("[@Name=").or_else(|| seg.find("[@name="))?;
+    let after = &seg[start + 7..];
+    let end = after.find(']')?;
+    Some(&after[..end])
+}
+
+/// True when the cluster contains W3C ELFF client-prefixed fields (`c_ip`, `c_port`, `cs_*`)
+/// WITHOUT explicit `d_*`/`dst_*` destination endpoint fields — indicating that bare `s_*` means
+/// server (`dst`) rather than source (`src`).
+pub(crate) fn cluster_has_w3c_client_fields(fields: &BTreeMap<String, FieldShapeProfile>) -> bool {
+    let has_explicit_dst = fields.values().any(|f| {
+        let toks = split_ident_tokens(&canonical_snake_ident(&f.leaf_name));
+        toks.len() >= 2
+            && matches!(toks[0].as_str(), "d" | "dst" | "dest" | "destination")
+            && matches!(
+                toks[1].as_str(),
+                "ip" | "adr" | "addr" | "ipaddr" | "ip4" | "ipv4" | "ip6" | "ipv6"
+                    | "port" | "prt" | "pt" | "host" | "hst" | "hostname"
+            )
+    });
+    if has_explicit_dst {
+        return false;
+    }
+    fields.values().any(|f| {
+        let norm = normalize_cross_standard_key(&f.leaf_name);
+        matches!(norm.as_str(), "c_ip" | "c_port" | "c_dns")
+            || norm.starts_with("cs_")
+            || norm.starts_with("sc_")
+    })
+}
+
+/// True when the cluster explicitly carries a `src_*`/`source_*` field without an explicit
+/// `dst_*`/`dest_*` field, disambiguating `remote_*` as destination only in outbound-src feeds.
+/// By default (including `remote_*` + `local_*` pairs), `remote_*` maps to `src_endpoint` and
+/// `local_*` maps to `dst_endpoint`, aligned with `prose_inducer.rs`.
+pub(crate) fn cluster_has_local_endpoint_fields(
+    fields: &BTreeMap<String, FieldShapeProfile>,
+) -> bool {
+    let mut has_explicit_src = false;
+    let mut has_explicit_dst = false;
+    for f in fields.values() {
+        let toks = split_ident_tokens(&canonical_snake_ident(&f.leaf_name));
+        if let Some(first) = toks.first().map(String::as_str) {
+            if matches!(first, "src" | "source" | "client" | "clt" | "orig" | "origin") {
+                has_explicit_src = true;
+            } else if matches!(first, "dst" | "dest" | "destination" | "target" | "tgt" | "server" | "srv" | "local" | "lcl") {
+                has_explicit_dst = true;
+            }
+        }
+    }
+    has_explicit_src && !has_explicit_dst
+}
+
+/// True when the field key refers to a network infrastructure / non-endpoint IP address
+/// (`gateway`, `nameserver`, `dns`, `ntp`, `dhcp`, `lease`, `assigned`, `pool`, `relay`, `vip`,
+/// `next_hop`, `router`, `proxy_ip`, `lb_ip`, `nat_*`, `subnet`, `broadcast`, etc.) that must
+/// NEVER be blindly bound as `src_endpoint.ip` or `dst_endpoint.ip` by Tier C value-shape fallback.
+pub(crate) fn looks_like_non_endpoint_infra_ip_key(tokens: &[String]) -> bool {
+    let joined = tokens.join("_");
+    if matches!(
+        joined.as_str(),
+        "proxy_ip" | "lb_ip" | "next_hop" | "dns_server" | "ntp_server" | "dhcp_server"
+    ) || joined.starts_with("nat_")
+        || joined.ends_with("_nat")
+        || joined.contains("_nat_")
+    {
+        return true;
+    }
+    tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "gateway"
+                | "gw"
+                | "nameserver"
+                | "dns"
+                | "ntp"
+                | "subnet"
+                | "netmask"
+                | "mask"
+                | "broadcast"
+                | "vip"
+                | "nexthop"
+                | "router"
+                | "dhcp"
+                | "lease"
+                | "assigned"
+                | "pool"
+                | "relay"
+                | "nat"
+                | "snat"
+                | "dnat"
+                | "cidr"
+                | "resolver"
+                | "backup"
+                | "proxy"
+                | "standby"
+                | "failover"
+                | "replica"
+                | "mirror"
+                | "upstream"
+                | "backend"
+        )
+    })
+}
+
+/// True when a neutral (undirected) key carries genuine endpoint/host/IP semantics eligible for
+/// Tier C1 fallback binding (rejecting arbitrary unlabelled infrastructure/metadata keys).
+fn has_endpoint_ip_key_semantics(tokens: &[String]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "ip" | "ipaddr"
+                | "ipaddress"
+                | "ipv4"
+                | "ipv6"
+                | "addr"
+                | "address"
+                | "adr"
+                | "host"
+                | "hostname"
+                | "rhost"
+                | "lhost"
+                | "endpoint"
+                | "ep"
+                | "client"
+                | "server"
+                | "peer"
+                | "caller"
+                | "origin"
+                | "orig"
+                | "remote"
+                | "local"
+                | "src"
+                | "source"
+                | "dst"
+                | "dest"
+                | "destination"
+                | "target"
+                | "device"
+                | "sensor"
+                | "agent"
+                | "node"
+                | "machine"
+                | "workstation"
+                | "actor"
+        )
+    })
+}
+
+/// True when a `sid` field carries purely numeric IDS/signature IDs (e.g. Suricata/Snort
+/// `"sid": 2010935`) rather than Windows SIDs (`S-1-5-...`) or alphanumeric session tokens.
+fn is_numeric_ids_sid(f: &FieldShapeProfile) -> bool {
+    let leaf = f.leaf_name.to_ascii_lowercase();
+    let is_sid_leaf = leaf == "sid"
+        || leaf.ends_with("_sid")
+        || leaf.ends_with(".sid");
+    is_sid_leaf && f.int_ratio >= 0.5
+}
+
+/// True when the field key refers to a software version, build number, OID, or netmask —
+/// preventing dotted-quad version strings (e.g. `AppVersion = "198.51.100.172"`) from ever
+/// binding to an OCSF `.ip` attribute.
+pub(crate) fn looks_like_version_or_mask_key(tokens: &[String]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "version"
+                | "ver"
+                | "vers"
+                | "build"
+                | "release"
+                | "oid"
+                | "netmask"
+                | "mask"
+                | "subnetmask"
+                | "schema"
+        )
+    })
+}
+
+/// True when the field carries a valid IPv4, IPv6, IPv4-mapped IPv6 (`::ffff:x.x.x.x`),
+/// or `ip:port` address on at least half of non-empty samples (or positive `ip_ratio`/`ip_port_ratio`).
+pub(crate) fn has_valid_ip_value(f: &FieldShapeProfile) -> bool {
+    if f.non_empty_count == 0 || is_sentinel_only(f) {
+        return false;
+    }
+    if f.ip_ratio >= 0.5 || f.ip_port_ratio >= 0.5 {
+        return true;
+    }
+    let mut non_empty = 0usize;
+    let mut ip_hits = 0usize;
+    for v in &f.sample_values {
+        let t = v.trim();
+        if t.is_empty() || t == "-" {
+            continue;
+        }
+        non_empty += 1;
+        if parse_ip_or_ip_port(t).is_some() {
+            ip_hits += 1;
+        }
+    }
+    non_empty > 0 && ip_hits * 2 >= non_empty
+}
+
+fn has_bare_ip_sample(f: &FieldShapeProfile) -> bool {
+    f.sample_values.iter().any(|v| {
+        let t = v.trim().trim_matches(|c| matches!(c, '<' | '>' | '[' | ']' | ',' | ';'));
+        t.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| !ip.is_unspecified())
+    })
+}
+
+fn has_ip_port_sample(f: &FieldShapeProfile) -> bool {
+    f.sample_values.iter().any(|v| {
+        let t = v.trim();
+        parse_ip_port_host(t).is_some()
+    })
+}
+
+fn parse_ip_port_host(t: &str) -> Option<std::net::IpAddr> {
+    if let Some(rest) = t.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:")?;
+        if port.parse::<u16>().is_ok() {
+            let ip = host.parse::<std::net::IpAddr>().ok()?;
+            return (!ip.is_unspecified()).then_some(ip);
+        }
+        return None;
+    }
+    let (host, port) = t.rsplit_once(':')?;
+    if !port.is_empty() && port.parse::<u16>().is_ok() {
+        let ip = host.parse::<std::net::IpAddr>().ok()?;
+        return (!ip.is_unspecified()).then_some(ip);
+    }
+    None
+}
+
+fn parse_ip_or_ip_port(t: &str) -> Option<std::net::IpAddr> {
+    let clean = t.trim().trim_matches(|c| matches!(c, '<' | '>' | '[' | ']' | ',' | ';'));
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return (!ip.is_unspecified()).then_some(ip);
+    }
+    parse_ip_port_host(t.trim())
+}
+
+/// True when the field holds integer port numbers in `1..=65535`.
+pub(crate) fn is_valid_port_value(f: &FieldShapeProfile) -> bool {
+    if f.non_empty_count == 0 || f.is_array || is_sentinel_only(f) {
+        return false;
+    }
+    if f.int_ratio < 0.5 {
+        return false;
+    }
+    let mut non_empty = 0usize;
+    let mut valid_ports = 0usize;
+    let mut has_positive = false;
+    for v in &f.sample_values {
+        let t = v.trim();
+        if t.is_empty() || t == "-" {
+            continue;
+        }
+        non_empty += 1;
+        if let Ok(n) = t.parse::<u32>() {
+            if n <= 65535 {
+                valid_ports += 1;
+                if n >= 1 {
+                    has_positive = true;
+                }
+            }
+        }
+    }
+    has_positive && non_empty > 0 && valid_ports * 2 >= non_empty && (f.port_ratio >= 0.5 || valid_ports == non_empty)
+}
+
+/// True when the field carries standard HTTP/1.x, HTTP/2 (`PRI`), WebDAV (`PROPFIND`, `MKCOL`,
+/// `PROPPATCH`, `COPY`, `MOVE`, `LOCK`, `UNLOCK`, `REPORT`), or cache/scanner verbs (`PURGE`,
+/// `SEARCH`, `MERGE`, `NOTIFY`, `SUBSCRIBE`, `M-SEARCH`).
+pub(crate) fn is_http_method_shaped(f: &FieldShapeProfile) -> bool {
+    if f.non_empty_count == 0 || f.is_array || is_sentinel_only(f) {
+        return false;
+    }
+    if f.http_method_ratio >= 0.5 {
+        return true;
+    }
+    let mut non_empty = 0usize;
+    let mut hits = 0usize;
+    for v in &f.sample_values {
+        let t = v.trim();
+        if t.is_empty() || t == "-" {
+            continue;
+        }
+        non_empty += 1;
+        if matches!(
+            t.to_ascii_uppercase().as_str(),
+            "GET"
+                | "POST"
+                | "PUT"
+                | "DELETE"
+                | "HEAD"
+                | "OPTIONS"
+                | "PATCH"
+                | "CONNECT"
+                | "TRACE"
+                | "PROPFIND"
+                | "PROPPATCH"
+                | "MKCOL"
+                | "COPY"
+                | "MOVE"
+                | "LOCK"
+                | "UNLOCK"
+                | "REPORT"
+                | "PRI"
+                | "PURGE"
+                | "SEARCH"
+                | "MERGE"
+                | "NOTIFY"
+                | "SUBSCRIBE"
+                | "UNSUBSCRIBE"
+                | "CHECKOUT"
+                | "M-SEARCH"
+        ) {
+            hits += 1;
+        }
+    }
+    non_empty > 0 && hits * 2 >= non_empty
+}
+
+/// True when the field has a valid non-epoch-zero timestamp value shape.
+pub(crate) fn is_valid_timestamp_shaped(f: &FieldShapeProfile) -> bool {
+    if f.non_empty_count == 0 || f.is_array || is_sentinel_only(f) {
+        return false;
+    }
+    let ratio = f.rfc3339_ratio
+        + f.utc_space_ts_ratio
+        + f.epoch_ms_ratio
+        + f.epoch_sec_ratio
+        + f.epoch_ns_ratio;
+    if ratio < 0.5 {
+        return false;
+    }
+    let epoch_zero_only = !f.sample_values.is_empty()
+        && f.sample_values.iter().all(|s| {
+            let t = s.trim();
+            t.is_empty()
+                || t == "0"
+                || t.starts_with("1/1/1970")
+                || t.starts_with("01/01/1970")
+                || t.starts_with("1970-01-01")
+                || t.parse::<f64>()
+                    .is_ok_and(|n| !n.is_finite() || n <= 1_000_000_000.0)
+        });
+    !epoch_zero_only
+}
+
+/// Detect cryptographic hash algorithm strictly from empirical hex length (32/40/64/128) or
+/// `kv_hash_ratio`. Requires hex-alpha diversity when `explicit_hash_key` is false so decimal IDs
+/// never false-positive.
+pub(crate) fn detect_hex_hash_algo(
+    f: &FieldShapeProfile,
+    explicit_hash_key: bool,
+) -> Option<HashAlgo> {
+    if f.non_empty_count == 0 || f.is_array || is_sentinel_only(f) {
+        return None;
+    }
+    if f.sha256_ratio >= 0.5 {
+        return Some(HashAlgo::Sha256);
+    }
+    let matches_len = |len: usize| -> bool {
+        let mut non_empty = 0usize;
+        let mut hits = 0usize;
+        for s in &f.sample_values {
+            let t = s.trim().strip_prefix("0x").unwrap_or(s.trim());
+            if t.is_empty() || t == "-" {
+                continue;
+            }
+            non_empty += 1;
+            let all_hex = t.len() == len && t.bytes().all(|b| b.is_ascii_hexdigit());
+            let has_alpha = t.bytes().any(|b| b.is_ascii_alphabetic());
+            if all_hex && (explicit_hash_key || has_alpha) {
+                hits += 1;
+            }
+        }
+        non_empty > 0 && hits * 2 >= non_empty
+    };
+    if matches_len(64) {
+        Some(HashAlgo::Sha256)
+    } else if matches_len(40) {
+        Some(HashAlgo::Sha1)
+    } else if matches_len(32) {
+        Some(HashAlgo::Md5)
+    } else if matches_len(128) {
+        Some(HashAlgo::Sha512)
+    } else if f.kv_hash_ratio >= 0.5 {
+        Some(HashAlgo::Sha256)
+    } else {
+        None
+    }
+}
+
+/// Split unsplit glued lowercase security-telemetry identifiers (e.g. `agentipv4` -> `["agent","ipv4"]`,
+/// `srcadr` -> `["src","adr"]`, `usrdom` -> `["usr","dom"]`, `procpth` -> `["proc","pth"]`)
+/// cleanly without breaking normal English words.
+fn split_glued_security_token(tok: &str) -> Vec<&str> {
+    // 1. Direct compact compound abbreviations (unambiguous security vocabulary)
+    match tok {
+        "ipaddr" | "ipaddress" => return vec!["ip"],
+        "macaddr" | "macaddress" | "hwaddr" => return vec!["mac"],
+        "cmdline" | "cmdln" => return vec!["command_line"],
+        "fname" | "filenm" | "filename" => return vec!["file", "name"],
+        "fpath" | "filepth" | "filepath" => return vec!["file", "path"],
+        "fsize" | "filesz" | "filesize" => return vec!["file", "size"],
+        "fhash" | "filehash" => return vec!["file", "hash"],
+        "tstamp" | "ts" | "dttm" => return vec!["timestamp"],
+        "rhost" => return vec!["remote", "host"],
+        "lhost" => return vec!["local", "host"],
+        "rport" => return vec!["remote", "port"],
+        "lport" => return vec!["local", "port"],
+        "rip" => return vec!["remote", "ip"],
+        "lip" => return vec!["local", "ip"],
+        "sip" => return vec!["src", "ip"],
+        "dip" => return vec!["dst", "ip"],
+        "spt" => return vec!["src", "port"],
+        "dpt" => return vec!["dst", "port"],
+        "shost" => return vec!["src", "host"],
+        "dhost" => return vec!["dst", "host"],
+        "smac" => return vec!["src", "mac"],
+        "dmac" => return vec!["dst", "mac"],
+        "suser" => return vec!["src", "user"],
+        "duser" => return vec!["dst", "user"],
+        "suid" => return vec!["src", "uid"],
+        "duid" => return vec!["dst", "uid"],
+        "sproc" => return vec!["src", "process"],
+        "dproc" => return vec!["dst", "process"],
+        "dvchost" => return vec!["device", "host"],
+        "dvcmac" => return vec!["device", "mac"],
+        "dvcpid" => return vec!["device", "pid"],
+        "dvcip" => return vec!["device", "ip"],
+        "uagt" | "usragt" | "useragent" => return vec!["user_agent"],
+        "hostnm" | "hname" | "hostname" => return vec!["hostname"],
+        "usrnm" | "usrname" | "username" => return vec!["user", "name"],
+        "acctnm" | "acctname" => return vec!["account", "name"],
+        "procnm" | "procname" | "processname" => return vec!["process", "name"],
+        "procpth" | "procpath" => return vec!["process", "path"],
+        "sessid" | "sessionid" => return vec!["session_uid"],
+        "pproc" | "pprc" => return vec!["parent", "process"],
+        "qname" | "queryname" => return vec!["query", "hostname"],
+        "qtype" | "querytype" => return vec!["query", "type"],
+        "reqmethod" | "requestmethod" => return vec!["http", "method"],
+        "respcode" => return vec!["response", "code"],
+        _ => {}
+    }
+
+    // 2. Compositional prefix+suffix decomposition for unsplit tokens (len >= 5)
+    if tok.len() >= 5 {
+        const PREFIXES: &[&str] = &[
+            "source", "client", "remote", "server", "parent", "device", "origin", "target",
+            "local", "agent", "proxy", "event", "cloud", "http", "user", "acct", "proc", "file",
+            "host", "dest", "orig", "resp", "src", "dst", "dev", "dvc", "clt", "srv", "rmt",
+            "lcl", "usr", "prc", "hst", "evt", "log", "req", "res", "act", "net", "dns", "tls",
+            "ssl", "app", "svc", "rul", "pol", "sec", "msg", "err", "url", "uri",
+        ];
+        const SUFFIXES: &[&str] = &[
+            "timestamp", "hostname", "commandline", "username", "protocol", "interface", "duration",
+            "category", "severity", "location", "response", "referrer", "endpoint", "packets",
+            "address", "message", "account", "process", "country", "version", "service", "referer",
+            "ipaddr", "sha256", "sha512", "domain", "action", "method", "status", "result",
+            "reason", "policy", "digest", "subnet", "source", "target", "bytes", "query", "agent",
+            "email", "group", "error", "proto", "iface", "fname", "fpath", "flags", "ipv4",
+            "ipv6", "addr", "port", "host", "name", "path", "hash", "sha1", "size", "code",
+            "type", "rule", "city", "zone", "user", "acct", "proc", "file", "time", "uuid",
+            "guid", "mthd", "rslt", "stat", "actn", "prot", "intf", "pkts", "octs", "adr",
+            "prt", "hst", "mac", "dom", "pth", "cmd", "pid", "uid", "gid", "sid", "md5", "url",
+            "uri", "qry", "ref", "byt", "pkt", "msg", "err", "sev", "cat", "grp", "org", "svc",
+            "ver", "dur", "cnt", "len", "dir", "act", "sts", "res", "ip4", "ip6", "ip", "nm",
+            "id", "ts", "tm", "cd", "sz", "ua", "os",
+        ];
+        for &pref in PREFIXES {
+            if let Some(rest) = tok.strip_prefix(pref) {
+                if !rest.is_empty() && SUFFIXES.contains(&rest) {
+                    return vec![pref, rest];
+                }
+            }
+        }
+    }
+
+    vec![tok]
+}
+
+/// Expand one security-telemetry abbreviation token into its canonical semantic token(s).
+/// Uses lookahead (`next_tok`) so `fn` followed by `sha256`/`size`/`path` expands to `file`,
+/// while terminal `fn` expands to `["file", "name"]`.
+fn expand_telemetry_token(tok: &str, next_tok: Option<&str>) -> Vec<&'static str> {
+    match tok {
+        "acct" | "acc" | "account" => vec!["account"],
+        "usr" | "user" => vec!["user"],
+        "nm" | "nam" | "name" => vec!["name"],
+        "adr" | "addr" | "ipaddr" | "ip4" | "ipv4" | "ip6" | "ipv6" | "ip" => vec!["ip"],
+        "address" => vec!["address"],
+        "prt" | "pt" | "port" => vec!["port"],
+        "hst" | "hname" | "hn" | "host" | "hostname" => vec!["hostname"],
+        "dev" | "dvc" | "device" => vec!["device"],
+        "agent" => vec!["agent"],
+        "proc" | "prc" | "process" | "prog" | "exe" => vec!["process"],
+        "cmd" | "cmdline" | "cmdln" | "command_line" | "commandline" => vec!["command_line"],
+        "act" | "actn" | "action" => vec!["action"],
+        "op" | "oper" | "operation" => vec!["operation"],
+        "mthd" | "meth" | "method" => vec!["method"],
+        "res" | "rslt" | "result" => vec!["result"],
+        "stat" | "sts" | "status" => vec!["status"],
+        "cd" | "code" => vec!["code"],
+        "err" | "error" => vec!["error"],
+        "rsn" | "reason" => vec!["reason"],
+        "sev" | "severity" | "prio" | "priority" | "lvl" | "level" => vec!["severity"],
+        "dom" | "domain" | "realm" => vec!["domain"],
+        "proto" | "prot" | "protocol" => vec!["protocol"],
+        "iface" | "intf" | "interface" => vec!["interface"],
+        "pth" | "path" => vec!["path"],
+        "fn" => {
+            if matches!(
+                next_tok,
+                Some(
+                    "sha256"
+                        | "sha1"
+                        | "md5"
+                        | "sha512"
+                        | "hash"
+                        | "hsh"
+                        | "dgst"
+                        | "digest"
+                        | "chksum"
+                        | "sz"
+                        | "size"
+                        | "len"
+                        | "pth"
+                        | "path"
+                        | "typ"
+                        | "type"
+                        | "ext"
+                        | "nm"
+                        | "name"
+                )
+            ) {
+                vec!["file"]
+            } else {
+                vec!["file", "name"]
+            }
+        }
+        "fname" => vec!["file", "name"],
+        "fp" | "fpath" => vec!["file", "path"],
+        "fl" | "fil" | "file" => vec!["file"],
+        "sz" | "size" => vec!["size"],
+        "len" | "length" => vec!["length"],
+        "dur" | "duration" | "elap" | "elapsed" | "lat" | "latency" => vec!["duration"],
+        "ts" | "tm" | "tstamp" | "timestamp" | "dttm" | "datetime" => vec!["timestamp"],
+        "time" => vec!["time"],
+        "uid" | "id" | "guid" | "uuid" => vec!["uid"],
+        "pid" => vec!["pid"],
+        "ppid" => vec!["parent", "pid"],
+        "grp" | "grps" | "group" | "groups" => vec!["group"],
+        "cat" | "categ" | "category" => vec!["category"],
+        "msg" | "mesg" | "message" => vec!["message"],
+        "desc" | "descr" | "description" => vec!["description"],
+        "ua" | "uagt" | "usragt" | "user_agent" => vec!["user_agent"],
+        "ref" | "refr" | "referer" | "referrer" => vec!["referrer"],
+        "qry" | "qstr" | "query" => vec!["query"],
+        "uri" | "url" => vec!["url"],
+        "stm" | "stem" => vec!["path"],
+        "byt" | "byts" | "bytes" | "oct" | "octets" => vec!["bytes"],
+        "pkt" | "pkts" | "packets" => vec!["packets"],
+        "sid" | "sess" | "sessid" | "session_uid" => vec!["session_uid"],
+        "mac" | "hwaddr" | "macaddr" => vec!["mac"],
+        "eml" | "email" | "mail" => vec!["email"],
+        "org" | "dept" | "department" => vec!["org"],
+        "cnt" | "count" => vec!["count"],
+        "ver" | "vers" | "version" => vec!["version"],
+        "svc" | "srvc" | "service" => vec!["service"],
+        "app" | "application" => vec!["app"],
+        "pol" | "policy" => vec!["policy"],
+        "rul" | "rl" | "rule" => vec!["rule"],
+        "fw" | "firewall" => vec!["firewall"],
+        "os" => vec!["os"],
+        "reg" | "rgn" | "region" => vec!["region"],
+        "ctry" | "cntry" | "country" => vec!["country"],
+        "cty" | "city" => vec!["city"],
+        "loc" | "location" => vec!["location"],
+        "asn" => vec!["asn"],
+        "hsh" | "dgst" | "digest" | "chksum" | "hash" => vec!["hash"],
+        "sha256" => vec!["sha256"],
+        "sha1" => vec!["sha1"],
+        "md5" => vec!["md5"],
+        "sha512" => vec!["sha512"],
+        "disp" | "disposition" => vec!["disposition"],
+        "dir" | "direction" => vec!["direction"],
+        "auth" => vec!["auth"],
+        "cred" | "credential" => vec!["credential"],
+        "tok" | "token" => vec!["token"],
+        "cert" | "certificate" => vec!["certificate"],
+        "sni" => vec!["sni"],
+        "ciph" | "cipher" => vec!["cipher"],
+        "sndr" | "sender" => vec!["sender"],
+        "rcpt" | "recip" | "recipient" => vec!["recipient"],
+        "subj" | "subject" => vec!["subject"],
+        "http" => vec!["http"],
+        "req" | "request" => vec!["request"],
+        "resp" | "response" => vec!["response"],
+        "dns" => vec!["dns"],
+        "rcode" => vec!["rcode"],
+        "typ" | "type" => vec!["type"],
+        "parent" | "par" => vec!["parent"],
+        "in" | "rx" | "rcvd" | "recv" | "ingress" => vec!["in"],
+        "out" | "tx" | "sent" | "send" | "egress" => vec!["out"],
+        _ => Vec::new(),
+    }
+}
+
+fn is_noise_prefix(tok: &str, next_tok: Option<&str>) -> bool {
+    match tok {
+        "x" | "fld" | "field" | "ext" | "custom" | "attr" | "prop" | "raw" | "var" | "val" => {
+            next_tok.is_some()
+        }
+        // Keep `evt_id`/`evt_code`/`evt_type` and `log_name`/`log_version`/`log_provider`/`log_facility`
+        // intact while stripping `evt_actn` -> `action`, `log_ts` -> `timestamp`, etc.
+        "evt" | "event" => next_tok.is_some_and(|n| {
+            !matches!(n, "id" | "uid" | "code" | "cd" | "type" | "typ" | "name" | "nm" | "cnt" | "count")
+        }),
+        "log" => next_tok.is_some_and(|n| {
+            !matches!(
+                n,
+                "name" | "nm" | "version" | "ver" | "provider" | "facility" | "source" | "level" | "lvl"
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// Canonicalize a raw field path into directional metadata + abbreviation-expanded security tokens.
+pub(crate) fn canonicalize_telemetry_key(
+    f: &FieldShapeProfile,
+    cluster_has_w3c_client: bool,
+    cluster_has_local_endpoint: bool,
+) -> CanonicalStemmedKey {
+    let raw_tokens = collect_field_raw_tokens(f);
+
+    // Extract leaf tokens (unwrapping XML `@Name=` or slash-scoped keys).
+    let leaf_raw_seg = if f.leaf_name == "text" && f.path_segments.len() >= 2 {
+        unwrap_xml_name_segment(&f.path_segments[f.path_segments.len() - 2])
+            .unwrap_or(f.leaf_name.as_str())
+    } else {
+        f.path_segments
+            .last()
+            .map(String::as_str)
+            .unwrap_or(f.leaf_name.as_str())
+    };
+    let leaf_raw_seg = leaf_raw_seg
+        .rsplit_once('/')
+        .map(|(_, rhs)| rhs)
+        .unwrap_or(leaf_raw_seg);
+
+    let mut leaf_parts: Vec<String> = Vec::new();
+    for t in split_ident_tokens(&canonical_snake_ident(leaf_raw_seg)) {
+        for piece in split_glued_security_token(&t) {
+            leaf_parts.push(piece.to_string());
+        }
+    }
+
+    // Collect parent tokens from enclosing segments (excluding XML wrapper `EventData`/`Data`).
+    let mut parent_raw: Vec<String> = Vec::new();
+    let parent_end = if f.leaf_name == "text" && f.path_segments.len() >= 2 {
+        f.path_segments.len().saturating_sub(2)
+    } else {
+        f.path_segments.len().saturating_sub(1)
+    };
+    for seg in f.path_segments.iter().take(parent_end) {
+        if unwrap_xml_name_segment(seg).is_some() {
+            continue;
+        }
+        for t in split_ident_tokens(&canonical_snake_ident(seg)) {
+            if !matches!(
+                t.as_str(),
+                "event" | "events" | "data" | "detail" | "details" | "payload" | "record"
+                    | "attributes" | "properties" | "fields" | "ext" | "extension" | "body"
+                    | "eventdata" | "system"
+            ) {
+                for piece in split_glued_security_token(&t) {
+                    parent_raw.push(piece.to_string());
+                }
+            }
+        }
+    }
+
+    // Strip leading non-semantic noise prefixes from leaf tokens (`x_acct_nm` -> `acct_nm`,
+    // `evt_actn` -> `actn`, `fld_src_adr` -> `src_adr`, `custom_usr_dom` -> `usr_dom`).
+    let mut start_idx = 0usize;
+    while start_idx + 1 < leaf_parts.len() {
+        let cur = leaf_parts[start_idx].as_str();
+        let next = leaf_parts.get(start_idx + 1).map(String::as_str);
+        if is_noise_prefix(cur, next) {
+            start_idx += 1;
+        } else {
+            break;
+        }
+    }
+    let trimmed_leaf = &leaf_parts[start_idx..];
+
+    // Detect directional prefix from trimmed leaf first, falling back to parent segments.
+    let mut direction = KeyDirection::None;
+    let mut dir_consumed = 0usize;
+    if trimmed_leaf.len() >= 2 {
+        let first = trimmed_leaf[0].as_str();
+        let second = trimmed_leaf[1].as_str();
+        // `orig_ts` / `orig_tm` = original timestamp, NOT source endpoint direction!
+        let second_is_ts = matches!(second, "ts" | "tm" | "tstamp" | "time" | "timestamp" | "dt" | "dttm");
+        match first {
+            "cs" => {
+                direction = KeyDirection::ClientToServer;
+                dir_consumed = 1;
+            }
+            "sc" => {
+                direction = KeyDirection::ServerToClient;
+                dir_consumed = 1;
+            }
+            "src" | "source" | "clt" | "client" | "init" | "initiator" | "caller" | "ingress" => {
+                direction = KeyDirection::Src;
+                dir_consumed = 1;
+            }
+            "lcl" | "local" => {
+                direction = KeyDirection::Dst;
+                dir_consumed = 1;
+            }
+            "loc" if matches!(
+                second,
+                "ip" | "adr" | "addr" | "ipaddr" | "ip4" | "ipv4" | "ip6" | "ipv6" | "port"
+                    | "prt" | "pt" | "host" | "hst" | "hostname" | "mac" | "iface" | "intf"
+            ) => {
+                direction = KeyDirection::Dst;
+                dir_consumed = 1;
+            }
+            "orig" | "origin" if !second_is_ts => {
+                direction = KeyDirection::Src;
+                dir_consumed = 1;
+            }
+            "orig" | "origin" if second_is_ts => {
+                // Strip `orig` prefix from `orig_ts` so concept is pure `"timestamp"`.
+                dir_consumed = 1;
+            }
+            "c" if matches!(second, "ip" | "adr" | "addr" | "ipaddr" | "port" | "prt" | "host" | "hst" | "mac" | "dns") => {
+                direction = KeyDirection::Src;
+                dir_consumed = 1;
+            }
+            "s" if matches!(
+                second,
+                "ip" | "adr" | "addr" | "ipaddr" | "ip4" | "ipv4" | "ip6" | "ipv6" | "port"
+                    | "prt" | "pt" | "host" | "hst" | "hostname" | "mac" | "usr" | "user"
+                    | "dom" | "domain" | "uid" | "id" | "iface" | "intf" | "bytes" | "byt"
+                    | "pkts" | "pkt" | "proc" | "prc"
+            ) => {
+                direction = if cluster_has_w3c_client {
+                    KeyDirection::Dst
+                } else {
+                    KeyDirection::Src
+                };
+                dir_consumed = 1;
+            }
+            "dst" | "dest" | "destination" | "srv" | "server" | "resp" | "responder" | "tgt"
+            | "target" | "egress" => {
+                direction = KeyDirection::Dst;
+                dir_consumed = 1;
+            }
+            "rmt" | "remote" => {
+                direction = if cluster_has_local_endpoint {
+                    KeyDirection::Dst
+                } else {
+                    KeyDirection::Src
+                };
+                dir_consumed = 1;
+            }
+            "d" if matches!(
+                second,
+                "ip" | "adr" | "addr" | "ipaddr" | "ip4" | "ipv4" | "ip6" | "ipv6" | "port"
+                    | "prt" | "pt" | "host" | "hst" | "hostname" | "mac" | "usr" | "user"
+                    | "dom" | "domain" | "uid" | "id" | "iface" | "intf" | "bytes" | "byt"
+                    | "pkts" | "pkt" | "proc" | "prc"
+            ) => {
+                direction = KeyDirection::Dst;
+                dir_consumed = 1;
+            }
+            "dev" | "dvc" | "device" | "agent" | "sensor" | "appliance" => {
+                direction = KeyDirection::Device;
+                dir_consumed = 1;
+            }
+            "par" | "parent" | "initiating" => {
+                direction = KeyDirection::Parent;
+                dir_consumed = 1;
+            }
+            "in" | "rx" | "rcvd" | "recv" if matches!(second, "iface" | "intf" | "interface") => {
+                direction = KeyDirection::Src;
+                dir_consumed = 1;
+            }
+            "out" | "tx" | "sent" | "send" if matches!(second, "iface" | "intf" | "interface") => {
+                direction = KeyDirection::Dst;
+                dir_consumed = 1;
+            }
+            _ => {}
+        }
+    }
+
+    if direction == KeyDirection::None {
+        for pt in parent_raw.iter().rev() {
+            match pt.as_str() {
+                "src" | "source" | "client" | "clt" | "orig" | "origin" | "caller" => {
+                    direction = KeyDirection::Src;
+                    break;
+                }
+                "dst" | "dest" | "destination" | "server" | "srv" | "resp" | "target" | "tgt"
+                | "lcl" | "local" => {
+                    direction = KeyDirection::Dst;
+                    break;
+                }
+                "rmt" | "remote" => {
+                    direction = if cluster_has_local_endpoint {
+                        KeyDirection::Dst
+                    } else {
+                        KeyDirection::Src
+                    };
+                    break;
+                }
+                "dev" | "dvc" | "device" | "agent" | "sensor" => {
+                    direction = KeyDirection::Device;
+                    break;
+                }
+                "par" | "parent" | "initiating" => {
+                    direction = KeyDirection::Parent;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let body = &trimmed_leaf[dir_consumed..];
+    let mut expanded_tokens: Vec<String> = Vec::new();
+    for i in 0..body.len() {
+        let cur = body[i].as_str();
+        let next = body.get(i + 1).map(String::as_str);
+        let exp = expand_telemetry_token(cur, next);
+        if exp.is_empty() {
+            expanded_tokens.push(cur.to_string());
+        } else {
+            for e in exp {
+                // Deduplicate adjacent identical tokens (e.g. `hostname` + `name` stays `["hostname", "name"]`
+                // while `ip` + `ip` collapses to `["ip"]`).
+                if expanded_tokens.last().map(String::as_str) != Some(e) {
+                    expanded_tokens.push(e.to_string());
+                }
+            }
+        }
+    }
+
+    let mut parent_tokens: Vec<String> = Vec::new();
+    for i in 0..parent_raw.len() {
+        let cur = parent_raw[i].as_str();
+        let next = parent_raw.get(i + 1).map(String::as_str);
+        let exp = expand_telemetry_token(cur, next);
+        if exp.is_empty() {
+            parent_tokens.push(cur.to_string());
+        } else {
+            for e in exp {
+                parent_tokens.push(e.to_string());
+            }
+        }
+    }
+
+    // Collapse redundant pairs: `["hostname", "name"]` -> `"hostname"`, `["ip", "address"]` -> `"ip"`
+    let concept_without_dir = match expanded_tokens.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["hostname", "name"] => "hostname".to_string(),
+        ["ip", "address"] => "ip".to_string(),
+        ["url", "query"] | ["url", "query", "string"] => "url_query".to_string(),
+        ["url", "path"] => "url_path".to_string(),
+        ["url", "hostname"] | ["url", "hostname", "name"] => "url_hostname".to_string(),
+        ["http", "method"] | ["request", "method"] => "http_method".to_string(),
+        ["http", "status"] | ["http", "code"] | ["http", "status", "code"]
+        | ["response", "code"] | ["response", "status"] | ["response", "status", "code"] => {
+            "http_status_code".to_string()
+        }
+        ["http", "user_agent"] | ["request", "user_agent"] => "user_agent".to_string(),
+        ["http", "referrer"] | ["request", "referrer"] => "referrer".to_string(),
+        ["user", "agent"] => "user_agent".to_string(),
+        ["command_line"] | ["process", "command_line"] => "process_command_line".to_string(),
+        ["process", "path"] | ["process", "file", "path"] => "process_path".to_string(),
+        ["process", "name"] | ["process", "file", "name"] => "process_name".to_string(),
+        ["process", "pid"] => "process_pid".to_string(),
+        ["process", "sha256"] | ["process", "file", "sha256"] => "process_sha256".to_string(),
+        ["process", "sha1"] | ["process", "file", "sha1"] => "process_sha1".to_string(),
+        ["process", "md5"] | ["process", "file", "md5"] => "process_md5".to_string(),
+        ["process", "hash"] | ["process", "file", "hash"] => "process_hash".to_string(),
+        ["file", "sha256"] => "file_sha256".to_string(),
+        ["file", "sha1"] => "file_sha1".to_string(),
+        ["file", "md5"] => "file_md5".to_string(),
+        ["file", "sha512"] => "file_sha512".to_string(),
+        ["file", "hash"] => "file_hash".to_string(),
+        ["file", "name"] => "file_name".to_string(),
+        ["file", "path"] => "file_path".to_string(),
+        ["file", "size"] | ["file", "length"] => "file_size".to_string(),
+        ["account", "name"] | ["user", "name"] | ["account"] | ["user"] => {
+            if expanded_tokens.len() == 1 && expanded_tokens[0] == "account" {
+                "account_name".to_string()
+            } else if expanded_tokens.len() == 1 && expanded_tokens[0] == "user" {
+                "user_name".to_string()
+            } else {
+                expanded_tokens.join("_")
+            }
+        }
+        ["account", "uid"] | ["user", "uid"] => "user_uid".to_string(),
+        ["account", "domain"] | ["user", "domain"] => "user_domain".to_string(),
+        ["account", "email"] | ["user", "email"] => "user_email".to_string(),
+        ["account", "group"] | ["user", "group"] => "user_group".to_string(),
+        ["result", "code"] | ["status", "code"] | ["error", "code"] => "result_code".to_string(),
+        ["result", "message"] | ["status", "message"] | ["error", "message"]
+        | ["result", "reason"] | ["status", "reason"] | ["error", "reason"]
+        | ["result", "description"] | ["status", "description"] => "status_detail".to_string(),
+        ["protocol", "name"] | ["protocol"] => "protocol".to_string(),
+        ["interface", "name"] | ["interface"] => "interface".to_string(),
+        ["in", "bytes"] | ["bytes", "in"] => "bytes_in".to_string(),
+        ["out", "bytes"] | ["bytes", "out"] => "bytes_out".to_string(),
+        ["in", "packets"] | ["packets", "in"] => "packets_in".to_string(),
+        ["out", "packets"] | ["packets", "out"] => "packets_out".to_string(),
+        ["session_uid"] | ["session", "uid"] => "session_uid".to_string(),
+        ["firewall", "rule"] | ["firewall", "rule", "name"] | ["rule", "name"] => "firewall_rule_name".to_string(),
+        ["firewall", "rule", "uid"] | ["rule", "uid"] => "firewall_rule_uid".to_string(),
+        ["policy", "name"] => "policy_name".to_string(),
+        ["policy", "uid"] => "policy_uid".to_string(),
+        ["query", "hostname"] | ["dns", "query"] => "query_hostname".to_string(),
+        ["query", "type"] | ["dns", "type"] => "query_type".to_string(),
+        ["event", "code"] | ["event", "uid"] => "event_code".to_string(),
+        ["log", "name"] => "log_name".to_string(),
+        ["log", "version"] => "log_version".to_string(),
+        ["log", "provider"] => "log_provider".to_string(),
+        ["log", "facility"] => "log_facility".to_string(),
+        ["time"] | ["timestamp"] | ["event", "time"] | ["event", "timestamp"] => "timestamp".to_string(),
+        _ => expanded_tokens.join("_"),
+    };
+
+    CanonicalStemmedKey {
+        raw_tokens,
+        expanded_tokens,
+        parent_tokens,
+        direction,
+        concept_without_dir,
+    }
+}
+
+/// Infer an OCSF class UID purely from canonical stemmed keys + empirical value shapes when
+/// Layer-1 / Stage-1 profiler did not recognize cryptic abbreviated vendor field names.
+pub(crate) fn infer_stemmed_class_uid(fields: &BTreeMap<String, FieldShapeProfile>) -> u32 {
+    if fields.is_empty() {
+        return 0;
+    }
+    let has_w3c = cluster_has_w3c_client_fields(fields);
+    let has_local = cluster_has_local_endpoint_fields(fields);
+
+    let mut has_http_method = false;
+    let mut has_http_status = false;
+    let mut has_url_or_query = false;
+    let mut has_user_agent = false;
+    let mut has_proc_path_or_cmd = false;
+    let mut has_proc_pid = false;
+    let mut has_dns_query = false;
+    let mut has_dns_meta = false;
+    let mut has_src_ip = false;
+    let mut has_dst_ip = false;
+    let mut has_any_ip = false;
+    let mut has_port = false;
+    let mut has_proto_or_flow = false;
+    let mut has_user_or_acct = false;
+    let mut has_auth_signal = false;
+    let mut has_file_entity = false;
+    let mut has_file_hash_or_size = false;
+    let mut has_operation_or_action = false;
+    let mut has_email_addrs = false;
+
+    for f in fields.values() {
+        if f.non_empty_count == 0 || is_sentinel_only(f) {
+            continue;
+        }
+        let st = canonicalize_telemetry_key(f, has_w3c, has_local);
+        let c = st.concept_without_dir.as_str();
+        if matches!(c, "http_method" | "method") && is_http_method_shaped(f) {
+            has_http_method = true;
+        }
+        if matches!(c, "http_status_code" | "result_code" | "code" | "status")
+            && f.http_status_ratio >= 0.5
+            && f.int_ratio >= 0.5
+        {
+            has_http_status = true;
+        }
+        if matches!(c, "url" | "url_path" | "url_query" | "query" | "referrer")
+            || f.url_ratio >= 0.5
+            || f.url_path_ratio >= 0.5
+        {
+            has_url_or_query = true;
+        }
+        if c == "user_agent" {
+            has_user_agent = true;
+        }
+        if matches!(c, "process_path" | "process_name" | "process_command_line") {
+            has_proc_path_or_cmd = true;
+        }
+        if matches!(c, "process_pid" | "pid" | "parent_pid") && f.int_ratio >= 0.5 {
+            has_proc_pid = true;
+        }
+        if c == "query_hostname" {
+            has_dns_query = true;
+        }
+        if matches!(c, "query_type" | "rcode") || f.dns_qtype_ratio >= 0.5 || f.dns_rcode_ratio >= 0.5 {
+            has_dns_meta = true;
+        }
+        if (matches!(c, "ip" | "address" | "hostname") || f.ip_ratio >= 0.5 || f.ip_port_ratio >= 0.5)
+            && has_valid_ip_value(f)
+            && !looks_like_version_or_mask_key(&st.raw_tokens)
+        {
+            has_any_ip = true;
+            match st.direction {
+                KeyDirection::Src | KeyDirection::ClientToServer => has_src_ip = true,
+                KeyDirection::Dst | KeyDirection::ServerToClient => has_dst_ip = true,
+                _ => {}
+            }
+        }
+        if c == "port" && is_valid_port_value(f) {
+            has_port = true;
+        }
+        if matches!(c, "protocol" | "bytes" | "bytes_in" | "bytes_out" | "packets" | "packets_in" | "packets_out")
+            || f.proto_ratio >= 0.5
+        {
+            has_proto_or_flow = true;
+        }
+        if matches!(c, "account_name" | "user_name" | "user_uid" | "user_domain" | "user_email") {
+            has_user_or_acct = true;
+        }
+        if matches!(c, "auth" | "credential")
+            || (c == "session_uid" && !is_numeric_ids_sid(f))
+            || f.sample_values.iter().any(|v| {
+                let l = v.to_ascii_lowercase();
+                l.contains("login")
+                    || l.contains("logon")
+                    || l.contains("auth")
+                    || l.contains("sign_in")
+                    || l.contains("signin")
+                    || l.contains("logoff")
+                    || l.contains("logout")
+            })
+        {
+            has_auth_signal = true;
+        }
+        if matches!(c, "file_name" | "file_path") {
+            has_file_entity = true;
+        }
+        if matches!(c, "file_sha256" | "file_sha1" | "file_md5" | "file_sha512" | "file_hash" | "file_size")
+            || detect_hex_hash_algo(f, true).is_some()
+        {
+            has_file_hash_or_size = true;
+        }
+        if matches!(c, "operation" | "action") {
+            has_operation_or_action = true;
+        }
+        if matches!(c, "sender" | "recipient" | "subject") && f.email_ratio >= 0.5 {
+            has_email_addrs = true;
+        }
+    }
+
+    if has_dns_query && has_dns_meta {
+        return 4003;
+    }
+    if has_http_method || (has_url_or_query && (has_http_status || has_user_agent)) {
+        return 4002;
+    }
+    if has_proc_path_or_cmd || (has_proc_pid && has_file_entity) {
+        return 1007;
+    }
+    if has_email_addrs {
+        return 4009;
+    }
+    if has_user_or_acct && has_auth_signal && !has_proto_or_flow {
+        return 3002;
+    }
+    if (has_src_ip && has_dst_ip) || (has_any_ip && has_port && has_proto_or_flow) {
+        return 4001;
+    }
+    if has_file_entity && (has_file_hash_or_size || has_operation_or_action) {
+        return 1001;
+    }
+    if has_user_or_acct && (has_any_ip || has_operation_or_action) && !has_proto_or_flow {
+        return 3002;
+    }
+    if has_operation_or_action {
+        return 6003;
+    }
+    if has_any_ip && has_port {
+        return 4001;
+    }
+    0
+}
+
+fn stemmed_pass_priority(st: &CanonicalStemmedKey, class_uid: u32) -> (u8, u8) {
+    let pass = match st.concept_without_dir.as_str() {
+        "timestamp"
+        | "ip"
+        | "address"
+        | "hostname"
+        | "account_name"
+        | "user_name"
+        | "user_email"
+        | "process_path"
+        | "process_name"
+        | "process_command_line"
+        | "file_path"
+        | "file_name"
+        | "url"
+        | "url_path"
+        | "http_method"
+        | "method"
+        | "http_status_code"
+        | "query_hostname"
+        | "firewall_rule_name"
+        | "policy_name"
+        | "operation" => 0,
+        "port"
+        | "url_query"
+        | "query"
+        | "url_hostname"
+        | "file_sha256"
+        | "file_sha1"
+        | "file_md5"
+        | "file_sha512"
+        | "file_hash"
+        | "process_sha256"
+        | "process_sha1"
+        | "process_md5"
+        | "process_hash"
+        | "sha256"
+        | "sha1"
+        | "md5"
+        | "hash"
+        | "file_size"
+        | "user_domain"
+        | "user_uid"
+        | "user_group"
+        | "domain"
+        | "mac"
+        | "country"
+        | "city"
+        | "region"
+        | "org" => 2,
+        _ => 1,
+    };
+    let sub = match st.direction {
+        KeyDirection::Dst if class_uid == 3002 && matches!(st.concept_without_dir.as_str(), "user_name" | "account_name") => 0,
+        KeyDirection::Src if class_uid != 3002 && matches!(st.concept_without_dir.as_str(), "user_name" | "account_name") => 0,
+        KeyDirection::Src | KeyDirection::ClientToServer => 0,
+        KeyDirection::Device => 0,
+        _ => 1,
+    };
+    (pass, sub)
+}
+
+fn is_outcome_shaped_values(f: &FieldShapeProfile) -> bool {
+    if f.outcome_ratio >= 0.5 {
+        return true;
+    }
+    let mut non_empty = 0usize;
+    let mut hits = 0usize;
+    for v in &f.sample_values {
+        let l = v.trim().to_ascii_lowercase();
+        if l.is_empty() || l == "-" {
+            continue;
+        }
+        non_empty += 1;
+        if matches!(
+            l.as_str(),
+            "allow"
+                | "allowed"
+                | "accept"
+                | "accepted"
+                | "permit"
+                | "permitted"
+                | "pass"
+                | "passed"
+                | "success"
+                | "succeeded"
+                | "ok"
+                | "block"
+                | "blocked"
+                | "deny"
+                | "denied"
+                | "drop"
+                | "dropped"
+                | "reject"
+                | "rejected"
+                | "fail"
+                | "failed"
+                | "failure"
+                | "error"
+                | "refused"
+        ) {
+            hits += 1;
+        }
+    }
+    non_empty > 0 && hits * 2 >= non_empty
+}
+
+fn build_http_method_activity_rule(source: TransformOp) -> ActivityRule {
+    let mut cases = BTreeMap::new();
+    cases.insert("connect".to_string(), (1, "Connect".to_string()));
+    cases.insert("delete".to_string(), (2, "Delete".to_string()));
+    cases.insert("get".to_string(), (3, "Get".to_string()));
+    cases.insert("head".to_string(), (4, "Head".to_string()));
+    cases.insert("options".to_string(), (5, "Options".to_string()));
+    cases.insert("post".to_string(), (6, "Post".to_string()));
+    cases.insert("put".to_string(), (7, "Put".to_string()));
+    cases.insert("trace".to_string(), (8, "Trace".to_string()));
+    cases.insert("patch".to_string(), (9, "Patch".to_string()));
+    ActivityRule::Mapped {
+        source,
+        cases,
+        default_id: 99,
+        default_name: "Other".to_string(),
+    }
+}
+
+fn build_http_code_status_rule(source: TransformOp) -> StatusRule {
+    let mut success_values: Vec<String> = (200..400).map(|c| c.to_string()).collect();
+    success_values.push("100".to_string());
+    success_values.push("101".to_string());
+    let failure_values: Vec<String> = (400..600).map(|c| c.to_string()).collect();
+    StatusRule {
+        source,
+        failure_values,
+        success_values,
+        emit_disposition: false,
+    }
+}
+
+fn build_outcome_status_rule(source: TransformOp, emit_disposition: bool) -> StatusRule {
+    StatusRule {
+        source,
+        failure_values: vec![
+            "block", "blocked", "deny", "denied", "drop", "dropped", "reject", "rejected",
+            "fail", "failed", "failure", "error", "refused", "reset", "false",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        success_values: vec![
+            "allow", "allowed", "accept", "accepted", "permit", "permitted", "pass", "passed",
+            "success", "succeeded", "ok", "true",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        emit_disposition,
+    }
+}
+
+/// Bind one stemmed & abbreviation-expanded field candidate against the active OCSF contract,
+/// enforcing strict value-shape guards and parent-object alignment.
+#[allow(clippy::too_many_arguments)]
+fn bind_stemmed_field_candidate(
+    contract: &OcsfContract,
+    class_uid: u32,
+    st: &CanonicalStemmedKey,
+    f: &FieldShapeProfile,
+    branch: &mut BranchSpec,
+    leaf_by_path: &HashMap<&str, &BindableLeafPath>,
+    existing_targets: &HashSet<String>,
+    source_consumers: &HashMap<String, Vec<String>>,
+    candidates: &mut BTreeMap<String, CandidateBinding>,
+    claimed: &mut HashSet<String>,
+) {
+    let key_lc = f.path.to_ascii_lowercase();
+    if claimed.contains(&key_lc) {
+        return;
+    }
+    let already_consumed_except = |allowed_consumer: Option<&str>| -> bool {
+        match source_consumers.get(&key_lc) {
+            None => false,
+            Some(consumers) => match allowed_consumer {
+                Some(allow) => !consumers.is_empty() && !consumers.iter().all(|c| c == allow),
+                None => true,
+            },
+        }
+    };
+
+    let c = st.concept_without_dir.as_str();
+    let dir = st.direction;
+
+    // 1. Branch-level timestamp slot (`orig_ts`, `evt_tm`, `x_tstamp`, ...)
+    if c == "timestamp" {
+        if branch.time.is_none()
+            && !already_consumed_except(None)
+            && is_valid_timestamp_shaped(f)
+        {
+            branch.time = Some(TransformOp::ParseTimestamp {
+                input: Box::new(build_base_op(f)),
+                format_hint: None,
+            });
+            claimed.insert(key_lc);
+        }
+        return;
+    }
+
+    // 2. Branch-level severity slot (`sev`, `evt_sev`, `x_lvl`, ...)
+    if c == "severity" {
+        if branch.severity_source.is_none() && !already_consumed_except(None) {
+            branch.severity_source = Some(build_base_op(f));
+            claimed.insert(key_lc);
+        }
+        return;
+    }
+
+    // 3. Cryptographic hashes (`fn_sha256`, `proc_sha256`, `x_md5`, `fn_hsh`, ...)
+    if matches!(
+        c,
+        "file_sha256"
+            | "file_sha1"
+            | "file_md5"
+            | "file_sha512"
+            | "file_hash"
+            | "process_sha256"
+            | "process_sha1"
+            | "process_md5"
+            | "process_hash"
+            | "sha256"
+            | "sha1"
+            | "md5"
+            | "sha512"
+            | "hash"
+    ) {
+        if already_consumed_except(None) {
+            return;
+        }
+        let Some(algo) = detect_hex_hash_algo(f, true) else {
+            return;
+        };
+        let targets: &[&str] = if c.starts_with("process_") || class_uid == 1007 {
+            &["process.file.hashes", "file.hashes"]
+        } else {
+            &["file.hashes", "process.file.hashes"]
+        };
+        let concept_tag = match algo {
+            HashAlgo::Sha256 => "sha256",
+            HashAlgo::Sha1 => "sha1",
+            HashAlgo::Md5 => "md5",
+            HashAlgo::Sha512 => "filehash",
+        };
+        for &tp in targets {
+            if try_insert_hash_binding(
+                contract,
+                class_uid,
+                tp,
+                concept_tag,
+                f,
+                existing_targets,
+                candidates,
+                claimed,
+            ) {
+                return;
+            }
+        }
+        return;
+    }
+
+    // 4. Process file path (`proc_pth`, `x_prc_pth`, `par_proc_pth`): bind `process.file.path`
+    //    AND synthesize `process.name = Basename(...)` if `process.name` is missing!
+    if c == "process_path" {
+        if already_consumed_except(None)
+            || f.is_array
+            || f.ip_ratio >= 0.5
+            || f.int_ratio >= 0.5
+            || f.bool_ratio >= 0.5
+            || f.url_ratio >= 0.5
+        {
+            return;
+        }
+        let targets: &[(&str, &str)] = if dir == KeyDirection::Parent {
+            &[
+                ("process.parent_process.file.path", "process.parent_process.name"),
+                ("actor.process.file.path", "actor.process.name"),
+            ]
+        } else {
+            &[
+                ("process.file.path", "process.name"),
+                ("actor.process.file.path", "actor.process.name"),
+            ]
+        };
+        for &(path_target, name_target) in targets {
+            if existing_targets.contains(path_target) || candidates.contains_key(path_target) {
+                continue;
+            }
+            if !contract.attribute_exists(class_uid, path_target) {
+                continue;
+            }
+            let base = build_base_op(f);
+            candidates.insert(
+                path_target.to_string(),
+                CandidateBinding {
+                    target_path: path_target.to_string(),
+                    transform: TransformOp::ToString {
+                        input: Box::new(base.clone()),
+                    },
+                    source_path: Some(f.path.clone()),
+                    source_null_rate: f.null_rate,
+                    is_synthesized_anchor: false,
+                },
+            );
+            if !existing_targets.contains(name_target)
+                && !candidates.contains_key(name_target)
+                && contract.attribute_exists(class_uid, name_target)
+            {
+                candidates.insert(
+                    name_target.to_string(),
+                    CandidateBinding {
+                        target_path: name_target.to_string(),
+                        transform: TransformOp::Basename {
+                            input: Box::new(base),
+                        },
+                        source_path: Some(f.path.clone()),
+                        source_null_rate: f.null_rate,
+                        is_synthesized_anchor: false,
+                    },
+                );
+            }
+            claimed.insert(key_lc);
+            return;
+        }
+        return;
+    }
+
+    // 5. Ranked OCSF target list from `(concept, direction, class_uid)` with value-shape checks.
+    // Guard against Windows Event XML `<System><Security UserID="S-1-5-18"/>`: that SID is the
+    // Windows event logging service account, never the event's user/actor principal.
+    let is_win_system_security_sid = f
+        .path_segments
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case("system"))
+        && f.path_segments
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("security"));
+    if is_win_system_security_sid && matches!(c, "user_uid" | "user_name" | "account_name") {
+        return;
+    }
+
+    let target_list: Vec<&'static str> = stemmed_targets_for(c, dir, class_uid, f, &st.parent_tokens);
+    if target_list.is_empty() {
+        return;
+    }
+
+    let raw_parent_tokens: HashSet<String> = st.parent_tokens.iter().cloned().collect();
+    let all_raw_tokens: HashSet<String> = st.raw_tokens.iter().cloned().collect();
+
+    for target_path in target_list {
+        let allowed_consumer = match target_path {
+            "http_request.http_method" => Some("activity_id"),
+            "http_response.code" => Some("status_id"),
+            _ => None,
+        };
+        if already_consumed_except(allowed_consumer) {
+            continue;
+        }
+        if !contract.attribute_exists(class_uid, target_path) {
+            continue;
+        }
+        if existing_targets.contains(target_path) || candidates.contains_key(target_path) {
+            continue;
+        }
+        if has_role_conflict(&all_raw_tokens, &raw_parent_tokens, f, target_path) {
+            continue;
+        }
+        if target_path == "process.parent_process.name" {
+            if !f.is_array && f.ip_ratio < 0.5 && f.int_ratio < 0.5 && f.bool_ratio < 0.5 && f.url_ratio < 0.5 {
+                candidates.insert(
+                    target_path.to_string(),
+                    CandidateBinding {
+                        target_path: target_path.to_string(),
+                        transform: TransformOp::ToString {
+                            input: Box::new(build_base_op(f)),
+                        },
+                        source_path: Some(f.path.clone()),
+                        source_null_rate: f.null_rate,
+                        is_synthesized_anchor: false,
+                    },
+                );
+                claimed.insert(key_lc);
+                return;
+            }
+            continue;
+        }
+        let Some(&leaf) = leaf_by_path.get(target_path) else {
+            continue;
+        };
+        if !stemmed_value_shape_valid(target_path, leaf, f, &st.raw_tokens) {
+            continue;
+        }
+        let base_op = build_base_op(f);
+        let Some((op, sibling)) = coerce_for_leaf(leaf, f, base_op.clone()) else {
+            continue;
+        };
+
+        // Side-effect upgrades on branch-level activity / status when bound via stemmed key:
+        if target_path == "http_request.http_method"
+            && class_uid == 4002
+            && matches!(branch.activity, ActivityRule::Constant { .. })
+        {
+            branch.activity = build_http_method_activity_rule(base_op.clone());
+        }
+        if target_path == "http_response.code" && class_uid == 4002 && branch.status.is_none() {
+            branch.status = Some(build_http_code_status_rule(base_op.clone()));
+        }
+        if matches!(target_path, "action" | "disposition" | "status")
+            && branch.status.is_none()
+            && is_outcome_shaped_values(f)
+        {
+            branch.status = Some(build_outcome_status_rule(
+                base_op.clone(),
+                matches!(class_uid, 4001 | 4002),
+            ));
+        }
+
+        // If `src_endpoint.ip` / `dst_endpoint.ip` comes from `ip:port`, also populate `.port`!
+        if matches!(target_path, "src_endpoint.ip" | "dst_endpoint.ip")
+            && (f.ip_port_ratio > 0.0 || has_ip_port_sample(f))
+        {
+            let port_target = if target_path == "src_endpoint.ip" {
+                "src_endpoint.port"
+            } else {
+                "dst_endpoint.port"
+            };
+            if !existing_targets.contains(port_target)
+                && !candidates.contains_key(port_target)
+                && leaf_by_path.contains_key(port_target)
+            {
+                candidates.insert(
+                    port_target.to_string(),
+                    CandidateBinding {
+                        target_path: port_target.to_string(),
+                        transform: TransformOp::SplitHostPort {
+                            input: Box::new(base_op),
+                            part: HostPortPart::Port,
+                        },
+                        source_path: Some(f.path.clone()),
+                        source_null_rate: f.null_rate,
+                        is_synthesized_anchor: false,
+                    },
+                );
+            }
+        }
+
+        candidates.insert(
+            target_path.to_string(),
+            CandidateBinding {
+                target_path: target_path.to_string(),
+                transform: op,
+                source_path: Some(f.path.clone()),
+                source_null_rate: f.null_rate,
+                is_synthesized_anchor: false,
+            },
+        );
+        if let Some((sib_path, sib_op)) = sibling {
+            if !existing_targets.contains(&sib_path)
+                && !candidates.contains_key(&sib_path)
+                && leaf_by_path.contains_key(sib_path.as_str())
+            {
+                candidates.insert(
+                    sib_path.clone(),
+                    CandidateBinding {
+                        target_path: sib_path,
+                        transform: sib_op,
+                        source_path: Some(f.path.clone()),
+                        source_null_rate: f.null_rate,
+                        is_synthesized_anchor: false,
+                    },
+                );
+            }
+        }
+        claimed.insert(key_lc);
+        return;
+    }
+}
+
+fn stemmed_targets_for(
+    concept: &str,
+    dir: KeyDirection,
+    class_uid: u32,
+    f: &FieldShapeProfile,
+    parent_tokens: &[String],
+) -> Vec<&'static str> {
+    let is_auth = matches!(class_uid, 3002 | 3003);
+    match concept {
+        "ip" | "address" => match dir {
+            KeyDirection::Src | KeyDirection::ClientToServer => {
+                vec!["src_endpoint.ip", "src_endpoint.hostname"]
+            }
+            KeyDirection::Dst | KeyDirection::ServerToClient => {
+                vec!["dst_endpoint.ip", "dst_endpoint.hostname"]
+            }
+            KeyDirection::Device => vec!["device.ip", "src_endpoint.ip"],
+            _ => vec!["src_endpoint.ip", "dst_endpoint.ip", "device.ip"],
+        },
+        "port" => match dir {
+            KeyDirection::Src | KeyDirection::ClientToServer => vec!["src_endpoint.port"],
+            KeyDirection::Dst | KeyDirection::ServerToClient => {
+                vec!["dst_endpoint.port", "http_request.url.port"]
+            }
+            _ => vec!["dst_endpoint.port", "src_endpoint.port"],
+        },
+        "hostname" => {
+            let is_non_device_parent = parent_tokens.iter().any(|p| {
+                matches!(
+                    p.as_str(),
+                    "proxy"
+                        | "http"
+                        | "request"
+                        | "response"
+                        | "url"
+                        | "uri"
+                        | "upstream"
+                        | "origin"
+                        | "page"
+                        | "task"
+                        | "backend"
+                        | "target"
+                )
+            });
+            if is_non_device_parent {
+                vec!["dst_endpoint.hostname", "http_request.url.hostname"]
+            } else {
+                match dir {
+                    KeyDirection::Src => vec!["src_endpoint.hostname", "src_endpoint.ip"],
+                    KeyDirection::ClientToServer => {
+                        vec!["http_request.url.hostname", "dst_endpoint.hostname", "src_endpoint.hostname"]
+                    }
+                    KeyDirection::Dst | KeyDirection::ServerToClient => {
+                        vec!["dst_endpoint.hostname", "http_request.url.hostname", "dst_endpoint.ip"]
+                    }
+                    KeyDirection::Device => vec!["device.hostname", "device.ip"],
+                    _ => vec!["device.hostname", "src_endpoint.hostname", "dst_endpoint.hostname"],
+                }
+            }
+        }
+        "mac" => match dir {
+            KeyDirection::Src | KeyDirection::ClientToServer => vec!["src_endpoint.mac"],
+            KeyDirection::Dst | KeyDirection::ServerToClient => vec!["dst_endpoint.mac"],
+            KeyDirection::Device => vec!["device.mac", "src_endpoint.mac"],
+            _ => vec!["device.mac", "src_endpoint.mac", "dst_endpoint.mac"],
+        },
+        "account_name" | "user_name" => {
+            if is_auth {
+                if dir == KeyDirection::Src {
+                    vec![
+                        "user.email_addr",
+                        "user.name",
+                        "actor.user.email_addr",
+                        "actor.user.name",
+                    ]
+                } else {
+                    vec![
+                        "user.email_addr",
+                        "user.name",
+                        "actor.user.email_addr",
+                        "actor.user.name",
+                    ]
+                }
+            } else if dir == KeyDirection::Dst {
+                vec![
+                    "user.email_addr",
+                    "user.name",
+                    "actor.user.email_addr",
+                    "actor.user.name",
+                ]
+            } else {
+                vec![
+                    "actor.user.email_addr",
+                    "actor.user.name",
+                    "user.email_addr",
+                    "user.name",
+                ]
+            }
+        }
+        "user_email" => {
+            if is_auth {
+                vec!["user.email_addr", "actor.user.email_addr"]
+            } else {
+                vec!["actor.user.email_addr", "user.email_addr"]
+            }
+        }
+        "user_domain" => {
+            if is_auth {
+                vec!["user.domain", "actor.user.domain"]
+            } else {
+                vec!["actor.user.domain", "user.domain"]
+            }
+        }
+        "user_uid" => {
+            if is_auth {
+                vec!["user.uid", "actor.user.uid"]
+            } else {
+                vec!["actor.user.uid", "user.uid"]
+            }
+        }
+        "user_group" => {
+            if is_auth {
+                vec!["user.groups.name", "actor.user.groups.name"]
+            } else {
+                vec!["actor.user.groups.name", "user.groups.name"]
+            }
+        }
+        "domain" => match dir {
+            KeyDirection::Src | KeyDirection::ClientToServer => {
+                vec!["src_endpoint.domain", "actor.user.domain", "user.domain"]
+            }
+            KeyDirection::Dst | KeyDirection::ServerToClient => {
+                vec!["dst_endpoint.domain", "http_request.url.hostname"]
+            }
+            KeyDirection::Device => vec!["device.domain"],
+            _ => {
+                if is_auth {
+                    vec!["user.domain", "dst_endpoint.domain", "device.domain"]
+                } else {
+                    vec!["dst_endpoint.domain", "src_endpoint.domain", "device.domain"]
+                }
+            }
+        },
+        "process_name" => match dir {
+            KeyDirection::Parent => vec!["process.parent_process.name", "actor.process.name"],
+            KeyDirection::Src => vec!["actor.process.name", "process.name"],
+            _ => vec!["process.name", "actor.process.name"],
+        },
+        "process_command_line" => match dir {
+            KeyDirection::Parent => {
+                vec!["process.parent_process.cmd_line", "actor.process.cmd_line"]
+            }
+            _ => vec!["process.cmd_line", "actor.process.cmd_line"],
+        },
+        "process_pid" | "pid" => match dir {
+            KeyDirection::Parent => vec!["process.parent_process.pid", "actor.process.pid"],
+            _ => vec!["process.pid", "actor.process.pid"],
+        },
+        "parent_pid" => vec!["process.parent_process.pid", "actor.process.pid"],
+        "file_name" => vec!["file.name", "process.file.name"],
+        "file_path" => vec!["file.path", "process.file.path"],
+        "file_size" => vec!["file.size", "process.file.size"],
+        "http_method" | "method" => vec!["http_request.http_method"],
+        "http_status_code" => vec!["http_response.code", "api.response.code", "status_code"],
+        "result_code" => {
+            if class_uid == 4002 && f.http_status_ratio >= 0.5 && f.int_ratio >= 0.5 {
+                vec!["http_response.code", "status_code"]
+            } else if class_uid == 6003 && f.int_ratio >= 0.5 {
+                vec!["api.response.code", "status_code"]
+            } else {
+                vec!["status_code", "http_response.code", "status_detail"]
+            }
+        }
+        "url" => vec!["http_request.url.url_string", "http_request.url.path"],
+        "url_path" => vec!["http_request.url.path", "http_request.url.url_string"],
+        "url_query" | "query" => {
+            if class_uid == 4003 {
+                vec!["query.hostname"]
+            } else {
+                vec!["http_request.url.query_string"]
+            }
+        }
+        "url_hostname" => vec!["http_request.url.hostname", "dst_endpoint.hostname"],
+        "user_agent" => vec!["http_request.user_agent"],
+        "referrer" => vec!["http_request.referrer"],
+        "protocol" => vec!["connection_info.protocol_name", "connection_info.protocol_num"],
+        "interface" => match dir {
+            KeyDirection::Dst | KeyDirection::ServerToClient => vec!["dst_endpoint.interface_name"],
+            _ => vec!["src_endpoint.interface_name", "dst_endpoint.interface_name"],
+        },
+        "bytes_in" => vec!["traffic.bytes_in", "traffic.bytes"],
+        "bytes_out" => vec!["traffic.bytes_out", "traffic.bytes"],
+        "bytes" => match dir {
+            KeyDirection::ClientToServer | KeyDirection::Src => vec!["traffic.bytes_out", "traffic.bytes"],
+            KeyDirection::ServerToClient | KeyDirection::Dst => vec!["traffic.bytes_in", "traffic.bytes"],
+            _ => vec!["traffic.bytes", "http_response.length", "file.size"],
+        },
+        "packets_in" => vec!["traffic.packets_in", "traffic.packets"],
+        "packets_out" => vec!["traffic.packets_out", "traffic.packets"],
+        "packets" => match dir {
+            KeyDirection::ClientToServer | KeyDirection::Src => vec!["traffic.packets_out", "traffic.packets"],
+            KeyDirection::ServerToClient | KeyDirection::Dst => vec!["traffic.packets_in", "traffic.packets"],
+            _ => vec!["traffic.packets"],
+        },
+        "duration" => vec!["duration", "http_response.latency"],
+        "session_uid" => {
+            if is_numeric_ids_sid(f) && !is_auth {
+                // Purely numeric `sid` on network/IDS/detection events is an IDS signature/rule ID
+                // (e.g. Suricata/Snort `sid: 2010935`), NEVER an actor session UID!
+                if matches!(class_uid, 2001 | 2004) {
+                    vec!["finding_info.analytic.uid", "finding_info.uid"]
+                } else {
+                    Vec::new()
+                }
+            } else if is_auth {
+                vec!["session.uid", "actor.session.uid", "connection_info.uid"]
+            } else {
+                vec!["actor.session.uid", "session.uid", "connection_info.uid"]
+            }
+        }
+        "action" => {
+            if class_uid == 6003 {
+                vec!["api.operation", "action", "activity_name"]
+            } else if matches!(class_uid, 4001 | 4002) {
+                vec!["action", "disposition", "status_detail"]
+            } else {
+                vec!["action", "status_detail", "activity_name"]
+            }
+        }
+        "operation" => vec!["api.operation", "activity_name"],
+        "result" | "status" => {
+            if class_uid == 4002 && f.http_status_ratio >= 0.5 && f.int_ratio >= 0.5 {
+                vec!["http_response.code", "status_code"]
+            } else {
+                vec!["status", "status_detail", "disposition"]
+            }
+        }
+        "status_detail" | "error" | "reason" => vec!["status_detail", "message"],
+        "message" | "description" => vec!["message", "status_detail"],
+        "category" => vec!["http_request.url.categories", "firewall_rule.category", "finding_info.types"],
+        "firewall_rule_name" => vec!["firewall_rule.name", "policy.name"],
+        "firewall_rule_uid" => vec!["firewall_rule.uid", "policy.uid"],
+        "policy_name" => vec!["policy.name", "firewall_rule.name"],
+        "policy_uid" => vec!["policy.uid", "firewall_rule.uid"],
+        "service" => vec!["service.name", "api.service.name", "dst_endpoint.svc_name"],
+        "app" => vec!["app_name", "service.name"],
+        "query_hostname" => vec!["query.hostname"],
+        "query_type" => vec!["query.type"],
+        "rcode" => vec!["rcode", "rcode_id"],
+        "event_code" => vec!["metadata.event_code"],
+        "log_name" => vec!["metadata.log_name"],
+        "log_version" => vec!["metadata.log_version"],
+        "log_provider" => vec!["metadata.log_provider"],
+        "log_facility" => vec!["metadata.log_facility"],
+        "count" => vec!["count"],
+        "country" => match dir {
+            KeyDirection::Dst | KeyDirection::ServerToClient => vec!["dst_endpoint.location.country"],
+            KeyDirection::Device => vec!["device.location.country"],
+            _ => vec!["src_endpoint.location.country", "dst_endpoint.location.country"],
+        },
+        "city" => match dir {
+            KeyDirection::Dst | KeyDirection::ServerToClient => vec!["dst_endpoint.location.city"],
+            KeyDirection::Device => vec!["device.location.city"],
+            _ => vec!["src_endpoint.location.city", "dst_endpoint.location.city"],
+        },
+        "region" => match dir {
+            KeyDirection::Dst | KeyDirection::ServerToClient => vec!["dst_endpoint.location.region"],
+            KeyDirection::Device => vec!["device.location.region"],
+            _ => vec!["src_endpoint.location.region", "cloud.region"],
+        },
+        "sni" => vec!["tls.sni"],
+        "cipher" => vec!["tls.cipher"],
+        "direction" => vec!["connection_info.direction"],
+        "disposition" => vec!["disposition", "action"],
+        "org" => {
+            if is_auth {
+                vec!["user.org.name", "actor.user.org.name"]
+            } else {
+                vec!["actor.user.org.name", "user.org.name"]
+            }
+        }
+        "email" => {
+            if class_uid == 4009 {
+                match dir {
+                    KeyDirection::Dst => vec!["email.to"],
+                    _ => vec!["email.from"],
+                }
+            } else if is_auth {
+                vec!["user.email_addr", "actor.user.email_addr"]
+            } else {
+                vec!["actor.user.email_addr", "user.email_addr"]
+            }
+        }
+        "sender" => vec!["email.from", "actor.user.email_addr"],
+        "recipient" => vec!["email.to", "user.email_addr"],
+        "subject" => vec!["email.subject"],
+        _ => Vec::new(),
+    }
+}
+
+/// Strict value-shape verification for Tier A10 stemmed candidates to prevent false-positive collisions.
+fn stemmed_value_shape_valid(
+    target_path: &str,
+    leaf: &BindableLeafPath,
+    f: &FieldShapeProfile,
+    raw_tokens: &[String],
+) -> bool {
+    if f.non_empty_count == 0 || is_sentinel_only(f) || leaf.ancestor_is_array {
+        return false;
+    }
+    if leaf.info.is_ip {
+        return has_valid_ip_value(f) && !looks_like_version_or_mask_key(raw_tokens);
+    }
+    if leaf.info.is_port {
+        return is_valid_port_value(f);
+    }
+    if leaf.info.is_mac {
+        return f.sample_values.iter().any(|s| looks_like_mac(s));
+    }
+    if leaf.info.is_email {
+        return f.email_ratio >= 0.5;
+    }
+    if leaf.info.is_hostname {
+        if !is_hostname_guard_compatible(f) {
+            return false;
+        }
+        if target_path == "device.hostname" && f.public_etld1_count >= 2 {
+            return false;
+        }
+        return true;
+    }
+    if leaf.info.is_url {
+        return f.url_ratio >= 0.5;
+    }
+    if target_path == "http_request.http_method" {
+        return is_http_method_shaped(f);
+    }
+    if target_path == "http_response.code" {
+        return f.http_status_ratio >= 0.5 && f.int_ratio >= 0.5;
+    }
+    if matches!(
+        target_path,
+        "user.name" | "actor.user.name" | "user.domain" | "actor.user.domain"
+    ) {
+        return !f.is_array
+            && f.ip_ratio < 0.5
+            && f.int_ratio < 0.5
+            && f.bool_ratio < 0.5
+            && f.url_ratio < 0.5
+            && !is_valid_timestamp_shaped(f);
+    }
+    if matches!(target_path, "http_request.url.query_string") {
+        return !f.is_array
+            && f.ip_ratio < 0.5
+            && f.int_ratio < 0.5
+            && f.bool_ratio < 0.5
+            && !is_valid_timestamp_shaped(f);
+    }
+    if matches!(target_path, "file.path" | "process.file.path" | "actor.process.file.path") {
+        return !f.is_array
+            && f.ip_ratio < 0.5
+            && f.int_ratio < 0.5
+            && f.bool_ratio < 0.5
+            && (f.file_path_ratio > 0.0
+                || f.win_path_ratio > 0.0
+                || f.sample_values
+                    .iter()
+                    .any(|s| s.contains('/') || s.contains('\\') || s.contains('.')));
+    }
+    cross_standard_shape_compatible(target_path, leaf, f)
+}
+
+/// Tier C: Value-shape fallback binding when a feed still has unmapped high-signal IOC/entity
+/// shapes (IPs, embedded structured IPs in string fields, emails, MACs, timestamps) after
+/// name-based tiers. Strictly rejects version/mask keys and respects role direction.
+#[allow(clippy::too_many_arguments)]
+fn bind_value_shape_fallbacks(
+    contract: &OcsfContract,
+    class_uid: u32,
+    sorted_fields: &[&FieldShapeProfile],
+    has_w3c_client: bool,
+    has_local_ep: bool,
+    branch: &mut BranchSpec,
+    leaf_by_path: &HashMap<&str, &BindableLeafPath>,
+    existing_targets: &HashSet<String>,
+    source_consumers: &HashMap<String, Vec<String>>,
+    candidates: &mut BTreeMap<String, CandidateBinding>,
+    claimed: &mut HashSet<String>,
+) {
+    let is_target_open = |p: &str, cands: &BTreeMap<String, CandidateBinding>| {
+        !existing_targets.contains(p) && !cands.contains_key(p) && leaf_by_path.contains_key(p)
+    };
+    let is_field_open = |f: &FieldShapeProfile, cl: &HashSet<String>| {
+        let k = f.path.to_ascii_lowercase();
+        f.non_empty_count > 0
+            && !is_sentinel_only(f)
+            && !f.path_segments.first().is_some_and(|s| s.eq_ignore_ascii_case("_envelope"))
+            && !f.path_segments.iter().any(|s| s == "*")
+            && !cl.contains(&k)
+            && !source_consumers.contains_key(&k)
+    };
+
+    // C1. Unmapped IP-shaped fields (strictly excluding version/mask AND non-endpoint infra keys
+    //     such as gateway/nameserver/dns/ntp/dhcp/assigned/lease/pool/vip/nat_*, and never spilling
+    //     unrelated keys blindly across src/dst/device by iteration order!)
+    for &f in sorted_fields {
+        if !is_field_open(f, claimed) || !has_valid_ip_value(f) {
+            continue;
+        }
+        let st = canonicalize_telemetry_key(f, has_w3c_client, has_local_ep);
+        if looks_like_version_or_mask_key(&st.raw_tokens)
+            || looks_like_non_endpoint_infra_ip_key(&st.raw_tokens)
+        {
+            continue;
+        }
+        if st.direction == KeyDirection::None && !has_endpoint_ip_key_semantics(&st.raw_tokens) {
+            continue;
+        }
+        let targets: &[&str] = match st.direction {
+            KeyDirection::Device => &["device.ip"],
+            KeyDirection::Dst | KeyDirection::ServerToClient => &["dst_endpoint.ip"],
+            KeyDirection::Src | KeyDirection::ClientToServer => &["src_endpoint.ip"],
+            KeyDirection::Parent => continue,
+            KeyDirection::None => {
+                let is_device_like = st.raw_tokens.iter().any(|t| {
+                    matches!(
+                        t.as_str(),
+                        "device" | "sensor" | "agent" | "host" | "hostname" | "node" | "machine"
+                            | "workstation"
+                    )
+                });
+                if is_device_like {
+                    &["device.ip", "src_endpoint.ip"]
+                } else {
+                    &["src_endpoint.ip", "device.ip"]
+                }
+            }
+        };
+        for &tp in targets {
+            if !is_target_open(tp, candidates) {
+                continue;
+            }
+            let Some(&leaf) = leaf_by_path.get(tp) else {
+                continue;
+            };
+            let base = build_base_op(f);
+            if let Some((op, _)) = coerce_for_leaf(leaf, f, base.clone()) {
+                candidates.insert(
+                    tp.to_string(),
+                    CandidateBinding {
+                        target_path: tp.to_string(),
+                        transform: op,
+                        source_path: Some(f.path.clone()),
+                        source_null_rate: f.null_rate,
+                        is_synthesized_anchor: false,
+                    },
+                );
+                if matches!(tp, "src_endpoint.ip" | "dst_endpoint.ip")
+                    && (f.ip_port_ratio > 0.0 || has_ip_port_sample(f))
+                {
+                    let pt = if tp == "src_endpoint.ip" {
+                        "src_endpoint.port"
+                    } else {
+                        "dst_endpoint.port"
+                    };
+                    if is_target_open(pt, candidates) {
+                        candidates.insert(
+                            pt.to_string(),
+                            CandidateBinding {
+                                target_path: pt.to_string(),
+                                transform: TransformOp::SplitHostPort {
+                                    input: Box::new(base),
+                                    part: HostPortPart::Port,
+                                },
+                                source_path: Some(f.path.clone()),
+                                source_null_rate: f.null_rate,
+                                is_synthesized_anchor: false,
+                            },
+                        );
+                    }
+                }
+                claimed.insert(f.path.to_ascii_lowercase());
+                break;
+            }
+        }
+    }
+
+    // C2. Embedded structured IP inside string fields (e.g. JSON-encoded `"client_ip": "192.0.2.149"`
+    //     inside `description`, or inline KV `rhost=::ffff:172.21.10.2` / `dst_ip=10.0.0.2` inside
+    //     `message`) strictly split by direction so `dst_ip=`/`dest_ip=`/`target_ip=`/`server_ip=`
+    //     ALWAYS binds `dst_endpoint.ip` and NEVER hijacks `src_endpoint.ip`!
+    let branch_maps_any_ip = existing_targets
+        .iter()
+        .chain(candidates.keys())
+        .any(|t| t.ends_with(".ip") || t == "ip");
+    if !branch_maps_any_ip {
+        static EMBEDDED_JSON_SRC_IP_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        static EMBEDDED_JSON_DST_IP_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        static EMBEDDED_KV_SRC_IP_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        static EMBEDDED_KV_DST_IP_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        const JSON_DST_IP_PAT: &str = r#"(?i)"(?:dst|dest|destination|target|server|local)[A-Za-z0-9_.-]*(?:ip|addr|adr)?"\s*:\s*"(?P<ip>(?:::ffff:)?(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]+:[0-9a-fA-F:]+)""#;
+        const JSON_SRC_IP_PAT: &str = r#"(?i)"(?:(?:src|source|client|remote|peer|rhost|caller|origin)[A-Za-z0-9_.-]*(?:ip|addr|adr)?|ip|ip_?addr(?:ess)?|addr(?:ess)?)"\s*:\s*"(?P<ip>(?:::ffff:)?(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]+:[0-9a-fA-F:]+)""#;
+        // Strict token-start boundary `(?:^|[\s,;\(\[\{])` + hyphen/underscore/space support and
+        // NO bare `ip=` / `addr=` in KV_SRC_IP_PAT so `dst-ip=10.0.0.2` and
+        // `destination ip=10.0.0.2 from src_ip=198.51.100.2` NEVER bind a destination IP into `src_endpoint.ip`.
+        const KV_DST_IP_PAT: &str = r"(?i)(?:^|[\s,;\(\[\{])(?:dst[-_]?ip|dest[-_]?ip|destination(?:[-_]|\s+)ip|dst[-_]?addr(?:ess)?|dest[-_]?addr(?:ess)?|destination(?:[-_]|\s+)addr(?:ess)?|target[-_]?ip|target[-_]?addr(?:ess)?|server[-_]?ip|server[-_]?addr(?:ess)?|local[-_]?ip|local[-_]?addr(?:ess)?|dst|dest)=(?P<ip>(?:::ffff:)?(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]+:[0-9a-fA-F:]+)";
+        const KV_SRC_IP_PAT: &str = r"(?i)(?:^|[\s,;\(\[\{])(?:rhost|src[-_]?ip|source(?:[-_]|\s+)ip|src[-_]?addr(?:ess)?|source(?:[-_]|\s+)addr(?:ess)?|client[-_]?ip|client[-_]?addr(?:ess)?|peer[-_]?ip|peer[-_]?addr(?:ess)?|remote[-_]?ip|remote[-_]?addr(?:ess)?|src)=(?P<ip>(?:::ffff:)?(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]+:[0-9a-fA-F:]+)";
+        let json_src_re = EMBEDDED_JSON_SRC_IP_RE
+            .get_or_init(|| regex::Regex::new(JSON_SRC_IP_PAT).expect("valid embedded json src ip regex"));
+        let json_dst_re = EMBEDDED_JSON_DST_IP_RE
+            .get_or_init(|| regex::Regex::new(JSON_DST_IP_PAT).expect("valid embedded json dst ip regex"));
+        let kv_src_re = EMBEDDED_KV_SRC_IP_RE
+            .get_or_init(|| regex::Regex::new(KV_SRC_IP_PAT).expect("valid embedded kv src ip regex"));
+        let kv_dst_re = EMBEDDED_KV_DST_IP_RE
+            .get_or_init(|| regex::Regex::new(KV_DST_IP_PAT).expect("valid embedded kv dst ip regex"));
+
+        let matches_valid_ip = |re: &regex::Regex, f: &FieldShapeProfile| {
+            f.sample_values.iter().any(|v| {
+                re.captures(v).and_then(|c| c.name("ip")).is_some_and(|m| {
+                    let s = m.as_str().strip_prefix("::ffff:").unwrap_or(m.as_str());
+                    s.parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| !ip.is_unspecified())
+                })
+            })
+        };
+
+        for &f in sorted_fields {
+            if f.is_array
+                || f.non_empty_count == 0
+                || is_sentinel_only(f)
+                || f.path_segments.first().is_some_and(|s| s.eq_ignore_ascii_case("_envelope"))
+                || f.path_segments.iter().any(|s| s == "*")
+            {
+                continue;
+            }
+            let st = canonicalize_telemetry_key(f, has_w3c_client, has_local_ep);
+            if looks_like_version_or_mask_key(&st.raw_tokens)
+                || looks_like_non_endpoint_infra_ip_key(&st.raw_tokens)
+            {
+                continue;
+            }
+            let mut bound_any = false;
+            if is_target_open("src_endpoint.ip", candidates) {
+                let src_pat = if matches_valid_ip(json_src_re, f) {
+                    Some(JSON_SRC_IP_PAT)
+                } else if matches_valid_ip(kv_src_re, f) {
+                    Some(KV_SRC_IP_PAT)
+                } else {
+                    None
+                };
+                if let Some(pat) = src_pat {
+                    candidates.insert(
+                        "src_endpoint.ip".to_string(),
+                        CandidateBinding {
+                            target_path: "src_endpoint.ip".to_string(),
+                            transform: TransformOp::IpGuard {
+                                input: Box::new(TransformOp::RegexExtract {
+                                    input: Box::new(build_base_op(f)),
+                                    pattern: pat.to_string(),
+                                    group: "ip".to_string(),
+                                }),
+                            },
+                            source_path: Some(f.path.clone()),
+                            source_null_rate: 0.0,
+                            is_synthesized_anchor: false,
+                        },
+                    );
+                    bound_any = true;
+                }
+            }
+            if is_target_open("dst_endpoint.ip", candidates) {
+                let dst_pat = if matches_valid_ip(json_dst_re, f) {
+                    Some(JSON_DST_IP_PAT)
+                } else if matches_valid_ip(kv_dst_re, f) {
+                    Some(KV_DST_IP_PAT)
+                } else {
+                    None
+                };
+                if let Some(pat) = dst_pat {
+                    candidates.insert(
+                        "dst_endpoint.ip".to_string(),
+                        CandidateBinding {
+                            target_path: "dst_endpoint.ip".to_string(),
+                            transform: TransformOp::IpGuard {
+                                input: Box::new(TransformOp::RegexExtract {
+                                    input: Box::new(build_base_op(f)),
+                                    pattern: pat.to_string(),
+                                    group: "ip".to_string(),
+                                }),
+                            },
+                            source_path: Some(f.path.clone()),
+                            source_null_rate: 0.0,
+                            is_synthesized_anchor: false,
+                        },
+                    );
+                    bound_any = true;
+                }
+            }
+            if bound_any {
+                break;
+            }
+        }
+    }
+
+    // C3. Unmapped Email-shaped field when user/actor email is still unbound
+    for &f in sorted_fields {
+        if !is_field_open(f, claimed) || f.is_array || f.email_ratio < 0.5 {
+            continue;
+        }
+        let st = canonicalize_telemetry_key(f, has_w3c_client, has_local_ep);
+        let targets: &[&str] = if class_uid == 4009 {
+            if st.direction == KeyDirection::Dst {
+                &["email.to", "email.from"]
+            } else {
+                &["email.from", "email.to"]
+            }
+        } else if matches!(class_uid, 3002 | 3003) {
+            &["user.email_addr", "actor.user.email_addr"]
+        } else {
+            &["actor.user.email_addr", "user.email_addr"]
+        };
+        for &tp in targets {
+            if !is_target_open(tp, candidates) {
+                continue;
+            }
+            if let Some(&leaf) = leaf_by_path.get(tp) {
+                if let Some((op, _)) = coerce_for_leaf(leaf, f, build_base_op(f)) {
+                    candidates.insert(
+                        tp.to_string(),
+                        CandidateBinding {
+                            target_path: tp.to_string(),
+                            transform: op,
+                            source_path: Some(f.path.clone()),
+                            source_null_rate: f.null_rate,
+                            is_synthesized_anchor: false,
+                        },
+                    );
+                    claimed.insert(f.path.to_ascii_lowercase());
+                    break;
+                }
+            }
+        }
+    }
+
+    // C4. Unmapped MAC-shaped field
+    for &f in sorted_fields {
+        if !is_field_open(f, claimed) || f.is_array {
+            continue;
+        }
+        let non_empty = f.sample_values.iter().filter(|v| !v.trim().is_empty()).count();
+        let mac_hits = f.sample_values.iter().filter(|v| looks_like_mac(v)).count();
+        if non_empty == 0 || mac_hits * 2 < non_empty {
+            continue;
+        }
+        let st = canonicalize_telemetry_key(f, has_w3c_client, has_local_ep);
+        let targets: &[&str] = match st.direction {
+            KeyDirection::Src | KeyDirection::ClientToServer => &["src_endpoint.mac", "device.mac"],
+            KeyDirection::Dst | KeyDirection::ServerToClient => &["dst_endpoint.mac", "device.mac"],
+            _ => &["device.mac", "src_endpoint.mac", "dst_endpoint.mac"],
+        };
+        for &tp in targets {
+            if !is_target_open(tp, candidates) {
+                continue;
+            }
+            if let Some(&leaf) = leaf_by_path.get(tp) {
+                if let Some((op, _)) = coerce_for_leaf(leaf, f, build_base_op(f)) {
+                    candidates.insert(
+                        tp.to_string(),
+                        CandidateBinding {
+                            target_path: tp.to_string(),
+                            transform: op,
+                            source_path: Some(f.path.clone()),
+                            source_null_rate: f.null_rate,
+                            is_synthesized_anchor: false,
+                        },
+                    );
+                    claimed.insert(f.path.to_ascii_lowercase());
+                    break;
+                }
+            }
+        }
+    }
+
+    // C5. Unmapped cryptographic hash field when file anchor exists and key hints hash/file
+    for &f in sorted_fields {
+        if !is_field_open(f, claimed) || f.is_array {
+            continue;
+        }
+        let st = canonicalize_telemetry_key(f, has_w3c_client, has_local_ep);
+        let hints_hash = st.raw_tokens.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "hash" | "hsh" | "sha256" | "sha1" | "md5" | "sha512" | "digest" | "dgst" | "chksum"
+            )
+        });
+        let Some(algo) = detect_hex_hash_algo(f, hints_hash) else {
+            continue;
+        };
+        if !hints_hash && f.sha256_ratio < 0.5 {
+            continue;
+        }
+        let concept_tag = match algo {
+            HashAlgo::Sha256 => "sha256",
+            HashAlgo::Sha1 => "sha1",
+            HashAlgo::Md5 => "md5",
+            HashAlgo::Sha512 => "filehash",
+        };
+        let targets: &[&str] = if class_uid == 1007 {
+            &["process.file.hashes", "file.hashes"]
+        } else {
+            &["file.hashes", "process.file.hashes"]
+        };
+        for &tp in targets {
+            if try_insert_hash_binding(
+                contract,
+                class_uid,
+                tp,
+                concept_tag,
+                f,
+                existing_targets,
+                candidates,
+                claimed,
+            ) {
+                break;
+            }
+        }
+    }
+
+    // C6. Unmapped timestamp fallback when `branch.time` is still unset
+    if branch.time.is_none() {
+        if let Some(&ts_f) = sorted_fields
+            .iter()
+            .find(|f| is_field_open(f, claimed) && is_valid_timestamp_shaped(f))
+        {
+            branch.time = Some(TransformOp::ParseTimestamp {
+                input: Box::new(build_base_op(ts_f)),
+                format_hint: None,
+            });
+            claimed.insert(ts_f.path.to_ascii_lowercase());
+        }
+    }
 }
 
 fn collect_status_sources(st: &StatusRule, out: &mut HashMap<String, Vec<String>>) {

@@ -169,6 +169,8 @@ pub struct ApiKeyInfo {
     pub permissions: Vec<String>,
     /// The user who created/owns this API key
     pub user_id: Option<Uuid>,
+    /// Whether this key routes queries through the isolated Agent Lane pool
+    pub agent_lane: bool,
 }
 
 impl From<&ApiKey> for ApiKeyInfo {
@@ -178,6 +180,7 @@ impl From<&ApiKey> for ApiKeyInfo {
             name: key.name.clone(),
             permissions: key.permissions.clone(),
             user_id: key.created_by,
+            agent_lane: key.agent_lane,
         }
     }
 }
@@ -385,6 +388,7 @@ impl ApiKeyService {
                 request.expires_at,
                 request.rate_limit,
                 created_by,
+                request.agent_lane,
             )
             .await?;
 
@@ -396,6 +400,7 @@ impl ApiKeyService {
             name: api_key.name,
             key_prefix,
             created_at: api_key.created_at,
+            agent_lane: api_key.agent_lane,
         })
     }
 
@@ -424,6 +429,7 @@ impl ApiKeyService {
                 request.expires_at,
                 request.rate_limit,
                 created_by,
+                request.agent_lane,
                 |key| audit(key.id, &key.name),
             )
             .await?;
@@ -435,6 +441,7 @@ impl ApiKeyService {
                 name: api_key.name,
                 key_prefix,
                 created_at: api_key.created_at,
+                agent_lane: api_key.agent_lane,
             },
             event,
         ))
@@ -512,6 +519,7 @@ impl ApiKeyService {
             name: api_key.name,
             key_prefix,
             created_at: api_key.created_at,
+            agent_lane: api_key.agent_lane,
         })
     }
 
@@ -780,6 +788,7 @@ mod tests {
             name: "test".to_string(),
             permissions: vec!["search:view".to_string(), "search:execute".to_string()],
             user_id: None,
+            agent_lane: false,
         };
 
         assert!(ApiKeyService::has_permission(&info, "search:view"));
@@ -794,6 +803,7 @@ mod tests {
             name: "test".to_string(),
             permissions: vec!["search:view".to_string()],
             user_id: None,
+            agent_lane: false,
         };
 
         assert!(ApiKeyService::has_any_permission(
@@ -872,6 +882,7 @@ mod tests {
             last_used_ip: None,
             created_by: Some(owner_id),
             created_at: Utc::now(),
+            agent_lane: false,
         };
 
         // Joined generation matches warm cache: zero PG round-trips, clamps `admin:manage` away.

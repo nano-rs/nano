@@ -19,13 +19,71 @@ export const ROUTINE_AUDIT_ACTIONS: ReadonlySet<string> = new Set([
 /** Rows fetched per feed so that a burst of routine rows cannot hide changes. */
 export const RECENT_CHANGES_FETCH_LIMIT = 200;
 
+/** Synthetic row ID used when `auth_denied` entries are grouped into one summary row (UI-021). */
+export const AUTH_DENIED_SUMMARY_ID = 'summary:auth_denied';
+
+/** Filtered Audit log deep link for grouped blocked-request entries. */
+export const AUTH_DENIED_AUDIT_HREF = '/settings/audit?action=auth_denied';
+
 export function isRoutineAuditEntry(entry: Pick<AuditLogEntry, 'action' | 'success'>): boolean {
   return entry.success !== false && ROUTINE_AUDIT_ACTIONS.has((entry.action || '').toLowerCase());
 }
 
-/** The first `limit` meaningful entries, newest first (input order kept). */
+export function isAuthDeniedEntry(entry: Pick<AuditLogEntry, 'action'>): boolean {
+  return (entry.action || '').toLowerCase() === 'auth_denied';
+}
+
+export function isAuthDeniedSummaryEntry(entry: Pick<AuditLogEntry, 'id' | 'action'>): boolean {
+  return entry.id === AUTH_DENIED_SUMMARY_ID && isAuthDeniedEntry(entry);
+}
+
+/**
+ * The first `limit` meaningful entries, newest first (input order kept).
+ *
+ * UI-021: collapse `auth_denied` bursts into at most ONE summary row
+ * (e.g. "46 blocked requests") anchored at the newest denial's position so
+ * denied requests stay visible without burying real configuration changes.
+ */
 export function meaningfulAuditEntries(entries: AuditLogEntry[], limit: number): AuditLogEntry[] {
-  return entries.filter((entry) => !isRoutineAuditEntry(entry)).slice(0, Math.max(0, limit));
+  const cap = Math.max(0, limit);
+  if (cap === 0) return [];
+
+  let deniedCount = 0;
+  for (const entry of entries) {
+    if (!isRoutineAuditEntry(entry) && isAuthDeniedEntry(entry)) {
+      deniedCount += 1;
+    }
+  }
+
+  const collapsed: AuditLogEntry[] = [];
+  let emittedDenied = false;
+
+  for (const entry of entries) {
+    if (isRoutineAuditEntry(entry)) continue;
+    if (isAuthDeniedEntry(entry)) {
+      if (emittedDenied) continue;
+      emittedDenied = true;
+      const label = `${deniedCount} blocked ${deniedCount === 1 ? 'request' : 'requests'}`;
+      collapsed.push({
+        ...entry,
+        id: AUTH_DENIED_SUMMARY_ID,
+        action: 'auth_denied',
+        success: false,
+        user_id: undefined,
+        user_name: undefined,
+        api_key_id: undefined,
+        api_key_name: undefined,
+        resource_type: 'audit_log',
+        resource_name: label,
+        message: label,
+        details: { ...(entry.details ?? {}), collapsed_count: deniedCount },
+      });
+      continue;
+    }
+    collapsed.push(entry);
+  }
+
+  return collapsed.slice(0, cap);
 }
 
 /**

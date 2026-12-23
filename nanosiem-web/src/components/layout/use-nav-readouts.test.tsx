@@ -14,6 +14,8 @@ const apiMocks = vi.hoisted(() => ({
   listLookupTables: vi.fn(),
   getIngestionHistory: vi.fn(),
   iocList: vi.fn(),
+  soarRunVolume: vi.fn(),
+  soarFlows: vi.fn(),
   authFetch: vi.fn(),
   getServiceUrl: vi.fn((_path: string) => '/t/globex'),
 }));
@@ -29,6 +31,10 @@ vi.mock('@/lib/api', () => ({
     listLookupTables: apiMocks.listLookupTables,
     getIngestionHistory: apiMocks.getIngestionHistory,
     iocLists: { list: apiMocks.iocList },
+    soar: {
+      getRunVolume: apiMocks.soarRunVolume,
+      getFlows: apiMocks.soarFlows,
+    },
   },
 }));
 
@@ -66,6 +72,10 @@ beforeEach(() => {
   apiMocks.listLookupTables.mockResolvedValue([]);
   apiMocks.getIngestionHistory.mockResolvedValue([]);
   apiMocks.iocList.mockResolvedValue({ usage: { indicators: 0 } });
+  apiMocks.soarRunVolume.mockResolvedValue({
+    buckets: [{ start: '2026-12-19T12:00:00Z', runs: 3 }],
+  });
+  apiMocks.soarFlows.mockResolvedValue({ flows: [{ id: 'f1' }, { id: 'f2' }] });
   apiMocks.authFetch.mockResolvedValue({
     ok: true,
     json: async () => ({
@@ -137,5 +147,74 @@ describe('useNavReadouts runtime permission gating & enclave URL routing', () =>
       '/t/globex/api/mitre/coverage',
       expect.objectContaining({ headers: { Accept: 'application/json' } }),
     );
+  });
+
+  test('never polls /api/soar/runs/volume or /api/soar/flows without soar:view, soar capability, or when SOAR is off', async () => {
+    // 1) Missing soar:view (e.g. playbooks:view or settings:system only)
+    const noSoarView = new Set(['playbooks:view', 'settings:system']);
+    const r1 = renderHook(() =>
+      useNavReadouts({
+        hasPermission: (p) => noSoarView.has(p),
+        capabilities: ALL_CAPS,
+        openSection: 'automation',
+        automationEnabled: true,
+        isDemoUser: false,
+        enabled: true,
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(apiMocks.soarRunVolume).not.toHaveBeenCalled();
+    expect(apiMocks.soarFlows).not.toHaveBeenCalled();
+    r1.unmount();
+
+    // 2) SOAR off (automationEnabled: false) even with soar:view
+    const withSoarView = new Set(['soar:view']);
+    const r2 = renderHook(() =>
+      useNavReadouts({
+        hasPermission: (p) => withSoarView.has(p),
+        capabilities: ALL_CAPS,
+        openSection: 'automation',
+        automationEnabled: false,
+        isDemoUser: false,
+        enabled: true,
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(apiMocks.soarRunVolume).not.toHaveBeenCalled();
+    expect(apiMocks.soarFlows).not.toHaveBeenCalled();
+    r2.unmount();
+
+    // 3) SOAR capability off
+    const noSoarCap = { ...({} as Capabilities), soar: false };
+    const r3 = renderHook(() =>
+      useNavReadouts({
+        hasPermission: (p) => withSoarView.has(p),
+        capabilities: noSoarCap,
+        openSection: 'automation',
+        automationEnabled: true,
+        isDemoUser: false,
+        enabled: true,
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(apiMocks.soarRunVolume).not.toHaveBeenCalled();
+    expect(apiMocks.soarFlows).not.toHaveBeenCalled();
+    r3.unmount();
+
+    // 4) Enabled + soar capability + soar:view -> polls cleanly
+    const { result } = renderHook(() =>
+      useNavReadouts({
+        hasPermission: (p) => withSoarView.has(p),
+        capabilities: ALL_CAPS,
+        openSection: 'automation',
+        automationEnabled: true,
+        isDemoUser: false,
+        enabled: true,
+      }),
+    );
+    await waitFor(() => {
+      expect(result.current.automationFlowsCount).toBe(2);
+      expect(result.current.automationRuns12h).toHaveLength(12);
+    });
   });
 });

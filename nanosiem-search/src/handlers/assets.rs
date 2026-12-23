@@ -127,10 +127,13 @@ pub async fn get_asset_events(
         }
     }
 
+    let _agent_permit =
+        super::search::acquire_agent_companion_permit(&state, &auth, "agent-aevents").await?;
     if let Some(ref nano) = state.nano_ocsf {
         let nano = nano.with_identity_enrichment(allow_identity_enrichment);
-        let result = nano
-            .asset_events_paginated_for_tenant(
+        let result = super::search::run_with_agent_class_if_needed(
+            &auth,
+            nano.asset_events_paginated_for_tenant(
                 &request.identifier_field,
                 &request.identifier_value,
                 &request.identities,
@@ -140,8 +143,9 @@ pub async fn get_asset_events(
                 request.filters.as_ref(),
                 &scope,
                 caller_tenant.as_deref(),
-            )
-            .await;
+            ),
+        )
+        .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("asset_events_nano_ocsf", duration_ms, result.is_ok());
         let (events, total_count, facets) = result?;
@@ -330,10 +334,13 @@ pub async fn get_cloud_events(
         }
     }
 
+    let _agent_permit =
+        super::search::acquire_agent_companion_permit(&state, &auth, "agent-cevents").await?;
     if let Some(ref nano) = state.nano_ocsf {
         let nano = nano.with_identity_enrichment(allow_identity_enrichment);
-        let result = nano
-            .cloud_events_paginated_for_tenant(
+        let result = super::search::run_with_agent_class_if_needed(
+            &auth,
+            nano.cloud_events_paginated_for_tenant(
                 &request.query,
                 &request.time_range,
                 request.offset,
@@ -341,8 +348,9 @@ pub async fn get_cloud_events(
                 request.filters.as_ref(),
                 &scope,
                 caller_tenant.as_deref(),
-            )
-            .await;
+            ),
+        )
+        .await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         record_search_query("cloud_events_nano_ocsf", duration_ms, result.is_ok());
         let (events, total_count, facets, resources, user_activity) = result?;
@@ -1362,6 +1370,7 @@ mod true_time_range_scope_tests {
             name: "asset-scope-test".to_string(),
             permissions: permissions.iter().map(|item| item.to_string()).collect(),
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         })
     }
 

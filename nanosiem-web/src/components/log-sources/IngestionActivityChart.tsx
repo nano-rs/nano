@@ -12,8 +12,9 @@
  */
 import { useCallback, useLayoutEffect, useMemo, useState } from 'react';
 import type { KeyboardEvent, MouseEvent } from 'react';
-import { Rss } from 'lucide-react';
+import { AlertTriangle, Rss } from 'lucide-react';
 
+import { Button } from '@/components/ui/button';
 import { formatUTCCompact, parseUTCTimestamp } from '@/lib/date-utils';
 import { INTERNAL_SERIES } from '@/lib/log-source-lanes';
 import { cn } from '@/lib/utils';
@@ -92,7 +93,17 @@ function useMeasuredWidth(fallback: number): [(node: HTMLDivElement | null) => v
   return [setEl, w];
 }
 
-export function IngestionActivityChart({ history }: { history: IngestionPoint[] }) {
+export function IngestionActivityChart({
+  history,
+  loading = false,
+  error = null,
+  onRetry,
+}: {
+  history: IngestionPoint[];
+  loading?: boolean;
+  error?: Error | string | null;
+  onRetry?: () => void;
+}) {
   const [hidden, setHidden] = useState<Set<string>>(readHidden);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [wrapRef, W] = useMeasuredWidth(FALLBACK_W);
@@ -247,7 +258,52 @@ export function IngestionActivityChart({ history }: { history: IngestionPoint[] 
         )}
       </div>
       <div className="p-2 min-w-0">
-        {series.length === 0 ? (
+        {loading && series.length === 0 ? (
+          <div
+            role="status"
+            aria-label="Loading ingestion activity"
+            data-testid="ingest-chart-loading"
+            className="h-[150px] flex flex-col justify-end gap-2 px-6 py-4"
+          >
+            <div className="flex flex-1 items-end gap-1.5">
+              {[38, 62, 50, 80, 68, 45, 74, 58, 90, 64, 52, 70].map((pct, idx) => (
+                <div
+                  key={idx}
+                  className="flex-1 animate-pulse rounded-t-sm bg-muted/60"
+                  style={{ height: `${pct}%` }}
+                />
+              ))}
+            </div>
+            <div className="flex justify-between font-mono text-[10px] text-muted-foreground/60">
+              <span>Loading 24h ingestion activity…</span>
+            </div>
+          </div>
+        ) : error && series.length === 0 ? (
+          <div
+            role="alert"
+            data-testid="ingest-chart-error"
+            className="h-[150px] flex flex-col items-center justify-center gap-2 px-4 text-center"
+          >
+            <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-destructive">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
+              Couldn&apos;t load ingestion activity.
+            </div>
+            <div className="font-mono text-[10.5px] text-muted-foreground max-w-md truncate">
+              {error instanceof Error ? error.message : String(error)}
+            </div>
+            {onRetry && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-[11px]"
+                onClick={onRetry}
+              >
+                Retry
+              </Button>
+            )}
+          </div>
+        ) : series.length === 0 ? (
           <div className="h-[150px] flex items-center justify-center text-[11px] text-muted-foreground">
             No ingestion activity in the last 24 hours.
           </div>

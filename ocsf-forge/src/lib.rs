@@ -22,6 +22,7 @@ pub mod linter;
 pub mod ocsf_normalize;
 pub mod profiler;
 pub mod profiles;
+pub mod prose_inducer;
 pub mod recipe_yaml;
 pub mod types;
 pub mod verifier;

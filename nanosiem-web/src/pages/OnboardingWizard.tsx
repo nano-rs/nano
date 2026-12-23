@@ -7,7 +7,7 @@
  *
  * Behavior is unchanged from the previous shadcn implementation — same
  * hooks, same step list, same managed-mode AI override, same SSO
- * Pro-tier lock, same skip/dismiss/finish flows. Only the visual
+ * enterprise-license lock, same dismiss/finish flows. Only the visual
  * language is new (numbered rail, mono status pills, segmented progress
  * bar, brand-accent buttons, pulse-dot footer).
  */
@@ -107,7 +107,7 @@ const STEPS: SetupStep[] = [
     label: 'Single Sign-On',
     icon: Shield,
     description: 'Connect your identity provider (Entra ID, Okta, Google).',
-    href: '/settings/access-control?tab=sso',
+    href: '/settings/oidc',
     statusKey: 'has_sso',
     doneLabel: 'SSO configured',
     todoLabel: 'Not configured',
@@ -166,10 +166,15 @@ export function OnboardingWizard() {
 function InstanceSetupWizard() {
   const navigate = useNavigate();
   const { toast } = useToast();
-  const [busyAction, setBusyAction] = useState<'dismiss' | 'skip_for_now' | 'finish' | null>(null);
+  const [busyAction, setBusyAction] = useState<'dismiss' | 'finish' | null>(null);
   const [skippingStep, setSkippingStep] = useState<OnboardingStep | null>(null);
   const { data: progress, loading: progressLoading, refetch: refetchProgress } = useOnboardingProgress();
-  const { data: status, error: statusError, refetch: refetchStatus } = useOnboardingStatus();
+  const {
+    data: status,
+    loading: statusLoading,
+    error: statusError,
+    refetch: refetchStatus,
+  } = useOnboardingStatus();
   // NAN-4779: steps are completed on other pages and often in another tab
   // (Add data, Ingest tokens, Settings); re-probe whenever the user comes back.
   useRefetchOnFocus(() => {
@@ -177,9 +182,20 @@ function InstanceSetupWizard() {
     void refetchProgress();
   });
   const { data: systemConfig } = useSystemConfig();
-  const { hasSso } = useTierContext();
+  const {
+    status: tierStatus,
+    loading: tierLoading,
+    error: tierError,
+    hasSso,
+  } = useTierContext();
   const { capabilities } = useCapabilities();
   const isManaged = systemConfig?.deployment_mode === 'managed';
+  // Hold the step list on a skeleton until both status and tier have either
+  // loaded or failed (initial load only — focus refetches keep existing rows).
+  const statusPending = Boolean(statusLoading) && !status && !statusError;
+  const tierPending = Boolean(tierLoading) && !tierStatus && !tierError;
+  const stepsLoading = statusPending || tierPending;
+  const ssoConfirmedUnavailable = !tierLoading && !tierError && tierStatus != null && !hasSso;
 
   const steps = useMemo(() => {
     // Build-time capability gate — open-core builds drop enterprise-only steps
@@ -207,7 +223,7 @@ function InstanceSetupWizard() {
   const stepStates = useMemo(
     () =>
       steps.map((s) => {
-        const isLocked = s.key === 'sso_setup' && !hasSso;
+        const isLocked = s.key === 'sso_setup' && ssoConfirmedUnavailable;
         const isDone = (status?.[s.statusKey] ?? false) || completedSteps.includes(s.key);
         const isSkipped = skippedSteps.includes(s.key);
         // A locked step counts as "satisfied" for progress purposes so the bar
@@ -215,7 +231,7 @@ function InstanceSetupWizard() {
         const counted = isDone || isSkipped || isLocked;
         return { step: s, isDone, isSkipped, isLocked, counted };
       }),
-    [steps, status, completedSteps, skippedSteps, hasSso],
+    [steps, status, completedSteps, skippedSteps, ssoConfirmedUnavailable],
   );
 
   const doneCount = stepStates.filter((s) => s.counted).length;
@@ -310,27 +326,6 @@ function InstanceSetupWizard() {
     }
   }, [busyAction, steps, status, completedSteps, completeStep, dismissOnboarding, navigate, toast]);
 
-  // "Skip for now" used to just navigate, leaving the wizard active and
-  // the rail entry persistently visible. Skip is an explicit opt-out, so
-  // dismiss the wizard before navigating — the rail entry hides and the
-  // re-entry path is User Settings → Reopen Getting Started.
-  const handleSkipForNow = useCallback(async () => {
-    if (busyAction) return;
-    setBusyAction('skip_for_now');
-    try {
-      await dismissOnboarding();
-      navigate('/');
-    } catch (err) {
-      toast({
-        title: 'Could not dismiss Getting Started',
-        description: errorMessage(err),
-        variant: 'destructive',
-      });
-    } finally {
-      setBusyAction(null);
-    }
-  }, [busyAction, dismissOnboarding, navigate, toast]);
-
   // Spinner only on first load; a focus refetch must not blank the page.
   if (progressLoading && !progress) {
     return (
@@ -353,12 +348,12 @@ function InstanceSetupWizard() {
   return (
     <div className="mx-auto w-full max-w-[820px] space-y-3">
       {/* HEADER CARD */}
-      <div className="rounded-xl border border-border bg-card p-5">
-        <div className="mb-3 flex items-center gap-2">
+      <div className="rounded-md border border-border bg-card p-4">
+        <div className="mb-2 flex items-center gap-2">
           <Flag className="h-3 w-3 text-primary" />
           <Eyebrow>Getting Started</Eyebrow>
         </div>
-        <div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] text-muted-foreground/70">
+        <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10.5px] text-muted-foreground/70">
           <span>instance setup</span>
           <span className="text-muted-foreground/40">·</span>
           <span>first data source</span>
@@ -367,10 +362,7 @@ function InstanceSetupWizard() {
         </div>
         <div className="flex items-center justify-between gap-4">
           <div className="min-w-0">
-            <h1
-              className="font-semibold tracking-tight text-foreground"
-              style={{ fontSize: '26px', lineHeight: 1.1 }}
-            >
+            <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.015em] text-foreground">
               Get nano running.
             </h1>
           </div>
@@ -387,34 +379,42 @@ function InstanceSetupWizard() {
       </div>
 
       {/* PROGRESS CARD */}
-      <div className="rounded-xl border border-border bg-card p-5">
-        <div className="mb-3 flex items-center gap-2">
+      <div className="rounded-md border border-border bg-card p-4">
+        <div className="mb-2.5 flex items-center gap-2">
           <Eyebrow>Setup progress</Eyebrow>
           <div className="flex-1" />
-          <span className="font-mono text-[20px] leading-none tabular-nums text-foreground">
-            {doneCount}
+          <span className="font-mono text-[18px] leading-none tabular-nums text-foreground">
+            {stepsLoading ? '—' : doneCount}
             <span className="text-muted-foreground/70">/{steps.length}</span>
           </span>
         </div>
-        <div className="flex gap-[3px]" role="progressbar" aria-valuenow={progressPercent} aria-valuemin={0} aria-valuemax={100}>
+        <div className="flex gap-[3px]" role="progressbar" aria-valuenow={stepsLoading ? 0 : progressPercent} aria-valuemin={0} aria-valuemax={100}>
           {stepStates.map(({ step, counted }) => (
             <div
               key={step.key}
               className={cn(
                 'h-2 flex-1 rounded-[1px]',
-                counted ? 'bg-primary' : 'bg-foreground/[0.06]',
+                stepsLoading ? 'animate-pulse bg-foreground/[0.08]' : counted ? 'bg-primary' : 'bg-foreground/[0.06]',
               )}
             />
           ))}
         </div>
-        <div className="mt-2.5 flex items-center justify-between">
-          <span className="font-mono text-[10.5px] text-muted-foreground/70">
-            {progressPercent}% complete &middot;{' '}
-            <span className="text-muted-foreground">{remaining}</span> remaining
-          </span>
-          <span className="font-mono text-[10.5px] text-muted-foreground/70">
-            est. <span className="text-muted-foreground">~ {estMinutes} min</span> to finish
-          </span>
+        <div className="mt-2 flex items-center justify-between">
+          {stepsLoading ? (
+            <span className="font-mono text-[10.5px] text-muted-foreground/70">
+              Checking setup status…
+            </span>
+          ) : (
+            <>
+              <span className="font-mono text-[10.5px] text-muted-foreground/70">
+                {progressPercent}% complete &middot;{' '}
+                <span className="text-muted-foreground">{remaining}</span> remaining
+              </span>
+              <span className="font-mono text-[10.5px] text-muted-foreground/70">
+                est. <span className="text-muted-foreground">~ {estMinutes} min</span> to finish
+              </span>
+            </>
+          )}
         </div>
       </div>
 
@@ -422,7 +422,7 @@ function InstanceSetupWizard() {
         <div
           role="alert"
           data-testid="onboarding-status-error"
-          className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-[12px] text-amber-700 dark:text-amber-400"
+          className="flex items-center justify-between gap-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-[12px] text-amber-700 dark:text-amber-400"
         >
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="h-4 w-4 shrink-0" />
@@ -442,14 +442,44 @@ function InstanceSetupWizard() {
       )}
 
       {/* STEP ROWS */}
-      <div className="space-y-2">
+      {stepsLoading ? (
+        <div
+          className="space-y-1.5"
+          role="status"
+          aria-label="Loading setup steps"
+          data-testid="onboarding-steps-skeleton"
+        >
+          {steps.map((step, idx) => (
+            <div
+              key={step.key}
+              className="flex items-center gap-3 rounded-md border border-border bg-card px-3.5 py-2.5"
+            >
+              <div className="flex shrink-0 items-center gap-2.5">
+                <span className="w-4 text-right font-mono text-[10px] tabular-nums text-muted-foreground/40">
+                  {String(idx + 1).padStart(2, '0')}
+                </span>
+                <div className="h-7 w-7 shrink-0 animate-pulse rounded-md border border-border/70 bg-muted/40" />
+              </div>
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <span className="text-[13px] font-semibold text-foreground">{step.label}</span>
+                  <span className="h-4 w-24 animate-pulse rounded bg-muted/60" />
+                </div>
+                <div className="h-3 w-2/3 animate-pulse rounded bg-muted/40" />
+              </div>
+              <div className="h-7 w-20 shrink-0 animate-pulse rounded-md bg-muted/40" />
+            </div>
+          ))}
+        </div>
+      ) : (
+      <div className="space-y-1.5">
         {stepStates.map(({ step, isDone, isSkipped, isLocked }, idx) => {
           const Icon = step.icon;
           return (
             <div
               key={step.key}
               className={cn(
-                'group relative flex items-center gap-4 rounded-xl border bg-card px-4 py-3.5 transition-colors',
+                'group relative flex items-center gap-3 rounded-md border bg-card px-3.5 py-2.5 transition-colors',
                 isLocked
                   ? 'border-border/60 opacity-70'
                   : isDone
@@ -460,13 +490,13 @@ function InstanceSetupWizard() {
               )}
             >
               {/* leading number + icon */}
-              <div className="flex shrink-0 items-center gap-3">
+              <div className="flex shrink-0 items-center gap-2.5">
                 <span className="w-4 text-right font-mono text-[10px] tabular-nums text-muted-foreground/40">
                   {String(idx + 1).padStart(2, '0')}
                 </span>
                 <div
                   className={cn(
-                    'flex h-8 w-8 shrink-0 items-center justify-center rounded-md border',
+                    'flex h-7 w-7 shrink-0 items-center justify-center rounded-md border',
                     isLocked
                       ? 'border-border/70 bg-muted/30 text-muted-foreground/70'
                       : isDone
@@ -486,15 +516,15 @@ function InstanceSetupWizard() {
 
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
-                  <span className="text-[13.5px] font-semibold text-foreground">{step.label}</span>
-                  <StatusPill isDone={isDone} isSkipped={isSkipped} isLocked={isLocked} unknown={!status && !!statusError} step={step} />
+                  <span className="text-[13px] font-semibold text-foreground">{step.label}</span>
+                  <StatusPill isDone={isDone} isSkipped={isSkipped} isLocked={isLocked} unknown={!status} step={step} />
                 </div>
                 <p
-                  className="mt-1 text-[11.5px] leading-[1.5] text-muted-foreground/80"
+                  className="mt-0.5 text-[11.5px] leading-[1.45] text-muted-foreground/80"
                   style={{ textWrap: 'pretty' }}
                 >
                   {isLocked
-                    ? 'SSO is available on Pro and above. Upgrade to connect your identity provider.'
+                    ? 'Single sign-on needs an enterprise license.'
                     : step.description}
                 </p>
               </div>
@@ -557,22 +587,15 @@ function InstanceSetupWizard() {
           );
         })}
       </div>
+      )}
 
       {/* FOOTER ACTION ROW */}
-      <div className="flex items-center gap-3 rounded-xl border border-border bg-card px-4 py-3">
+      <div className="flex items-center gap-3 rounded-md border border-border bg-card px-4 py-2.5">
         <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-primary" />
-        <span className="text-[12.5px] text-muted-foreground">
+        <span className="text-[12px] text-muted-foreground">
           Finish early any time.
         </span>
         <div className="flex-1" />
-        <button
-          type="button"
-          disabled={busyAction !== null}
-          onClick={handleSkipForNow}
-          className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border/70 px-3 text-[12px] text-muted-foreground hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
-        >
-          {busyAction === 'skip_for_now' ? 'Dismissing…' : 'Skip for now'}
-        </button>
         <button
           type="button"
           disabled={busyAction !== null}
@@ -607,7 +630,7 @@ function StatusPill({ isDone, isSkipped, isLocked, unknown, step }: StatusPillPr
     ? 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-400'
     : isDone
     ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-400'
-    : isSkipped
+    : isSkipped || unknown
     ? 'bg-muted/40 border-border/70 text-muted-foreground'
     : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-400';
 
@@ -629,10 +652,7 @@ function StatusPill({ isDone, isSkipped, isLocked, unknown, step }: StatusPillPr
       )}
     >
       {isDone && (
-        <span
-          className="h-1 w-1 rounded-full bg-emerald-500"
-          style={{ boxShadow: '0 0 4px currentColor' }}
-        />
+        <span className="h-1 w-1 rounded-full bg-emerald-500" />
       )}
       {label}
     </span>

@@ -339,6 +339,24 @@ impl AppState {
         .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn new_for_standalone_unit_test(
+        dual_pool: DualPool,
+        config: ApiConfig,
+    ) -> Self {
+        Self::new_with_dual_pool_and_nano_inner(
+            dual_pool,
+            config,
+            None,
+            None,
+            Some((false, "unit-test-jwt-secret-0123456789abcdef!".to_string(), None)),
+            #[cfg(feature = "enterprise")]
+            None,
+            true,
+        )
+        .await
+    }
+
     #[cfg(all(test, feature = "enterprise"))]
     pub(crate) async fn new_for_mssp_enclave_router_test(
         dual_pool: DualPool,
@@ -349,7 +367,7 @@ impl AppState {
         jwt_audience: Option<String>,
         mssp_enclave: Arc<nanosiem_enterprise::mssp_enclave::MsspEnclaveRuntime>,
     ) -> Self {
-        Self::new_with_dual_pool_and_nano_inner(
+        let mut state = Self::new_with_dual_pool_and_nano_inner(
             dual_pool,
             config,
             Some(nano_ocsf),
@@ -358,7 +376,13 @@ impl AppState {
             Some(mssp_enclave),
             true,
         )
-        .await
+        .await;
+        if let Some(search_state) = state.embedded_search_state.take() {
+            state.embedded_search_state = Some(search_state.with_agentlane_gate(Arc::new(
+                nanosiem_search::agentlane_gate::InMemoryAgentLaneGate::new(false),
+            )));
+        }
+        state
     }
 
     async fn new_with_dual_pool_and_nano_inner(
@@ -1059,7 +1083,9 @@ impl AppState {
                     user_status_resolver: Some(Arc::new(
                         nanosiem_core::auth::UserStatusResolver::new(pg_pool.clone()),
                     )),
-                    agentlane_gate: None,
+                    agentlane_gate: Some(Arc::new(
+                        nanosiem_search::agentlane_gate::PgAgentLaneGate::new(pg_pool.clone()),
+                    )),
                     owner_tenant_claims: Some(Arc::new(
                         nanosiem_search::middleware::PgOwnerTenantClaims::new(pg_pool.clone()),
                     )),
@@ -1226,6 +1252,7 @@ impl AppState {
             mssp_enclave,
             #[cfg(feature = "enterprise")]
             embedded_search_state,
+            system_initialized_cached: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 

@@ -1374,6 +1374,7 @@ mod coverage_authz_tests {
             name: "coverage-probe".to_string(),
             permissions: values.iter().map(ToString::to_string).collect(),
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         })
     }
 
@@ -1557,6 +1558,7 @@ mod tests {
                 .map(|permission| permission.to_string())
                 .collect(),
             user_id: Some(uuid::Uuid::nil()),
+            agent_lane: false,
         })
     }
 

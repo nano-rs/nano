@@ -71,6 +71,7 @@ async fn agent_credentials_are_always_the_agent_class() {
         name: name.to_string(),
         permissions: vec!["search:execute".to_string()],
         user_id: Some(Uuid::now_v7()),
+        agent_lane: false,
     };
     for (name, header, expected) in [
         ("nano Desktop \u{2014} agent tools (mbp)", None, "agent"),
@@ -135,6 +136,7 @@ fn admission_keys_on_the_owning_user() {
             name: "ci export".into(),
             permissions: vec!["search:execute".into()],
             user_id: owner,
+            agent_lane: false,
         })
     };
     let (k1, k2) = (key(Uuid::now_v7(), Some(owner)), key(Uuid::now_v7(), Some(owner)));

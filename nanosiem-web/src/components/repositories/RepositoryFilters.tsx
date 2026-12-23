@@ -5,15 +5,10 @@ import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
-  DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import type { ImportStatusFilter } from './repository-filters';
 
 interface Props {
-  importStatus: ImportStatusFilter;
-  onImportStatusChange: (status: ImportStatusFilter) => void;
-  importCounts: { all: number; imported: number; notImported: number };
   sourceCounts: Map<string, number>;
   selectedSourceTypes: ReadonlySet<string>;
   onSourceTypesChange: (sources: Set<string>) => void;
@@ -21,44 +16,16 @@ interface Props {
   hasFilters: boolean;
 }
 
-const statusLabels: Record<ImportStatusFilter, string> = {
-  all: 'All',
-  imported: 'Imported',
-  'not-imported': 'Not imported',
-};
-
 export function RepositoryFilters({
-  importStatus,
-  onImportStatusChange,
-  importCounts,
   sourceCounts,
   selectedSourceTypes,
   onSourceTypesChange,
   onClear,
   hasFilters,
 }: Props) {
-  const statusOptions: { id: ImportStatusFilter; count: number }[] = [
-    { id: 'all', count: importCounts.all },
-    { id: 'imported', count: importCounts.imported },
-    { id: 'not-imported', count: importCounts.notImported },
-  ];
   const triggerClass = 'h-[26px] px-2 rounded-md border border-border bg-card text-[11px] text-foreground/80 hover:bg-muted flex items-center gap-1.5';
   return (
     <div className="px-3.5 py-1.5 border-b border-border bg-card/30 flex items-center gap-2 flex-wrap">
-      <DropdownMenu>
-        <DropdownMenuTrigger className={triggerClass}>
-          Import: <span className="font-mono text-foreground">{statusLabels[importStatus]}</span>
-          <ChevronDown className="h-3 w-3 text-muted-foreground" strokeWidth={1.5} />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="min-w-[170px]">
-          {statusOptions.map(({ id, count }) => (
-            <DropdownMenuItem key={id} onSelect={() => onImportStatusChange(id)} className="text-[11px] flex justify-between gap-3">
-              {statusLabels[id]}
-              <span className="font-mono tabular-nums text-muted-foreground">{count}</span>
-            </DropdownMenuItem>
-          ))}
-        </DropdownMenuContent>
-      </DropdownMenu>
       <DropdownMenu>
         <DropdownMenuTrigger className={triggerClass}>
           Source type: <span className="font-mono text-foreground max-w-[130px] truncate">

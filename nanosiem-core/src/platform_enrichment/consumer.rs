@@ -331,7 +331,17 @@ impl ReqwestFeedHttp {
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .no_gzip();
-        SsrfValidator::default_secure()
+        // Official signed distribution (`api.nano.rs` -> presigned R2 bundles verified against
+        // embedded Ed25519 roots) may download from the platform's own Cloudflare R2 account,
+        // which hosted enclaves list in `NANO_SSRF_BLOCKED_DOMAINS` to prevent customer-supplied
+        // egress from targeting our R2 account. Keep HTTPS-only, zero redirects, DNS pinning,
+        // and private/loopback/IMDS/link-local blocks intact while opting this trusted path out
+        // of the customer env denylist and customer outbound rate cap.
+        let cfg = crate::inputlookup::SsrfConfig {
+            allow_env_blocked_domains: true,
+            ..crate::inputlookup::SsrfConfig::default()
+        };
+        SsrfValidator::new(cfg)
             .build_pinned_client(url, builder, crate::inputlookup::ProxyPolicy::Environment)
             .await
             .map_err(|e| format!("URL refused: {e}"))

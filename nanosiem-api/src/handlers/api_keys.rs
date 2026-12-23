@@ -141,6 +141,10 @@ pub struct ApiKeySummary {
     /// (`audit`). Always empty for ownerless and `system`-owned keys.
     #[serde(default)]
     pub withheld_permissions: Vec<String>,
+    /// Whether queries using this key automatically route through the isolated
+    /// Agent Lane execution pool and admission class.
+    #[serde(default)]
+    pub agent_lane: bool,
 }
 
 impl From<ApiKey> for ApiKeySummary {
@@ -159,6 +163,7 @@ impl From<ApiKey> for ApiKeySummary {
             created_by: key.created_by,
             created_at: key.created_at,
             withheld_permissions: Vec::new(),
+            agent_lane: key.agent_lane,
         }
     }
 }
@@ -457,8 +462,8 @@ pub(crate) async fn nanostore_api_key_daily_usage(
     request_body = CreateApiKeyRequest,
     responses(
         (status = 201, description = "API key successfully created", body = ApiKeyCreated),
-        (status = 400, description = "Bad request: no permissions and no preset, unknown preset, preset sent with a permissions list, or an admin preset without a future expiry", body = ApiKeyApiError),
-        (status = 403, description = "Permission denied: session-only endpoint, or the caller does not hold every permission requested (or every permission the admin preset grants)", body = ApiKeyApiError),
+        (status = 400, description = "Bad request: no permissions and no preset, unknown preset, preset sent with a permissions list, invalid agent_lane combination, or a preset without a future expiry", body = ApiKeyApiError),
+        (status = 403, description = "Permission denied: session-only endpoint, or the caller does not hold every permission requested (or every permission the preset grants)", body = ApiKeyApiError),
         (status = 503, description = "Permission catalogue unavailable while resolving a preset", body = ApiKeyApiError),
     ),
     security(("bearer_auth" = []))
@@ -521,6 +526,31 @@ pub async fn create_key(
     if let Some(perms) = resolved {
         request.permissions = perms;
     }
+    if request.preset.as_deref() == Some(AGENT_PRESET) {
+        request.agent_lane = true;
+    } else if request.preset.as_deref() == Some(ADMIN_PRESET) && request.agent_lane {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiKeyApiError::new(
+                "invalid_agent_lane_preset",
+                "An admin key cannot be created as an Agent Lane key.",
+            )),
+        ));
+    }
+    if is_agent_api_key(request.agent_lane, &request.name)
+        && request
+            .permissions
+            .iter()
+            .any(|p| p == permissions::AUDIT_VIEW)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiKeyApiError::new(
+                "agent_lane_audit_forbidden",
+                "Agent Lane keys cannot hold audit:view.",
+            )),
+        ));
+    }
 
     // Prevent privilege escalation: caller cannot grant permissions they don't hold
     let caller_perms: std::collections::HashSet<&str> =
@@ -579,6 +609,13 @@ pub async fn create_key(
     state.deliver_recorded_audit(event);
 
     Ok((StatusCode::CREATED, Json(api_key)))
+}
+
+/// Returns `true` when an API key is classified as an agent credential — either
+/// explicitly (`agent_lane == true`) or via a Nano Desktop agent key name.
+#[inline]
+fn is_agent_api_key(agent_lane: bool, name: &str) -> bool {
+    agent_lane || nanosiem_core::search::admission::is_agent_api_key_name(name)
 }
 
 /// Deserialize helper distinguishing an absent field (`None`) from an explicit
@@ -671,6 +708,22 @@ pub async fn update_key(
     // Prevent privilege escalation. NAN-5044: the new set is bounded by what
     // the key's OWNER holds now (not by the editor), so a key can never be
     // raised above its owner. Ownerless legacy keys fall back to the editor.
+    let effective_name = request.name.as_deref().unwrap_or(current.name.as_str());
+    let effective_perms: &[String] = request
+        .permissions
+        .as_deref()
+        .unwrap_or(current.permissions.as_slice());
+    if is_agent_api_key(current.agent_lane, effective_name)
+        && effective_perms.iter().any(|p| p == permissions::AUDIT_VIEW)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiKeyApiError::new(
+                "agent_lane_audit_forbidden",
+                "Agent Lane keys cannot hold audit:view.",
+            )),
+        ));
+    }
     if let Some(ref perms) = request.permissions {
         let bound = key_permission_bound(&state, &auth, &current).await?;
         let invalid: Vec<&str> = perms
@@ -737,25 +790,27 @@ pub(crate) fn api_key_audit_snapshot(key: &ApiKey) -> serde_json::Value {
         "enabled": key.enabled,
         "expires_at": key.expires_at,
         "rate_limit": key.rate_limit,
+        "agent_lane": key.agent_lane,
     })
 }
 
 /// NAN-5324: `apikey_created` details — the granted scopes and limits.
 /// NAN-5900: `preset` names the preset the key was built from (`null` for a
-/// hand-picked list), so an "admin" key stands out in the audit log.
+/// hand-picked list), so an "admin" or "agent" key stands out in the audit log.
 pub(crate) fn api_key_created_details(request: &CreateApiKeyRequest) -> serde_json::Value {
     let mut permissions = request.permissions.clone();
     permissions.sort();
     serde_json::json!({
         "permissions": permissions,
         "preset": request.preset,
+        "agent_lane": request.agent_lane,
         "expires_at": request.expires_at,
         "rate_limit": request.rate_limit,
     })
 }
 
-/// NAN-5900: the one server-side preset. "Admin" = every permission in the
-/// catalogue at creation time.
+/// NAN-5900: server-side "admin" preset = every permission in the catalogue at
+/// creation time.
 ///
 /// It is a SNAPSHOT, not a live link to the Admin role: a permission added by
 /// a later release is not granted to existing admin keys until someone edits
@@ -763,6 +818,20 @@ pub(crate) fn api_key_created_details(request: &CreateApiKeyRequest) -> serde_js
 /// upgrade; the owner clamp (NAN-5044) still withholds anything the owner
 /// later loses.
 pub(crate) const ADMIN_PRESET: &str = "admin";
+
+/// Server-side "agent" preset = read-only analytical telemetry + raw DuckDB SQL
+/// bundle with `agent_lane = true` (automatic isolated Agent Lane pool routing).
+/// Never grants write/admin permissions and never grants `audit:view`.
+pub(crate) const AGENT_PRESET: &str = "agent";
+
+pub(crate) const AGENT_PRESET_PERMISSIONS: &[&str] = &[
+    permissions::SEARCH_EXECUTE,
+    permissions::SEARCH_SQL,
+    permissions::DETECTIONS_VIEW,
+    permissions::ENRICHMENTS_VIEW,
+    permissions::DASHBOARDS_VIEW,
+    permissions::LOG_SOURCES_VIEW,
+];
 
 /// Why a preset request was refused.
 #[derive(Debug, PartialEq, Eq)]
@@ -784,7 +853,9 @@ impl PresetRefusal {
                 StatusCode::BAD_REQUEST,
                 ApiKeyApiError::new(
                     "unknown_preset",
-                    &format!("Unknown preset \"{name}\". The only preset is \"{ADMIN_PRESET}\"."),
+                    &format!(
+                        "Unknown preset \"{name}\". Valid presets are \"{ADMIN_PRESET}\" and \"{AGENT_PRESET}\"."
+                    ),
                 ),
             ),
             Self::WithPermissions => (
@@ -798,14 +869,14 @@ impl PresetRefusal {
                 StatusCode::BAD_REQUEST,
                 ApiKeyApiError::new(
                     "permissions_required",
-                    "Send at least one permission, or \"preset\": \"admin\".",
+                    "Send at least one permission, or a preset (\"admin\" or \"agent\").",
                 ),
             ),
             Self::ExpiryRequired => (
                 StatusCode::BAD_REQUEST,
                 ApiKeyApiError::new(
                     "expiry_required",
-                    "An admin key must have an expiry date in the future.",
+                    "A preset key must have an expiry date in the future.",
                 ),
             ),
             Self::EmptyCatalogue => (
@@ -826,7 +897,7 @@ impl PresetRefusal {
                     ApiKeyApiError::new(
                         "permission_escalation",
                         &format!(
-                            "The admin preset needs every permission, and you don't hold: {list}"
+                            "This preset requires permissions you don't hold: {list}"
                         ),
                     ),
                 )
@@ -853,7 +924,7 @@ pub(crate) fn resolve_create_preset(
         }
         return Ok(None);
     };
-    if name != ADMIN_PRESET {
+    if name != ADMIN_PRESET && name != AGENT_PRESET {
         return Err(PresetRefusal::Unknown(name.chars().take(64).collect()));
     }
     if !explicit.is_empty() {
@@ -862,13 +933,24 @@ pub(crate) fn resolve_create_preset(
     if !matches!(expires_at, Some(at) if at > now) {
         return Err(PresetRefusal::ExpiryRequired);
     }
-    let mut all: Vec<String> = catalogue.to_vec();
-    all.sort();
-    all.dedup();
-    if all.is_empty() {
+    let mut granted: Vec<String> = if name == AGENT_PRESET {
+        let cat_set: std::collections::HashSet<&str> =
+            catalogue.iter().map(|s| s.as_str()).collect();
+        AGENT_PRESET_PERMISSIONS
+            .iter()
+            .copied()
+            .filter(|p| *p != permissions::AUDIT_VIEW && cat_set.contains(*p))
+            .map(String::from)
+            .collect()
+    } else {
+        catalogue.to_vec()
+    };
+    granted.sort();
+    granted.dedup();
+    if granted.is_empty() {
         return Err(PresetRefusal::EmptyCatalogue);
     }
-    let missing: Vec<String> = all
+    let missing: Vec<String> = granted
         .iter()
         .filter(|p| !caller.contains(p.as_str()))
         .cloned()
@@ -876,7 +958,7 @@ pub(crate) fn resolve_create_preset(
     if !missing.is_empty() {
         return Err(PresetRefusal::Escalation(missing));
     }
-    Ok(Some(all))
+    Ok(Some(granted))
 }
 
 /// NAN-5029: may a key's self-update be applied? Only changes that TIGHTEN it
@@ -1573,5 +1655,16 @@ mod tests {
         assert!(usage_c.by_day.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_3_agent_api_key_detection_blocks_audit_view_for_flag_and_desktop_names() {
+        let desktop_name = format!(
+            "{}analyst-laptop",
+            nanosiem_core::search::admission::DESKTOP_AGENT_KEY_NAME_PREFIX
+        );
+        assert!(is_agent_api_key(true, "custom-key"));
+        assert!(is_agent_api_key(false, &desktop_name));
+        assert!(!is_agent_api_key(false, "soc-analyst-key"));
     }
 }

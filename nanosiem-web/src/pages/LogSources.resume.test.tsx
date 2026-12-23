@@ -157,3 +157,25 @@ it('a view-only role sees its saved setups but is offered no action that would b
   expect(within(row).queryByRole('link')).toBeNull();
   expect(within(row).queryByRole('button')).toBeNull();
 });
+
+it('drops the Feed index badge and duplicate header stats while highlighting the Pending deploy filter chip in amber (UI-022)', async () => {
+  mocks.sources = [
+    {
+      ...draft('lsrc_pending', 'CloudTrail'),
+      lifecycle_status: 'active',
+      validated: true,
+      deployed: true,
+      enabled: true,
+      deployed_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-02T00:00:00Z',
+    },
+  ];
+  renderPage();
+  await waitFor(() => expect(mocks.list).toHaveBeenCalled());
+  expect(screen.queryByText(/Feed index/i)).toBeNull();
+  // Only one "Pending deploy" control exists (the clickable filter chip), and it carries amber highlight.
+  const pendingButtons = screen.getAllByRole('button', { name: /Pending deploy/ });
+  expect(pendingButtons).toHaveLength(1);
+  expect(pendingButtons[0].getAttribute('data-warn')).toBe('true');
+  expect(pendingButtons[0].className).toContain('text-amber-');
+});

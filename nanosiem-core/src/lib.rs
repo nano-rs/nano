@@ -103,7 +103,9 @@ pub mod sentry_telemetry;
 pub mod settings;
 pub mod shutdown;
 pub mod siem_health;
+pub mod siem_migration;
 pub mod source_configs;
+pub mod source_onboarding;
 pub mod sql_hygiene;
 #[cfg(test)]
 #[path = "sql_interpolation_lint_tests.rs"]

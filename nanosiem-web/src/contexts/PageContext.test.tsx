@@ -144,6 +144,8 @@ describe('PageContext Here card overrides', () => {
     ['/ingestion/log-sources/inputs/sc1', 'source-config'],
     ['/ingestion/pipelines', 'pipelines'],
     ['/ingestion/pipelines/p1', 'pipeline'],
+    ['/ingestion/migration', 'siem-migration'],
+    ['/ingestion/log-sources/onboarding', 'source-onboarding'],
     ['/marketplace', 'marketplace'],
     ['/risk', 'risk'],
     ['/risk/watchlists', 'risk-watchlists'],

@@ -46,7 +46,7 @@ import { ParserUpstreamDiffModal } from '@/components/repositories/ParserUpstrea
 import { BatchImportParsersModal } from '@/components/parser-repositories/BatchImportParsersModal';
 import { ParserRepoSidebar } from '@/components/parser-repositories/ParserRepoSidebar';
 import { RepositoryFilters } from '@/components/repositories/RepositoryFilters';
-import { filterRepositoryItems, sourceTypeCounts, type ImportStatusFilter } from '@/components/repositories/repository-filters';
+import { filterRepositoryItems, sourceTypeCounts } from '@/components/repositories/repository-filters';
 import {
   FilterRow,
   ReposHeader,
@@ -171,7 +171,6 @@ export function ParserRepositories() {
   const [activeRepoId, setActiveRepoId] = useState<string | null>(null);
   const [activeCat, setActiveCat] = useState<CategoryCount['id']>('all');
   const [query, setQuery] = useState('');
-  const [importStatus, setImportStatus] = useState<ImportStatusFilter>('all');
   const [selectedSourceTypes, setSelectedSourceTypes] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [selectedParserId, setSelectedParserId] = useState<string | null>(null);
@@ -179,7 +178,6 @@ export function ParserRepositories() {
   useEffect(() => {
     setActiveCat('all');
     setQuery('');
-    setImportStatus('all');
     setSelectedSourceTypes(new Set());
     setSelected(new Set());
   }, [activeRepoId]);
@@ -324,12 +322,11 @@ export function ParserRepositories() {
 
   const filtered = useMemo(() => filterRepositoryItems(parserViews, {
     query,
-    importStatus,
     selectedSourceTypes,
     sourceTypes: (parser) => [parser.sourceType],
     searchText: (parser) => [parser.name, parser.desc, parser.sourceType, parser.vendor ?? '', parser.product ?? '', parser.category ?? ''].join(' '),
     inCategory: (parser) => activeCat === 'all' || parser.status.toLowerCase() === activeCat,
-  }), [parserViews, activeCat, query, importStatus, selectedSourceTypes]);
+  }), [parserViews, activeCat, query, selectedSourceTypes]);
 
   const sourceCounts = useMemo(() => sourceTypeCounts(parserViews, (parser) => [parser.sourceType]), [parserViews]);
   const importedCount = parserViews.filter((parser) => parser.raw.is_imported).length;
@@ -359,7 +356,7 @@ export function ParserRepositories() {
               upstream_updates: upstreamData?.updates?.length ?? 0,
             }
           : null,
-        filters: { category: activeCat, import_status: importStatus, query: query || null },
+        filters: { category: activeCat, query: query || null },
         selected_parser: selectedParser
           ? {
               id: selectedParser.id,
@@ -830,14 +827,6 @@ export function ParserRepositories() {
     <TooltipProvider>
       <div className="-m-3 flex h-[calc(100%+1.5rem)] min-h-0 flex-col overflow-hidden [contain:layout]">
         <ReposHeader
-          repo={activeRepo}
-          onSyncNow={() => syncMutation.mutate(activeRepo.id)}
-          onOpenHistory={() => setHistoryOpen(true)}
-          canSync={canSyncRepos && !airGap}
-          syncing={
-            (syncMutation.isPending && syncMutation.variables === activeRepo.id) ||
-            activeRepo.raw.last_sync_status === 'syncing'
-          }
           viewToggleSlot={viewToggle}
           airgapSlot={
             airGap ? (
@@ -891,14 +880,11 @@ export function ParserRepositories() {
             />
             <FilterRow categories={categories} activeId={activeCat} onActivate={setActiveCat} />
             <RepositoryFilters
-              importStatus={importStatus}
-              onImportStatusChange={setImportStatus}
-              importCounts={{ all: parserViews.length, imported: importedCount, notImported: parserViews.length - importedCount }}
               sourceCounts={sourceCounts}
               selectedSourceTypes={selectedSourceTypes}
               onSourceTypesChange={setSelectedSourceTypes}
-              hasFilters={activeCat !== 'all' || importStatus !== 'all' || selectedSourceTypes.size > 0 || !!query}
-              onClear={() => { setActiveCat('all'); setImportStatus('all'); setSelectedSourceTypes(new Set()); setQuery(''); }}
+              hasFilters={activeCat !== 'all' || selectedSourceTypes.size > 0 || !!query}
+              onClear={() => { setActiveCat('all'); setSelectedSourceTypes(new Set()); setQuery(''); }}
             />
             {upstreamCount > 0 && activeCat !== 'updated' && (
               <UpstreamBanner

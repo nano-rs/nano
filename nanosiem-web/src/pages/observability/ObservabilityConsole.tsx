@@ -210,7 +210,15 @@ export function ObservabilityConsole() {
 
   return (
     <div className="px-4 py-3 w-full">
-      {/* Meta row: tab bar + time range. The global TopBar owns the breadcrumb. */}
+      {/* Page header matching Pipelines chrome: title + time range. Global TopBar owns the breadcrumb. */}
+      <header className="mb-2.5 flex flex-wrap items-center gap-2">
+        <h1 className="mr-auto text-[16px] font-semibold tracking-[-0.01em] text-foreground">
+          Observability
+        </h1>
+        <DateTimeRangePicker value={timeRange} onChange={setTimeRange} variant="search" />
+      </header>
+
+      {/* Tab row */}
       <div className="flex items-center gap-3 border-b border-border pb-2.5 mb-3">
         <div className="flex items-center gap-0.5 overflow-x-auto scrollbar-thin">
           {visibleTabs.map(({ id, label, icon: Icon }) => {
@@ -232,8 +240,6 @@ export function ObservabilityConsole() {
             );
           })}
         </div>
-        <span className="flex-1" aria-hidden />
-        <DateTimeRangePicker value={timeRange} onChange={setTimeRange} variant="search" />
       </div>
 
       {body}

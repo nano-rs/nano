@@ -9799,6 +9799,8 @@ pub(crate) struct HotColSpec {
 /// (or lazy wave-opened `LiveSegment`s).
 pub(crate) struct HotArrowStreamHandle {
     pub(crate) schema: Arc<Schema>,
+    pub(crate) logical_to_duckdb: HashMap<String, String>,
+    pub(crate) duckdb_to_logical: HashMap<String, String>,
     pub(crate) rx: std::sync::mpsc::Receiver<Result<RecordBatch>>,
     pub(crate) stats_rx: std::sync::mpsc::Receiver<(usize, usize, usize, usize)>,
     pub(crate) array_leaf_cols: HashSet<String>,
@@ -10588,15 +10590,30 @@ fn spawn_hot_arrow_stream_inner(
     source: HotArrowStreamSource,
 ) -> Result<HotArrowStreamHandle> {
     let logical_cols: Vec<String> = col_specs.iter().map(|s| s.name.clone()).collect();
+    let mut reserved_helpers: Vec<String> = post_where_arrays
+        .iter()
+        .map(|arr_path| array_json_col_name(arr_path))
+        .collect();
+    if post_where_needs_keyword {
+        reserved_helpers.push(ALL_TEXT_LEAVES_COL.to_string());
+    }
+    let duckdb_col_names = crate::query::gear2_duckdb::disambiguate_duckdb_column_names_with_reserved(
+        &logical_cols,
+        &reserved_helpers,
+    );
+    let (logical_to_duckdb, duckdb_to_logical) =
+        crate::query::gear2_duckdb::build_duckdb_col_maps(&logical_cols, &duckdb_col_names);
     let array_leaf_cols: HashSet<String> = col_specs
         .iter()
-        .filter(|s| s.is_array_leaf)
-        .map(|s| s.name.clone())
+        .zip(&duckdb_col_names)
+        .filter(|(s, _)| s.is_array_leaf)
+        .map(|(_, dname)| dname.clone())
         .collect();
 
     let mut schema_fields: Vec<Field> = col_specs
         .iter()
-        .map(|s| Field::new(&s.name, s.dtype.clone(), s.nullable))
+        .zip(&duckdb_col_names)
+        .map(|(s, dname)| Field::new(dname, s.dtype.clone(), s.nullable))
         .collect();
     for arr_path in &post_where_arrays {
         schema_fields.push(Field::new(array_json_col_name(arr_path), DataType::Utf8, false));
@@ -10654,6 +10671,8 @@ fn spawn_hot_arrow_stream_inner(
         let _ = stats_tx.send((0, 0, 0, 0));
         return Ok(HotArrowStreamHandle {
             schema,
+            logical_to_duckdb,
+            duckdb_to_logical,
             rx,
             stats_rx,
             array_leaf_cols,
@@ -10682,6 +10701,7 @@ fn spawn_hot_arrow_stream_inner(
     let prod_scan_all_text = plan.scan_all_text;
     let prod_logical_cols = logical_cols;
     let prod_col_specs = col_specs;
+    let prod_duckdb_col_names = duckdb_col_names;
     let prod_post_where_arrays = post_where_arrays;
     let prod_post_where_needs_keyword = post_where_needs_keyword;
     let prod_cancel = Arc::clone(&cancel);
@@ -10914,7 +10934,7 @@ fn spawn_hot_arrow_stream_inner(
                 // `unmapped_tail` JSON AT MOST ONCE across all sparse columns while keeping O(1)
                 // memory! When `unmapped_tail` is absent, keep the tight column-wise loop.
                 if view.has_unmapped_tail && (prod_col_specs.len() > 1 || prod_post_where_needs_keyword) {
-                    for spec in &prod_col_specs {
+                    for (spec, dname) in prod_col_specs.iter().zip(&prod_duckdb_col_names) {
                         let buf = if spec.is_array_leaf {
                             ColumnBuffer::Utf8(Vec::with_capacity(hits.len()))
                         } else {
@@ -10937,7 +10957,7 @@ fn spawn_hot_arrow_stream_inner(
                                 _ => ColumnBuffer::Utf8(Vec::with_capacity(hits.len())),
                             }
                         };
-                        col_bufs.push((spec.name.clone(), buf));
+                        col_bufs.push((dname.clone(), buf));
                     }
                     let mut kw_vals = if prod_post_where_needs_keyword {
                         Some(Vec::with_capacity(hits.len()))
@@ -10997,7 +11017,7 @@ fn spawn_hot_arrow_stream_inner(
                         col_bufs.push((ALL_TEXT_LEAVES_COL.to_string(), ColumnBuffer::Utf8(vals)));
                     }
                 } else {
-                    for spec in &prod_col_specs {
+                    for (spec, dname) in prod_col_specs.iter().zip(&prod_duckdb_col_names) {
                         let buf = if spec.is_array_leaf {
                             let mut vals = Vec::with_capacity(hits.len());
                             for &r in &hits {
@@ -11050,7 +11070,7 @@ fn spawn_hot_arrow_stream_inner(
                                 }
                             }
                         };
-                        col_bufs.push((spec.name.clone(), buf));
+                        col_bufs.push((dname.clone(), buf));
                     }
 
                     for arr_path in &prod_post_where_arrays {
@@ -11745,6 +11765,8 @@ fn spawn_hot_arrow_stream_inner(
 
     Ok(HotArrowStreamHandle {
         schema,
+        logical_to_duckdb,
+        duckdb_to_logical,
         rx,
         stats_rx,
         array_leaf_cols,
@@ -11913,13 +11935,16 @@ fn stream_segments_to_duckdb(
         exec.set_result_limit(pre_cap);
         exec.set_result_byte_cap(crate::sizing::configured_gear2_max_result_bytes());
     }
-    let exec_res = exec.execute_plan_over_stream_with_array_leaves(
+    let exec_res = exec.execute_plan_over_stream_with_array_leaves_cancel_and_maps(
         duck_plan,
         Arc::clone(&stream.schema),
         rx,
         &stream.array_leaf_cols,
+        &stream.logical_to_duckdb,
+        &stream.duckdb_to_logical,
         0,
         started_at,
+        None,
     );
     if split_prev_idx.is_some() {
         exec.set_result_limit(orig_limit);
@@ -12157,13 +12182,16 @@ fn stream_live_segments_to_duckdb(
         exec.set_result_limit(pre_cap);
         exec.set_result_byte_cap(crate::sizing::configured_gear2_max_result_bytes());
     }
-    let exec_res = exec.execute_plan_over_stream_with_array_leaves(
+    let exec_res = exec.execute_plan_over_stream_with_array_leaves_cancel_and_maps(
         duck_plan,
         Arc::clone(&stream.schema),
         rx,
         &stream.array_leaf_cols,
+        &stream.logical_to_duckdb,
+        &stream.duckdb_to_logical,
         0,
         started_at,
+        None,
     );
     if split_prev_idx.is_some() {
         exec.set_result_limit(orig_limit);
@@ -38510,6 +38538,8 @@ mod tests {
         });
         let handle = HotArrowStreamHandle {
             schema,
+            logical_to_duckdb: HashMap::new(),
+            duckdb_to_logical: HashMap::new(),
             rx,
             stats_rx,
             array_leaf_cols: HashSet::new(),

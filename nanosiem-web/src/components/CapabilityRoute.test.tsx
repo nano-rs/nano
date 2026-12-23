@@ -73,20 +73,28 @@ describe('Agent Lane route and Settings entry (NAN-5880)', () => {
   });
 
   const section = SETTINGS_SECTIONS.find((s) => s.id === 'agentlane')!;
-  const visible = (edition: BuildEdition, agentLane: boolean, perms: string[]) =>
+  const visible = (
+    edition: BuildEdition,
+    agentLane: boolean,
+    perms: string[],
+    storageEngine: string | undefined,
+  ) =>
     isSectionVisible(section, {
       capabilities: { agentLane } as unknown as Capabilities,
       edition,
       isDemoUser: false,
       isAirGap: false,
+      storageEngine,
       hasPermission: (p) => perms.includes(p),
       hasAnyPermission: (ps) => ps.some((p) => perms.includes(p)),
     });
 
-  test('the Settings entry stays reachable at the hard stop, never in the open edition', () => {
-    expect(visible('enterprise', true, ['agentlane:manage'])).toBe(true);
-    expect(visible('enterprise', false, ['agentlane:manage'])).toBe(true);
-    expect(visible('open', false, ['agentlane:manage'])).toBe(false);
-    expect(visible('enterprise', false, ['settings:system'])).toBe(false);
+  test('the Settings entry stays reachable at the hard stop on ClickHouse, never in the open edition or before storageEngine resolves', () => {
+    expect(visible('enterprise', true, ['agentlane:manage'], 'clickhouse')).toBe(true);
+    expect(visible('enterprise', false, ['agentlane:manage'], 'clickhouse')).toBe(true);
+    expect(visible('open', false, ['agentlane:manage'], 'clickhouse')).toBe(false);
+    expect(visible('enterprise', false, ['settings:system'], 'clickhouse')).toBe(false);
+    expect(visible('enterprise', true, ['agentlane:manage'], undefined)).toBe(false);
+    expect(visible('enterprise', true, ['agentlane:manage'], 'nanostore')).toBe(false);
   });
 });

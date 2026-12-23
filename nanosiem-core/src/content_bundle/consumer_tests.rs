@@ -70,6 +70,9 @@ fn subscriptions_follow_the_profile_and_edition() {
 #[test]
 fn first_party_repo_lookup() {
     assert_eq!(channels::for_repo("nano-rs", "parsers", "main").unwrap().id, "parsers.main");
+    assert_eq!(channels::for_repo("nano-rs", "playbooks", "main").unwrap().id, "playbooks.main");
+    assert_eq!(channels::for_repo("nano-rs", "playbooks", "").unwrap().id, "playbooks.main");
+    assert_eq!(channels::for_repo("NANO-RS", "Playbooks.git", "  ").unwrap().id, "playbooks.main");
     assert_eq!(channels::for_repo("NANO-RS", "Rules.git", "legacy/clickhouse").unwrap().id, "rules.legacy-clickhouse");
     // NAN-5954: the unregistered pre-rename org is third-party.
     assert!(channels::for_repo("nanos-sh", "rules", "main").is_none());
@@ -184,4 +187,87 @@ fn extension_channels_must_be_extension_kind_and_not_collide() {
 fn air_gapped_config_disables_the_online_check() {
     assert!(!ContentConfig::from_env(true, SchemaId::Ocsf, false).auto_update);
     assert!(!ContentConfig::from_env(true, SchemaId::Ocsf, true).auto_update);
+}
+
+#[test]
+fn classifies_transient_postgres_disconnect_messages() {
+    for transient in [
+        "error returned from database: 57P01: terminating connection due to administrator command",
+        "database: terminating connection due to administrator command",
+        "pool connection closed before message completed",
+        "IO error: unexpected EOF",
+        "os error 32: broken pipe",
+        "Connection reset by peer",
+    ] {
+        assert!(is_transient_pg_disconnect(transient), "expected transient: {transient}");
+    }
+    for non_transient in [
+        "duplicate key value violates unique constraint",
+        "invalid STIX bundle JSON at line 4",
+        "permission denied for table mitre_techniques",
+    ] {
+        assert!(!is_transient_pg_disconnect(non_transient), "expected non-transient: {non_transient}");
+    }
+}
+
+#[tokio::test]
+async fn retries_once_on_transient_pg_disconnect_and_does_not_retry_other_errors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Transient disconnect on attempt 1 -> retries once and succeeds.
+    let attempts = AtomicUsize::new(0);
+    let ok = retry_once_on_transient_pg_disconnect(
+        Duration::from_millis(1),
+        || {
+            let n = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err("error returned from database: 57P01: terminating connection due to administrator command".to_string())
+                } else {
+                    Ok("synced 680 techniques".to_string())
+                }
+            }
+        },
+        |e| e.clone(),
+        "mitre-attack.v19-1",
+        "apply",
+    )
+    .await
+    .expect("retry after transient PG disconnect must succeed");
+    assert_eq!(ok, "synced 680 techniques");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    // 2. Persistent transient disconnect stops after 1 retry (2 total attempts).
+    let persistent_attempts = AtomicUsize::new(0);
+    let err = retry_once_on_transient_pg_disconnect(
+        Duration::from_millis(1),
+        || {
+            persistent_attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>("connection closed".to_string()) }
+        },
+        |e| e.clone(),
+        "mitre-attack.v19-1",
+        "install",
+    )
+    .await
+    .expect_err("persistent disconnect must fail after 1 retry");
+    assert_eq!(err, "connection closed");
+    assert_eq!(persistent_attempts.load(Ordering::SeqCst), 2);
+
+    // 3. Non-transient error does not retry (1 attempt).
+    let non_transient_attempts = AtomicUsize::new(0);
+    let err = retry_once_on_transient_pg_disconnect(
+        Duration::from_millis(1),
+        || {
+            non_transient_attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>("invalid bundle schema".to_string()) }
+        },
+        |e| e.clone(),
+        "mitre-attack.v19-1",
+        "apply",
+    )
+    .await
+    .expect_err("non-transient error must not retry");
+    assert_eq!(err, "invalid bundle schema");
+    assert_eq!(non_transient_attempts.load(Ordering::SeqCst), 1);
 }

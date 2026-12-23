@@ -277,7 +277,7 @@ export function categoryCounts(parsers: RepoParserView[]): CategoryCount[] {
   const byStatus = (s: RepoParserStatus) => parsers.filter((p) => p.status === s).length;
   return [
     { id: 'all', label: 'All', count: parsers.length },
-    { id: 'updated', label: 'Needs update', count: byStatus('UPDATED') },
+    { id: 'updated', label: 'Updates', count: byStatus('UPDATED') },
     { id: 'available', label: 'Available', count: byStatus('AVAILABLE') },
     { id: 'imported', label: 'Imported', count: byStatus('IMPORTED') },
     { id: 'drift', label: 'Drift', count: byStatus('DRIFT') },

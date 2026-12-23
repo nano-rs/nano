@@ -291,10 +291,11 @@ pub async fn get_tree_page(
         table_view: false,
         request_id: None,
         async_mode: false,
-        priority: None,
+        priority: auth.agent_credential.then(|| "background".to_string()),
         dataset: Some("logs".into()),
     };
     let scope = super::search::effective_scope(&auth);
+    let priority = super::search::companion_query_priority(&auth);
     let allow_identity_enrichment = auth
         .claims
         .has_permission(nanosiem_core::auth::permissions::ENRICHMENTS_VIEW);
@@ -306,20 +307,18 @@ pub async fn get_tree_page(
             let adm_id = format!("tree-preview-{}", uuid::Uuid::now_v7());
             Some(
                 controller
-                    .acquire(
-                        &adm_id,
-                        admission_user,
-                        nanosiem_core::search::QueryPriority::Interactive,
-                    )
+                    .acquire(&adm_id, admission_user, priority)
                     .await
                     .map_err(|e| SearchError::AdmissionDenied(e.to_string()))?,
             )
         } else {
             None
         };
-        let mut resp = nano
-            .execute_search_for_tenant(&preview_req, &scope, caller_tenant.as_deref())
-            .await?;
+        let mut resp = super::search::run_with_agent_class_if_needed(
+            &auth,
+            nano.execute_search_for_tenant(&preview_req, &scope, caller_tenant.as_deref()),
+        )
+        .await?;
         nanosiem_core::search::external_executor::redact_search_response_for_tenant(
             &mut resp,
             caller_tenant.as_deref(),
@@ -332,7 +331,7 @@ pub async fn get_tree_page(
             .search_with_admission(
                 preview_req,
                 super::admission_user(&auth)?,
-                nanosiem_core::search::QueryPriority::Interactive,
+                priority,
                 &scope,
             )
             .await?

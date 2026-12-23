@@ -50,4 +50,5 @@ test('settings status bar makes no health claim without settings:system', async 
   await new Promise(r => setTimeout(r, 0));
   expect(apiMock.getSiemHealthLatest).not.toHaveBeenCalled();
   expect(screen.queryByText(/audit log healthy/)).toBeNull();
+  expect(screen.queryByText(/platform healthy/i)).toBeNull();
 });

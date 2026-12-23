@@ -126,7 +126,7 @@ const PAGE_ROUTES: ReadonlyArray<readonly [pattern: string, pageKey: string]> = 
 
   ['/ingestion/log-sources', 'log-sources'],
   ['/ingestion/log-sources/new', 'add-source'],
-  ['/ingestion/log-sources/onboarding', 'add-source'],
+  ['/ingestion/log-sources/onboarding', 'source-onboarding'],
   ['/ingestion/log-sources/wizard', 'add-source'],
   ['/ingestion/log-sources/credentials', 'ingest-credentials'],
   ['/ingestion/log-sources/cloud-pull', 'cloud-pull'],
@@ -136,6 +136,7 @@ const PAGE_ROUTES: ReadonlyArray<readonly [pattern: string, pageKey: string]> = 
   ['/ingestion/log-sources/:id', 'log-source'],
   ['/ingestion/pipelines', 'pipelines'],
   ['/ingestion/pipelines/:id', 'pipeline'],
+  ['/ingestion/migration', 'siem-migration'],
   ['/ingestion/*', 'log-sources'],
   ['/integrations/custom/*', 'custom-integration'],
 

@@ -187,6 +187,8 @@ const NOTIFICATION_LINK_GATES: LinkGate[] = [
   { prefix: '/notebooks', permissions: 'notebooks:view', capability: 'notebooks' },
   { prefix: '/hunts', permissions: 'hunts:view', capability: 'hunts' },
   { prefix: '/playbooks', permissions: 'playbooks:view', capability: 'playbooks' },
+  { prefix: '/automation/playbooks', permissions: 'playbooks:view', capability: 'playbooks' },
+  { prefix: '/automation/settings', permissions: ['settings:system', 'soar:view'], capability: 'soar' },
   { prefix: '/automation', permissions: 'soar:view', capability: 'soar' },
   { prefix: '/risk', permissions: 'risk:view', capability: 'risk' },
   { prefix: '/prevalence', permissions: 'prevalence:view' },

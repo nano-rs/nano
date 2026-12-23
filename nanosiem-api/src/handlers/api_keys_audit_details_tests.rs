@@ -25,6 +25,7 @@ fn key(perms: &[&str], enabled: bool) -> ApiKey {
         last_used_ip: None,
         created_by: Some(Uuid::new_v4()),
         created_at: Utc::now(),
+        agent_lane: false,
     }
 }
 
@@ -37,6 +38,7 @@ fn created_details_list_the_granted_scopes_sorted() {
         expires_at: None,
         rate_limit: Some(100),
         preset: None,
+        agent_lane: false,
     });
     assert_eq!(d["permissions"], json!(["alerts:view", "cases:view", "rules:view", "search:execute"]));
     assert_eq!(d["rate_limit"], json!(100));

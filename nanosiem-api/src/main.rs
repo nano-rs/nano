@@ -557,12 +557,7 @@ async fn async_main() -> Result<()> {
         let supervisor = state.start_component_worker_supervisor(
             nanosiem_api::license_admission::WorkerCapability::Cases,
             "api_cases",
-            |state| {
-                vec![
-                    state.start_case_change_listener(),
-                    state.start_shadow_investigation_recovery(),
-                ]
-            },
+            |state| vec![state.start_case_change_listener()],
         );
         state.add_task_handle(supervisor).await;
     }

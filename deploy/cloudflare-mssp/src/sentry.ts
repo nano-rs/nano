@@ -96,7 +96,10 @@ export function resolveHostedSentryEnv(
 export function scrubWorkerSentryText(input: string): string {
   const scrubbed = input
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, "[REDACTED]")
-    .replace(/\b(authorization|proxy-authorization|cf-access-client-secret|x-nano-internal-secret|cookie)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]")
+    .replace(
+      /\b(authorization|proxy-authorization|cf-access-client-secret|x-nano-internal-secret|x-amz-server-side-encryption-customer-key|cookie)\s*[:=]\s*[^\s,;]+/gi,
+      "$1=[REDACTED]",
+    )
     .replace(/\b(Bearer|Splunk)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]")
     .replace(/\bnit_[A-Za-z0-9_-]{8,}\b/g, "nit_[REDACTED]")
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\b/g, "[REDACTED_JWT]")

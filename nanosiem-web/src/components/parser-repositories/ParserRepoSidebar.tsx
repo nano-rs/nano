@@ -154,17 +154,17 @@ function RepoCard({
       </div>
 
       {/* Stats grid */}
-      <div className="grid grid-cols-4 gap-1 mt-2.5">
-        <Stat v={repo.total} label="total" />
-        <Stat v={repo.counts.imported} label="used" tone="good" />
+      <div className="grid grid-cols-2 gap-x-3 gap-y-2 mt-2.5">
+        <Stat v={repo.total} label="Total" />
+        <Stat v={repo.counts.imported} label="Imported" tone="good" />
         <Stat
           v={repo.counts.needsUpdate}
-          label="upd"
+          label="Updates"
           tone={repo.counts.needsUpdate > 0 ? 'warn' : 'muted'}
         />
         <Stat
           v={repo.counts.drift}
-          label="drift"
+          label="Drift"
           tone={repo.counts.drift > 0 ? 'danger' : 'muted'}
         />
       </div>
@@ -268,7 +268,7 @@ function Stat({
       >
         {v}
       </div>
-      <div className="text-[9px] uppercase tracking-wider text-muted-foreground mt-[3px]">
+      <div className="text-[9.5px] text-muted-foreground mt-[3px]">
         {label}
       </div>
     </div>

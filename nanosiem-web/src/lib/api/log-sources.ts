@@ -104,6 +104,10 @@ export interface BulkDeleteLogSourcesResponse {
   results: BulkDeleteItem[];
 }
 
+export interface TestVrlBatchResponse {
+  results: LogSourceTestResult[];
+}
+
 export class LogSourcesApi {
   constructor(
     private request: <T>(endpoint: string, options?: RequestInit) => Promise<T>,
@@ -239,6 +243,30 @@ export class LogSourcesApi {
           ? { extension_vrl: extensionVrl }
           : {}),
         ...(logSourceId ? { log_source_id: logSourceId } : {}),
+        ...(ocsfAutoNormalize ? { ocsf_auto_normalize: true } : {}),
+      }),
+    });
+  }
+
+  /**
+   * Test VRL against a batch of sample logs (up to 20 per call) using a single
+   * VRL compilation on the server.
+   */
+  async testLogSourceVrlBatch(
+    vrlCode: string,
+    samples: string[],
+    extensionVrl?: string,
+    ocsfAutoNormalize?: boolean,
+  ): Promise<TestVrlBatchResponse> {
+    return this.request('/api/log-sources/test-vrl-batch', {
+      method: 'POST',
+      body: JSON.stringify({
+        vrl_code: vrlCode,
+        samples,
+        validate_ocsf: true,
+        ...(extensionVrl && extensionVrl.trim() !== ''
+          ? { extension_vrl: extensionVrl }
+          : {}),
         ...(ocsfAutoNormalize ? { ocsf_auto_normalize: true } : {}),
       }),
     });

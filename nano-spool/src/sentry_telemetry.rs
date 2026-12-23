@@ -425,6 +425,10 @@ fn is_sensitive_key(key: &str) -> bool {
             | "jwt_secret"
             | "postgres_password"
             | "nanosiem_encryption_key"
+            | "nano_cold_tier_sse_c_key"
+            | "nano_object_store_sse_c_key"
+            | "x-amz-server-side-encryption-customer-key"
+            | "sse_c_key"
             | "sentry_dsn"
             | "nano_sentry_dsn"
             | "password"
@@ -446,6 +450,7 @@ fn is_sensitive_key(key: &str) -> bool {
         || normalized.ends_with("_token")
         || normalized.ends_with("_api_key")
         || normalized.ends_with("_encryption_key")
+        || normalized.ends_with("_sse_c_key")
 }
 
 /// Recursively scrub every string and sensitive field in a JSON value in place.

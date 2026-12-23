@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import {
   ParsersForgeApi,
+  formatForgeProviderSummary,
   type ForgeProfileResponse,
   type ForgeRepairResponse,
   type ForgeStatusResponse,
@@ -149,17 +150,30 @@ beforeEach(() => {
 
 afterEach(cleanup);
 
-test('renders active meloD provider/model, quarantine counts, and drift telemetry', async () => {
-  parsersForge.status.mockResolvedValue(baseStatus);
+function openMoreMenu() {
+  const trigger = screen.getByTestId('forge-more-actions');
+  fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
+  fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+}
+
+test('renders active meloD provider/model, quarantine counts, drift telemetry, and compacts raw model paths (UI-019)', async () => {
+  parsersForge.status.mockResolvedValue({
+    ...baseStatus,
+    active_model: 'accounts/fireworks/models/local-endpoint-model',
+    fallback_model: 'publishers/google/models/gemini-2.5-flash',
+  });
   renderPanel();
 
   const badge = await screen.findByTestId('forge-active-provider');
   expect(badge.textContent).toContain('pivt routing');
   expect(badge.textContent).toContain('self-hosted / local-endpoint-model');
+  expect(badge.textContent).not.toContain('accounts/fireworks/models/');
 
   const kpis = screen.getByTestId('forge-kpi-grid');
   expect(kpis.textContent).toContain('145 events held');
   expect(kpis.textContent).toContain('68 total');
+  expect(kpis.textContent).not.toContain('publishers/google/models/');
+  expect(screen.queryByText(/5-Gate/i)).toBeNull();
 
   const quarantine = screen.getByTestId('forge-quarantine-table');
   expect(within(quarantine).getByText('fp:json:acme_fw:v1')).toBeTruthy();
@@ -168,6 +182,8 @@ test('renders active meloD provider/model, quarantine counts, and drift telemetr
   expect(within(drift).getByText('conduit_proxy_ocsf')).toBeTruthy();
   expect(within(drift).getByText('edge_region')).toBeTruthy();
   expect(within(drift).getByText('tls_ja4')).toBeTruthy();
+  expect(within(drift).getByRole('button', { name: 'Preview repair' })).toBeTruthy();
+  expect(within(drift).queryByRole('button', { name: 'Dry Repair' })).toBeNull();
 });
 
 test('renders offline deterministic fallback cleanly when no AI provider is configured', async () => {
@@ -189,7 +205,63 @@ test('renders offline deterministic fallback cleanly when no AI provider is conf
   expect(badge.textContent).toContain('deterministic_offline');
 });
 
-test('supports 1-click Load from quarantine -> Profile -> Forge & Promote -> Validate', async () => {
+test('renders Included pivt (AI) badge without leaking raw nano_included provider/model identifiers', async () => {
+  expect(
+    formatForgeProviderSummary({
+      via_melod: true,
+      active_provider: 'nano_included',
+      active_model: 'nano_included/auto',
+      active_backend: 'melod-gateway',
+    }),
+  ).toEqual({
+    modeLabel: 'Included pivt (AI)',
+    detail: 'Search & etch',
+    isOffline: false,
+  });
+
+  expect(
+    formatForgeProviderSummary({
+      via_melod: false,
+      active_provider: null,
+      active_model: 'nano_included/auto',
+      active_backend: 'melod:nano_included/auto',
+    }),
+  ).toEqual({
+    modeLabel: 'Included pivt (AI)',
+    detail: 'Search & etch',
+    isOffline: false,
+  });
+
+  expect(
+    formatForgeProviderSummary({
+      via_melod: true,
+      active_provider: 'anthropic',
+      active_model: 'claude-sonnet-4-5',
+      active_backend: 'melod-gateway',
+    }),
+  ).toEqual({
+    modeLabel: 'pivt routing',
+    detail: 'anthropic / claude-sonnet-4-5',
+    isOffline: false,
+  });
+
+  parsersForge.status.mockResolvedValue({
+    ...baseStatus,
+    via_melod: true,
+    active_provider: 'nano_included',
+    active_model: 'nano_included/auto',
+    active_backend: 'melod-gateway',
+  });
+  renderPanel();
+
+  const badge = await screen.findByTestId('forge-active-provider');
+  expect(badge.textContent).toContain('Included pivt (AI)');
+  expect(badge.textContent).toContain('Search & etch');
+  expect(badge.textContent).not.toContain('nano_included');
+  expect(badge.querySelector('svg')).toBeTruthy();
+});
+
+test('supports 1-click Load from quarantine -> More/Profile -> Build parser -> More/Run checks -> Publish (UI-019)', async () => {
   parsersForge.status.mockResolvedValue(baseStatus);
   const profileResp: ForgeProfileResponse = {
     ocsf_version: '1.10.0',
@@ -215,7 +287,7 @@ test('supports 1-click Load from quarantine -> Profile -> Forge & Promote -> Val
     },
   };
   const synthResp: ForgeSynthResponse = {
-    promoted: true,
+    promoted: false,
     parser_name: 'acme_fw_ocsf',
     source_type: 'acme_fw',
     ocsf_version: '1.10.0',
@@ -250,24 +322,36 @@ test('supports 1-click Load from quarantine -> Profile -> Forge & Promote -> Val
   fireEvent.click(await screen.findByRole('button', { name: 'Load in Forge' }));
   expect((screen.getByLabelText('Quarantined fingerprint') as HTMLInputElement).value).toBe('fp:json:acme_fw:v1');
 
-  fireEvent.click(screen.getByRole('button', { name: 'Profile' }));
+  // Stage 1 shows Build parser as primary action; secondary actions live in More.
+  expect(screen.getByRole('button', { name: 'Build parser' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
+
+  openMoreMenu();
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Profile samples' }));
   expect((await screen.findByTestId('forge-profile-result')).textContent).toContain('Network Activity (4001, 92.0%)');
 
-  fireEvent.click(screen.getByRole('button', { name: 'Forge & Promote' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Build parser' }));
   await waitFor(() =>
     expect(parsersForge.synth).toHaveBeenCalledWith(
       expect.objectContaining({
         source_hint: 'acme_fw',
         fingerprint: 'fp:json:acme_fw:v1',
-        promote: true,
+        promote: false,
       }),
     ),
   );
   expect(parsersForge.synth.mock.calls[0][0]).not.toHaveProperty('tenant_id');
-  expect((await screen.findByTestId('forge-synth-result')).textContent).toContain('PROMOTED · gen 5 · 412 µs');
+  const synthEl = await screen.findByTestId('forge-synth-result');
+  expect(synthEl.textContent).toContain('Checks passed');
+  expect(synthEl.textContent).not.toContain('5-Gate');
 
-  fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
-  expect((await screen.findByTestId('forge-validate-result')).textContent).toContain('Validation Passed');
+  // Stage 2 swaps primary action to Publish.
+  expect(screen.getByRole('button', { name: 'Publish' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Build parser' })).toBeNull();
+
+  openMoreMenu();
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Run checks' }));
+  expect((await screen.findByTestId('forge-validate-result')).textContent).toContain('Checks passed');
   expect(screen.getByTestId('forge-validate-result').textContent).toContain('goldens 2/2');
 });
 
@@ -291,7 +375,7 @@ test('drift repair surfaces golden regression block and keeps v1 live', async ()
 
   renderPanel();
   const driftSection = await screen.findByTestId('forge-drift-section');
-  fireEvent.click(await within(driftSection).findByRole('button', { name: 'Repair & Promote' }));
+  fireEvent.click(await within(driftSection).findByRole('button', { name: 'Repair & publish' }));
 
   await waitFor(() =>
     expect(parsersForge.repair).toHaveBeenCalledWith(
@@ -308,16 +392,23 @@ test('drift repair surfaces golden regression block and keeps v1 live', async ()
   expect(result.textContent).toContain('golden[1] expected class_uid=4002');
 });
 
-test('disables forge and promote controls when caller lacks parsers:create / parsers:edit', async () => {
+test('disables Build parser and Publish controls when caller lacks parsers:create / parsers:edit', async () => {
   perms.list = ['parsers:view'];
   parsersForge.status.mockResolvedValue(baseStatus);
   renderPanel();
 
   await screen.findByTestId('forge-workbench');
   fireEvent.change(screen.getByLabelText('Raw log samples'), { target: { value: '{"msg":"hi"}' } });
-  expect((screen.getByRole('button', { name: 'Forge' }) as HTMLButtonElement).disabled).toBe(true);
-  expect((screen.getByRole('button', { name: 'Forge & Promote' }) as HTMLButtonElement).disabled).toBe(true);
-  expect((screen.getByRole('button', { name: 'Profile' }) as HTMLButtonElement).disabled).toBe(false);
+  expect((screen.getByRole('button', { name: 'Build parser' }) as HTMLButtonElement).disabled).toBe(true);
+
+  openMoreMenu();
+  const profileItem = await screen.findByRole('menuitem', { name: 'Profile samples' });
+  expect(profileItem.getAttribute('aria-disabled')).not.toBe('true');
+  fireEvent.keyDown(profileItem, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByRole('menuitem', { name: 'Profile samples' })).toBeNull());
+
+  fireEvent.change(screen.getByLabelText('Parser YAML'), { target: { value: 'name: x\n' } });
+  expect((screen.getByRole('button', { name: 'Publish' }) as HTMLButtonElement).disabled).toBe(true);
 });
 
 test('never exposes a client tenant_id input and never serializes tenant_id in synth or repair payloads (P0-4)', async () => {
@@ -406,8 +497,8 @@ test('promotes an edited yamlDraft directly via POST /promote without re-invokin
   const editedYaml = 'name: acme_fw_ocsf\n# manual operator edit\nparser_vrl: |\n  .class_uid = 4001\n';
   fireEvent.change(screen.getByLabelText('Parser YAML'), { target: { value: editedYaml } });
 
-  const promoteBtn = screen.getByRole('button', { name: 'Promote Draft' });
-  fireEvent.click(promoteBtn);
+  const publishBtn = screen.getByRole('button', { name: 'Publish' });
+  fireEvent.click(publishBtn);
 
   await waitFor(() =>
     expect(parsersForge.promote).toHaveBeenCalledWith(
@@ -630,30 +721,33 @@ test('loading a different quarantined entry resets stale yamlDraft, validateResu
 
   const acmeYaml = 'name: acme_fw_ocsf\nparser_vrl: ".class_uid = 4001"\n';
   fireEvent.change(screen.getByLabelText('Parser YAML'), { target: { value: acmeYaml } });
-  fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+  // Auto-validation runs automatically after editing YAML!
   await screen.findByTestId('forge-validate-result');
 
-  fireEvent.click(screen.getByRole('button', { name: 'Promote Draft' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Publish' }));
   await screen.findByTestId('forge-promote-result');
-  expect(screen.getByRole('button', { name: 'Promote Draft' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Publish' })).toBeTruthy();
 
-  // 2. Click "Load in Forge" on entry 2 — stale YAML and results MUST clear so entry 1's YAML cannot be promoted under entry 2.
+  // 2. Click "Load in Forge" on entry 2 — stale YAML and results MUST clear so entry 1's YAML cannot be published under entry 2.
   fireEvent.click(loadButtons[1]);
   expect((screen.getByLabelText('Quarantined fingerprint') as HTMLInputElement).value).toBe('fp:json:beta_vpn:v2');
   expect((screen.getByLabelText('Source hint') as HTMLInputElement).value).toBe('beta_vpn');
   expect((screen.getByLabelText('Parser YAML') as HTMLTextAreaElement).value).toBe('');
   expect(screen.queryByTestId('forge-validate-result')).toBeNull();
   expect(screen.queryByTestId('forge-promote-result')).toBeNull();
-  expect(screen.queryByRole('button', { name: 'Promote Draft' })).toBeNull();
-  expect(screen.getByRole('button', { name: 'Forge & Promote' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Build parser' })).toBeTruthy();
 });
 
-test('shows Agent bundle button when a draft exists and serializes log_source_id on synth/promote (Wave 23)', async () => {
+test('shows Agent handoff in More menu when a draft exists and serializes log_source_id on synth/promote (Wave 23 / UI-019)', async () => {
   parsersForge.status.mockResolvedValue(baseStatus);
   renderPanel();
   await screen.findByTestId('forge-workbench');
 
+  openMoreMenu();
   expect(screen.queryByTestId('forge-agent-bundle-btn')).toBeNull();
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+
   fireEvent.change(screen.getByLabelText('Source hint'), { target: { value: 'acme_fw' } });
   fireEvent.change(screen.getByLabelText('Raw log samples'), {
     target: { value: '{"msg":"hi","token":"nit_SECRET_KEY_123456"}' },
@@ -662,6 +756,7 @@ test('shows Agent bundle button when a draft exists and serializes log_source_id
     target: { value: 'name: acme_fw_ocsf\nparser_vrl: ".class_uid = 4001"\n' },
   });
 
+  openMoreMenu();
   fireEvent.click(await screen.findByTestId('forge-agent-bundle-btn'));
   const sheet = await screen.findByTestId('forge-agent-bundle-sheet');
   const preview = within(sheet).getByTestId('forge-agent-bundle-preview');

@@ -5,6 +5,7 @@
  * Mirrors `design-ref/shadcn/settings-shell.jsx` `SettingsStatusBar`.
  */
 
+import { Link } from 'react-router-dom';
 import { useSiemHealthLatest } from '@/hooks/use-api';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
@@ -14,7 +15,7 @@ import { SHELL_READ_PERMISSIONS } from '@/lib/shell-permissions';
 
 export function SettingsStatusBar() {
   // NAN-5325: don't request health a role can't read, and don't claim
-  // "audit log healthy" when nothing was read.
+  // "platform healthy" when nothing was read.
   const { hasPermission } = useAuth();
   const canReadHealth = hasPermission(SHELL_READ_PERMISSIONS.siemHealth);
   const { data: health } = useSiemHealthLatest({ skip: !canReadHealth });
@@ -27,8 +28,8 @@ export function SettingsStatusBar() {
     enabled: edition === 'enterprise',
   });
 
-  // Audit health is wedged into the unified health row; read `overall_status`
-  // from SiemHealthResponse instead of a nonexistent `status` field.
+  // Read `overall_status` from SiemHealthResponse and report overall platform
+  // health consistently with the main app status bar (UI-013).
   const overallStatus = health?.overall_status?.toLowerCase();
   const isHealthy = !overallStatus || overallStatus === 'healthy';
   const isUnhealthy = overallStatus === 'unhealthy' || overallStatus === 'critical';
@@ -47,11 +48,13 @@ export function SettingsStatusBar() {
       style={{ background: 'var(--panel)' }}
     >
       {showHealth && (
-        <span className={isHealthy ? 'text-emerald-700 dark:text-emerald-400' : isUnhealthy ? 'text-red-700 dark:text-red-400' : 'text-amber-700 dark:text-amber-400'}>
-          ● {isHealthy ? 'audit log healthy' : isUnhealthy ? 'platform unhealthy' : 'audit log degraded'}
-        </span>
+        <Link
+          to="/platform/health"
+          className={`hover:underline ${isHealthy ? 'text-emerald-700 dark:text-emerald-400' : isUnhealthy ? 'text-red-700 dark:text-red-400' : 'text-amber-700 dark:text-amber-400'}`}
+        >
+          ● {isHealthy ? 'platform healthy' : isUnhealthy ? 'platform unhealthy' : 'platform warning'}
+        </Link>
       )}
-      {showHealth && isHealthy && <span>changes replicated</span>}
       {license?.entitlement?.kind === 'trial' && (
         <span className={license.state === 'locked' ? 'text-red-700 dark:text-red-400' : license.state === 'grace_period' ? 'text-amber-700 dark:text-amber-400' : 'text-foreground'}>
           {license.state === 'locked'

@@ -12,7 +12,7 @@ use crate::contract::{ContractFieldType, OcsfContract};
 use chrono::{DateTime, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Maximum object nesting depth walked during type coercion and enum derivation.
 const MAX_NORMALIZE_DEPTH: usize = 16;
@@ -586,6 +586,9 @@ fn normalize_inner(
                 report.as_deref_mut(),
             );
         }
+        if let Some(unmapped_map) = obj.get_mut("unmapped").and_then(Value::as_object_mut) {
+            disambiguate_case_colliding_unmapped_object(unmapped_map, 0);
+        }
         return;
     }
 
@@ -638,6 +641,14 @@ fn normalize_inner(
         }
     }
 
+    // 2b. Avoid emitting ASCII case-colliding sibling keys in `unmapped` (e.g. Linux `auditd`
+    //     `auid=1000` + `AUID="opsadmin"`), which collide under DuckDB's ASCII case-insensitive
+    //     identifier rules. Preserves canonical lowercase key and deterministically suffixes
+    //     colliding siblings (`AUID` -> `AUID_2`) with zero value loss.
+    if let Some(unmapped_map) = obj.get_mut("unmapped").and_then(Value::as_object_mut) {
+        disambiguate_case_colliding_unmapped_object(unmapped_map, 0);
+    }
+
     // 3. Schema-driven type casting, sentinel stripping, and canonical lowercase.
     if options.cast_types {
         cast_object_recursive(obj, class_uid, "", contract, 0, report.as_deref_mut());
@@ -646,6 +657,97 @@ fn normalize_inner(
     // 4. Bidirectional enum derivation, class/category/type_uid envelope, metadata & profiles.
     if options.derive_enums {
         derive_envelope_and_enums(obj, class_uid, contract, hints, report.as_deref_mut());
+    }
+}
+
+fn disambiguate_case_colliding_unmapped_value(val: &mut Value, depth: usize) {
+    if depth > MAX_NORMALIZE_DEPTH {
+        return;
+    }
+    match val {
+        Value::Object(child) => disambiguate_case_colliding_unmapped_object(child, depth),
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                disambiguate_case_colliding_unmapped_value(item, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recursively disambiguate ASCII case-colliding sibling keys inside `unmapped` objects (e.g.
+/// Linux `auditd` `auid=1000` + `AUID="opsadmin"` -> `auid="1000"` + `AUID_2="opsadmin"`).
+///
+/// Fast-path: when no two sibling keys share `.to_ascii_lowercase()`, leaves every key untouched
+/// (including camelCase vendor keys like `deploymentId` or `projectId`).
+fn disambiguate_case_colliding_unmapped_object(map: &mut Map<String, Value>, depth: usize) {
+    if depth > MAX_NORMALIZE_DEPTH {
+        return;
+    }
+    for v in map.values_mut() {
+        disambiguate_case_colliding_unmapped_value(v, depth + 1);
+    }
+    if map.len() <= 1 {
+        return;
+    }
+    let mut quick_seen: HashSet<String> = HashSet::with_capacity(map.len());
+    let mut has_collision = false;
+    for k in map.keys() {
+        if !quick_seen.insert(k.to_ascii_lowercase()) {
+            has_collision = true;
+            break;
+        }
+    }
+    if !has_collision {
+        return;
+    }
+
+    let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
+    let folded_keys: Vec<String> = entries
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+
+    // Pass 1: select one canonical winner per ASCII-folded key (prefer exact all-lowercase, else
+    // earliest/lexicographically smallest entry).
+    let mut winner_by_lower: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    for (idx, ((raw_k, _), folded)) in entries.iter().zip(&folded_keys).enumerate() {
+        match winner_by_lower.get_mut(folded) {
+            None => {
+                winner_by_lower.insert(folded.clone(), idx);
+            }
+            Some(cur_idx) => {
+                let cur_k = &entries[*cur_idx].0;
+                let cur_is_lower = cur_k == folded;
+                let new_is_lower = raw_k == folded;
+                if new_is_lower && !cur_is_lower {
+                    *cur_idx = idx;
+                }
+            }
+        }
+    }
+
+    // Pass 2: reserve every winner's folded name before assigning `_2`, `_3`, ... suffixes to
+    // colliding siblings so generated suffixes can never collide with later keys.
+    let mut used_lower: HashSet<String> = HashSet::with_capacity(entries.len());
+    for folded in winner_by_lower.keys() {
+        used_lower.insert(folded.clone());
+    }
+
+    for (idx, ((k, v), folded)) in entries.into_iter().zip(folded_keys).enumerate() {
+        if winner_by_lower.get(&folded).copied() == Some(idx) {
+            map.insert(k, v);
+            continue;
+        }
+        let mut suffix = 2usize;
+        let disambig = loop {
+            let candidate = format!("{k}_{suffix}");
+            if used_lower.insert(candidate.to_ascii_lowercase()) {
+                break candidate;
+            }
+            suffix += 1;
+        };
+        map.insert(disambig, v);
     }
 }
 
@@ -1566,5 +1668,67 @@ mod tests {
         assert_eq!(ev["category_uid"], 0);
         assert_eq!(ev["type_uid"], 0);
         assert_eq!(ev["custom_note"], "keep");
+    }
+
+    #[test]
+    fn disambiguates_case_colliding_unmapped_keys_without_data_loss() {
+        let contract = OcsfContract::v1_10_0();
+        let mut ev = json!({
+            "class_uid": 1007,
+            "activity_id": 1,
+            "device": { "hostname": "prod-linux-01" },
+            "process": { "name": "sudo", "pid": 4242 },
+            "time": 1797606000000i64,
+            "auid": "1000",
+            "AUID": "opsadmin",
+            "AUID_2": "extra",
+            "unmapped": {
+                "uid": "0",
+                "UID": "root",
+                "deploymentId": "dpl_123",
+                "nested": {
+                    "gid": "0",
+                    "GID": "wheel"
+                },
+                "items": [
+                    { "euid": "0", "EUID": "root" }
+                ]
+            }
+        });
+
+        normalize_ocsf_event(&mut ev, contract, OcsfNormalizeOptions::all());
+
+        let unmapped = ev["unmapped"].as_object().expect("unmapped object");
+        assert_eq!(unmapped.get("auid"), Some(&json!("1000")));
+        assert_eq!(unmapped.get("AUID_2"), Some(&json!("extra")));
+        assert_eq!(unmapped.get("AUID_3"), Some(&json!("opsadmin")));
+        assert_eq!(unmapped.get("uid"), Some(&json!("0")));
+        assert_eq!(unmapped.get("UID_2"), Some(&json!("root")));
+        // Non-colliding camelCase vendor keys remain untouched!
+        assert_eq!(unmapped.get("deploymentId"), Some(&json!("dpl_123")));
+        let nested = unmapped["nested"].as_object().expect("nested unmapped object");
+        assert_eq!(nested.get("gid"), Some(&json!("0")));
+        assert_eq!(nested.get("GID_2"), Some(&json!("wheel")));
+        let item0 = unmapped["items"][0]
+            .as_object()
+            .expect("array item unmapped object");
+        assert_eq!(item0.get("euid"), Some(&json!("0")));
+        assert_eq!(item0.get("EUID_2"), Some(&json!("root")));
+
+        // Verify strictly unique ASCII-lowercased keys at every level of `unmapped`.
+        let mut top_lower = HashSet::new();
+        for k in unmapped.keys() {
+            assert!(
+                top_lower.insert(k.to_ascii_lowercase()),
+                "duplicate case-insensitive unmapped key: {k}"
+            );
+        }
+        let mut nested_lower = HashSet::new();
+        for k in nested.keys() {
+            assert!(
+                nested_lower.insert(k.to_ascii_lowercase()),
+                "duplicate case-insensitive nested unmapped key: {k}"
+            );
+        }
     }
 }

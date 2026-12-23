@@ -55,10 +55,11 @@ const BREADCRUMB_CONFIG: Array<{ path: string; segments: BreadcrumbSegment[]; ca
   { path: '/rules/retro-hunt/new', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'New retro-hunt' }] },
   { path: '/rules/retro-hunt/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'Retro-hunt' }] },
   { path: '/rules/repositories', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'Repositories' }] },
-  // Playbooks
-  { path: '/playbooks', segments: [{ label: 'Home', href: '/' }, { label: 'Playbooks' }], capability: 'playbooks' },
-  { path: '/playbooks/new', segments: [{ label: 'Home', href: '/' }, { label: 'Playbooks', href: '/playbooks' }, { label: 'New playbook' }], capability: 'playbooks' },
-  { path: '/playbooks/repositories', segments: [{ label: 'Home', href: '/' }, { label: 'Playbooks', href: '/playbooks' }, { label: 'Repositories' }], capability: 'playbooks' },
+  // Playbooks (unified under Automation)
+  { path: '/playbooks', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Playbooks' }], capability: 'playbooks' },
+  { path: '/automation/playbooks', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Playbooks' }], capability: 'playbooks' },
+  { path: '/playbooks/new', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Playbooks', href: '/playbooks' }, { label: 'New playbook' }], capability: 'playbooks' },
+  { path: '/playbooks/repositories', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Playbooks', href: '/playbooks' }, { label: 'Repositories' }], capability: 'playbooks' },
   { path: '/rules/tuning', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'AI Tuning' }], capability: 'aiTuning' },
   { path: '/rules/tuning/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Rules', href: '/rules' }, { label: 'AI Tuning', href: '/rules/tuning' }, { label: ':dynamic' }], capability: 'aiTuning' },
   // NAN-5850: hunt-proposed rules, under Detections beside AI Tuning.
@@ -83,18 +84,19 @@ const BREADCRUMB_CONFIG: Array<{ path: string; segments: BreadcrumbSegment[]; ca
   { path: '/hunts/actors/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Hunts', href: '/hunts' }, { label: 'Actors', href: '/hunts/actors' }, { label: ':dynamic' }], capability: 'hunts' },
   { path: '/hunts/escalations', segments: [{ label: 'Home', href: '/' }, { label: 'Hunts', href: '/hunts' }, { label: 'Escalations' }], capability: 'hunts' },
   { path: '/hunts/profile', segments: [{ label: 'Home', href: '/' }, { label: 'Hunts', href: '/hunts' }, { label: 'Profile' }], capability: 'hunts' },
-  { path: '/settings/soar', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'SOAR' }], capability: 'soar' },
+  { path: '/settings/soar', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Settings' }], capability: 'soar' },
   { path: '/settings/hunts', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'Hunting' }], capability: 'hunts' },
   { path: '/settings/hunts/charter', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'Hunting', href: '/settings/hunts' }, { label: 'Charter & defaults' }], capability: 'hunts' },
   { path: '/settings/hunts/actors', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'Hunting', href: '/settings/hunts' }, { label: 'Actors' }], capability: 'hunts' },
   // NAN-4540 / NAN-4925: Automation workspace
-  { path: '/automation/runs', segments: [{ label: 'Home', href: '/' }, { label: 'Automation', href: '/automation/runs' }, { label: 'Runs' }], capability: 'soar' },
-  { path: '/automation/runs/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Automation', href: '/automation/runs' }, { label: 'Runs', href: '/automation/runs' }, { label: 'Run' }], capability: 'soar' },
-  { path: '/automation/flows', segments: [{ label: 'Home', href: '/' }, { label: 'Automation', href: '/automation/runs' }, { label: 'Flows' }], capability: 'soar' },
-  { path: '/automation/flows/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Automation', href: '/automation/runs' }, { label: 'Flows', href: '/automation/flows' }, { label: 'Flow' }], capability: 'soar' },
-  { path: '/automation/approvals', segments: [{ label: 'Home', href: '/' }, { label: 'Automation', href: '/automation/runs' }, { label: 'Approvals' }], capability: 'soar' },
-  { path: '/automation/approvals/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Automation', href: '/automation/runs' }, { label: 'Approvals', href: '/automation/approvals' }, { label: 'Approval' }], capability: 'soar' },
-  { path: '/automation/capabilities', segments: [{ label: 'Home', href: '/' }, { label: 'Automation', href: '/automation/runs' }, { label: 'Capabilities' }], capability: 'soar' },
+  { path: '/automation/runs', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Runs' }], capability: 'soar' },
+  { path: '/automation/runs/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Runs', href: '/automation/runs' }, { label: 'Run' }], capability: 'soar' },
+  { path: '/automation/flows', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Flows' }], capability: 'soar' },
+  { path: '/automation/flows/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Flows', href: '/automation/flows' }, { label: 'Flow' }], capability: 'soar' },
+  { path: '/automation/approvals', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Approvals' }], capability: 'soar' },
+  { path: '/automation/approvals/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Approvals', href: '/automation/approvals' }, { label: 'Approval' }], capability: 'soar' },
+  { path: '/automation/capabilities', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Capabilities' }], capability: 'soar' },
+  { path: '/automation/settings', segments: [{ label: 'Home', href: '/' }, { label: 'Automation' }, { label: 'Settings' }], capability: 'soar' },
   { path: '/risk/watchlists', segments: [{ label: 'Home', href: '/' }, { label: 'Risk', href: '/risk' }, { label: 'Watchlists' }], capability: 'risk' },
   { path: '/settings/risk', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'Risk Scoring' }], capability: 'risk' },
   { path: '/settings/agentlane', segments: [{ label: 'Home', href: '/' }, { label: 'Settings' }, { label: 'Agent Lane' }], capability: 'agentLane' },
@@ -135,6 +137,8 @@ const BREADCRUMB_CONFIG: Array<{ path: string; segments: BreadcrumbSegment[]; ca
   { path: '/ingestion/log-sources/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Log Sources', href: '/ingestion/log-sources' }, { label: ':dynamic' }] },
   { path: '/ingestion/pipelines', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Pipelines' }] },
   { path: '/ingestion/pipelines/:id', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Pipelines', href: '/ingestion/pipelines' }, { label: ':dynamic' }] },
+  { path: '/ingestion/migration', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Migration' }] },
+  { path: '/ingestion/log-sources/onboarding', segments: [{ label: 'Home', href: '/' }, { label: 'Ingestion' }, { label: 'Migration', href: '/ingestion/migration' }, { label: 'Source onboarding' }] },
 
   // Marketplace (top-level)
   { path: '/marketplace', segments: [{ label: 'Home', href: '/' }, { label: 'Marketplace' }] },
@@ -230,10 +234,10 @@ export function useCurrentPageTitle(): string {
 export function AppBreadcrumbs() {
   const segments = useResolvedSegments();
 
-  // The TopBar already renders the current page as a chip via
-  // `useCurrentPageTitle()` (the last segment). Dropping it here keeps the
-  // trail to ancestors-only and avoids "Add Feed · Home / ... / Add Feed"
-  // (NAN-911 F-16/F-32). If only "Home" remains after the drop we still
+  // The TopBar renders `AppBreadcrumbs` first and the current page title last
+  // via `useCurrentPageTitle()` (the last segment), matching `SettingsTopbar`
+  // (`Home / Rules / MITRE Coverage`). Dropping the last segment here keeps the
+  // trail to ancestors-only. If only "Home" remains after the drop we still
   // render — that single breadcrumb gives the user a one-click back to the
   // landing surface from any leaf route.
   const trail = segments?.slice(0, -1) ?? [];
@@ -241,12 +245,11 @@ export function AppBreadcrumbs() {
 
   return (
     <>
-      <span className="text-muted-foreground/40 select-none" aria-hidden="true">&middot;</span>
       <Breadcrumb>
-        <BreadcrumbList>
+        <BreadcrumbList className="text-[13px] gap-2 sm:gap-2">
           {trail.map((segment, index) => (
             <span key={index} className="contents">
-              {index > 0 && <BreadcrumbSeparator>/</BreadcrumbSeparator>}
+              {index > 0 && <BreadcrumbSeparator className="text-muted-foreground/40">/</BreadcrumbSeparator>}
               <BreadcrumbItem>
                 {segment.href ? (
                   <BreadcrumbLink asChild>
@@ -260,6 +263,7 @@ export function AppBreadcrumbs() {
           ))}
         </BreadcrumbList>
       </Breadcrumb>
+      <span className="text-muted-foreground/40 select-none" aria-hidden="true">/</span>
     </>
   );
 }

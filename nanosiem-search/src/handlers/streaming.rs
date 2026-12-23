@@ -77,6 +77,11 @@ pub async fn search_stream(
     // search:execute before any work, exactly like POST /api/search. This path
     // was authenticated but UNAUTHORIZED (a parity gap vs. the batch `search`).
     super::require_search_execute(&auth)?;
+    if auth.agent_credential {
+        return Err(SearchError::agent_endpoint_restricted(
+            "Agent API keys cannot use POST /api/search/stream because SSE streaming bypasses Agent Lane QPM, concurrency, and row caps. Use POST /api/search, POST /api/search/sql, or /api/agentlane/{npl,sql,schema} instead.",
+        ));
+    }
     // NAN-5612: dataset=signals also needs detections:view.
     super::require_dataset_access_parsed(
         &auth,

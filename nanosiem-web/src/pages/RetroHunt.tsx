@@ -71,6 +71,8 @@ function ChipMulti({
   onToggle,
   allLabel,
   emptyLabel,
+  loading,
+  loadingLabel,
   error,
 }: {
   options: string[];
@@ -78,6 +80,8 @@ function ChipMulti({
   onToggle: (value: string) => void;
   allLabel: string;
   emptyLabel?: string;
+  loading?: boolean;
+  loadingLabel?: string;
   /** NAN-6140: the options failed to load (403 / 500); never read as "none". */
   error?: string | null;
 }) {
@@ -86,6 +90,10 @@ function ChipMulti({
       {error ? (
         <span role="alert" className="text-[11px] text-destructive">
           {error}
+        </span>
+      ) : loading ? (
+        <span role="status" className="text-[11px] text-muted-foreground">
+          {loadingLabel ?? 'Loading…'}
         </span>
       ) : (
         options.length === 0 &&
@@ -142,7 +150,11 @@ export function RetroHunt() {
   const [maxIndicators, setMaxIndicators] = useState(DEFAULT_MAX_INDICATORS);
 
   // --- data ---
-  const { data: availableFeeds = [], error: feedsError } = useQuery({
+  const {
+    data: availableFeeds = [],
+    isPending: feedsPending,
+    error: feedsError,
+  } = useQuery({
     queryKey: ['retro-hunt-feeds'],
     queryFn: () => api.listRetroHuntFeeds(),
   });
@@ -429,6 +441,8 @@ export function RetroHunt() {
             selected={feeds}
             onToggle={toggle(feeds, setFeeds)}
             allLabel="all feeds"
+            loading={feedsPending}
+            loadingLabel="Loading feeds…"
             emptyLabel="No feeds have synced yet."
             error={feedsError ? `Could not load feeds: ${errorMessage(feedsError)}` : null}
           />

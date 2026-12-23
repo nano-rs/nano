@@ -17,6 +17,7 @@ fn api_key(perms: &[&str]) -> AuthContext {
         user_id: Some(Uuid::now_v7()),
         name: "test".into(),
         permissions: perms.iter().map(ToString::to_string).collect(),
+        agent_lane: false,
     })
 }
 

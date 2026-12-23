@@ -37,6 +37,7 @@ fn api_key(name: &str) -> AuthContext {
         name: name.to_string(),
         permissions: vec!["search:execute".to_string()],
         user_id: Some(Uuid::now_v7()),
+        agent_lane: false,
     })
 }
 
@@ -193,4 +194,30 @@ async fn refusal_is_attributed_to_the_member_and_client_ip() {
     assert_eq!(seen["key"], key.api_key_id.unwrap().to_string(), "{seen}");
     assert_eq!(seen["key_name"], "ci export", "{seen}");
     assert_eq!(seen["ip"], "198.51.100.20", "{seen}");
+}
+
+#[tokio::test]
+async fn agent_lane_api_key_is_always_classified_as_agent_regardless_of_name_or_header() {
+    let agent_key = AuthContext::from_api_key(&ApiKeyInfo {
+        id: Uuid::now_v7(),
+        name: "claude-prod".to_string(),
+        permissions: vec!["search:execute".to_string(), "search:sql".to_string()],
+        user_id: Some(Uuid::now_v7()),
+        agent_lane: true,
+    });
+    assert!(super::is_agent_credential(&agent_key));
+    for path in PATHS {
+        let (status, body) = call(
+            path,
+            agent_key.clone(),
+            &[(admission::QUERY_CLASS_HEADER, "human")],
+            URL_LOOKUP,
+        )
+        .await;
+        assert_eq!(status, 400, "{path}: {body}");
+        assert!(
+            body.contains("not available to AI searches"),
+            "{path}: {body}"
+        );
+    }
 }

@@ -97,6 +97,8 @@ describe('UserSettings (P1/P2)', () => {
     expect(screen.queryByRole('link', { name: /Workspace settings/i })).toBeNull();
     // Initial idle footer does not falsely claim "changes saved · just now".
     expect(body).not.toContain('changes saved · just now');
+    // UI-024: visible copy uses nano/spool instead of nanostore.
+    expect(body).not.toMatch(/\bnanostore\b/i);
   });
 
   it('shows Workspace settings link for admins and surfaces MFA status load error with Retry', async () => {

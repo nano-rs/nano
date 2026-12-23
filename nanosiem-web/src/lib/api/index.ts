@@ -78,6 +78,8 @@ import { SystemHealthApi } from './system-health';
 import { PlaybooksApi } from '@/enterprise/api/playbooks';
 import { ReportsApi } from './reports';
 import { PipelinesApi } from './pipelines';
+import { SourceOnboardingApi } from './source-onboarding';
+import { SiemMigrationApi } from './siem-migration';
 
 // Re-export types
 export * from './types';
@@ -206,6 +208,65 @@ export type {
 } from './integrations';
 export { collectorManifest, streamNeedsAttention } from './integrations';
 export type { BackparseJobSnapshot, ForgeBackparseSummary } from './parsers-forge';
+export type {
+  OnboardingStatus,
+  TelemetryFlowState,
+  SourceLiveTelemetry,
+  SourceOnboardingProgress,
+  SourceOnboardingItem,
+  SourceOnboardingSummary,
+  SourceOnboardingOverview,
+  UpdateSourceOnboardingInput,
+} from './source-onboarding';
+export { SourceOnboardingApi, SOURCE_ONBOARDING_QUERY_KEY } from './source-onboarding';
+export type {
+  VendorKind,
+  RuleFormat,
+  IngestMethod,
+  ConversionClassification,
+  ImportRuleMode,
+  VendorCatalogEntry,
+  ListMigrationVendorsResponse,
+  PullCredentials,
+  VendorPullOptions,
+  PullMigrationRulesRequest,
+  PulledRuleItem,
+  PullMigrationRulesResponse,
+  InlineRuleInput,
+  ConvertMigrationRulesRequest,
+  UnknownFieldDiagnostic,
+  Gate1CompileProof,
+  SyntheticFixtureCase,
+  AlertPreview,
+  Gate2PositiveProof,
+  Gate3NegativeProof,
+  CegisRoundTrace,
+  Gate4CegisSummary,
+  RuleProofBundle,
+  CanonicalLogSourceDef,
+  ConvertedRuleOutcome,
+  ConvertedRuleRecordResponse,
+  ConvertMigrationSummary,
+  ConvertMigrationRulesResponse,
+  ImportRuleOverride,
+  ImportMigrationRulesRequest,
+  ImportedRuleEntry,
+  ImportMigrationRulesResponse,
+  MigrationSession,
+  StoredRuleConversion,
+  MigrationSessionWithConversions,
+  ListMigrationSessionsResponse,
+  ListMigrationSessionsParams,
+} from './siem-migration';
+export {
+  SiemMigrationApi,
+  SIEM_MIGRATION_VENDORS_QUERY_KEY,
+  ALLOWED_DATADOG_SITES,
+  ALLOWED_SUMO_REGIONS,
+  OCSF_CLASS_LABELS,
+  formatOcsfClass,
+  isByoAiRequiredError,
+} from './siem-migration';
 
 /**
  * Cache transparency (NAN-1595). Parsed from the `x-nano-cache` / `x-nano-cache-age`
@@ -341,6 +402,8 @@ class ApiClient {
   private _playbooks: PlaybooksApi;
   private _reports: ReportsApi;
   private _pipelines: PipelinesApi;
+  private _sourceOnboarding: SourceOnboardingApi;
+  private _siemMigration: SiemMigrationApi;
 
   constructor(baseUrl: string = API_BASE_URL) {
     this.baseUrl = baseUrl;
@@ -444,6 +507,14 @@ class ApiClient {
       // NAN-4919: a live tap blocks for its capture window (up to 60 s), past
       // the default 60 s client timeout.
       (endpoint, options, timeoutMs) => this.request(endpoint, options, { timeoutMs }),
+    );
+    this._sourceOnboarding = new SourceOnboardingApi(
+      this.request.bind(this),
+      this.requestRaw.bind(this),
+    );
+    this._siemMigration = new SiemMigrationApi(
+      this.request.bind(this),
+      longRequest,
     );
   }
 
@@ -623,6 +694,16 @@ class ApiClient {
 
   get sourceScopes(): SourceScopesApi {
     return this._sourceScopes;
+  }
+
+  /** Source Onboarding Tracker tied to live telemetry, OCSF classes, and rule dependencies. */
+  get sourceOnboarding(): SourceOnboardingApi {
+    return this._sourceOnboarding;
+  }
+
+  /** SIEM Migration Hub: read-only vendor rule pull, 4-gate synthetic proof conversion, and import. */
+  get siemMigration(): SiemMigrationApi {
+    return this._siemMigration;
   }
 
   private getAccessToken(): string | null {
@@ -2077,6 +2158,20 @@ class ApiClient {
       sampleLog,
       extensionVrl,
       logSourceId,
+      ocsfAutoNormalize,
+    );
+  }
+
+  async testLogSourceVrlBatch(
+    vrlCode: string,
+    samples: string[],
+    extensionVrl?: string,
+    ocsfAutoNormalize?: boolean,
+  ): Promise<import('./log-sources').TestVrlBatchResponse> {
+    return this._logSources.testLogSourceVrlBatch(
+      vrlCode,
+      samples,
+      extensionVrl,
       ocsfAutoNormalize,
     );
   }

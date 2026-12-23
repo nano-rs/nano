@@ -37,11 +37,11 @@ const repo = {
 
 const noop = () => {};
 
-describe('repository write controls (NAN-5709)', () => {
+describe('repository write controls (NAN-5709 / UI-006 / UI-029)', () => {
   it('a view-only viewer gets no Sync or Configure folders', () => {
     render(
       <TooltipProvider>
-        <ReposHeader repo={repo} onOpenHistory={noop} syncing={false} />
+        <ReposHeader />
         <RepoSidebar repos={[repo]} activeRepoId={repo.id} onActivate={noop} onOpenHistory={noop} syncingId={null} />
         <SyncHistoryDrawer open onClose={noop} repo={repo} syncing={false} />
       </TooltipProvider>,
@@ -50,10 +50,10 @@ describe('repository write controls (NAN-5709)', () => {
     expect(screen.queryByRole('button', { name: 'Configure folders' })).toBeNull();
   });
 
-  it('with the handlers, Sync and Configure folders render', () => {
+  it('with the handlers, only the sidebar renders Sync (no duplicate header Sync) and uses plain counter labels', () => {
     render(
       <TooltipProvider>
-        <ReposHeader repo={repo} onSyncNow={noop} onOpenHistory={noop} syncing={false} />
+        <ReposHeader />
         <RepoSidebar
           repos={[repo]}
           activeRepoId={repo.id}
@@ -65,8 +65,15 @@ describe('repository write controls (NAN-5709)', () => {
         />
       </TooltipProvider>,
     );
-    expect(screen.getAllByRole('button', { name: /^Sync( now)?$/ }).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByRole('button', { name: /^Sync( now)?$/ })).toHaveLength(1);
     expect(screen.getByRole('button', { name: 'Configure folders' })).toBeTruthy();
+    // UI-029: plain counter labels matching filter pills (no cryptic GOT/UPD/DEL)
+    expect(screen.getByText('Imported')).toBeTruthy();
+    expect(screen.getByText('Updates')).toBeTruthy();
+    expect(screen.getByText('Removed')).toBeTruthy();
+    expect(screen.queryByText(/^got$/i)).toBeNull();
+    expect(screen.queryByText(/^upd$/i)).toBeNull();
+    expect(screen.queryByText(/^del$/i)).toBeNull();
   });
 
   it('the page passes each handler only with its permission', () => {
@@ -74,7 +81,8 @@ describe('repository write controls (NAN-5709)', () => {
     expect(page).toContain("const canSync = hasPermission('rule_repositories:sync');");
     expect(page).toContain("const canManageRepos = hasPermission('rule_repositories:manage');");
     expect(page).toContain('const canConfigureFolders = canManageRepos && canSync;');
-    expect(page.match(/onSyncNow=\{canSync \?/g)?.length).toBe(3);
+    // UI-006: Sync wired on RepoSidebar + SyncHistoryDrawer (removed duplicate from ReposHeader)
+    expect(page.match(/onSyncNow=\{canSync \?/g)?.length).toBe(2);
     expect(page).toMatch(/onConfigureFolders=\{\s*canConfigureFolders/);
     expect(page).not.toContain('Add nano rules');
   });

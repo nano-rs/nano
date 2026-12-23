@@ -73,6 +73,12 @@ pub fn synthesize_ir_deterministic(
         None
     };
 
+    let app_kv_ts_group = if is_app_kv_log {
+        preferred_profiled_ts_group_name(profile)
+    } else {
+        "timestamp".to_string()
+    };
+
     let regex_templates = if is_cisco_asa && matches!(profile.format, DetectedFormat::UnstructuredText) {
         vec![NamedRegexRule {
             name: "cisco_asa_line".to_string(),
@@ -81,7 +87,9 @@ pub fn synthesize_ir_deterministic(
     } else if is_app_kv_log {
         vec![NamedRegexRule {
             name: "app_ts_level_kv".to_string(),
-            pattern: r"^(?P<timestamp>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+(?P<level>TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\s+(?:\[(?P<thread>[^\]]+)\]\s+)?(?P<logger>\S+)\s+-\s+(?P<message>[^\r\n]+)".to_string(),
+            pattern: format!(
+                r"^(?P<{app_kv_ts_group}>\d{{4}}-\d{{2}}-\d{{2}}[T ]\d{{2}}:\d{{2}}:\d{{2}}(?:\.\d+)?(?:Z|[+-]\d{{2}}:?\d{{2}})?)\s+(?P<level>TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL)\s+(?:\[(?P<thread>[^\]]+)\]\s+)?(?P<logger>\S+)\s+-\s+(?P<message>[^\r\n]+)"
+            ),
         }]
     } else if let Some((ref rules, _)) = unstructured_domain {
         rules.clone()
@@ -104,7 +112,7 @@ pub fn synthesize_ir_deterministic(
     if is_cisco_asa {
         branches = synthesize_cisco_asa_branches(profile);
     } else if is_app_kv_log {
-        branches = synthesize_app_kv_log_branches(profile);
+        branches = synthesize_app_kv_log_branches(profile, &app_kv_ts_group);
     } else if let Some((_, dom_branches)) = unstructured_domain {
         branches = dom_branches;
     } else if let Some(dom_branches) = syslog_domain {
@@ -535,6 +543,19 @@ fn synthesize_cisco_asa_branches(profile: &FeedProfile) -> Vec<BranchSpec> {
             || s.contains("Deny ")
     });
     let is_syslog = matches!(profile.format, DetectedFormat::Syslog);
+    // Double-timestamp relay syslog (`Nov 18 ... 198.51.100.157 2025-11-15T... ciscoasa : %ASA-...`)
+    // puts the reporting appliance IP in `relay` and the host label in `hostname`.
+    let syslog_ip_field = if is_syslog
+        && profile.sub_clusters.iter().any(|c| {
+            c.fields.get("relay").is_some_and(|f| f.ip_ratio >= 0.5)
+                && c.fields
+                    .get("hostname")
+                    .is_none_or(|f| f.ip_ratio < 0.5)
+        }) {
+        "relay"
+    } else {
+        "hostname"
+    };
     let ts_op = if is_syslog {
         Some(TransformOp::ParseTimestamp {
             input: Box::new(TransformOp::Path {
@@ -567,7 +588,7 @@ fn synthesize_cisco_asa_branches(profile: &FeedProfile) -> Vec<BranchSpec> {
                 "device.ip",
                 TransformOp::IpGuard {
                     input: Box::new(TransformOp::Path {
-                        segments: vec!["hostname".to_string()],
+                        segments: vec![syslog_ip_field.to_string()],
                     }),
                 },
             ));
@@ -652,7 +673,7 @@ fn synthesize_cisco_asa_branches(profile: &FeedProfile) -> Vec<BranchSpec> {
                 "device.ip",
                 TransformOp::IpGuard {
                     input: Box::new(TransformOp::Path {
-                        segments: vec!["hostname".to_string()],
+                        segments: vec![syslog_ip_field.to_string()],
                     }),
                 },
             ));
@@ -668,7 +689,7 @@ fn synthesize_cisco_asa_branches(profile: &FeedProfile) -> Vec<BranchSpec> {
                 "src_endpoint.ip",
                 TransformOp::IpGuard {
                     input: Box::new(TransformOp::Path {
-                        segments: vec!["hostname".to_string()],
+                        segments: vec![syslog_ip_field.to_string()],
                     }),
                 },
             ));
@@ -735,7 +756,7 @@ fn synthesize_cisco_asa_branches(profile: &FeedProfile) -> Vec<BranchSpec> {
                 "device.ip",
                 TransformOp::IpGuard {
                     input: Box::new(TransformOp::Path {
-                        segments: vec!["hostname".to_string()],
+                        segments: vec![syslog_ip_field.to_string()],
                     }),
                 },
             ));
@@ -947,14 +968,100 @@ fn synthesize_syslog_domain_branches(profile: &FeedProfile) -> Option<Vec<Branch
         }]);
     }
 
-    // 2. SSH honeypot / KV-in-syslog `ACCEPT host=... port=...` / `CLOSE host=... port=...` -> 3002
+    // 2. TCP/SSH tarpit / connection-only KV-in-syslog `ACCEPT host=... port=...` / `CLOSE host=... port=...` -> 4001
+    //    (No username exists in tarpit connection events; emit genuine Network Activity 4001 with
+    //    IP/port/bytes extracted reliably. Note: `parse_syslog` splits IPv6 `host=::ffff:...` /
+    //    `host=2001:db8:...` at the first colon into `appname` + `message`, swallowing the `:`,
+    //    so joining `appname` and `message` with `":"` restores the exact IPv6 address!)
     let is_honeypot_kv = samples.iter().any(|s| {
         (s.contains("ACCEPT host=") || s.contains("CLOSE host=")) && s.contains("port=")
     });
     if is_honeypot_kv {
-        let (class_name, category_uid, category_name) = class_metadata(3002);
-        let kv_line = || TransformOp::Concat {
+        let (class_name, category_uid, category_name) = class_metadata(4001);
+        let has_field = |k: &str| profile.sub_clusters.iter().any(|c| c.fields.contains_key(k));
+        let kv_colon_line = || TransformOp::Concat {
             parts: vec![
+                TransformOp::Path {
+                    segments: vec!["appname".to_string()],
+                },
+                msg_path(),
+            ],
+            separator: ":".to_string(),
+        };
+        let mut bindings = vec![
+            bind(
+                "src_endpoint.ip",
+                TransformOp::IpGuard {
+                    input: Box::new(TransformOp::RegexExtract {
+                        input: Box::new(kv_colon_line()),
+                        pattern: r"\bhost=(?:::ffff:)?(?P<ip>(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]+)"
+                            .to_string(),
+                        group: "ip".to_string(),
+                    }),
+                },
+            ),
+            bind(
+                "src_endpoint.port",
+                TransformOp::ToInt {
+                    input: Box::new(if has_field("port") {
+                        TransformOp::Path {
+                            segments: vec!["port".to_string()],
+                        }
+                    } else {
+                        TransformOp::RegexExtract {
+                            input: Box::new(kv_colon_line()),
+                            pattern: r"\bport=(?P<port>\d+)".to_string(),
+                            group: "port".to_string(),
+                        }
+                    }),
+                },
+            ),
+            bind(
+                "connection_info.protocol_name",
+                TransformOp::Constant {
+                    value: Value::String("tcp".to_string()),
+                },
+            ),
+            bind("message", kv_colon_line()),
+        ];
+        if has_field("bytes") || samples.iter().any(|s| s.contains("bytes=")) {
+            bindings.push(bind(
+                "traffic.bytes",
+                TransformOp::ToInt {
+                    input: Box::new(if has_field("bytes") {
+                        TransformOp::Path {
+                            segments: vec!["bytes".to_string()],
+                        }
+                    } else {
+                        TransformOp::RegexExtract {
+                            input: Box::new(kv_colon_line()),
+                            pattern: r"\bbytes=(?P<bytes>\d+)".to_string(),
+                            group: "bytes".to_string(),
+                        }
+                    }),
+                },
+            ));
+        }
+        if has_field("time") {
+            bindings.push(bind(
+                "duration",
+                TransformOp::ToInt {
+                    input: Box::new(TransformOp::Path {
+                        segments: vec!["time".to_string()],
+                    }),
+                },
+            ));
+        }
+        let mut act_cases = BTreeMap::new();
+        act_cases.insert("accept".to_string(), (1, "Open".to_string()));
+        act_cases.insert("close".to_string(), (2, "Close".to_string()));
+
+        // Default branch for non-connection daemon/startup config lines (e.g. `BindFamily IPv4 Mapped IPv6`,
+        // `Delay 10000`) so they preserve their parsed timestamp (`time > 0`) and reconstruct the clean
+        // message without leaking bogus `hostname: "BindFamily", appname: "IPv4"` into unmapped.
+        let startup_msg = TransformOp::Concat {
+            parts: vec![
+                host_path(),
                 TransformOp::Path {
                     segments: vec!["appname".to_string()],
                 },
@@ -962,86 +1069,272 @@ fn synthesize_syslog_domain_branches(profile: &FeedProfile) -> Option<Vec<Branch
             ],
             separator: " ".to_string(),
         };
-        let has_inline_host_port = profile.sub_clusters.iter().any(|c| {
-            c.fields.contains_key("host") && c.fields.contains_key("port")
-        });
-        let bindings = vec![
+        let startup_base_branch = BranchSpec {
+            name: "syslog_tarpit_daemon_info_0".to_string(),
+            match_values: Vec::new(),
+            match_conditions: Vec::new(),
+            class_uid: 0,
+            class_name: "Base Event".to_string(),
+            category_uid: 0,
+            category_name: "Uncategorized".to_string(),
+            activity: ActivityRule::Constant {
+                activity_id: 0,
+                activity_name: "Unknown".to_string(),
+            },
+            time: ts_op.clone(),
+            status: None,
+            severity_source: None,
+            bindings: vec![bind("message", startup_msg)],
+            explicit_profiles: Vec::new(),
+        };
+
+        return Some(vec![
+            BranchSpec {
+                name: "syslog_tarpit_net_4001".to_string(),
+                match_values: Vec::new(),
+                match_conditions: vec![BranchMatch::RegexMatch {
+                    pattern: r"\bport=\d+".to_string(),
+                    field_path: Some(vec!["message".to_string()]),
+                }],
+                class_uid: 4001,
+                class_name,
+                category_uid,
+                category_name,
+                activity: ActivityRule::Mapped {
+                    source: host_path(),
+                    cases: act_cases,
+                    default_id: 99,
+                    default_name: "Other".to_string(),
+                },
+                time: ts_op,
+                status: Some(StatusRule {
+                    source: host_path(),
+                    failure_values: vec!["deny".to_string(), "reject".to_string()],
+                    success_values: vec!["accept".to_string(), "close".to_string()],
+                    emit_disposition: false,
+                }),
+                severity_source: None,
+                bindings,
+                explicit_profiles: Vec::new(),
+            },
+            startup_base_branch,
+        ]);
+    }
+
+    // 2b. Arrow-tuple firewall syslog (`proto TCP/UDP, <src_ip>:<src_port>-><dst_ip>:<dst_port>`)
+    //     optionally interleaved with system login failure lines -> 4001 Network + 3002 Auth
+    let arrow_flow_hits = samples
+        .iter()
+        .filter(|s| s.contains("->") && (s.contains("proto TCP") || s.contains("proto UDP") || s.contains("proto ICMP")))
+        .count();
+    if arrow_flow_hits * 2 >= samples.len() {
+        let mut branches = Vec::new();
+        let has_login = samples
+            .iter()
+            .any(|s| s.contains("login failure") || s.contains("logged in"));
+        if has_login {
+            let (cn3, cu3, cat3) = class_metadata(3002);
+            branches.push(BranchSpec {
+                name: "syslog_fw_login_3002".to_string(),
+                match_values: Vec::new(),
+                match_conditions: vec![BranchMatch::RegexMatch {
+                    pattern: r"(?i)\blogin\s+(?:failure|failed|succeeded)|logged\s+in\b".to_string(),
+                    field_path: Some(vec!["message".to_string()]),
+                }],
+                class_uid: 3002,
+                class_name: cn3,
+                category_uid: cu3,
+                category_name: cat3,
+                activity: ActivityRule::Constant {
+                    activity_id: 1,
+                    activity_name: "Logon".to_string(),
+                },
+                time: ts_op.clone(),
+                status: Some(StatusRule {
+                    source: TransformOp::RegexExtract {
+                        input: Box::new(msg_path()),
+                        pattern: r"(?i)\b(?P<res>failure|failed|succeeded|logged in)\b".to_string(),
+                        group: "res".to_string(),
+                    },
+                    failure_values: vec!["failure".to_string(), "failed".to_string()],
+                    success_values: vec!["succeeded".to_string(), "logged in".to_string()],
+                    emit_disposition: false,
+                }),
+                severity_source: None,
+                bindings: vec![
+                    bind(
+                        "device.hostname",
+                        TransformOp::HostnameGuard {
+                            input: Box::new(host_path()),
+                        },
+                    ),
+                    bind(
+                        "device.ip",
+                        TransformOp::IpGuard {
+                            input: Box::new(host_path()),
+                        },
+                    ),
+                    bind(
+                        "user.name",
+                        TransformOp::RegexExtract {
+                            input: Box::new(msg_path()),
+                            pattern: r"(?i)\bfor\s+user\s+(?P<u>\S+)".to_string(),
+                            group: "u".to_string(),
+                        },
+                    ),
+                    bind(
+                        "src_endpoint.ip",
+                        TransformOp::IpGuard {
+                            input: Box::new(TransformOp::RegexExtract {
+                                input: Box::new(msg_path()),
+                                pattern: r"\bfrom\s+(?P<ip>[0-9a-fA-F.:]+)".to_string(),
+                                group: "ip".to_string(),
+                            }),
+                        },
+                    ),
+                    bind(
+                        "service.name",
+                        TransformOp::RegexExtract {
+                            input: Box::new(msg_path()),
+                            pattern: r"\bvia\s+(?P<svc>\S+)".to_string(),
+                            group: "svc".to_string(),
+                        },
+                    ),
+                    bind("message", msg_path()),
+                ],
+                explicit_profiles: Vec::new(),
+            });
+        }
+        let (cn4, cu4, cat4) = class_metadata(4001);
+        let mut net_bindings = vec![
+            bind(
+                "device.hostname",
+                TransformOp::HostnameGuard {
+                    input: Box::new(host_path()),
+                },
+            ),
+            bind(
+                "device.ip",
+                TransformOp::IpGuard {
+                    input: Box::new(host_path()),
+                },
+            ),
             bind(
                 "src_endpoint.ip",
-                if has_inline_host_port {
-                    TransformOp::IpGuard {
-                        input: Box::new(TransformOp::Path {
-                            segments: vec!["host".to_string()],
-                        }),
-                    }
-                } else {
-                    TransformOp::IpGuard {
-                        input: Box::new(TransformOp::RegexExtract {
-                            input: Box::new(kv_line()),
-                            pattern: r"\bhost=(?P<ip>[0-9a-fA-F.:]+)".to_string(),
-                            group: "ip".to_string(),
-                        }),
-                    }
+                TransformOp::IpGuard {
+                    input: Box::new(TransformOp::RegexExtract {
+                        input: Box::new(msg_path()),
+                        pattern: r"(?P<sip>\[[0-9a-fA-F:]+\]|(?:\d{1,3}\.){3}\d{1,3}):\d+->".to_string(),
+                        group: "sip".to_string(),
+                    }),
                 },
             ),
             bind(
                 "src_endpoint.port",
-                if has_inline_host_port {
-                    TransformOp::ToInt {
-                        input: Box::new(TransformOp::Path {
-                            segments: vec!["port".to_string()],
-                        }),
-                    }
-                } else {
-                    TransformOp::ToInt {
-                        input: Box::new(TransformOp::RegexExtract {
-                            input: Box::new(kv_line()),
-                            pattern: r"\bport=(?P<port>\d+)".to_string(),
-                            group: "port".to_string(),
-                        }),
-                    }
+                TransformOp::ToInt {
+                    input: Box::new(TransformOp::RegexExtract {
+                        input: Box::new(msg_path()),
+                        pattern: r"(?:\[[0-9a-fA-F:]+\]|(?:\d{1,3}\.){3}\d{1,3}):(?P<sp>\d+)->".to_string(),
+                        group: "sp".to_string(),
+                    }),
                 },
             ),
             bind(
-                "service.name",
-                TransformOp::Constant {
-                    value: Value::String("ssh-honeypot".to_string()),
+                "dst_endpoint.ip",
+                TransformOp::IpGuard {
+                    input: Box::new(TransformOp::RegexExtract {
+                        input: Box::new(msg_path()),
+                        pattern: r"->(?P<dip>\[[0-9a-fA-F:]+\]|(?:\d{1,3}\.){3}\d{1,3}):\d+".to_string(),
+                        group: "dip".to_string(),
+                    }),
                 },
             ),
             bind(
-                "user.name",
-                TransformOp::Constant {
-                    value: Value::String("unknown".to_string()),
+                "dst_endpoint.port",
+                TransformOp::ToInt {
+                    input: Box::new(TransformOp::RegexExtract {
+                        input: Box::new(msg_path()),
+                        pattern: r"->(?:\[[0-9a-fA-F:]+\]|(?:\d{1,3}\.){3}\d{1,3}):(?P<dp>\d+)".to_string(),
+                        group: "dp".to_string(),
+                    }),
                 },
             ),
-            bind("message", kv_line()),
+            bind(
+                "connection_info.protocol_name",
+                TransformOp::Lowercase {
+                    input: Box::new(TransformOp::RegexExtract {
+                        input: Box::new(msg_path()),
+                        pattern: r"\bproto\s+(?P<proto>[A-Za-z0-9]+)".to_string(),
+                        group: "proto".to_string(),
+                    }),
+                },
+            ),
+            bind(
+                "src_endpoint.interface_name",
+                TransformOp::RegexExtract {
+                    input: Box::new(msg_path()),
+                    pattern: r"\bin:(?P<inif>[^\s,]+)".to_string(),
+                    group: "inif".to_string(),
+                },
+            ),
+            bind(
+                "traffic.bytes",
+                TransformOp::ToInt {
+                    input: Box::new(TransformOp::RegexExtract {
+                        input: Box::new(msg_path()),
+                        pattern: r"\blen\s+(?P<len>\d+)".to_string(),
+                        group: "len".to_string(),
+                    }),
+                },
+            ),
+            bind("message", msg_path()),
         ];
-        return Some(vec![BranchSpec {
-            name: "syslog_honeypot_auth_3002".to_string(),
+        if samples.iter().any(|s| s.contains("src-mac ")) {
+            net_bindings.push(bind(
+                "src_endpoint.mac",
+                TransformOp::RegexExtract {
+                    input: Box::new(msg_path()),
+                    pattern: r"\bsrc-mac\s+(?P<mac>[0-9a-fA-F:]{17})".to_string(),
+                    group: "mac".to_string(),
+                },
+            ));
+        }
+        branches.push(BranchSpec {
+            name: "syslog_fw_arrow_4001".to_string(),
             match_values: Vec::new(),
             match_conditions: vec![BranchMatch::RegexMatch {
-                pattern: r"\bport=\d+".to_string(),
+                pattern: r"->".to_string(),
                 field_path: Some(vec!["message".to_string()]),
             }],
-            class_uid: 3002,
-            class_name,
-            category_uid,
-            category_name,
+            class_uid: 4001,
+            class_name: cn4,
+            category_uid: cu4,
+            category_name: cat4,
             activity: ActivityRule::Constant {
-                activity_id: 1,
-                activity_name: "Logon".to_string(),
+                activity_id: 6,
+                activity_name: "Traffic".to_string(),
             },
             time: ts_op,
             status: Some(StatusRule {
-                source: host_path(),
-                failure_values: vec!["deny".to_string(), "reject".to_string()],
-                success_values: vec!["accept".to_string(), "close".to_string()],
-                emit_disposition: false,
+                source: TransformOp::RegexExtract {
+                    input: Box::new(msg_path()),
+                    pattern: r"(?i)\b(?P<act>drop|deny|reject|block|accept|allow)\b".to_string(),
+                    group: "act".to_string(),
+                },
+                failure_values: vec![
+                    "drop".to_string(),
+                    "deny".to_string(),
+                    "reject".to_string(),
+                    "block".to_string(),
+                ],
+                success_values: vec!["accept".to_string(), "allow".to_string()],
+                emit_disposition: true,
             }),
             severity_source: None,
-            bindings,
+            bindings: net_bindings,
             explicit_profiles: Vec::new(),
-        }]);
+        });
+        return Some(branches);
     }
 
     // 3. Hypervisor / ESXi shell + Hostd management syslog -> 6003 API Activity
@@ -1195,6 +1488,105 @@ fn synthesize_syslog_domain_branches(profile: &FeedProfile) -> Option<Vec<Branch
     None
 }
 
+/// Choose the single-segment timestamp capture group name that aligns with the Stage-1 profiled
+/// timestamp field (e.g. `slot_1` from Drain mining or `timestamp`) so custom unstructured regex
+/// templates stay consistent with `FeedProfile` field names.
+fn preferred_profiled_ts_group_name(profile: &FeedProfile) -> String {
+    let is_safe_group = |f: &FieldShapeProfile| -> bool {
+        f.path_segments.len() == 1
+            && f.non_empty_count > 0
+            && !f.path.is_empty()
+            && f.path
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| (i > 0 && b.is_ascii_digit()) || b.is_ascii_alphabetic() || b == b'_')
+            && !matches!(
+                f.path.as_str(),
+                "level"
+                    | "thread"
+                    | "logger"
+                    | "message"
+                    | "module"
+                    | "client_ip"
+                    | "client_port"
+                    | "client_host"
+                    | "user"
+                    | "method"
+                    | "path"
+                    | "status"
+                    | "kv"
+                    | "sender"
+                    | "helo"
+                    | "auth_mech"
+                    | "tls_info"
+                    | "bytes"
+                    | "referer"
+                    | "ua"
+                    | "proto"
+                    | "qname"
+                    | "qtype"
+                    | "qclass"
+                    | "view"
+                    | "flags"
+                    | "server_ip"
+                    | "src_ip"
+                    | "ip"
+                    | "port"
+                    | "pid"
+                    | "proc"
+                    | "host"
+                    | "hostname"
+                    | "event_uid"
+                    | "scope"
+                    | "service"
+                    | "target"
+                    | "reason"
+            )
+    };
+    let looks_like_date_or_time_token = |f: &FieldShapeProfile| -> bool {
+        static RE_DATE_OR_TIME: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let re = RE_DATE_OR_TIME.get_or_init(|| {
+            regex::Regex::new(r"(?:\d{4}[-/]\d{2}[-/]\d{2}|\d{2}:\d{2}:\d{2})")
+                .expect("valid date/time probe regex")
+        });
+        f.sample_values.iter().any(|v| re.is_match(v))
+    };
+
+    // Priority 1: full timestamp-shaped profiled field
+    for c in &profile.sub_clusters {
+        for f in c.fields.values() {
+            if is_safe_group(f) && crate::contract_binder::is_valid_timestamp_shaped(f) {
+                return f.path.clone();
+            }
+        }
+    }
+    // Priority 2: Drain-split date slot (`YYYY-MM-DD` where whitespace split date + time)
+    for c in &profile.sub_clusters {
+        for f in c.fields.values() {
+            if is_safe_group(f) && f.date_only_ratio >= 0.5 {
+                return f.path.clone();
+            }
+        }
+    }
+    // Priority 3: Drain-split time-of-day slot
+    for c in &profile.sub_clusters {
+        for f in c.fields.values() {
+            if is_safe_group(f) && f.time_only_ratio >= 0.5 {
+                return f.path.clone();
+            }
+        }
+    }
+    // Priority 4: bracketed/prefixed date/time token slot (e.g. `[2024-03-07`)
+    for c in &profile.sub_clusters {
+        for f in c.fields.values() {
+            if is_safe_group(f) && looks_like_date_or_time_token(f) {
+                return f.path.clone();
+            }
+        }
+    }
+    "timestamp".to_string()
+}
+
 /// Synthesize universal regex templates + OCSF branches for well-known unstructured server log
 /// grammars (mixed Apache/Nginx/Proxy access+error, BIND9 DNS, Exim SMTP/auth, MySQL/MariaDB auth,
 /// Elixir/Supavisor time-KV, bracketed `[ts][module][LEVEL]`, epoch-prefixed auth, Go auth logs).
@@ -1211,15 +1603,23 @@ fn synthesize_unstructured_domain_ir(
         return None;
     }
     let min_hits = (lines.len() + 1) / 2;
+    let ts_group = preferred_profiled_ts_group_name(profile);
 
     let path_p = |name: &str| TransformOp::Path {
         segments: vec![name.to_string()],
     };
     let ts_path = || {
         Some(TransformOp::ParseTimestamp {
-            input: Box::new(path_p("timestamp")),
+            input: Box::new(path_p(&ts_group)),
             format_hint: None,
         })
+    };
+    let rename_ts_group = |pat: &str| -> String {
+        if ts_group == "timestamp" {
+            pat.to_string()
+        } else {
+            pat.replace("(?P<timestamp>", &format!("(?P<{ts_group}>"))
+        }
     };
 
     // 1. Mixed Web Server Access / Reverse-Proxy / Error logs (CLF/vhost, NPM, NPMplus, Nginx error, Apache error)
@@ -1263,7 +1663,7 @@ fn synthesize_unstructured_domain_ir(
             if lines.iter().any(|l| re.is_match(l)) {
                 rules.push(NamedRegexRule {
                     name: (*n).to_string(),
-                    pattern: (*p).to_string(),
+                    pattern: rename_ts_group(p),
                 });
             }
         }
@@ -1386,7 +1786,7 @@ fn synthesize_unstructured_domain_ir(
             return Some((
                 vec![NamedRegexRule {
                     name: "bind9_dns_line".to_string(),
-                    pattern: bind9_pat.to_string(),
+                    pattern: rename_ts_group(bind9_pat),
                 }],
                 vec![BranchSpec {
                     name: "bind9_dns_4003".to_string(),
@@ -1450,7 +1850,7 @@ fn synthesize_unstructured_domain_ir(
                 if lines.iter().any(|l| re.is_match(l)) {
                     rules.push(NamedRegexRule {
                         name: n.to_string(),
-                        pattern: p.to_string(),
+                        pattern: rename_ts_group(p),
                     });
                 }
             }
@@ -1598,7 +1998,7 @@ fn synthesize_unstructured_domain_ir(
             return Some((
                 vec![NamedRegexRule {
                     name: "mysql_auth_denied".to_string(),
-                    pattern: mysql_pat.to_string(),
+                    pattern: rename_ts_group(mysql_pat),
                 }],
                 vec![BranchSpec {
                     name: "mysql_auth_3002".to_string(),
@@ -1747,7 +2147,7 @@ fn synthesize_unstructured_domain_ir(
             return Some((
                 vec![NamedRegexRule {
                     name: "tod_kv_level_line".to_string(),
-                    pattern: tod_kv_pat.to_string(),
+                    pattern: rename_ts_group(tod_kv_pat),
                 }],
                 vec![http_branch, auth_branch],
             ));
@@ -1762,7 +2162,7 @@ fn synthesize_unstructured_domain_ir(
             return Some((
                 vec![NamedRegexRule {
                     name: "bracket_module_log".to_string(),
-                    pattern: bracket_mod_pat.to_string(),
+                    pattern: rename_ts_group(bracket_mod_pat),
                 }],
                 vec![BranchSpec {
                     name: "bracket_auth_3002".to_string(),
@@ -1828,7 +2228,7 @@ fn synthesize_unstructured_domain_ir(
             return Some((
                 vec![NamedRegexRule {
                     name: "epoch_bracket_auth".to_string(),
-                    pattern: epoch_bracket_pat.to_string(),
+                    pattern: rename_ts_group(epoch_bracket_pat),
                 }],
                 vec![BranchSpec {
                     name: "epoch_bracket_auth_3002".to_string(),
@@ -1871,7 +2271,7 @@ fn synthesize_unstructured_domain_ir(
             return Some((
                 vec![NamedRegexRule {
                     name: "go_auth_log".to_string(),
-                    pattern: go_auth_pat.to_string(),
+                    pattern: rename_ts_group(go_auth_pat),
                 }],
                 vec![BranchSpec {
                     name: "go_auth_3002".to_string(),
@@ -1958,7 +2358,7 @@ fn is_timestamped_app_kv_log(samples: &[String]) -> bool {
 
 /// Synthesize conditional OCSF branches (`4002` HTTP / `3002` Auth / `0` Base Event fallback)
 /// for timestamped application / multiline stacktrace logs carrying embedded `key=value` tokens.
-fn synthesize_app_kv_log_branches(profile: &FeedProfile) -> Vec<BranchSpec> {
+fn synthesize_app_kv_log_branches(profile: &FeedProfile, ts_group: &str) -> Vec<BranchSpec> {
     let has_http = profile
         .unwrapped_samples
         .iter()
@@ -1970,7 +2370,7 @@ fn synthesize_app_kv_log_branches(profile: &FeedProfile) -> Vec<BranchSpec> {
 
     let ts_op = Some(TransformOp::ParseTimestamp {
         input: Box::new(TransformOp::Path {
-            segments: vec!["timestamp".to_string()],
+            segments: vec![ts_group.to_string()],
         }),
         format_hint: None,
     });
@@ -2966,14 +3366,16 @@ fn ip_op_for_field(op: TransformOp, f: &FieldShapeProfile) -> TransformOp {
     }
 }
 
-/// Detect mixed Route53 DNS + CloudWatch VPC Flow JSON feeds where a single batch carries
-/// structured `query_name` rows alongside `message` lines matching AWS VPC Flow format.
-fn is_mixed_dns_and_vpcflow_json(cluster: &SubClusterProfile) -> bool {
+/// True when a sub-cluster carries space-delimited AWS VPC Flow rows inside `message`
+/// (`<ver> <12-digit-acct> eni-...`) without structured top-level `srcaddr`/`dstaddr` fields.
+fn is_vpcflow_in_message_cluster(cluster: &SubClusterProfile) -> bool {
     let fl = FieldLookup::new(&cluster.fields);
-    let has_sparse_dns = fl
-        .find_leaves_non_sentinel(&["query_name", "queryname"])
-        .is_some_and(|f| f.null_rate > 0.0 && f.null_rate < 0.85);
-    let has_vpcflow_msg = fl.find_leaves_non_sentinel(&["message"]).is_some_and(|m| {
+    if fl.find_leaves_non_sentinel(&["srcaddr", "src_addr", "src_ip"]).is_some()
+        && fl.find_leaves_non_sentinel(&["dstaddr", "dst_addr", "dst_ip"]).is_some()
+    {
+        return false;
+    }
+    fl.find_leaves_non_sentinel(&["message"]).is_some_and(|m| {
         m.sample_values.iter().any(|v| {
             let parts: Vec<&str> = v.split_whitespace().collect();
             parts.len() >= 8
@@ -2982,33 +3384,27 @@ fn is_mixed_dns_and_vpcflow_json(cluster: &SubClusterProfile) -> bool {
                 && parts[1].chars().all(|c| c.is_ascii_digit())
                 && parts[2].starts_with("eni-")
         })
-    });
-    has_sparse_dns && has_vpcflow_msg
+    })
 }
 
-fn synthesize_mixed_dns_and_vpcflow_branches(cluster: &SubClusterProfile) -> Vec<BranchSpec> {
+/// Detect mixed Route53 DNS + CloudWatch VPC Flow JSON feeds where a single batch carries
+/// structured `query_name` rows alongside `message` lines matching AWS VPC Flow format.
+fn is_mixed_dns_and_vpcflow_json(cluster: &SubClusterProfile) -> bool {
     let fl = FieldLookup::new(&cluster.fields);
-    let time = find_timestamp_op(&fl);
-    let sev = find_severity_op(&fl);
+    let has_sparse_dns = fl
+        .find_leaves_non_sentinel(&["query_name", "queryname"])
+        .is_some_and(|f| f.null_rate > 0.0 && f.null_rate < 0.85);
+    has_sparse_dns && is_vpcflow_in_message_cluster(cluster)
+}
 
-    let (dns_cn, dns_cat_uid, dns_cat_name) = class_metadata(4003);
-    let mut dns_branch = synth_dns_4003(
-        &fl,
-        "branch_dns_4003".to_string(),
-        Vec::new(),
-        dns_cn,
-        dns_cat_uid,
-        dns_cat_name,
-        time.clone(),
-        sev.clone(),
-    );
-    if let Some(qf) = fl.find_leaves_non_sentinel(&["query_name", "queryname"]) {
-        dns_branch.match_conditions = vec![BranchMatch::RegexMatch {
-            pattern: r".+".to_string(),
-            field_path: Some(qf.path_segments.clone()),
-        }];
-    }
-
+fn build_vpcflow_message_branch(
+    fl: &FieldLookup<'_>,
+    name: String,
+    match_values: Vec<String>,
+    match_conditions: Vec<BranchMatch>,
+    time: Option<TransformOp>,
+    sev: Option<TransformOp>,
+) -> BranchSpec {
     let (net_cn, net_cat_uid, net_cat_name) = class_metadata(4001);
     let msg_op = || TransformOp::Path {
         segments: vec!["message".to_string()],
@@ -3119,13 +3515,10 @@ fn synthesize_mixed_dns_and_vpcflow_branches(cluster: &SubClusterProfile) -> Vec
         },
         true,
     ));
-    let net_branch = BranchSpec {
-        name: "branch_vpcflow_4001".to_string(),
-        match_values: Vec::new(),
-        match_conditions: vec![BranchMatch::RegexMatch {
-            pattern: r"^\d+\s+\d{12}\s+eni-".to_string(),
-            field_path: Some(vec!["message".to_string()]),
-        }],
+    BranchSpec {
+        name,
+        match_values,
+        match_conditions,
         class_uid: 4001,
         class_name: net_cn,
         category_uid: net_cat_uid,
@@ -3139,7 +3532,43 @@ fn synthesize_mixed_dns_and_vpcflow_branches(cluster: &SubClusterProfile) -> Vec
         severity_source: sev,
         bindings: net_bindings,
         explicit_profiles: Vec::new(),
-    };
+    }
+}
+
+fn synthesize_mixed_dns_and_vpcflow_branches(cluster: &SubClusterProfile) -> Vec<BranchSpec> {
+    let fl = FieldLookup::new(&cluster.fields);
+    let time = find_timestamp_op(&fl);
+    let sev = find_severity_op(&fl);
+
+    let (dns_cn, dns_cat_uid, dns_cat_name) = class_metadata(4003);
+    let mut dns_branch = synth_dns_4003(
+        &fl,
+        "branch_dns_4003".to_string(),
+        Vec::new(),
+        dns_cn,
+        dns_cat_uid,
+        dns_cat_name,
+        time.clone(),
+        sev.clone(),
+    );
+    if let Some(qf) = fl.find_leaves_non_sentinel(&["query_name", "queryname"]) {
+        dns_branch.match_conditions = vec![BranchMatch::RegexMatch {
+            pattern: r".+".to_string(),
+            field_path: Some(qf.path_segments.clone()),
+        }];
+    }
+
+    let net_branch = build_vpcflow_message_branch(
+        &fl,
+        "branch_vpcflow_4001".to_string(),
+        Vec::new(),
+        vec![BranchMatch::RegexMatch {
+            pattern: r"^\d+\s+\d{12}\s+eni-".to_string(),
+            field_path: Some(vec!["message".to_string()]),
+        }],
+        time,
+        sev,
+    );
     vec![dns_branch, net_branch]
 }
 
@@ -3172,9 +3601,14 @@ fn bind(target_path: &str, transform: TransformOp) -> FieldBinding {
 }
 
 fn infer_class_uid(profile: &FeedProfile, cluster: &SubClusterProfile) -> u32 {
-    // 1. Respect profiler's top candidate when present with positive score
+    // 1. Respect profiler's top candidate when present with positive score, UNLESS the profiler
+    //    had very weak/generic evidence and stemmed abbreviated keys strongly identify a domain class.
     if let Some(top) = cluster.candidate_classes.first() {
         if top.score > 0.0 && top.class_uid != 0 {
+            let stemmed = crate::contract_binder::infer_stemmed_class_uid(&cluster.fields);
+            if stemmed != 0 && stemmed != top.class_uid && top.score < 3.0 {
+                return stemmed;
+            }
             return top.class_uid;
         }
     }
@@ -3278,7 +3712,8 @@ fn infer_class_uid(profile: &FeedProfile, cluster: &SubClusterProfile) -> u32 {
         return 6003;
     }
 
-    0
+    // 4. General stemmed security-telemetry key + value-shape class inference for cryptic appliances.
+    crate::contract_binder::infer_stemmed_class_uid(&cluster.fields)
 }
 
 fn find_timestamp_op(fl: &FieldLookup<'_>) -> Option<TransformOp> {
@@ -3422,23 +3857,48 @@ fn find_timestamp_op(fl: &FieldLookup<'_>) -> Option<TransformOp> {
     let preferred = fl.find_leaves_filtered(PREFERRED_TS_LEAVES, |f| {
         !f.is_array && !FieldLookup::is_sentinel_only(f) && !is_epoch_zero_only(f)
     });
-    let chosen = preferred.or_else(|| {
-        fl.find_best_by(|f| {
-            if f.is_array || is_epoch_zero_only(f) {
-                return 0.0;
-            }
-            let ts_ratio = f.rfc3339_ratio
-                + f.utc_space_ts_ratio
-                + f.epoch_ms_ratio
-                + f.epoch_ns_ratio
-                + f.epoch_sec_ratio;
-            if ts_ratio >= 0.5 {
-                ts_ratio
-            } else {
-                0.0
-            }
+    let has_w3c = crate::contract_binder::cluster_has_w3c_client_fields(fl.fields);
+    let has_local = crate::contract_binder::cluster_has_local_endpoint_fields(fl.fields);
+    let chosen = preferred
+        .or_else(|| {
+            // Stemmed security-telemetry timestamp keys (`orig_ts`, `evt_tm`, `x_tstamp`, ...)
+            // strictly validated against empirical timestamp value shapes.
+            fl.find_best_by(|f| {
+                if f.is_array
+                    || is_epoch_zero_only(f)
+                    || !crate::contract_binder::is_valid_timestamp_shaped(f)
+                {
+                    return 0.0;
+                }
+                let st = crate::contract_binder::canonicalize_telemetry_key(f, has_w3c, has_local);
+                if st.concept_without_dir == "timestamp" {
+                    2.0 + f.rfc3339_ratio
+                        + f.utc_space_ts_ratio
+                        + f.epoch_ms_ratio
+                        + f.epoch_sec_ratio
+                        + f.epoch_ns_ratio
+                } else {
+                    0.0
+                }
+            })
         })
-    });
+        .or_else(|| {
+            fl.find_best_by(|f| {
+                if f.is_array || is_epoch_zero_only(f) {
+                    return 0.0;
+                }
+                let ts_ratio = f.rfc3339_ratio
+                    + f.utc_space_ts_ratio
+                    + f.epoch_ms_ratio
+                    + f.epoch_ns_ratio
+                    + f.epoch_sec_ratio;
+                if ts_ratio >= 0.5 {
+                    ts_ratio
+                } else {
+                    0.0
+                }
+            })
+        });
     if let Some(primary) = chosen {
         let input_op = if primary.null_rate > 0.0 && !is_kv_array_field(primary) {
             let mut paths: Vec<Vec<String>> = vec![primary.path_segments.clone()];
@@ -3608,10 +4068,393 @@ fn http_code_status_rule(source: TransformOp) -> StatusRule {
     }
 }
 
+/// True when a `4001` candidate cluster carries explicit authentication/login indicators and a
+/// user/credential field while lacking network flow counters or firewall allow/deny actions
+/// (the exact domain condition flagged by `SEM-008`).
+fn cluster_is_auth_misclassified_as_network(cluster: &SubClusterProfile) -> bool {
+    let fl = FieldLookup::new(&cluster.fields);
+    let has_w3c = crate::contract_binder::cluster_has_w3c_client_fields(&cluster.fields);
+    let has_local = crate::contract_binder::cluster_has_local_endpoint_fields(&cluster.fields);
+    let has_user = fl
+        .find_scalar_leaves_non_sentinel(&["user", "username", "user_name", "login", "password", "passwd"])
+        .is_some()
+        || cluster.fields.values().any(|f| {
+            !f.is_array
+                && f.non_empty_count > 0
+                && !FieldLookup::is_sentinel_only(f)
+                && matches!(
+                    crate::contract_binder::canonicalize_telemetry_key(f, has_w3c, has_local)
+                        .concept_without_dir
+                        .as_str(),
+                    "account_name" | "user_name" | "user_email" | "user_uid" | "user_domain"
+                )
+        });
+    if !has_user {
+        return false;
+    }
+    let has_flow_counters = fl
+        .find_leaves_non_sentinel(&[
+            "bytes",
+            "bytes_in",
+            "bytes_out",
+            "sentbyte",
+            "rcvdbyte",
+            "orig_bytes",
+            "resp_bytes",
+            "packets",
+            "pkts",
+            "sentpkt",
+            "rcvdpkt",
+            "orig_pkts",
+            "resp_pkts",
+            "duration",
+        ])
+        .is_some()
+        || cluster.fields.values().any(|f| {
+            !f.is_array
+                && f.non_empty_count > 0
+                && !FieldLookup::is_sentinel_only(f)
+                && matches!(
+                    crate::contract_binder::canonicalize_telemetry_key(f, has_w3c, has_local)
+                        .concept_without_dir
+                        .as_str(),
+                    "bytes" | "bytes_in" | "bytes_out" | "packets" | "packets_in" | "packets_out" | "duration"
+                )
+        });
+    let has_fw_action = fl
+        .find_leaves_non_sentinel(&["action"])
+        .is_some_and(|f| {
+            f.sample_values.iter().any(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "drop" | "deny" | "allow" | "accept" | "reject" | "block"
+                )
+            })
+        })
+        || cluster.fields.values().any(|f| {
+            !f.is_array
+                && f.non_empty_count > 0
+                && matches!(
+                    crate::contract_binder::canonicalize_telemetry_key(f, has_w3c, has_local)
+                        .concept_without_dir
+                        .as_str(),
+                    "action" | "disposition"
+                )
+                && f.sample_values.iter().any(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "drop" | "deny" | "allow" | "accept" | "reject" | "block"
+                    )
+                })
+        });
+    if has_flow_counters || has_fw_action {
+        return false;
+    }
+    // Check explicit auth/login key or sample-value indicators (`login`, `logon`, `authentication`, `cowrie.login`).
+    let has_login_key = fl
+        .find_leaves_non_sentinel(&["login", "logon", "auth_method", "auth_type"])
+        .is_some()
+        || cluster.fields.values().any(|f| {
+            !f.is_array
+                && f.non_empty_count > 0
+                && matches!(
+                    crate::contract_binder::canonicalize_telemetry_key(f, has_w3c, has_local)
+                        .concept_without_dir
+                        .as_str(),
+                    "auth" | "session_uid" | "credential"
+                )
+        });
+    let has_auth_val = cluster.fields.values().any(|f| {
+        f.sample_values.iter().any(|v| {
+            let l = v.to_ascii_lowercase();
+            l.contains("login")
+                || l.contains("logon")
+                || l.contains("authentication")
+                || l.contains("auth_fail")
+                || l.contains("auth_ok")
+                || l.contains("auth_denied")
+        })
+    });
+    has_login_key || has_auth_val
+}
+
+/// True when a `4001` candidate cluster carries at least one genuine non-version IP field (or
+/// VPC Flow message payload) so emitting Network Activity 4001 will satisfy its defining key fields.
+fn cluster_has_non_version_ip(cluster: &SubClusterProfile) -> bool {
+    if is_vpcflow_in_message_cluster(cluster) {
+        return true;
+    }
+    let has_w3c = crate::contract_binder::cluster_has_w3c_client_fields(&cluster.fields);
+    let has_local = crate::contract_binder::cluster_has_local_endpoint_fields(&cluster.fields);
+    cluster.fields.values().any(|f| {
+        if !crate::contract_binder::has_valid_ip_value(f) {
+            return false;
+        }
+        let st = crate::contract_binder::canonicalize_telemetry_key(f, has_w3c, has_local);
+        !crate::contract_binder::looks_like_version_or_mask_key(&st.raw_tokens)
+    })
+}
+
+/// True when any sub-cluster in the feed carries a timestamp-shaped field (or split `date`+`time`).
+fn feed_has_any_timestamp_field(profile: &FeedProfile) -> bool {
+    profile.sub_clusters.iter().any(|c| {
+        let has_single = c.fields.values().any(|f| {
+            f.rfc3339_ratio >= 0.5
+                || f.utc_space_ts_ratio >= 0.5
+                || f.epoch_ms_ratio >= 0.5
+                || f.epoch_ns_ratio >= 0.5
+                || f.epoch_sec_ratio >= 0.5
+        });
+        let has_split = c.fields.values().any(|f| f.date_only_ratio >= 0.5)
+            && c.fields.values().any(|f| f.time_only_ratio >= 0.5);
+        has_single || has_split
+    })
+}
+
+/// True when a field path refers to an entity/account/certificate/lifecycle date rather than an
+/// event timestamp (e.g. `account_created_at`, `user_registered`, `cert_not_before`, `expires_at`,
+/// `last_login`, `birth_date`, `password_updated_at`). Must NEVER be promoted as event `time`.
+fn is_entity_lifecycle_date_key(f: &FieldShapeProfile, outer_is_wrapper: bool) -> bool {
+    let full = f.path.to_ascii_lowercase();
+    let leaf = f.leaf_name.to_ascii_lowercase();
+    const ENTITY_DENY_SUBSTRS: &[&str] = &[
+        "created",
+        "updated",
+        "modified",
+        "expires",
+        "expiry",
+        "expiration",
+        "birth",
+        "dob",
+        "registered",
+        "enrolled",
+        "last_login",
+        "lastlogin",
+        "last_seen",
+        "lastseen",
+        "first_seen",
+        "firstseen",
+        "password",
+        "not_before",
+        "notbefore",
+        "not_after",
+        "notafter",
+        "valid_from",
+        "validfrom",
+        "valid_until",
+        "validuntil",
+        "issued_at",
+        "issuedat",
+        "account_",
+        "user_",
+        "cert_",
+        "token_",
+        "session_start",
+        "boot_time",
+        "boottime",
+    ];
+    if ENTITY_DENY_SUBSTRS
+        .iter()
+        .any(|s| full.contains(s) || leaf.contains(s))
+    {
+        return true;
+    }
+    if !outer_is_wrapper && (leaf == "start_time" || leaf == "starttime") {
+        return true;
+    }
+    false
+}
+
+/// True ONLY when the outer primary timestamp key's own name is an explicit envelope/ingest/delivery
+/// wrapper rather than a direct event timestamp (never inferring wrapper status merely from nested
+/// `data.*`/`event.*` date fields, so bursty same-second `timestamp` batches are never hijacked by
+/// nested historical dates like `data.time`).
+fn is_outer_envelope_ts_key(primary_segs: &[String]) -> bool {
+    let leaf = primary_segs
+        .last()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        leaf.as_str(),
+        "ingest_time"
+            | "ingesttime"
+            | "ingested_at"
+            | "received_at"
+            | "receivedat"
+            | "receive_timestamp"
+            | "receivetimestamp"
+            | "collected_at"
+            | "collectedat"
+            | "log_time"
+            | "logtime"
+            | "syslog_ts"
+            | "_syslog_ts"
+            | "wrapper_ts"
+            | "generateddatetime"
+            | "generated_at"
+            | "batch_time"
+            | "envelope_time"
+            | "_time"
+    )
+}
+
+/// True when the inner candidate key is an explicit event-time key (never an arbitrary date).
+fn is_explicit_event_time_leaf(leaf_name: &str) -> bool {
+    matches!(
+        leaf_name.to_ascii_lowercase().as_str(),
+        "timestamp"
+            | "@timestamp"
+            | "event_time"
+            | "eventtime"
+            | "occurred_at"
+            | "occurredat"
+            | "time"
+            | "datetime"
+            | "ts"
+            | "iso_timestamp"
+            | "isotimestamp"
+            | "utc_time"
+            | "utctime"
+            | "event_timestamp"
+            | "eventtimestamp"
+    )
+}
+
+/// When a batch-exported or webhook-envelope feed carries an outer envelope/ingest timestamp that
+/// is completely constant across all profiled samples (`distinct == 1` over `>= 2` samples) while
+/// an inner explicit event-time field in this sub-cluster carries a distinct event timestamp,
+/// coalesce the inner event-time field ahead of the outer wrapper timestamp.
+///
+/// Strictly refuses to promote entity/lifecycle dates (`account_created_at`, `updated_at`,
+/// `expires_at`, `last_login`, etc.) or replace a genuine event `timestamp` during same-second bursts.
+fn coalesce_inner_ts_if_outer_constant(
+    profile: &FeedProfile,
+    cluster: &SubClusterProfile,
+    time: Option<TransformOp>,
+) -> Option<TransformOp> {
+    let Some(TransformOp::ParseTimestamp { input, format_hint }) = time else {
+        return time;
+    };
+    let TransformOp::Path { segments: primary_segs } = input.as_ref() else {
+        return Some(TransformOp::ParseTimestamp { input, format_hint });
+    };
+    let outer_is_wrapper = is_outer_envelope_ts_key(primary_segs);
+    if !outer_is_wrapper {
+        return Some(TransformOp::ParseTimestamp { input, format_hint });
+    }
+    let mut total_non_empty = 0usize;
+    let mut primary_vals: HashSet<String> = HashSet::new();
+    for c in &profile.sub_clusters {
+        for f in c.fields.values() {
+            if f.path_segments == *primary_segs {
+                total_non_empty += f.non_empty_count;
+                for v in &f.sample_values {
+                    let t = v.trim();
+                    if !t.is_empty() && t != "-" {
+                        primary_vals.insert(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if total_non_empty < 2 || primary_vals.len() != 1 {
+        return Some(TransformOp::ParseTimestamp { input, format_hint });
+    }
+    let mut alts: Vec<&FieldShapeProfile> = cluster
+        .fields
+        .values()
+        .filter(|f| {
+            !f.is_array
+                && f.path_segments != *primary_segs
+                && f.non_empty_count > 0
+                && is_explicit_event_time_leaf(&f.leaf_name)
+                && !is_entity_lifecycle_date_key(f, outer_is_wrapper)
+                && crate::contract_binder::is_valid_timestamp_shaped(f)
+                && f.sample_values
+                    .iter()
+                    .any(|v| {
+                        let t = v.trim();
+                        !t.is_empty() && t != "-" && !primary_vals.contains(t)
+                    })
+        })
+        .collect();
+    if alts.is_empty() {
+        return Some(TransformOp::ParseTimestamp { input, format_hint });
+    }
+    alts.sort_by(|a, b| {
+        b.distinct_count
+            .cmp(&a.distinct_count)
+            .then_with(|| b.non_empty_count.cmp(&a.non_empty_count))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut paths: Vec<Vec<String>> = alts
+        .into_iter()
+        .take(3)
+        .map(|f| f.path_segments.clone())
+        .collect();
+    paths.push(primary_segs.clone());
+    Some(TransformOp::ParseTimestamp {
+        input: Box::new(TransformOp::Coalesce { paths }),
+        format_hint,
+    })
+}
+
+/// Canonical event-timestamp fallback coalesce for minimal/stripped telemetry fixtures that carry
+/// zero timestamp fields in the sample batch: in production it parses standard event timestamps
+/// (`timestamp`, `time`, `eventTime`, `created_at`, `isotimestamp`, `start`, `id.time`, ...), and
+/// when genuinely absent on an event, `vrl_compiler`'s `_ts_missing` path falls back to ingest time
+/// (`_ref_ts`) instead of emitting epoch zero (`1970-01-01`).
+fn fallback_canonical_timestamp_op() -> TransformOp {
+    TransformOp::ParseTimestamp {
+        input: Box::new(TransformOp::Coalesce {
+            paths: vec![
+                vec!["timestamp".to_string()],
+                vec!["@timestamp".to_string()],
+                vec!["time".to_string()],
+                vec!["eventTime".to_string()],
+                vec!["created_at".to_string()],
+                vec!["isotimestamp".to_string()],
+                vec!["requestReceivedTimestamp".to_string()],
+                vec!["stageTimestamp".to_string()],
+                vec!["start".to_string()],
+                vec!["id".to_string(), "time".to_string()],
+            ],
+        }),
+        format_hint: None,
+    }
+}
+
 /// Map specialized OCSF classes that lack a dedicated deterministic synthesizer cleanly onto
 /// their supported parent OCSF family synthesizer so offline synthesis never emits incomplete
 /// `synth_generic_base` stubs missing class-specific required objects (`job`, `user`, `actor`).
 fn normalize_deterministic_class_uid(raw_uid: u32, cluster: &SubClusterProfile) -> u32 {
+    if raw_uid == 4001 {
+        if cluster_is_auth_misclassified_as_network(cluster) {
+            return 3002;
+        }
+        if !cluster_has_non_version_ip(cluster) {
+            if let Some(alt) = cluster
+                .candidate_classes
+                .iter()
+                .map(|c| c.class_uid)
+                .find(|u| {
+                    *u != 4001
+                        && matches!(
+                            u,
+                            1001 | 1005 | 1007 | 2004 | 3002 | 4002 | 4003 | 4009 | 6003
+                        )
+                })
+            {
+                return alt;
+            }
+            let fl = FieldLookup::new(&cluster.fields);
+            return if fl.has_leaf("processid") || fl.has_leaf("appname") || fl.has_leaf("modulename") {
+                1007
+            } else {
+                6003
+            };
+        }
+    }
     match raw_uid {
         1001 | 1005 | 1007 | 2002 | 2004 | 3002 | 4001 | 4002 | 4003 | 4009 | 5001 | 5003 | 5021
         | 5023 | 6003 | 6007 => raw_uid,
@@ -3646,7 +4489,7 @@ fn normalize_deterministic_class_uid(raw_uid: u32, cluster: &SubClusterProfile) 
                     1007
                 }
             }),
-        _ => 0,
+        _ => crate::contract_binder::infer_stemmed_class_uid(&cluster.fields),
     }
 }
 
@@ -3671,8 +4514,37 @@ fn synthesize_branch(
         None => format!("branch_{idx}_{class_uid}"),
     };
 
-    let time = find_timestamp_op(&fl).or_else(|| find_feed_timestamp_op(profile));
+    let time = coalesce_inner_ts_if_outer_constant(
+        profile,
+        cluster,
+        find_timestamp_op(&fl)
+            .or_else(|| find_feed_timestamp_op(profile))
+            .or_else(|| {
+                if class_uid != 0 && !feed_has_any_timestamp_field(profile) {
+                    Some(fallback_canonical_timestamp_op())
+                } else {
+                    None
+                }
+            }),
+    );
     let severity_source = find_severity_op(&fl);
+
+    if is_vpcflow_in_message_cluster(cluster) {
+        let mut branch = build_vpcflow_message_branch(
+            &fl,
+            format!("branch_vpcflow_{idx}_4001"),
+            match_values,
+            Vec::new(),
+            time,
+            severity_source,
+        );
+        crate::contract_binder::bind_remaining_from_ocsf_contract(
+            crate::contract::OcsfContract::global(),
+            cluster,
+            &mut branch,
+        );
+        return branch;
+    }
 
     let mut branch = match class_uid {
         4002 => synth_http_4002(
@@ -3887,6 +4759,33 @@ fn synthesize_branch(
         cluster,
         &mut branch,
     );
+
+    // Required-object Base-Event fallback AFTER Layer-2 contract auto-binding (including Tier A10
+    // key-stemming & Tier C value-shape fallback) so cryptic abbreviated endpoint/process keys get
+    // bound before deciding whether the cluster truly lacks the class's required core entity.
+    let missing_required_core = match branch.class_uid {
+        4001 => !branch.bindings.iter().any(|b| {
+            b.target_path.starts_with("src_endpoint.") || b.target_path.starts_with("dst_endpoint.")
+        }),
+        1007 => !branch.bindings.iter().any(|b| b.target_path.starts_with("process.")),
+        _ => false,
+    };
+    if missing_required_core {
+        let (b_cn, b_cat_uid, b_cat_name) = class_metadata(0);
+        let mc = branch.match_conditions;
+        branch = synth_generic_base(
+            &fl,
+            branch.name,
+            branch.match_values,
+            0,
+            b_cn,
+            b_cat_uid,
+            b_cat_name,
+            branch.time,
+            branch.severity_source,
+        );
+        branch.match_conditions = mc;
+    }
 
     prune_reverse_proxy_envelope_duplicates(&mut branch, source_type, vendor_name);
     crate::ir::rewrite_single_scalar_constant_arrays_branch(&mut branch);
@@ -5149,27 +6048,14 @@ fn synth_http_4002(
         )
         .filter(|(_, f)| {
             f.leaf_name != "method"
+                || crate::contract_binder::is_http_method_shaped(f)
                 || f.http_method_ratio > 0.0
-                || f.sample_values.iter().any(|v| {
-                    matches!(
-                        v.trim().to_ascii_uppercase().as_str(),
-                        "GET"
-                            | "POST"
-                            | "PUT"
-                            | "DELETE"
-                            | "HEAD"
-                            | "OPTIONS"
-                            | "PATCH"
-                            | "CONNECT"
-                            | "TRACE"
-                    )
-                })
         })
         .map(|(op, _)| op)
         .or_else(|| {
             fl.find_best_by(|f| {
-                if !f.is_array && f.http_method_ratio >= 0.5 {
-                    f.http_method_ratio
+                if !f.is_array && crate::contract_binder::is_http_method_shaped(f) {
+                    f.http_method_ratio.max(0.75)
                 } else {
                     0.0
                 }
@@ -5203,9 +6089,12 @@ fn synth_http_4002(
         ));
         http_method_activity_rule(mop.clone())
     } else {
+        // Never invent `GET` when the source log does not carry an HTTP method (e.g. WAF/ModSecurity
+        // / Coraza / Apache error logs); OCSF 4002 `activity_id=99` ("Other") is honest and avoids
+        // `HTTP_METHOD_UNSUPPORTED` hallucinations.
         ActivityRule::Constant {
-            activity_id: 3,
-            activity_name: "Get".to_string(),
+            activity_id: 99,
+            activity_name: "Other".to_string(),
         }
     };
 
@@ -5682,6 +6571,8 @@ fn synth_http_4002(
             true,
         )
         .or_else(|| {
+            let has_w3c = crate::contract_binder::cluster_has_w3c_client_fields(fl.fields);
+            let has_local = crate::contract_binder::cluster_has_local_endpoint_fields(fl.fields);
             fl.find_best_by(|f| {
                 let is_referer_leaf = matches!(
                     f.leaf_name.as_str(),
@@ -5692,7 +6583,9 @@ fn synth_http_4002(
                         | "clientrequestreferer"
                         | "request_referer"
                         | "requestreferer"
-                );
+                ) || crate::contract_binder::canonicalize_telemetry_key(f, has_w3c, has_local)
+                    .concept_without_dir
+                    == "referrer";
                 if !f.is_array
                     && !is_referer_leaf
                     && f.url_ratio >= 0.5
@@ -5988,6 +6881,34 @@ fn synth_http_4002(
                     .any(|v| v.trim().parse::<u16>().is_ok_and(|c| (100..=599).contains(&c)))
         })
         .or_else(|| {
+            let has_w3c = crate::contract_binder::cluster_has_w3c_client_fields(fl.fields);
+            let has_local = crate::contract_binder::cluster_has_local_endpoint_fields(fl.fields);
+            fl.find_best_by(|f| {
+                if f.is_array || FieldLookup::is_sentinel_only(f) {
+                    return 0.0;
+                }
+                let st = crate::contract_binder::canonicalize_telemetry_key(f, has_w3c, has_local);
+                if matches!(
+                    st.concept_without_dir.as_str(),
+                    "http_status_code" | "result_code" | "status_code"
+                ) && (f.http_status_ratio >= 0.5
+                    || (f.int_ratio >= 0.5
+                        && f.sample_values.iter().any(|v| {
+                            v.trim()
+                                .parse::<u16>()
+                                .is_ok_and(|c| (100..=599).contains(&c))
+                        })))
+                {
+                    2.0 + f.http_status_ratio
+                } else {
+                    0.0
+                }
+            })
+            .map(|f| (fl.path_op_coalesced(f), f))
+        })
+        .or_else(|| {
+            let has_w3c = crate::contract_binder::cluster_has_w3c_client_fields(fl.fields);
+            let has_local = crate::contract_binder::cluster_has_local_endpoint_fields(fl.fields);
             fl.find_best_by(|f| {
                 if !f.is_array
                     && f.http_status_ratio >= 0.5
@@ -5995,6 +6916,22 @@ fn synth_http_4002(
                     && src_port_path.is_none_or(|sp| sp != f.path)
                     && dst_port_path.is_none_or(|dp| dp != f.path)
                     && !matches!(f.leaf_name.as_str(), "service" | "port" | "s_port" | "d_port")
+                    && !matches!(
+                        crate::contract_binder::canonicalize_telemetry_key(f, has_w3c, has_local)
+                            .concept_without_dir
+                            .as_str(),
+                        "port"
+                            | "bytes"
+                            | "bytes_in"
+                            | "bytes_out"
+                            | "packets"
+                            | "packets_in"
+                            | "packets_out"
+                            | "duration"
+                            | "pid"
+                            | "process_pid"
+                            | "file_size"
+                    )
                 {
                     f.http_status_ratio
                 } else {
@@ -8202,24 +9139,8 @@ fn synth_process_1007(
     }
     };
 
-    // Class 1007 requires `process`: if a sub-cluster had zero process fields (e.g. a bare `OUID/OGID`
-    // fragment or non-process event), fall back cleanly to Base Event (`0`) instead of failing Gate 2.
-    let has_process = bindings.iter().any(|b| b.target_path.starts_with("process."));
-    if !has_process {
-        let (b_cn, b_cat_uid, b_cat_name) = class_metadata(0);
-        return synth_generic_base(
-            fl,
-            name,
-            match_values,
-            0,
-            b_cn,
-            b_cat_uid,
-            b_cat_name,
-            time,
-            severity_source,
-        );
-    }
-
+    // Note: required `process.*` presence is checked in `synthesize_branch` AFTER Layer-2 contract
+    // auto-binding (Tier A10 stemming) so abbreviated process fields (`proc_pth`, `prc_cmd`) can bind first.
     BranchSpec {
         name,
         match_values,
@@ -10389,38 +11310,218 @@ fn synth_network_4001(
 
     let mut has_src_ep_id = false;
     let mut src_ip_port_op: Option<TransformOp> = None;
+    // On host EDR outbound connection logs (Defender `LocalIP`->`RemoteIP`, CrowdStrike
+    // `LocalAddressIP4`->`RemoteAddressIP4`), the endpoint is the initiator (`local` -> `src`,
+    // `remote` -> `dst`). On server/firewall/VPN network telemetry without host-EDR context,
+    // `remote_ip`/`remote_port` is the remote client (`src_endpoint`) and `local_ip`/`local_port`
+    // is the local service (`dst_endpoint`), aligned with `contract_binder.rs` and `prose_inducer.rs`.
+    let is_host_edr_outbound = fl.has_leaf("initiatingprocessid")
+        || fl.has_leaf("initiatingprocessfilename")
+        || fl.has_leaf("imagefilename")
+        || fl.has_leaf("processid")
+        || fl.has_leaf("localaddressip4")
+        || fl.has_leaf("remoteaddressip4")
+        || fl.has_leaf("deviceid");
+
+    let src_ip_aliases: &[&str] = if is_host_edr_outbound {
+        &[
+            "sourceip",
+            "source_address",
+            "srcipaddr",
+            "src_ip",
+            "srcip",
+            "srcaddr",
+            "src_addr",
+            "id.orig_h",
+            "id_orig_h",
+            "orig_h",
+            "initiatorip",
+            "src",
+            "src_host",
+            "client_ip",
+            "clientip",
+            "csip",
+            "sourceipv4address",
+            "clientpublicip",
+            "clientprivateip",
+            "localip",
+            "locip",
+            "localaddressip4",
+            "localaddressip6",
+            "ip_address",
+            "who_ip",
+            "tx",
+        ]
+    } else {
+        &[
+            "sourceip",
+            "source_address",
+            "srcipaddr",
+            "src_ip",
+            "srcip",
+            "srcaddr",
+            "src_addr",
+            "id.orig_h",
+            "id_orig_h",
+            "orig_h",
+            "initiatorip",
+            "src",
+            "src_host",
+            "client_ip",
+            "clientip",
+            "csip",
+            "sourceipv4address",
+            "clientpublicip",
+            "clientprivateip",
+            "remoteip",
+            "remip",
+            "remoteaddressip4",
+            "remoteaddressip6",
+            "ip_address",
+            "who_ip",
+            "tx",
+        ]
+    };
+    let src_port_aliases: &[&str] = if is_host_edr_outbound {
+        &[
+            "sourceport",
+            "source_port",
+            "srcportnumber",
+            "src_port",
+            "srcport",
+            "s_port",
+            "id.orig_p",
+            "id_orig_p",
+            "orig_p",
+            "initiatorport",
+            "spt",
+            "localport",
+            "locport",
+            "csport",
+            "clientport",
+            "sourcetransportport",
+        ]
+    } else {
+        &[
+            "sourceport",
+            "source_port",
+            "srcportnumber",
+            "src_port",
+            "srcport",
+            "s_port",
+            "id.orig_p",
+            "id_orig_p",
+            "orig_p",
+            "initiatorport",
+            "spt",
+            "remoteport",
+            "remport",
+            "csport",
+            "clientport",
+            "sourcetransportport",
+        ]
+    };
+    let dst_ip_aliases: &[&str] = if is_host_edr_outbound {
+        &[
+            "destinationip",
+            "destination_address",
+            "dstipaddr",
+            "dst_ip",
+            "dest_ip",
+            "dstip",
+            "dstaddr",
+            "dst_addr",
+            "id.resp_h",
+            "id_resp_h",
+            "resp_h",
+            "responderip",
+            "dst",
+            "dst_host",
+            "server_ip",
+            "remoteip",
+            "remip",
+            "cdip",
+            "destinationipv4address",
+            "remoteaddressip4",
+            "remoteaddressip6",
+            "switch_ip",
+            "switchip",
+            "rx",
+        ]
+    } else {
+        &[
+            "destinationip",
+            "destination_address",
+            "dstipaddr",
+            "dst_ip",
+            "dest_ip",
+            "dstip",
+            "dstaddr",
+            "dst_addr",
+            "id.resp_h",
+            "id_resp_h",
+            "resp_h",
+            "responderip",
+            "dst",
+            "dst_host",
+            "server_ip",
+            "localip",
+            "locip",
+            "cdip",
+            "destinationipv4address",
+            "localaddressip4",
+            "localaddressip6",
+            "switch_ip",
+            "switchip",
+            "rx",
+        ]
+    };
+    let dst_port_aliases: &[&str] = if is_host_edr_outbound {
+        &[
+            "destinationport",
+            "destination_port",
+            "dstportnumber",
+            "dst_port",
+            "dest_port",
+            "dstport",
+            "d_port",
+            "id.resp_p",
+            "id_resp_p",
+            "resp_p",
+            "responderport",
+            "dpt",
+            "remoteport",
+            "remport",
+            "cdport",
+            "serverport",
+            "destinationtransportport",
+            "targetport",
+        ]
+    } else {
+        &[
+            "destinationport",
+            "destination_port",
+            "dstportnumber",
+            "dst_port",
+            "dest_port",
+            "dstport",
+            "d_port",
+            "id.resp_p",
+            "id_resp_p",
+            "resp_p",
+            "responderport",
+            "dpt",
+            "localport",
+            "locport",
+            "cdport",
+            "serverport",
+            "destinationtransportport",
+            "targetport",
+        ]
+    };
+
     if let Some((sip_op, sip)) = fl
-        .find_leaves_coalesced_op(
-            &[
-                "sourceip",
-                "source_address",
-                "srcipaddr",
-                "src_ip",
-                "srcip",
-                "srcaddr",
-                "src_addr",
-                "id.orig_h",
-                "id_orig_h",
-                "orig_h",
-                "initiatorip",
-                "src",
-                "src_host",
-                "client_ip",
-                "clientip",
-                "csip",
-                "sourceipv4address",
-                "clientpublicip",
-                "clientprivateip",
-                "localip",
-                "locip",
-                "localaddressip4",
-                "localaddressip6",
-                "ip_address",
-                "who_ip",
-                "tx",
-            ],
-            true,
-        )
+        .find_leaves_coalesced_op(src_ip_aliases, true)
         .filter(|(_, f)| has_valid_ip_sample(f))
         .or_else(|| {
             fl.find_leaves_coalesced_op(&["source", "ip"], true)
@@ -10511,27 +11612,7 @@ fn synth_network_4001(
             ));
         }
         if let Some((sp_op, _)) = fl
-            .find_leaves_coalesced_op(
-                &[
-                    "sourceport",
-                    "source_port",
-                    "srcportnumber",
-                    "src_port",
-                    "srcport",
-                    "s_port",
-                    "id.orig_p",
-                    "id_orig_p",
-                    "orig_p",
-                    "initiatorport",
-                    "spt",
-                    "localport",
-                    "locport",
-                    "csport",
-                    "clientport",
-                    "sourcetransportport",
-                ],
-                true,
-            )
+            .find_leaves_coalesced_op(src_port_aliases, true)
             .or_else(|| fl.find_by_parent_and_leaf(&["source", "src"], &["port"]).map(|f| (path_op(f), f)))
             .or_else(|| fl.find_path_ci("src.port.number").map(|f| (path_op(f), f)))
             .or_else(|| pos_port_pair.map(|(s, _)| (path_op(s), s)))
@@ -10570,35 +11651,7 @@ fn synth_network_4001(
     let mut has_dst_ep_id = false;
     let mut dst_ip_port_op: Option<TransformOp> = None;
     if let Some((dip_op, dip)) = fl
-        .find_leaves_coalesced_op(
-            &[
-                "destinationip",
-                "destination_address",
-                "dstipaddr",
-                "dst_ip",
-                "dest_ip",
-                "dstip",
-                "dstaddr",
-                "dst_addr",
-                "id.resp_h",
-                "id_resp_h",
-                "resp_h",
-                "responderip",
-                "dst",
-                "dst_host",
-                "server_ip",
-                "remoteip",
-                "remip",
-                "cdip",
-                "destinationipv4address",
-                "remoteaddressip4",
-                "remoteaddressip6",
-                "switch_ip",
-                "switchip",
-                "rx",
-            ],
-            true,
-        )
+        .find_leaves_coalesced_op(dst_ip_aliases, true)
         .filter(|(_, f)| has_valid_ip_sample(f))
         .or_else(|| {
             fl.find_leaves_coalesced_op(&["target"], true)
@@ -10663,29 +11716,7 @@ fn synth_network_4001(
     }
     if has_dst_ep_id {
         if let Some((dp_op, _)) = fl
-            .find_leaves_coalesced_op(
-                &[
-                    "destinationport",
-                    "destination_port",
-                    "dstportnumber",
-                    "dst_port",
-                    "dest_port",
-                    "dstport",
-                    "d_port",
-                    "id.resp_p",
-                    "id_resp_p",
-                    "resp_p",
-                    "responderport",
-                    "dpt",
-                    "remoteport",
-                    "remport",
-                    "cdport",
-                    "serverport",
-                    "destinationtransportport",
-                    "targetport",
-                ],
-                true,
-            )
+            .find_leaves_coalesced_op(dst_port_aliases, true)
             .or_else(|| fl.find_by_parent_and_leaf(&["destination", "dst"], &["port"]).map(|f| (path_op(f), f)))
             .or_else(|| fl.find_path_ci("dst.port.number").map(|f| (path_op(f), f)))
             .or_else(|| {
@@ -11624,20 +12655,10 @@ fn synth_network_4001(
                     input: Box::new(path_op(u_f)),
                 },
             ));
-        } else {
-            let (b_cn, b_cat_uid, b_cat_name) = class_metadata(0);
-            return synth_generic_base(
-                fl,
-                name,
-                match_values,
-                0,
-                b_cn,
-                b_cat_uid,
-                b_cat_name,
-                time,
-                severity_source,
-            );
         }
+        // Note: if no endpoint was bound by Layer-1 literal names, `synthesize_branch` lets
+        // Layer-2 contract auto-binding (Tier A10 key stemming + Tier C IP fallback) run first
+        // before falling back to Base Event (`0`).
     }
 
     let (activity_id, activity_name) = if fl.has_leaf("initiated") {
@@ -12551,9 +13572,10 @@ fn synth_dns_4003(
     }
 }
 
-/// Prose account extraction for auth lines (`for user X`, `invalid user X`, `user=X`, ...). The
-/// account may sit in quotes or brackets: pure-ftpd logs `for user [root]` (Wave 6C).
-pub(crate) const AUTH_PROSE_USER_RE_STR: &str = r#"(?i)(?:for\s+(?:invalid\s+user\s+|username\s+|user\s+)?|invalid\s+user\s+|authenticating\s+user\s+|administrator\s+|by\s+admin\s+|user(?:name)?[=:\s]+)['"\[(<]?(?P<user>[A-Za-z0-9_.@-]+)['"\])>]?"#;
+/// Prose account extraction for auth lines (`for user X`, `invalid user X`, `user=X`,
+/// `username input 'X'`, ...). The account may sit in quotes or brackets: pure-ftpd logs
+/// `for user [root]` (Wave 6C).
+pub(crate) const AUTH_PROSE_USER_RE_STR: &str = r#"(?i)(?:username\s+input\s+|by\s+user\s+|for\s+(?:invalid\s+user\s+|username\s+|user\s+(?:with\s+username\s+input\s+)?)?|invalid\s+user\s+|authenticating\s+user\s+|administrator\s+|by\s+admin\s+|user(?:name)?[=:\s]+)['"\[(<]?(?P<user>[A-Za-z0-9_.@-]+)['"\])>]?"#;
 
 #[allow(clippy::too_many_arguments)]
 fn synth_auth_3002(
@@ -13615,23 +14637,26 @@ fn synth_auth_3002(
             .map(|o| action_status_rule(fl.path_op_coalesced(o), false))
     };
 
-    // BP-10b: Named-capture prose extraction for structured Syslog/CSV auth streams (e.g. OpenSSH sshd,
-    // PAN-OS SYSTEM CSV) when structured `user` / `src_endpoint.ip` fields are absent and `message` or
-    // a positional prose column carries auth text.
+    // BP-10b: Named-capture prose extraction for structured Syslog/CSV/JSON auth streams (e.g.
+    // OpenSSH sshd, PAM/Proxmox, Authelia, PAN-OS SYSTEM CSV) when structured `user` /
+    // `src_endpoint.ip` fields are absent and `message`/`msg` or a positional prose column carries auth text.
+    const IP_RE_STR: &str =
+        r"(?i)(?:from\s+(?:ip\s+)?|user\s+\S+\s+|(?:rhost|host|src|addr|ip[- ]?address)[:=\s]+)(?P<ip>(?:::ffff:)?(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]+:[0-9a-fA-F:]+)";
+    static IP_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let prose_msg_f = fl
+        .find_leaves_non_sentinel(&["message", "msg"])
+        .or(pos_msg_field);
     if target_user.is_none() {
-        if let Some(msg_f) = fl.find_leaves_non_sentinel(&["message"]).or(pos_msg_field) {
+        if let Some(msg_f) = prose_msg_f {
             // Wave 6C: the account may be bracketed (pure-ftpd "for user [root]"). Without `[` here
             // the optional `user\s+` backtracked and the word "user" itself was captured.
             const USER_RE_STR: &str = AUTH_PROSE_USER_RE_STR;
-            const IP_RE_STR: &str =
-                r"(?i)(?:from\s+(?:ip\s+)?|user\s+\S+\s+|ip[- ]?address[:=\s]+)(?P<ip>(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]+:[0-9a-fA-F:]+)";
             const PORT_RE_STR: &str = r"\bport\s+(?P<port>\d{1,5})\b";
             const METHOD_RE_STR: &str =
                 r"(?i)(?:Accepted|Failed)\s+(?P<method>[A-Za-z0-9_./-]+)\s+for\b";
             const STATUS_RE_STR: &str =
                 r"(?i)\b(?P<res>Accepted|Failed|Invalid|Disconnected|Rejected|Succeeded)\b";
             static USER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-            static IP_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
             static PORT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
             static METHOD_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
             static STATUS_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -13661,6 +14686,7 @@ fn synth_auth_3002(
                                 }),
                             },
                         ));
+                        has_src_ip = true;
                     }
                 }
                 let port_re = PORT_RE
@@ -13712,6 +14738,26 @@ fn synth_auth_3002(
                         });
                     }
                 }
+            }
+        }
+    }
+    // Even when `user` was already bound structurally (e.g. inline KV `user=root@pam`), extract
+    // `rhost=` / `from <ip>` from `message`/`msg` if no source IP has been mapped yet.
+    if !has_src_ip {
+        if let Some(msg_f) = prose_msg_f {
+            let ip_re =
+                IP_RE.get_or_init(|| regex::Regex::new(IP_RE_STR).expect("valid auth ip regex"));
+            if msg_f.sample_values.iter().any(|s| ip_re.is_match(s)) {
+                bindings.push(bind(
+                    "src_endpoint.ip",
+                    TransformOp::IpGuard {
+                        input: Box::new(TransformOp::RegexExtract {
+                            input: Box::new(path_op(msg_f)),
+                            pattern: IP_RE_STR.to_string(),
+                            group: "ip".to_string(),
+                        }),
+                    },
+                ));
             }
         }
     }
@@ -17934,6 +18980,133 @@ fn repair_ir_from_diagnostics(
                 }
             }
         }
+
+        // 7. HTTP_METHOD_UNSUPPORTED: Never invent a constant HTTP verb (`Get`/`Post`/...) on 4002
+        //    when `http_request.http_method` is unmapped; switch to OCSF 99 ("Other").
+        if code == "HTTP_METHOD_UNSUPPORTED" {
+            for branch in &mut ir.router.branches {
+                if branch.class_uid == 4002
+                    && matches!(branch.activity, ActivityRule::Constant { activity_id: 1..=9, .. })
+                    && !branch
+                        .bindings
+                        .iter()
+                        .any(|b| b.target_path == "http_request.http_method")
+                {
+                    branch.activity = ActivityRule::Constant {
+                        activity_id: 99,
+                        activity_name: "Other".to_string(),
+                    };
+                }
+            }
+        }
+
+        // 8. SEM-008: Authentication/login branch misclassified as Network Activity (4001) ->
+        //    re-synthesize that branch cleanly as Authentication (3002).
+        if code == "SEM-008" {
+            for idx in 0..ir.router.branches.len() {
+                if ir.router.branches[idx].class_uid != 4001 {
+                    continue;
+                }
+                let Some(cluster) = matching_cluster(profile, &ir.router.branches[idx]) else {
+                    continue;
+                };
+                if !cluster_is_auth_misclassified_as_network(cluster) {
+                    continue;
+                }
+                let fl = FieldLookup::new(&cluster.fields);
+                let (cn, cat_uid, cat_name) = class_metadata(3002);
+                let match_values = ir.router.branches[idx].match_values.clone();
+                let match_conditions = ir.router.branches[idx].match_conditions.clone();
+                let time = ir.router.branches[idx].time.clone();
+                let sev = ir.router.branches[idx].severity_source.clone();
+                let mut rebuilt = synth_auth_3002(
+                    cluster,
+                    &fl,
+                    format!("repaired_auth_{idx}_3002"),
+                    match_values,
+                    cn,
+                    cat_uid,
+                    cat_name,
+                    time,
+                    sev,
+                );
+                rebuilt.match_conditions = match_conditions;
+                crate::contract_binder::bind_remaining_from_ocsf_contract(
+                    crate::contract::OcsfContract::global(),
+                    cluster,
+                    &mut rebuilt,
+                );
+                ir.router.branches[idx] = rebuilt;
+            }
+        }
+
+        // 9. SEM-009: All parsed events collapsed to a single constant `time` despite distinct raw
+        //    timestamps -> coalesce alternate explicit event-time fields ahead of the collapsed
+        //    primary, strictly excluding entity/lifecycle date keys (`account_created_at`, etc.).
+        if code == "SEM-009" {
+            let mut feed_ts_fields: Vec<&FieldShapeProfile> = profile
+                .sub_clusters
+                .iter()
+                .flat_map(|c| c.fields.values())
+                .filter(|f| {
+                    crate::contract_binder::is_valid_timestamp_shaped(f)
+                        && !is_entity_lifecycle_date_key(f, false)
+                })
+                .collect();
+            feed_ts_fields.sort_by(|a, b| {
+                b.distinct_count
+                    .cmp(&a.distinct_count)
+                    .then_with(|| b.non_empty_count.cmp(&a.non_empty_count))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            for branch in &mut ir.router.branches {
+                if branch.class_uid == 0 {
+                    continue;
+                }
+                let existing_paths: Vec<Vec<String>> = branch
+                    .time
+                    .as_ref()
+                    .map(TransformOp::all_source_paths)
+                    .unwrap_or_default();
+                let primary_vals: HashSet<String> = profile
+                    .sub_clusters
+                    .iter()
+                    .flat_map(|c| c.fields.values())
+                    .filter(|f| existing_paths.contains(&f.path_segments))
+                    .flat_map(|f| f.sample_values.iter().cloned())
+                    .collect();
+                let mut new_paths: Vec<Vec<String>> = Vec::new();
+                for f in &feed_ts_fields {
+                    if existing_paths.contains(&f.path_segments)
+                        || new_paths.contains(&f.path_segments)
+                    {
+                        continue;
+                    }
+                    let has_distinct_val = f.distinct_count > 1
+                        || f.sample_values.iter().any(|v| !primary_vals.contains(v));
+                    if has_distinct_val {
+                        new_paths.push(f.path_segments.clone());
+                    }
+                }
+                if !new_paths.is_empty() {
+                    for p in existing_paths {
+                        if !new_paths.contains(&p) {
+                            new_paths.push(p);
+                        }
+                    }
+                    branch.time = Some(TransformOp::ParseTimestamp {
+                        input: Box::new(if new_paths.len() > 1 {
+                            TransformOp::Coalesce { paths: new_paths }
+                        } else {
+                            TransformOp::Path {
+                                segments: new_paths.remove(0),
+                            }
+                        }),
+                        format_hint: None,
+                    });
+                }
+            }
+        }
     }
 
     ir
@@ -19169,25 +20342,27 @@ mod tests {
         let ir_us = synthesize_ir_deterministic(&p_us, Some("urlscan_guard"), None, &[]).expect("urlscan IR");
         let vrl_us = compile_ir_to_vrl(&ir_us).expect("urlscan VRL");
         let r_us = crate::verifier::verify_parser(&p_us, &ir_us, &vrl_us, &urlscan);
-        // The SEM006 guard under test: an unanchored `page.country` raises no SEM006. Wave 6B:
-        // the deterministic parser for this shape leaves `page.ip` unmapped and claims an HTTP
-        // GET the source never names, which the raw-evidence gates (Round 3 a6) now refuse;
-        // those two, and only those, are expected here.
+        // The SEM006 guard under test: an unanchored `page.country` raises no SEM006.
+        // With generic method-less `Other` (99) HTTP handling and Tier A10/C IP binding,
+        // `page.ip` is mapped cleanly and no unsupported HTTP verb is fabricated, so all 5 Gates pass.
         assert!(
             !r_us.errors.iter().any(|d| d.code.starts_with("SEM006")),
             "urlscan 4002 SEM006 guard failed: {:?}",
             r_us.errors
         );
-        let codes: std::collections::BTreeSet<&str> = r_us.errors.iter().map(|d| d.code.as_str()).collect();
-        assert_eq!(
-            codes,
-            std::collections::BTreeSet::from(["HTTP_METHOD_UNSUPPORTED", "RAW_IP_UNMAPPED"]),
-            "{:?}",
+        assert!(
+            r_us.passed,
+            "urlscan 4002 must pass all 5 Gates with page.ip mapped and Other(99) activity: {:?}",
             r_us.errors
         );
         let u0 = CompiledVrl::compile(&vrl_us).run(&urlscan[0]);
         assert_eq!(u0["class_uid"], 4002);
+        assert_eq!(u0["activity_id"], 99);
         assert_eq!(u0["dst_endpoint"]["location"]["country"], "RU");
+        assert!(
+            u0["dst_endpoint"]["ip"] == "203.0.113.221" || u0["src_endpoint"]["ip"] == "203.0.113.221",
+            "page.ip must be bound cleanly to an endpoint ip: {u0}"
+        );
     }
 
     #[test]

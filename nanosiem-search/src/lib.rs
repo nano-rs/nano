@@ -1193,6 +1193,8 @@ impl SearchState {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(60),
+            // Inline `| ai` pipe is NOT covered by hosted included AI (Search query + nano/etch only).
+            hosted_included_ai: None,
         };
 
         let credential_resolver = Arc::new(nanosiem_enterprise::melod::CredentialResolver::new(

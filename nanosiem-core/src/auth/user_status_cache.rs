@@ -83,26 +83,61 @@ pub struct UserStatusResolver {
     pool: PgPool,
 }
 
+/// Returns `true` when `err` represents a transient PostgreSQL connection drop
+/// (e.g. PlanetScale / PgBouncer admin recycle `57P01`, shutdown `57P02`/`57P03`,
+/// connection exception `08xxx`, or socket I/O / pool timeout) where retrying once
+/// on a fresh pooled connection is safe for this read-only lookup.
+pub(crate) fn is_transient_pg_connection_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::Protocol(_) => true,
+        sqlx::Error::Database(db_err) => matches!(
+            db_err.code().as_deref(),
+            Some("57P01" | "57P02" | "57P03" | "08000" | "08003" | "08006")
+        ),
+        _ => false,
+    }
+}
+
 impl UserStatusResolver {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
 
-    /// Resolve the current [`UserStatusSnapshot`] for a user (read on every
-    /// call, NAN-3904).
-    ///
-    /// FAIL-CLOSED: on a PostgreSQL error this returns
-    /// [`UserStatusError::Unavailable`] (caller → 503). A missing user row is a
-    /// definitive "not active".
-    pub async fn resolve(&self, user_id: Uuid) -> Result<UserStatusSnapshot, UserStatusError> {
-        // NAN-3904: read on every request — see the module docs.
-        match sqlx::query_as::<_, (String, Option<DateTime<Utc>>, i64)>(
+    async fn query_user_status(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Option<(String, Option<DateTime<Utc>>, i64)>, sqlx::Error> {
+        sqlx::query_as::<_, (String, Option<DateTime<Utc>>, i64)>(
             "SELECT status, tokens_valid_from, authz_generation FROM users WHERE id = $1",
         )
         .bind(user_id)
         .fetch_optional(&self.pool)
         .await
-        {
+    }
+
+    /// Resolve the current [`UserStatusSnapshot`] for a user (read on every
+    /// call, NAN-3904).
+    ///
+    /// Retries once on a transient connection drop (e.g. PlanetScale idle/admin
+    /// connection recycle) to avoid spurious 503s while remaining strictly
+    /// FAIL-CLOSED: if the retry or any non-transient query error fails, returns
+    /// [`UserStatusError::Unavailable`] (caller → 503). A missing user row is a
+    /// definitive "not active".
+    pub async fn resolve(&self, user_id: Uuid) -> Result<UserStatusSnapshot, UserStatusError> {
+        // NAN-3904: read on every request — see the module docs.
+        let result = match self.query_user_status(user_id).await {
+            Ok(row) => Ok(row),
+            Err(first_err) if is_transient_pg_connection_error(&first_err) => {
+                tracing::warn!(
+                    user_id = %user_id,
+                    error = %first_err,
+                    "user-status lookup hit transient PG connection error; retrying once on fresh pooled connection"
+                );
+                self.query_user_status(user_id).await
+            }
+            Err(err) => Err(err),
+        };
+        match result {
             Ok(Some((status, tokens_valid_from, authz_generation))) => {
                 let snapshot = UserStatusSnapshot {
                     status,
@@ -168,5 +203,17 @@ mod tests {
         let s = snap("active", None);
         assert!(!s.token_predates_revocation(0));
         assert!(!s.token_predates_revocation(i64::MAX));
+    }
+
+    #[test]
+    fn transient_pg_connection_error_classification() {
+        assert!(is_transient_pg_connection_error(&sqlx::Error::PoolTimedOut));
+        assert!(is_transient_pg_connection_error(&sqlx::Error::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset by peer")
+        )));
+        assert!(is_transient_pg_connection_error(&sqlx::Error::Protocol(
+            "unexpected EOF".into()
+        )));
+        assert!(!is_transient_pg_connection_error(&sqlx::Error::RowNotFound));
     }
 }

@@ -5,11 +5,10 @@
   "description": "Sanitized real-world logs imported from crowdsecurity/hub (crowdsecurity/endlessh-logs): Parse Endlessh logs.",
   "expected_format": "syslog",
   "expected_class_uids": [
-    3002
+    4001
   ],
   "required_ocsf_fields": [
     "time",
-    "user.name",
     "src_endpoint.ip"
   ],
   "source_repo": "crowdsecurity/hub",

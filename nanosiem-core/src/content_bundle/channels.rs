@@ -139,14 +139,19 @@ pub fn is_first_party_owner(owner: &str) -> bool {
 }
 
 /// The channel serving `owner/repo@branch`, if any. Repo names compare
-/// case-insensitively without `.git`.
+/// case-insensitively without `.git`, and a blank branch defaults to `main`
+/// (matching `RepositoryApplier`'s SQL predicate).
 pub fn for_repo(owner: &str, repo: &str, branch: &str) -> Option<&'static Channel> {
     if !is_first_party_owner(owner) {
         return None;
     }
     let repo = repo.trim().trim_end_matches(".git").to_ascii_lowercase();
+    let branch = match branch.trim() {
+        "" => "main",
+        b => b,
+    };
     let full = format!("nano-rs/{repo}");
-    all().find(|c| !c.repo.is_empty() && c.repo == full && c.branch == branch.trim())
+    all().find(|c| !c.repo.is_empty() && c.repo == full && c.branch == branch)
 }
 
 /// Channels this build subscribes to for the active schema profile: the

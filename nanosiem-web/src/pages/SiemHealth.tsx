@@ -84,7 +84,8 @@ import { Term } from '@/components/ui/term';
    ============================================================================ */
 
 type Tone = 'critical' | 'high' | 'medium' | 'good' | 'fg' | 'fg-2' | 'fg-3';
-type StageStatus = 'down' | 'degraded' | 'idle' | 'ok' | 'unknown';
+export type StageStatus = 'down' | 'degraded' | 'attention' | 'idle' | 'ok' | 'unknown';
+export type OverallStatus = Exclude<StageStatus, 'idle'>;
 
 const TONE_FG: Record<Tone, string> = {
   critical: 'text-red-700 dark:text-red-400',
@@ -127,18 +128,112 @@ const STATUS_META: Record<
 > = {
   down: { tone: 'critical', label: 'DOWN', pulse: true },
   degraded: { tone: 'high', label: 'DEGRADED', pulse: true },
+  attention: { tone: 'medium', label: 'NEEDS ATTENTION', pulse: false },
   idle: { tone: 'medium', label: 'IDLE', pulse: false },
   ok: { tone: 'good', label: 'HEALTHY', pulse: false },
   unknown: { tone: 'fg-3', label: 'N/A', pulse: false },
 };
 
+const OVERALL_SEVERITY: Record<OverallStatus, number> = {
+  unknown: 0,
+  ok: 1,
+  attention: 2,
+  degraded: 3,
+  down: 4,
+};
 
-function statusFromScore(score: number | null | undefined): StageStatus {
+export function statusFromScore(
+  score: number | null | undefined,
+  opts?: { zeroTraffic?: boolean },
+): StageStatus {
   if (score == null) return 'unknown';
   if (score >= 80) return 'ok';
-  if (score >= 50) return 'idle';
+  if (score >= 50) return opts?.zeroTraffic ? 'idle' : 'attention';
   if (score >= 25) return 'degraded';
   return 'down';
+}
+
+export function overallStatusFromReport(
+  overallScore: number | null | undefined,
+  stageStatuses: StageStatus[],
+): OverallStatus {
+  let worst: OverallStatus = statusFromScore(overallScore) as OverallStatus;
+  for (const st of stageStatuses) {
+    if (st === 'idle') continue;
+    if (OVERALL_SEVERITY[st] > OVERALL_SEVERITY[worst]) {
+      worst = st;
+    }
+  }
+  return worst;
+}
+
+/**
+ * UI-011: name the affected stage when a non-core stage (Enrichment, Detection,
+ * Alerting) drives a down/degraded headline, reserving "Pipeline is down" for
+ * Ingestion or Parsing failures (or an overall-score-driven failure).
+ */
+export function headlineForHealth(
+  overallStatus: OverallStatus,
+  stages: Array<{ id: StageId; label: string; status: StageStatus }>,
+): { prefix: string; label: string } {
+  if (overallStatus === 'ok') return { prefix: 'Pipeline is', label: 'healthy' };
+  if (overallStatus === 'attention') return { prefix: 'Pipeline', label: 'needs attention' };
+  if (overallStatus === 'unknown') return { prefix: 'Pipeline is', label: '—' };
+
+  const affected = stages.filter((s) => s.status === overallStatus);
+  const coreAffected = affected.some((s) => s.id === 'ingestion' || s.id === 'parsing');
+  if (affected.length === 0 || coreAffected) {
+    return { prefix: 'Pipeline is', label: overallStatus };
+  }
+  const labels = affected.map((s) => s.label);
+  return {
+    prefix: labels.length === 1 ? `${labels[0]} is` : `${labels.join(' & ')} are`,
+    label: overallStatus,
+  };
+}
+
+export type DisplayRecommendation = Recommendation & { stageId?: StageId };
+
+/**
+ * UI-011: when any stage is down or degraded and the report returned no
+ * recommendations, synthesize an actionable row per affected stage linking to
+ * that stage's section so the alarm always carries a cause and next step.
+ */
+export function synthesizeStageRecommendations(
+  stages: StageView[],
+  items: Recommendation[],
+): DisplayRecommendation[] {
+  if (items.length > 0) return items;
+  const affected = stages.filter((s) => s.status === 'down' || s.status === 'degraded');
+  return affected.map((stage) => {
+    const detail = [stage.headline !== '—' ? stage.headline : null, stage.subline]
+      .filter(Boolean)
+      .join(' · ');
+    let description: string;
+    switch (stage.id) {
+      case 'ingestion':
+        description = `Ingestion needs attention (${detail}). Inspect silent sources, collector connectivity, and ingest errors.`;
+        break;
+      case 'parsing':
+        description = `Parsing quality is impacted (${detail}). Inspect field coverage and sources with many unmapped fields.`;
+        break;
+      case 'enrichment':
+        description = `Enrichment coverage is low (${detail}). Inspect GeoIP, ASN, IOC, and identity enrichment dictionaries.`;
+        break;
+      case 'detection':
+        description = `Detection health is impacted (${detail}). Inspect stale, failing, or noisy detection rules.`;
+        break;
+      case 'alerting':
+        description = `Alerting health is impacted (${detail}). Inspect alert volume, routing rules, and webhook delivery.`;
+        break;
+    }
+    return {
+      priority: stage.status === 'down' ? 'critical' : 'high',
+      title: `${stage.label} is ${stage.status}`,
+      description,
+      stageId: stage.id,
+    };
+  });
 }
 
 function priorityToTone(priority: string): Tone {
@@ -361,7 +456,9 @@ function buildStages(
       id: 'ingestion',
       label: 'Ingestion',
       icon: Download,
-      status: report ? statusFromScore(report.ingestion_score) : 'unknown',
+      status: report
+        ? statusFromScore(report.ingestion_score, { zeroTraffic: ing != null && ingTotal === 0 })
+        : 'unknown',
       headline: ing
         ? `${formatCompact(ingTotal)} evt`
         : '—',
@@ -375,13 +472,15 @@ function buildStages(
       id: 'parsing',
       label: 'Parsing',
       icon: Layers,
-      status: report ? statusFromScore(report.parsing_score) : 'unknown',
+      status: report
+        ? statusFromScore(report.parsing_score, { zeroTraffic: m?.parsing != null && parsedTotal === 0 })
+        : 'unknown',
       headline: m?.parsing
         ? `${formatCompact(parsedTotal)} evt`
         : '—',
       subline: m?.parsing
         ? parseFailHigh
-          ? `${m.parsing.high_ext_sources.length} sources rely on ext`
+          ? `${m.parsing.high_ext_sources.length} sources with many unmapped fields`
           : `${m.parsing.field_coverage.length} schemas tracked`
         : 'no parsing metrics',
     },
@@ -389,7 +488,7 @@ function buildStages(
       id: 'enrichment',
       label: 'Enrichment',
       icon: Globe,
-      status: statusFromScore(report?.enrichment_score ?? null),
+      status: statusFromScore(report?.enrichment_score ?? null, { zeroTraffic: enr != null && ing != null && ingTotal === 0 }),
       headline: enr
         ? `${Math.round(enr.geoip_fill_pct)}% geo`
         : '—',
@@ -401,7 +500,11 @@ function buildStages(
       id: 'detection',
       label: 'Detection',
       icon: Shield,
-      status: report ? statusFromScore(report.detection_score) : 'unknown',
+      status: report
+        ? statusFromScore(report.detection_score, {
+            zeroTraffic: det != null && ing != null && ingTotal === 0 && alertSeverityTotal === 0,
+          })
+        : 'unknown',
       headline: det ? `${ruleCount} rules` : '—',
       subline: det
         ? staleCount > 0
@@ -413,7 +516,7 @@ function buildStages(
       id: 'alerting',
       label: 'Alerting',
       icon: Bell,
-      status: statusFromScore(report?.alerting_score ?? null),
+      status: statusFromScore(report?.alerting_score ?? null, { zeroTraffic: alr != null && alrTotal === 0 }),
       headline: alr ? `${alrTotal} alerts` : '—',
       subline: alr
         ? alr.mean_mtta_minutes != null
@@ -458,7 +561,7 @@ function PipelineSpine({
   onSelect: (id: StageId) => void;
 }) {
   return (
-    <div className="overflow-hidden rounded-xl border border-border bg-card">
+    <div className="overflow-hidden rounded-md border border-border bg-card">
       <div className="relative">
         <div
           className="absolute left-0 right-0 top-[42px] h-px"
@@ -562,17 +665,13 @@ function useAiAuthored(): boolean {
 function Narrative({
   summary,
   asOf,
-  loading,
-  onRefresh,
 }: {
   summary: string;
   asOf: string | null;
-  loading: boolean;
-  onRefresh: () => void;
 }) {
   const aiAuthored = useAiAuthored();
   return (
-    <div className="rounded-xl border border-border bg-card p-5">
+    <div className="rounded-md border border-border bg-card p-5">
       <div className="mb-3 flex items-center gap-2">
         <div className="flex h-6 w-6 items-center justify-center rounded-md border border-primary/40 bg-primary/15">
           {aiAuthored ? (
@@ -594,21 +693,6 @@ function Narrative({
             </span>
           </>
         )}
-        <span className="flex-1" />
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={loading}
-          className={cn(
-            'flex h-6 items-center gap-1 rounded px-2 font-mono text-[10.5px] text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
-            loading && 'opacity-60',
-          )}
-        >
-          <RefreshCw
-            className={cn('h-[10px] w-[10px]', loading && 'animate-spin')}
-          />
-          {aiAuthored ? 're-analyze' : 're-check'}
-        </button>
       </div>
       {summary ? (
         <div className={PROSE_CLASSES}>
@@ -631,6 +715,8 @@ function Narrative({
 
 function Recommendations({
   items,
+  stages,
+  onSelectStage,
   suppressedTitles,
   suppressions,
   canManage,
@@ -639,6 +725,8 @@ function Recommendations({
   isMutating,
 }: {
   items: Recommendation[];
+  stages: StageView[];
+  onSelectStage?: (stageId: StageId) => void;
   suppressedTitles: Set<string>;
   suppressions: FindingSuppression[];
   canManage: boolean;
@@ -646,18 +734,28 @@ function Recommendations({
   onUndo: (id: string) => void;
   isMutating: boolean;
 }) {
+  const effectiveItems = useMemo(
+    () => synthesizeStageRecommendations(stages, items),
+    [stages, items],
+  );
   // NAN-615: filter out suppressed classes optimistically. The backend's
   // prompt injection prevents them on the next run; this hides them now so
   // the UI doesn't lag a report cycle behind the user's action.
   const visibleItems = useMemo(
-    () => items.filter((r) => !suppressedTitles.has(r.title) || !isSuppressibleFinding(r.title)),
-    [items, suppressedTitles]
+    () =>
+      effectiveItems.filter(
+        (r) =>
+          r.stageId != null ||
+          !suppressedTitles.has(r.title) ||
+          !isSuppressibleFinding(r.title)
+      ),
+    [effectiveItems, suppressedTitles]
   );
-  const suppressedHere = items.length - visibleItems.length;
+  const suppressedHere = effectiveItems.length - visibleItems.length;
   const [showSuppressed, setShowSuppressed] = useState(false);
 
   return (
-    <div className="rounded-xl border border-border bg-card">
+    <div className="rounded-md border border-border bg-card">
       <div className="flex items-center gap-2 border-b border-border px-4 py-3">
         <div className="flex h-5 w-5 items-center justify-center rounded-md border border-primary/40 bg-primary/15">
           <ListChecks className="h-[10px] w-[10px] text-primary" />
@@ -689,7 +787,7 @@ function Recommendations({
                     <h4 className="text-[12.5px] font-semibold text-foreground">
                       {rec.title}
                     </h4>
-                    {canManage && isSuppressibleFinding(rec.title) && (
+                    {canManage && !rec.stageId && isSuppressibleFinding(rec.title) && (
                       <SuppressFindingButton
                         title={rec.title}
                         onSuppress={onSuppress}
@@ -703,6 +801,21 @@ function Recommendations({
                   >
                     {rec.description}
                   </p>
+                  {rec.stageId && onSelectStage && (
+                    <button
+                      type="button"
+                      data-testid={`inspect-stage-${rec.stageId}`}
+                      onClick={() => {
+                        onSelectStage(rec.stageId!);
+                        document
+                          .getElementById('siem-health-stage-detail')
+                          ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      }}
+                      className="mt-1.5 inline-flex items-center gap-1 font-mono text-[10.5px] font-medium text-primary hover:underline"
+                    >
+                      Inspect {stages.find((s) => s.id === rec.stageId)?.label ?? rec.stageId} →
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -877,7 +990,7 @@ function StageDetail({
               : null;
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border bg-card">
+    <div className="overflow-hidden rounded-md border border-border bg-card">
       <div
         className="flex items-center gap-3 border-b border-border bg-card/40 px-5 py-4"
       >
@@ -1134,7 +1247,7 @@ function IngestionDetail({
     integrityRows.push(
       {
         key: 'audit-backlog',
-        label: 'Security audit events awaiting nanostore',
+        label: 'Security audit events awaiting nano/spool',
         value:
           audit.overdue > 0
             ? `${audit.overdue.toLocaleString()} · oldest ${Math.floor((audit.oldest_pending_age_secs ?? 0) / 60)} min`
@@ -1441,7 +1554,7 @@ function ParsingDetail({
           },
           {
             // OCSF has no `ext` column: vendor fields land in `unmapped.*`.
-            label: schemaMap.isOcsf ? 'High-unmapped sources' : 'High-ext sources',
+            label: 'Sources with many unmapped fields',
             value: `${metrics.high_ext_sources.length}`,
             tone:
               metrics.high_ext_sources.length > 0 ? 'high' : 'good',
@@ -2082,18 +2195,13 @@ export function SiemHealth() {
   const [activeStage, setActiveStage] = useState<StageId>('ingestion');
 
   const stages = useMemo(() => buildStages(report), [report]);
-  const overallTone: Tone = report
-    ? statusFromScore(report.overall_score) === 'ok'
-      ? 'good'
-      : statusFromScore(report.overall_score) === 'idle'
-        ? 'medium'
-        : statusFromScore(report.overall_score) === 'degraded'
-          ? 'high'
-          : 'critical'
-    : 'fg-2';
-  const overallStatus: StageStatus = report
-    ? statusFromScore(report.overall_score)
+  const overallStatus: OverallStatus = report
+    ? overallStatusFromReport(
+        report.overall_score,
+        stages.map((s) => s.status),
+      )
     : 'unknown';
+  const overallTone: Tone = report ? STATUS_META[overallStatus].tone : 'fg-2';
   const activeStageView =
     stages.find((s) => s.id === activeStage) ?? stages[0];
 
@@ -2230,7 +2338,7 @@ export function SiemHealth() {
         </div>
         <SystemHealthEventsPanel />
         {sourceHealth}
-        <div className="mt-8 rounded-xl border border-border bg-card px-6 py-12 text-center">
+        <div className="mt-8 rounded-md border border-border bg-card px-6 py-12 text-center">
           <HeartPulse className="mx-auto mb-3 h-8 w-8 text-muted-foreground/40" />
           <p className="text-[12px] text-muted-foreground">
             Results appear after the first check.
@@ -2265,16 +2373,7 @@ export function SiemHealth() {
     .toISOString()
     .replace('T', ' ')
     .slice(0, 19) + ' UTC';
-  const overallLabel =
-    overallStatus === 'ok'
-      ? 'healthy'
-      : overallStatus === 'idle'
-        ? 'warming'
-        : overallStatus === 'degraded'
-          ? 'degraded'
-          : overallStatus === 'down'
-            ? 'silent'
-            : '—';
+  const headline = headlineForHealth(overallStatus, stages);
 
   return (
     <div className="flex flex-col px-6 pt-5 pb-6">
@@ -2285,8 +2384,8 @@ export function SiemHealth() {
           <div>
             <Eyebrow icon={HeartPulse}>SIEM health</Eyebrow>
             <h1 className="mt-1 flex items-center gap-2.5 text-[20px] font-semibold tracking-[-0.015em] text-foreground">
-              Pipeline is{' '}
-              <span className={TONE_FG[overallTone]}>{overallLabel}</span>
+              {headline.prefix}{' '}
+              <span className={TONE_FG[overallTone]}>{headline.label}</span>
               <StatusPill status={overallStatus} />
             </h1>
             <p className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
@@ -2361,11 +2460,11 @@ export function SiemHealth() {
         <Narrative
           summary={report.summary}
           asOf={checkedAt}
-          loading={triggerMutation.isPending}
-          onRefresh={() => triggerMutation.mutate()}
         />
         <Recommendations
           items={report.recommendations}
+          stages={stages}
+          onSelectStage={setActiveStage}
           suppressedTitles={suppressedTitles}
           suppressions={suppressions}
           canManage={isAdmin}
@@ -2380,7 +2479,7 @@ export function SiemHealth() {
       </div>
 
       {/* Stage detail */}
-      <div className="mt-4">
+      <div id="siem-health-stage-detail" className="mt-4">
         {activeStageView && (
           <StageDetail stage={activeStageView} report={report} />
         )}

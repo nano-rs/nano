@@ -15,17 +15,19 @@
  *   Disable/Enable toggle, and Delete (`ConfirmDialog`).
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   Cpu,
   FlaskConical,
   Hammer,
   History,
+  MoreHorizontal,
   PauseCircle,
   Pencil,
   PlayCircle,
@@ -46,6 +48,13 @@ import { ForgeAgentBundleSheet } from './ForgeAgentBundleSheet';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { DetailSheet } from '@/components/ui/detail-sheet';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Term } from '@/components/ui/term';
 import { useAuth } from '@/contexts/AuthContext';
@@ -126,6 +135,19 @@ function GatePill({ label, ok }: { label: string; ok: boolean }) {
   );
 }
 
+/** Strip raw slash-delimited model paths (e.g. `accounts/foo/models/bar` -> `bar`). */
+function compactModelDetail(detail: string): string {
+  return detail
+    .split(' / ')
+    .map((part) => {
+      const trimmed = part.trim();
+      if (!trimmed.includes('/')) return trimmed;
+      const leaf = trimmed.split('/').filter(Boolean).pop();
+      return leaf || trimmed;
+    })
+    .join(' / ');
+}
+
 function VerificationStrip({ report }: { report: ForgeVerificationReport }) {
   return (
     <div className="space-y-2 rounded-md border border-border bg-background/60 p-2.5" data-testid="forge-verification-strip">
@@ -138,13 +160,13 @@ function VerificationStrip({ report }: { report: ForgeVerificationReport }) {
               : 'bg-destructive/10 text-destructive border-destructive/30',
           )}
         >
-          {report.passed ? '5-Gate Pass' : '5-Gate Failed'}
+          {report.passed ? 'Checks passed' : 'Checks failed'}
         </span>
-        <GatePill label="G1 Compile" ok={report.gate1_compile_ok} />
-        <GatePill label="G2 Runtime" ok={report.gate2_runtime_ok} />
-        <GatePill label="G3 Contract" ok={report.gate3_contract_ok} />
-        <GatePill label="G4 Linter" ok={report.gate4_linter_ok} />
-        <GatePill label="G5 Coverage" ok={report.gate5_coverage_ok} />
+        <GatePill label="Compile" ok={report.gate1_compile_ok} />
+        <GatePill label="Runtime" ok={report.gate2_runtime_ok} />
+        <GatePill label="Schema" ok={report.gate3_contract_ok} />
+        <GatePill label="Linter" ok={report.gate4_linter_ok} />
+        <GatePill label="Coverage" ok={report.gate5_coverage_ok} />
       </div>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10.5px] text-muted-foreground tabular-nums">
         <span>
@@ -233,6 +255,8 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [togglingParser, setTogglingParser] = useState<string | null>(null);
   const [agentBundleOpen, setAgentBundleOpen] = useState(false);
+  const lastAutoValidatedKeyRef = useRef<string>('');
+  const validateSeqRef = useRef<number>(0);
 
   const statusQuery = useQuery({
     queryKey: FORGE_STATUS_KEY,
@@ -281,6 +305,8 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
       setRecipeYamlDraft(res.recipe_yaml);
       setCompiledVrl(res.parser_vrl);
       setYamlDraft(res.parser_yaml);
+      validateSeqRef.current += 1;
+      lastAutoValidatedKeyRef.current = `${res.parser_yaml}::${samplesText}`;
       setEasyAutoNormalize(res.ocsf_auto_normalize);
       setCompileVerification(res.verification);
       setCompilePreviews(res.previews);
@@ -342,6 +368,8 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
       setSynthResult(res);
       setPromoteResult(null);
       setYamlDraft(res.parser_yaml);
+      validateSeqRef.current += 1;
+      lastAutoValidatedKeyRef.current = `${res.parser_yaml}::${samplesText}`;
       setValidateResult(null);
       if (res.ir) {
         setIrDraft(res.ir);
@@ -357,25 +385,25 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
         void queryClient.invalidateQueries({ queryKey: FORGE_STATUS_KEY });
         const failedCount = res.failed_nodes?.length ?? 0;
         toast({
-          title: `Promoted ${res.parser_name}${res.revision ? ` (v${res.revision})` : ''}`,
+          title: `Published ${res.parser_name}${res.revision ? ` (v${res.revision})` : ''}`,
           description:
             failedCount > 0
-              ? `Persisted in Postgres; ${res.synced_nodes?.length ?? 0} node(s) synced, ${failedCount} pending reconcile.`
-              : `Live ArcSwap hot-swap complete in ${res.hotswap_us} µs (gen ${res.generation ?? '—'}).`,
+              ? `Saved; ${res.synced_nodes?.length ?? 0} node(s) synced, ${failedCount} pending reconcile.`
+              : `Live in ${res.hotswap_us} µs (gen ${res.generation ?? '—'}).`,
           variant: failedCount > 0 ? 'destructive' : 'default',
         });
       } else if (vars.promote && !res.promoted) {
         toast({
-          title: 'Promotion blocked by 5-Gate check',
-          description: res.rejection_reason || 'Review gate diagnostics before promoting.',
+          title: 'Publish blocked by checks',
+          description: res.rejection_reason || 'Review check diagnostics before publishing.',
           variant: 'destructive',
         });
       } else {
         toast({
-          title: res.verification.passed ? `Forged ${res.parser_name}` : `Draft forged (${res.parser_name})`,
+          title: res.verification.passed ? `Built ${res.parser_name}` : `Draft built (${res.parser_name})`,
           description: res.verification.passed
-            ? `Passed all 5 Gates via ${res.backend_used} in ${res.rounds_used} round(s).`
-            : res.rejection_reason || 'One or more verification gates failed.',
+            ? `Passed all checks in ${res.rounds_used} round(s).`
+            : res.rejection_reason || 'One or more checks failed.',
           variant: res.verification.passed ? 'default' : 'destructive',
         });
       }
@@ -402,44 +430,77 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
         }
         const failedCount = res.failed_nodes?.length ?? 0;
         toast({
-          title: `Promoted ${res.parser_name}${res.revision ? ` (v${res.revision})` : ''}`,
+          title: `Published ${res.parser_name}${res.revision ? ` (v${res.revision})` : ''}`,
           description:
             failedCount > 0
-              ? `Persisted in Postgres without LLM re-run; ${res.synced_nodes?.length ?? 0} node(s) synced, ${failedCount} failed.`
-              : `Direct 5-Gate promote complete in ${res.hotswap_us} µs (gen ${res.generation ?? '—'}).`,
+              ? `Saved without LLM re-run; ${res.synced_nodes?.length ?? 0} node(s) synced, ${failedCount} failed.`
+              : `Published in ${res.hotswap_us} µs (gen ${res.generation ?? '—'}).`,
           variant: failedCount > 0 ? 'destructive' : 'default',
         });
       } else {
         toast({
-          title: 'Direct promotion blocked by 5-Gate check',
-          description: res.rejection_reason || 'Fix verification or golden errors before promoting.',
+          title: 'Publish blocked by checks',
+          description: res.rejection_reason || 'Fix check or golden-sample errors before publishing.',
           variant: 'destructive',
         });
       }
     },
     onError: (err: Error) => {
-      toast({ title: 'Direct promote failed', description: err.message, variant: 'destructive' });
+      toast({ title: 'Publish failed', description: err.message, variant: 'destructive' });
     },
   });
 
   const validateMutation = useMutation({
-    mutationFn: () =>
+    mutationFn: (opts: {
+      silent?: boolean;
+      seq: number;
+      parserYaml: string;
+      sampleLines: string[];
+    }) =>
       api.parsersForge.validate({
-        parser_yaml: yamlDraft,
-        samples: samples.length > 0 ? samples : undefined,
+        parser_yaml: opts.parserYaml,
+        samples: opts.sampleLines.length > 0 ? opts.sampleLines : undefined,
       }),
-    onSuccess: (res) => {
+    onSuccess: (res, opts) => {
+      if (!res || opts.seq !== validateSeqRef.current) return;
       setValidateResult(res);
-      toast({
-        title: res.passed ? `Validated ${res.parser_name}` : `Validation failed (${res.parser_name})`,
-        description: `Goldens ${res.golden_passed}/${res.golden_total} · OCSF ${res.ocsf_version}`,
-        variant: res.passed ? 'default' : 'destructive',
-      });
+      if (!opts.silent) {
+        toast({
+          title: res.passed ? `Checks passed (${res.parser_name})` : `Checks failed (${res.parser_name})`,
+          description: `Goldens ${res.golden_passed}/${res.golden_total} · OCSF ${res.ocsf_version}`,
+          variant: res.passed ? 'default' : 'destructive',
+        });
+      }
     },
-    onError: (err: Error) => {
-      toast({ title: 'Validation error', description: err.message, variant: 'destructive' });
+    onError: (err: Error, opts) => {
+      if (opts.seq !== validateSeqRef.current) return;
+      if (!opts.silent) {
+        toast({ title: 'Check error', description: err.message, variant: 'destructive' });
+      }
     },
   });
+
+  const runValidation = (silent: boolean, parserYaml = yamlDraft, sampleLines = samples) => {
+    const seq = ++validateSeqRef.current;
+    validateMutation.mutate({ silent, seq, parserYaml, sampleLines });
+  };
+
+  // Auto-run checks whenever the operator edits or pastes parser YAML.
+  useEffect(() => {
+    if (!hasYamlDraft) {
+      validateSeqRef.current += 1;
+      lastAutoValidatedKeyRef.current = '';
+      return;
+    }
+    const key = `${yamlDraft}::${samplesText}`;
+    if (key === lastAutoValidatedKeyRef.current) return;
+    const timer = window.setTimeout(() => {
+      lastAutoValidatedKeyRef.current = key;
+      runValidation(true, yamlDraft, samples);
+    }, 450);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [yamlDraft, samplesText, hasYamlDraft]);
 
   const repairMutation = useMutation({
     mutationFn: ({
@@ -463,6 +524,8 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
       setRepairResult(res);
       if (res.repaired_yaml) {
         setYamlDraft(res.repaired_yaml);
+        validateSeqRef.current += 1;
+        lastAutoValidatedKeyRef.current = `${res.repaired_yaml}::${samplesText}`;
       }
       void queryClient.invalidateQueries({ queryKey: FORGE_STATUS_KEY });
       toast({
@@ -491,6 +554,8 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
     onSuccess: (res) => {
       if (res.parser_yaml) {
         setYamlDraft(res.parser_yaml);
+        validateSeqRef.current += 1;
+        lastAutoValidatedKeyRef.current = `${res.parser_yaml}::${samplesText}`;
       }
       void queryClient.invalidateQueries({ queryKey: FORGE_STATUS_KEY });
       void queryClient.invalidateQueries({ queryKey: ['parsers-forge-revisions', res.parser_name] });
@@ -616,6 +681,8 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
     setSourceHint(entry.source_hint ?? '');
     setSamplesText(entry.sample_lines && entry.sample_lines.length > 0 ? entry.sample_lines.join('\n') : '');
     setYamlDraft('');
+    validateSeqRef.current += 1;
+    lastAutoValidatedKeyRef.current = '';
     setIrDraft(null);
     setRecipeYamlDraft('');
     setCompiledVrl('');
@@ -690,13 +757,13 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
       });
       toast({
         title: `Loaded v${rev.revision} in Easy Mode`,
-        description: 'Edit mappings visually or via Recipe YAML, then click Promote Draft.',
+        description: 'Edit mappings visually or via Recipe YAML, then click Publish.',
       });
     } else {
       setIrDraft(null);
       toast({
         title: `Loaded v${rev.revision} into editor`,
-        description: 'Inspect, validate, or click Promote Draft directly without re-running an LLM.',
+        description: 'Inspect the draft or click Publish directly without re-running an LLM.',
       });
     }
   };
@@ -745,7 +812,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                 )}
               </div>
               <p className="text-[11.5px] text-muted-foreground mt-0.5">
-                Synthesize, 5-Gate verify, hot-swap, and regression-repair <Term id="ocsf">OCSF</Term> parsers from quarantined fingerprints and live drift telemetry.
+                Build, check, publish, and repair <Term id="ocsf">OCSF</Term> parsers from sample logs and live drift telemetry.
               </p>
             </div>
           </div>
@@ -759,6 +826,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                     : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
                 )}
                 data-testid="forge-active-provider"
+                title={providerSummary.detail}
               >
                 {providerSummary.isOffline ? (
                   <Cpu className="w-3 h-3 shrink-0" strokeWidth={1.5} />
@@ -771,7 +839,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                   />
                 )}
                 <span>{providerSummary.modeLabel}:</span>
-                <strong className="font-semibold">{providerSummary.detail}</strong>
+                <strong className="font-semibold">{compactModelDetail(providerSummary.detail)}</strong>
               </div>
             )}
             {status?.auto_heal && (
@@ -866,9 +934,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
               <div className="font-mono text-[10px] text-muted-foreground truncate" title={status.auto_parsers_dir ?? undefined}>
                 {status.ingest_nodes_configured && status.ingest_nodes_configured > 0
                   ? `${status.ingest_nodes_healthy ?? 0}/${status.ingest_nodes_configured} ingest nodes`
-                  : status.fallback_model
-                    ? `fallback: ${status.fallback_model}`
-                    : status.auto_parsers_dir ?? 'stateless'}
+                  : 'local runtime'}
               </div>
             </div>
           </div>
@@ -944,7 +1010,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <FlaskConical className="w-3.5 h-3.5 text-cyan-400" strokeWidth={1.5} />
-            <h3 className="text-[12.5px] font-medium text-foreground">Forge &amp; Validate Workbench</h3>
+            <h3 className="text-[12.5px] font-medium text-foreground">Parser Workbench</h3>
           </div>
           <div className="inline-flex items-center rounded border border-border overflow-hidden text-[10.5px] font-mono">
             <button
@@ -1013,68 +1079,13 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
         </label>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 text-[11.5px]"
-            disabled={samples.length === 0 || profileMutation.isPending}
-            onClick={() => profileMutation.mutate()}
-          >
-            {profileMutation.isPending ? <LoadingIcon className="w-3 h-3 mr-1" /> : <Activity className="w-3.5 h-3.5 mr-1" strokeWidth={1.5} />}
-            Profile
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 text-[11.5px]"
-            disabled={!canCreate || samples.length === 0 || synthMutation.isPending}
-            title={!canCreate ? 'Requires parsers:create permission' : undefined}
-            onClick={() => synthMutation.mutate({ promote: false })}
-          >
-            {synthMutation.isPending && !synthMutation.variables?.promote ? (
-              <LoadingIcon className="w-3 h-3 mr-1" />
-            ) : (
-              <Hammer className="w-3.5 h-3.5 mr-1" strokeWidth={1.5} />
-            )}
-            Forge
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 text-[11.5px]"
-            onClick={openNewEasyMode}
-            disabled={compileIrMutation.isPending}
-            data-testid="forge-easy-mode-btn"
-            title="Open the visual Easy Mode mapper / Recipe YAML editor seeded from your current samples"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5 mr-1" strokeWidth={1.5} />
-            {irDraft ? 'Reset Easy Mode' : 'Easy Mode'}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 text-[11.5px]"
-            disabled={!hasYamlDraft || validateMutation.isPending}
-            onClick={() => validateMutation.mutate()}
-          >
-            {validateMutation.isPending ? (
-              <LoadingIcon className="w-3 h-3 mr-1" />
-            ) : (
-              <ShieldCheck className="w-3.5 h-3.5 mr-1" strokeWidth={1.5} />
-            )}
-            Validate
-          </Button>
           {hasYamlDraft ? (
             <Button
               type="button"
               size="sm"
               className="h-7 text-[11.5px]"
               disabled={!canEdit || promoteDraftMutation.isPending}
-              title={!canEdit ? 'Requires parsers:edit permission' : 'Promote the current parser.yaml draft directly through 5-Gate verification without re-invoking an LLM'}
+              title={!canEdit ? 'Requires parsers:edit permission' : 'Run checks and publish this parser live'}
               onClick={() => promoteDraftMutation.mutate()}
             >
               {promoteDraftMutation.isPending ? (
@@ -1082,38 +1093,97 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
               ) : (
                 <Rocket className="w-3.5 h-3.5 mr-1" strokeWidth={1.5} />
               )}
-              Promote Draft
+              Publish
             </Button>
           ) : (
             <Button
               type="button"
               size="sm"
               className="h-7 text-[11.5px]"
-              disabled={!canCreate || !canEdit || samples.length === 0 || synthMutation.isPending}
-              title={!canCreate || !canEdit ? 'Requires parsers:create and parsers:edit permissions' : undefined}
-              onClick={() => synthMutation.mutate({ promote: true })}
+              disabled={!canCreate || samples.length === 0 || synthMutation.isPending}
+              title={!canCreate ? 'Requires parsers:create permission' : 'Build an OCSF parser draft from the sample logs'}
+              onClick={() => synthMutation.mutate({ promote: false })}
             >
-              {synthMutation.isPending && synthMutation.variables?.promote ? (
+              {synthMutation.isPending ? (
                 <LoadingIcon className="w-3 h-3 mr-1" />
               ) : (
-                <Rocket className="w-3.5 h-3.5 mr-1" strokeWidth={1.5} />
+                <Hammer className="w-3.5 h-3.5 mr-1" strokeWidth={1.5} />
               )}
-              Forge &amp; Promote
+              Build parser
             </Button>
           )}
-          {(hasYamlDraft || synthResult || validateResult || promoteResult) && (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-7 text-[11.5px]"
-              data-testid="forge-agent-bundle-btn"
-              onClick={() => setAgentBundleOpen(true)}
-              title="Copy a sanitized Markdown prompt bundle to finish this parser with a coding agent"
-            >
-              <Terminal className="w-3.5 h-3.5" strokeWidth={1.5} />
-              Hand off to agent
-            </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 text-[11.5px] gap-1"
+                data-testid="forge-more-actions"
+              >
+                <MoreHorizontal className="w-3.5 h-3.5" strokeWidth={1.5} />
+                More
+                <ChevronDown className="w-3 h-3 text-muted-foreground" strokeWidth={1.5} />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="min-w-[190px]">
+              {hasYamlDraft && (
+                <DropdownMenuItem
+                  disabled={!canCreate || samples.length === 0 || synthMutation.isPending}
+                  onSelect={() => synthMutation.mutate({ promote: false })}
+                  className="text-[11.5px] gap-2"
+                >
+                  <Hammer className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} />
+                  Rebuild parser
+                </DropdownMenuItem>
+              )}
+              {hasYamlDraft && (
+                <DropdownMenuItem
+                  disabled={validateMutation.isPending}
+                  onSelect={() => runValidation(false)}
+                  className="text-[11.5px] gap-2"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} />
+                  Run checks
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem
+                disabled={samples.length === 0 || profileMutation.isPending}
+                onSelect={() => profileMutation.mutate()}
+                className="text-[11.5px] gap-2"
+              >
+                <Activity className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} />
+                Profile samples
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={compileIrMutation.isPending}
+                onSelect={openNewEasyMode}
+                data-testid="forge-easy-mode-btn"
+                className="text-[11.5px] gap-2"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} />
+                {irDraft ? 'Reset Easy Mode' : 'Easy Mode'}
+              </DropdownMenuItem>
+              {(hasYamlDraft || synthResult || validateResult || promoteResult) && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    data-testid="forge-agent-bundle-btn"
+                    onSelect={() => setAgentBundleOpen(true)}
+                    className="text-[11.5px] gap-2"
+                  >
+                    <Terminal className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} />
+                    Hand off to agent
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          {validateMutation.isPending && (
+            <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground">
+              <LoadingIcon className="w-3 h-3" />
+              Running checks…
+            </span>
           )}
         </div>
 
@@ -1248,7 +1318,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
           <label className="block space-y-1">
             <div className="flex items-center justify-between">
               <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                parser.yaml (editable for Validate &amp; Direct Promote)
+                parser.yaml (editable · checks run automatically)
               </span>
               {hasYamlDraft && (
                 <button
@@ -1256,6 +1326,8 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                   className="font-mono text-[10px] text-muted-foreground hover:text-foreground"
                   onClick={() => {
                     setYamlDraft('');
+                    validateSeqRef.current += 1;
+                    lastAutoValidatedKeyRef.current = '';
                     setPromoteResult(null);
                     setValidateResult(null);
                   }}
@@ -1269,7 +1341,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
               rows={5}
               value={yamlDraft}
               onChange={(e) => setYamlDraft(e.target.value)}
-              placeholder="Forge a parser above, open Easy Mode, or paste parser.yaml to run 5-Gate + golden verification or Promote Draft directly…"
+              placeholder="Build a parser above, open Easy Mode from More, or paste parser.yaml to check and publish…"
               className="w-full rounded-md border border-border bg-background px-2.5 py-2 font-mono text-[11px] text-foreground placeholder:text-muted-foreground/60 focus:outline-none focus:border-primary"
             />
           </label>
@@ -1279,7 +1351,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
           <div className="space-y-2" data-testid="forge-validate-result">
             <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
               <span className={validateResult.passed ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-destructive font-semibold'}>
-                {validateResult.passed ? 'Validation Passed' : 'Validation Failed'}
+                {validateResult.passed ? 'Checks passed' : 'Checks failed'}
               </span>
               <span className="text-muted-foreground">
                 goldens {validateResult.golden_passed}/{validateResult.golden_total}
@@ -1458,7 +1530,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                               })
                             }
                           >
-                            {busy ? <LoadingIcon className="w-3 h-3" /> : 'Dry Repair'}
+                            {busy ? <LoadingIcon className="w-3 h-3" /> : 'Preview repair'}
                           </Button>
                           <Button
                             type="button"
@@ -1474,7 +1546,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                               })
                             }
                           >
-                            Repair &amp; Promote
+                            Repair &amp; publish
                           </Button>
                         </div>
                       </td>
@@ -1497,7 +1569,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
         </div>
         {unifiedParsers.length === 0 ? (
           <div className="px-3.5 py-4 text-[11.5px] text-muted-foreground">
-            No auto-forged parsers promoted yet. Paste raw log samples above and click Forge &amp; Promote.
+            No auto-built parsers published yet. Paste raw log samples above, click Build parser, then Publish.
           </div>
         ) : (
           <div className="overflow-x-auto">

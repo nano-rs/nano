@@ -112,6 +112,11 @@ pub(crate) async fn submit_job(
     scope: &ScopeSet,
     origin: JobOrigin,
 ) -> Result<SubmitOutcome, SearchError> {
+    if auth.agent_credential {
+        return Err(SearchError::agent_endpoint_restricted(
+            "Agent API keys cannot submit background search jobs (POST /api/search/jobs) because background jobs bypass Agent Lane QPM, concurrency, and row caps. Use POST /api/search, POST /api/search/sql, or /api/agentlane/{npl,sql,schema} instead.",
+        ));
+    }
     // NAN-5612: every job submission (POST /api/search async, the jobs route,
     // a hand-off) passes here; dataset=signals also needs detections:view.
     super::require_dataset_access(auth, request.dataset.as_deref(), &request.query)?;
@@ -299,6 +304,11 @@ pub async fn submit_search_job(
     super::search::SearchBody { mut request, .. }: super::search::SearchBody,
 ) -> Result<(StatusCode, HeaderMap, Json<AsyncSearchResponse>), SearchError> {
     super::require_search_execute(&auth)?;
+    if auth.agent_credential {
+        return Err(SearchError::agent_endpoint_restricted(
+            "Agent API keys cannot submit background search jobs (POST /api/search/jobs) because background jobs bypass Agent Lane QPM, concurrency, and row caps. Use POST /api/search, POST /api/search/sql, or /api/agentlane/{npl,sql,schema} instead.",
+        ));
+    }
     let is_internal_priority_caller =
         crate::nano_ocsf::lanes::authorize_internal_priority_caller_from_env(&request_headers);
     let resolved_lanes = crate::nano_ocsf::lanes::resolve_http_lanes(

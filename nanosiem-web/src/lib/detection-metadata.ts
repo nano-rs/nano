@@ -238,9 +238,9 @@ export function createDetectionTemplate(
     schedule: '*/5 * * * *',
     lookback: '15m',
     alert_mode: 'grouped',
-    tags: 'tag1, tag2',
-    mitre_tactics: 'TA0001',
-    mitre_techniques: 'T1078',
+    tags: '',
+    mitre_tactics: '',
+    mitre_techniques: '',
     // NAN-5850: `?mitre=` from MITRE Coverage prefills the technique.
     ...Object.fromEntries(Object.entries(overrides).filter(([, v]) => Boolean(v))),
   };

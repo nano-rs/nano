@@ -93,8 +93,15 @@
     // Optional per-cell regional placement (set per regional cell deploy, e.g. via Pulumi):
     // - "DO_LOCATION_HINT": "enam" | "wnam" | "oc" | "weur" | "eeur" | "apac" (US / AU / APAC latency)
     // - "DO_JURISDICTION": "eu" | "fedramp" (strict legal residency; omit DO_LOCATION_HINT when set)
+    // Optional Zero-Trust Hosted Included AI (Search query building + nano/etch only; Worker-only, NEVER passed to containers):
+    // - "CLOUDFLARE_AI_GATEWAY_URL": "https://gateway.ai.cloudflare.com/v1/<account_id>/<gateway_id>"
+    // - "HOSTED_INCLUDED_AI_MODEL": "workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1214" (default)
+    // - "HOSTED_INCLUDED_AI_DAILY_LIMIT": "200" (default rolling 24h requests per enclave)
   }
   // Secrets (set via `wrangler secret put` or `cf workers secrets put`, NEVER committed):
   // - CF_EDGE_DRIVER_TOKEN (>=32 chars, shared with nano-mssp-control-plane)
   // - EDGE_PUBLIC_URL (e.g. https://cloud.nano.rs)
+  // - CLOUDFLARE_EMAIL_ACCOUNT_ID, CLOUDFLARE_EMAIL_API_TOKEN, EMAIL_FROM (Worker-only hosted report email; NEVER passed to containers)
+  // - REPORT_EMAIL_ALLOW_RESTRICTED_JURISDICTION ("true" opt-in required on eu/fedramp cells)
+  // - CF_AIG_AUTH_TOKEN (Worker-only Cloudflare AI Gateway auth secret for Hosted Included AI; NEVER passed to containers)
 }

@@ -13,7 +13,7 @@ LABEL org.opencontainers.image.description="nano PostgreSQL HA member: PostgreSQ
 # Patroni from the PGDG repository the base image already trusts. Its etcd3
 # client needs only urllib3; python3-etcd satisfies the package's DCS
 # dependency without pulling Consul/ZooKeeper/Kubernetes clients.
-ARG PATRONI_VERSION=4.1.5-2.pgdg13+1
+ARG PATRONI_VERSION=4.1.6-2.pgdg13+1
 RUN apt-get update \
     && apt-get install -y --no-install-recommends "patroni=${PATRONI_VERSION}" python3-etcd \
     && rm -rf /var/lib/apt/lists/*

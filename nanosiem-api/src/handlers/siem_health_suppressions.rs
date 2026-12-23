@@ -291,6 +291,7 @@ mod tests {
             .flatten()
             .collect(),
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         });
         auth.denied_sources = scope(denied);
         auth

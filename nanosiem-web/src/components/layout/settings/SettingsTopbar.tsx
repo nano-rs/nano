@@ -37,13 +37,17 @@ export function SettingsTopbar({ onOpenAudit, auditOpen, pivt, onMobileMenuOpen 
   const parent = parentId ? SECTION_BY_ID[parentId] : null;
   const groupLabel = section ? GROUP_LABEL[section.group] : null;
 
+  const isLanding = location.pathname === '/settings' || location.pathname === '/settings/';
+
   // Pull a count for the "Recent changes" button. Cheap query — last 24h, 50 entries.
   // NAN-5325: only for roles that can read the audit log.
+  // UI-022: hidden on the /settings landing page, which already shows Recent changes inline.
   const { hasPermission, hasAnyPermission } = useAuth();
   const canReadAudit = hasPermission(SHELL_READ_PERMISSIONS.audit);
+  const showRecentChangesTrigger = canReadAudit && !isLanding;
   // NAN-5850: a role that cannot open the landing (hunts:view only) gets a plain crumb, not a link to Access Denied.
   const canOpenLanding = hasAnyPermission([...SETTINGS_LANDING_PERMISSIONS]);
-  const { data: auditData } = useRecentAuditChanges({ limit: 50 }, { skip: !canReadAudit });
+  const { data: auditData } = useRecentAuditChanges({ limit: 50 }, { skip: !showRecentChangesTrigger });
   const auditCount = auditData?.logs?.length ?? 0;
 
   return (
@@ -98,27 +102,29 @@ export function SettingsTopbar({ onOpenAudit, auditOpen, pivt, onMobileMenuOpen 
 
       <div className="flex-1" />
 
-      {/* Recent changes trigger */}
-      {canReadAudit && (
-      <button
-        onClick={onOpenAudit}
-        className={cn(
-          'h-7 px-2.5 rounded-md border text-[11.5px] flex items-center gap-1.5 transition-colors',
-          auditOpen
-            ? 'border-foreground/20 bg-card text-foreground'
-            : 'border-border bg-card text-muted-foreground hover:text-foreground hover:border-foreground/20',
-        )}
-        title="Recent configuration changes"
-      >
-        <Clock className="w-[12px] h-[12px] text-muted-foreground" />
-        <span>Recent changes</span>
-        {auditCount > 0 && (
-          <span className="font-mono text-[10px] text-muted-foreground/60 tabular-nums">{auditCount}</span>
-        )}
-      </button>
-      )}
+      {/* Recent changes trigger (hidden on /settings landing — UI-022) */}
+      {showRecentChangesTrigger && (
+        <>
+          <button
+            onClick={onOpenAudit}
+            className={cn(
+              'h-7 px-2.5 rounded-md border text-[11.5px] flex items-center gap-1.5 transition-colors',
+              auditOpen
+                ? 'border-foreground/20 bg-card text-foreground'
+                : 'border-border bg-card text-muted-foreground hover:text-foreground hover:border-foreground/20',
+            )}
+            title="Recent configuration changes"
+          >
+            <Clock className="w-[12px] h-[12px] text-muted-foreground" />
+            <span>Recent changes</span>
+            {auditCount > 0 && (
+              <span className="font-mono text-[10px] text-muted-foreground/60 tabular-nums">{auditCount}</span>
+            )}
+          </button>
 
-      <Separator orientation="vertical" className="h-5 mx-1" />
+          <Separator orientation="vertical" className="h-5 mx-1" />
+        </>
+      )}
 
       {/* NAN-2356: pivt is enterprise; AppLayout gates the same mount. The
           trailing separator goes with it — otherwise open builds render two

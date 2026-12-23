@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useCallback, useEffect, useState, type ComponentType } from 'react';
+import { useCallback, useEffect, useState, type ComponentType, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import {
   Database,
   Calendar,
-  Zap,
   Archive,
   Gauge,
   Trash2,
@@ -34,33 +33,14 @@ import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePivtPage } from '@/contexts/pivt-page';
 import { useCapabilities } from '@/hooks/use-capabilities';
-import { SettingsSubsectionShell, type SubsectionTab } from '@/components/settings/SettingsSubsectionShell';
+import { SettingsPageHeader } from '@/components/settings/SettingsForm';
 import { DiskUsageNotice } from '@/components/DiskSpaceBanner';
 import { StatGrid, type StatCell } from '@/components/settings/StatGrid';
 import { StorageTieringPanel } from '@/enterprise/components/settings/StorageTieringPanel';
 import { Term } from '@/components/ui/term';
+import { DOCS_PAGES } from '@/lib/glossary/types';
 
-type StorageTabId = 'nanostore' | 'postgres';
-const TAB_IDS: StorageTabId[] = ['nanostore', 'postgres'];
-
-function isStorageTab(value: string | null): value is StorageTabId {
-  return value !== null && (TAB_IDS as string[]).includes(value);
-}
-
-const TABS: SubsectionTab<StorageTabId>[] = [
-  {
-    id: 'nanostore',
-    label: 'nanostore · OCSF Logs',
-    icon: Zap,
-    desc: 'Where OCSF events are stored, how long they are kept, and optional cold storage.',
-  },
-  {
-    id: 'postgres',
-    label: 'PostgreSQL · Metadata',
-    icon: Database,
-    desc: 'Detection rules, alerts, dashboards, saved searches, parser configurations, AI settings.',
-  },
-];
+const LEGACY_STORAGE_TABS = new Set(['nanostore', 'postgres', 'clickhouse']);
 
 export function RetentionSettings() {
   useDocumentTitle('Storage & Retention');
@@ -72,19 +52,15 @@ export function RetentionSettings() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const rawRequested = searchParams.get('tab');
-  // Preserve backwards-compatibility for bookmarked ?tab=clickhouse URLs.
-  const requested = rawRequested === 'clickhouse' ? 'nanostore' : rawRequested;
-  const activeTab: StorageTabId = isStorageTab(requested) ? requested : 'nanostore';
-
-  // Canonicalize URL on mount so the rail child highlights when arriving at bare /settings/storage
+  // Redirect retired ?tab=nanostore|postgres|clickhouse links to bare /settings/storage (UI-012).
   useEffect(() => {
-    const current = searchParams.get('tab');
-    if (!isStorageTab(current)) {
-      setSearchParams({ tab: 'nanostore' }, { replace: true });
+    const tab = searchParams.get('tab');
+    if (tab && LEGACY_STORAGE_TABS.has(tab.toLowerCase())) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('tab');
+      setSearchParams(next, { replace: true });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [searchParams, setSearchParams]);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -105,17 +81,13 @@ export function RetentionSettings() {
     void loadOverview();
   }, [loadOverview]);
 
-  const handleTabChange = (id: StorageTabId) => {
-    setSearchParams({ tab: id });
-  };
-
   usePivtPage({
     icon: 'Gauge',
     getContext: () => ({
       pageKey: 'settings',
-      title: `Storage & Retention · ${activeTab === 'nanostore' ? 'nanostore' : 'PostgreSQL'}`,
+      title: 'Storage & Retention',
       facts: [
-        { label: 'tab', value: activeTab },
+        { label: 'storage', value: 'nano/spool' },
         ...(overview?.clickhouse
           ? [
               { label: 'log storage', value: overview.clickhouse.total_size_pretty },
@@ -130,7 +102,6 @@ export function RetentionSettings() {
         ...(overview?.ingestion?.paused ? [{ label: 'ingestion', value: `paused (${overview.ingestion.source ?? 'manual'})` }] : []),
       ],
       data: {
-        active_tab: activeTab,
         clickhouse: overview?.clickhouse
           ? {
               total_size_pretty: overview.clickhouse.total_size_pretty,
@@ -165,43 +136,43 @@ export function RetentionSettings() {
   });
 
   return (
-    <SettingsSubsectionShell
-      sectionId="storage"
-      tabs={TABS}
-      activeTab={activeTab}
-      onTabChange={handleTabChange}
-    >
-      {loading && !overview ? (
-        <div className="flex items-center justify-center py-12">
-          <LoadingIcon className="w-5 h-5 text-muted-foreground" />
-        </div>
-      ) : loadError && !overview ? (
-        <div className="px-6 py-5" data-testid="storage-load-error">
-          <div className="rounded-md border border-red-500/30 bg-red-500/5 p-4 flex items-start justify-between gap-3">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
-              <div className="min-w-0">
-                <p className="text-[12.5px] font-medium text-foreground">Failed to load storage overview</p>
-                <p className="text-[11.5px] text-muted-foreground mt-0.5 leading-relaxed">{loadError}</p>
-              </div>
-            </div>
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-7 text-[11.5px] shrink-0"
-              onClick={() => void loadOverview()}
-            >
-              <RefreshCw className="w-3.5 h-3.5 mr-1" />
-              Retry
-            </Button>
+    <div className="h-full overflow-y-auto scrollbar-thin">
+      <div className="px-6 py-5 space-y-5">
+        <SettingsPageHeader
+          title="Storage & Retention"
+          description="Where OCSF events are stored (nano/spool), how long they are kept, and optional cold storage."
+        />
+        {loading && !overview ? (
+          <div className="flex items-center justify-center py-12">
+            <LoadingIcon className="w-5 h-5 text-muted-foreground" />
           </div>
-        </div>
-      ) : (
-        <div className="px-6 py-5 space-y-5">
-          {/* NAN-5450: data disks at 80 % or more, with the forecast. */}
-          <DiskUsageNotice />
-          {/* nanostore */}
-          <div style={{ display: activeTab === 'nanostore' ? 'block' : 'none' }} className="space-y-5">
+        ) : loadError && !overview ? (
+          <div data-testid="storage-load-error">
+            <div className="rounded-md border border-red-500/30 bg-red-500/5 p-4 flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-[12.5px] font-medium text-foreground">Failed to load storage overview</p>
+                  <p className="text-[11.5px] text-muted-foreground mt-0.5 leading-relaxed">{loadError}</p>
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 text-[11.5px] shrink-0"
+                onClick={() => void loadOverview()}
+              >
+                <RefreshCw className="w-3.5 h-3.5 mr-1" />
+                Retry
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-5">
+            {/* NAN-5450: data disks at 80 % or more, with the forecast. */}
+            <DiskUsageNotice />
+            {/* nano/spool event storage */}
+            <div className="space-y-5">
             {overview?.ingestion && (
               <IngestionPausePanel
                 status={overview.ingestion}
@@ -281,7 +252,20 @@ export function RetentionSettings() {
                   icon={Archive}
                   iconColor="text-cyan-600 dark:text-cyan-400"
                   title="How retention works"
-                  body="nano deletes each whole day of events once it is older than the retention, in the cold tier too. If the disk gets too full and there is no cold tier, the oldest days go first. Values saved here persist to retention_policy.json for nano-spool restarts; deployment defaults come from NANO_OCSF_RETENTION_DAYS (or NANO_RETENTION_DAYS / nano.retention.days)."
+                  body={
+                    <>
+                      nano deletes each whole day of events once it is older than the retention window, including in
+                      cold storage. If the disk fills up without a cold tier, the oldest days are dropped first.{' '}
+                      <a
+                        href={DOCS_PAGES.storage}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-primary hover:underline"
+                      >
+                        Storage docs
+                      </a>
+                    </>
+                  }
                 />
               </>
             ) : overview?.clickhouse_enabled ? (
@@ -295,25 +279,34 @@ export function RetentionSettings() {
               <HelperNote
                 icon={Database}
                 iconColor="text-muted-foreground"
-                title="nanostore not configured"
+                title="nano/spool not configured"
                 body="OCSF event storage is not enabled for this deployment."
               />
             )}
+            {overview?.postgres && (
+              <div
+                className="flex items-center justify-between gap-3 pt-4 border-t border-border/60 text-[12px]"
+                data-testid="metadata-db-size"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Database className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+                  <span className="font-medium text-foreground">
+                    <Term id="metadata-storage">Metadata</Term> database size
+                  </span>
+                  <span className="text-[11px] text-muted-foreground truncate">
+                    Rules, alerts, dashboards, and settings (<Term id="postgresql">PostgreSQL</Term>)
+                  </span>
+                </div>
+                <span className="font-mono text-[12px] font-medium text-foreground tabular-nums shrink-0">
+                  {overview.postgres.total_size_pretty}
+                </span>
+              </div>
+            )}
+            </div>
           </div>
-
-          {/* PostgreSQL */}
-          <div style={{ display: activeTab === 'postgres' ? 'block' : 'none' }} className="space-y-5">
-            {overview?.postgres && <PostgresStats stats={overview.postgres} />}
-            <HelperNote
-              icon={Database}
-              iconColor="text-primary"
-              title="Metadata storage"
-              body="Rules, alerts, dashboards, saved searches, parsers and AI settings. OCSF events live in nanostore."
-            />
-          </div>
-        </div>
-      )}
-    </SettingsSubsectionShell>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -327,7 +320,7 @@ function HelperNote({
   icon: ComponentType<{ className?: string }>;
   iconColor: string;
   title: string;
-  body: string;
+  body: ReactNode;
 }) {
   return (
     <div className="rounded-md border border-border bg-card/40 p-3 flex items-start gap-2.5">
@@ -415,7 +408,7 @@ export function RetentionPanel({
 
   const sourceLabel =
     stats.retention_source === 'deployment'
-      ? `set by deployment (NANO_RETENTION_DAYS=${stats.deployment_retention_days ?? current})`
+      ? `set by deployment (${stats.deployment_retention_days ?? current} days)`
       : stats.retention_source === 'ui'
         ? 'set in Settings'
         : 'shipped default';
@@ -469,7 +462,7 @@ export function RetentionPanel({
           className="text-[11.5px] text-amber-600 dark:text-yellow-400 leading-relaxed"
           data-testid="retention-pending-notice"
         >
-          Pending engine apply: requested <span className="font-mono">{pendingDays} days</span> saved to policy file,
+          Pending engine apply: requested <span className="font-mono">{pendingDays} days</span> saved,
           while the active storage engine currently enforces{' '}
           <span className="font-mono">{current != null ? `${current} days` : 'no configured TTL'}</span>.
         </p>
@@ -536,31 +529,6 @@ function EventStoreStats({ stats }: { stats: ClickHouseStorageStats }) {
   return <StatGrid cells={cells} />;
 }
 
-function PostgresStats({
-  stats,
-}: {
-  stats: {
-    total_size_pretty: string;
-    log_count: number;
-    chunk_count: number;
-    compressed_chunks: number;
-    oldest_log: string | null;
-    newest_log: string | null;
-  };
-}) {
-  const cells: StatCell[] = [
-    { label: 'Database size', value: stats.total_size_pretty },
-    { label: 'Records', value: stats.log_count.toLocaleString(), sub: 'alerts, rules, cases' },
-    { label: 'Tables', value: String(stats.chunk_count) },
-    {
-      label: 'Alert range',
-      value: formatUTC(stats.oldest_log),
-      sub: `to ${formatUTC(stats.newest_log)}`,
-    },
-  ];
-  return <StatGrid cells={cells} />;
-}
-
 export function formatStorageBytesBinary(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const KiB = 1024;
@@ -586,6 +554,13 @@ function DiskPressurePanel({ status }: { status: DiskPressureStatus }) {
     emergency: { bg: 'bg-red-500/10',     text: 'text-red-600 dark:text-red-400',         border: 'border-red-500/20',     bar: 'bg-red-500',     label: 'Emergency' },
   };
   const level = levelConfig[status.level] ?? levelConfig.normal;
+  const clampPct = (fraction: number) => Math.max(0, Math.min(100, fraction * 100));
+  const lowPos = clampPct(status.low_watermark);
+  const highPos = clampPct(status.high_watermark);
+  const criticalPos = clampPct(status.critical_threshold);
+  const lowLabel = (status.low_watermark * 100).toFixed(0);
+  const highLabel = (status.high_watermark * 100).toFixed(0);
+  const criticalLabel = (status.critical_threshold * 100).toFixed(0);
 
   return (
     <section className="space-y-3 pb-4 border-b border-border/60">
@@ -607,31 +582,54 @@ function DiskPressurePanel({ status }: { status: DiskPressureStatus }) {
         </span>
       </div>
 
-      {/* Usage bar with watermark ticks */}
-      <div className="relative">
-        <div className="w-full h-2 rounded-full bg-muted overflow-hidden">
+      {/* Usage bar with accurately positioned watermark ticks + non-colliding legend (UI-025) */}
+      <div>
+        <div className="relative">
+          <div className="w-full h-2 rounded-full bg-muted overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all ${level.bar}`}
+              style={{ width: `${clampPct(status.usage_fraction)}%` }}
+            />
+          </div>
           <div
-            className={`h-full rounded-full transition-all ${level.bar}`}
-            style={{ width: `${Math.min(status.usage_fraction * 100, 100)}%` }}
+            data-testid="disk-tick-low"
+            title={`Low watermark (${lowLabel}%)`}
+            className="absolute top-0 h-2 w-px bg-foreground/45"
+            style={{ left: `${lowPos}%` }}
+          />
+          <div
+            data-testid="disk-tick-high"
+            title={`High watermark (${highLabel}%)`}
+            className="absolute top-0 h-2 w-px bg-amber-500/80"
+            style={{ left: `${highPos}%` }}
+          />
+          <div
+            data-testid="disk-tick-critical"
+            title={`Critical threshold (${criticalLabel}%)`}
+            className="absolute top-0 h-2 w-px bg-red-500/80"
+            style={{ left: `${criticalPos}%` }}
           />
         </div>
         <div
-          className="absolute top-0 h-2 w-px bg-yellow-400/60"
-          style={{ left: `${status.high_watermark * 100}%` }}
-        />
-        <div
-          className="absolute top-0 h-2 w-px bg-red-400/60"
-          style={{ left: `${status.critical_threshold * 100}%` }}
-        />
-        <div className="flex justify-between mt-1">
-          <span className="font-mono text-[10px] text-muted-foreground">
-            {(status.low_watermark * 100).toFixed(0)}% low
-          </span>
-          <span className="font-mono text-[10px] text-muted-foreground">
-            {(status.high_watermark * 100).toFixed(0)}% high
-          </span>
-          <span className="font-mono text-[10px] text-muted-foreground">
-            {(status.critical_threshold * 100).toFixed(0)}% critical
+          className="flex items-center justify-between gap-2 mt-1.5 font-mono text-[10px] text-muted-foreground tabular-nums"
+          data-testid="disk-thresholds-legend"
+        >
+          <span>0%</span>
+          <span className="flex flex-wrap items-center justify-end gap-x-2 gap-y-0.5">
+            <span className="inline-flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-foreground/45" aria-hidden="true" />
+              low {lowLabel}%
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+              high {highLabel}%
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-red-500" aria-hidden="true" />
+              critical {criticalLabel}%
+            </span>
           </span>
         </div>
       </div>
@@ -715,9 +713,9 @@ function IngestionPausePanel({
         ? 'automatic · disk pressure'
         : null;
   const guardLabel: Record<IngestionPauseStatus['clickhouse_guard'], string> = {
-    applied: 'nanostore refusing ingest writes',
-    absent: status.paused ? 'nanostore guard pending' : 'nanostore accepting ingest writes',
-    unknown: 'nanostore guard state unknown',
+    applied: 'nano/spool refusing ingest writes',
+    absent: status.paused ? 'nano/spool guard pending' : 'nano/spool accepting ingest writes',
+    unknown: 'nano/spool guard state unknown',
   };
 
   return (

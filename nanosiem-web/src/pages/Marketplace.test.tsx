@@ -26,8 +26,34 @@ vi.mock('@/contexts/AuthContext', () => ({
 vi.mock('@/hooks/useDocumentTitle', () => ({ useDocumentTitle: () => {} }));
 vi.mock('@/hooks/useBreadcrumbTitle', () => ({ useBreadcrumbTitle: () => {} }));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: () => {} }) }));
-vi.mock('@/enterprise/components/threat-intel/ThreatIntelProviders', () => ({ ThreatIntelProvidersSection: () => null }));
-vi.mock('@/enterprise/components/threat-intel/use-threat-intel', () => ({ useThreatIntelEnabled: () => false, useThreatIntelProviders: () => ({ data: undefined }) }));
+const threatIntelMock = vi.hoisted(() => ({
+  enabled: false,
+  providers: [] as Array<{ provider: string; name: string; installed: boolean }>,
+}));
+
+vi.mock('@/enterprise/components/threat-intel/ThreatIntelProviders', () => ({
+  ThreatIntelProvidersSection: ({ searchQuery = '', installedOnly = false }: { searchQuery?: string; installedOnly?: boolean }) => {
+    if (!threatIntelMock.enabled) return null;
+    const q = searchQuery.trim().toLowerCase();
+    const list = threatIntelMock.providers.filter(
+      p => (!installedOnly || p.installed) && (!q || p.name.toLowerCase().includes(q) || p.provider.includes(q)),
+    );
+    if (list.length === 0) return null;
+    return (
+      <section data-testid="ti-providers-section">
+        {list.map(p => (
+          <div key={p.provider} data-ti-provider={p.provider}>{p.name}</div>
+        ))}
+      </section>
+    );
+  },
+}));
+vi.mock('@/enterprise/components/threat-intel/use-threat-intel', () => ({
+  useThreatIntelEnabled: () => threatIntelMock.enabled,
+  useThreatIntelProviders: () => ({
+    data: threatIntelMock.enabled ? { providers: threatIntelMock.providers } : undefined,
+  }),
+}));
 
 const entries = [
   { id: '1', slug: 'abuseipdb', name: 'AbuseIPDB', description: 'IP reputation', category: 'agent', tags: [], source_type: 'repository', repository_id: 'r1', manifest_version: 1, execution_backend: 'deno', installed: false, requires_credential: 'required', credential_fields: [{ name: 'api_key', label: 'API key', field_type: 'password', required: true }], has_credentials: false, allowed_domains: [], config: {}, enabled: false, record_count: 0, created_at: '', updated_at: '' },
@@ -85,6 +111,8 @@ const card = (id: string) => document.querySelector(`[data-mp-slug="${id}"]`) as
 beforeEach(() => {
   caps.value = { customEnrichment: true, agentEnrichment: true } as Capabilities;
   caps.edition = 'enterprise';
+  threatIntelMock.enabled = false;
+  threatIntelMock.providers = [];
   listCustomEnrichments.mockClear();
   bundle.value = null;
 });
@@ -94,12 +122,17 @@ describe('Marketplace inventory', () => {
   it('groups catalog, collectors, cloud pull and custom providers in one grid', async () => {
     mount();
     await screen.findByText('AbuseIPDB');
+    // UI-031: page title is consistently "Marketplace" (not "Integrations").
+    expect(screen.getByRole('heading', { name: 'Marketplace' })).toBeTruthy();
     expect(screen.getByText('Popular integrations')).toBeTruthy();
     expect(within(card('collector:okta_system_log')!).getByText('Installed · On')).toBeTruthy();
     expect(within(card('collector:okta_system_log')!).getByText('update available')).toBeTruthy();
     expect(within(card('collector:slack')!).queryByText('update available')).toBeNull();
     expect(screen.getByText('Identity')).toBeTruthy();
     expect(within(card('cloud-pull')!).getByText('1 source · Manage')).toBeTruthy();
+    // UI-024: CloudPullCard footer uses nano/spool instead of nanostore.
+    expect(card('cloud-pull')!.textContent).toContain('nano/spool');
+    expect(card('cloud-pull')!.textContent).not.toMatch(/\bnanostore\b/i);
     expect(within(card('custom:c9')!).getByText('Disable')).toBeTruthy();
     expect(within(card('acme-intel')!).getByText(/custom/)).toBeTruthy();
     expect(within(card('abuseipdb')!).getByText('Install')).toBeTruthy();
@@ -148,5 +181,56 @@ describe('Marketplace inventory', () => {
     expect(card('tor-exit-nodes')!.textContent).toContain('nano feed bundle');
     expect(screen.getByTestId('platform-feeds-card')).toBeTruthy();
     expect(within(card('acme-intel')!).queryByText('Feed bundle')).toBeNull();
+  });
+
+  it('deduplicates catalog agent cards owned by threat-intel providers and aligns header/chip totals (UI-001, UI-021)', async () => {
+    caps.value = { customEnrichment: true, agentEnrichment: true, threatIntel: true } as Capabilities;
+    threatIntelMock.enabled = true;
+    threatIntelMock.providers = [
+      { provider: 'abuseipdb', name: 'AbuseIPDB', installed: false },
+      { provider: 'virustotal', name: 'VirusTotal', installed: false },
+    ];
+    mount();
+    await waitFor(() => expect(screen.getByTestId('ti-providers-section')).toBeTruthy());
+    // Duplicate catalog agent card for abuseipdb is hidden; ThreatIntelProvidersSection owns it.
+    expect(card('abuseipdb')).toBeNull();
+    expect(document.querySelector('[data-ti-provider="abuseipdb"]')).toBeTruthy();
+    expect(document.querySelector('[data-ti-provider="virustotal"]')).toBeTruthy();
+    // Non-overlapping catalog cards stay.
+    expect(card('tor-exit-nodes')).toBeTruthy();
+    expect(card('acme-intel')).toBeTruthy();
+    // Header count and All chip use the same de-duplicated total:
+    // 2 remaining catalog items + 1 custom + 2 connectors + 1 cloud pull + 2 TI providers = 8.
+    expect(screen.getByText((_, el) => el?.tagName === 'P' && /\b8 integrations\b/.test(el.textContent ?? ''))).toBeTruthy();
+    expect(screen.getByRole('button', { name: /All\s*8/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Agent\s*2/ })).toBeTruthy();
+    // Pull feeds hero tile clearly labels enabled feeds.
+    expect(screen.getByText('Pull feeds on')).toBeTruthy();
+    // Searching for a deduplicated threat-intel provider still renders its section (not EmptyState).
+    fireEvent.change(document.getElementById('marketplace-search')!, { target: { value: 'virustotal' } });
+    await waitFor(() => expect(document.querySelector('[data-ti-provider="virustotal"]')).toBeTruthy());
+    expect(screen.queryByText(/No integrations matched/i)).toBeNull();
+  });
+
+  it('keeps older sandboxed catalog installs and bundle data feeds when threat-intel is enabled (UI-001)', async () => {
+    caps.value = { customEnrichment: true, agentEnrichment: true, threatIntel: true } as Capabilities;
+    threatIntelMock.enabled = true;
+    threatIntelMock.providers = [
+      { provider: 'abuseipdb', name: 'AbuseIPDB', installed: false },
+      { provider: 'tor-exit-nodes', name: 'Tor', installed: false },
+    ];
+    // Mark abuseipdb as an older installed deno/sandbox catalog entry.
+    const original = entries[0].installed;
+    entries[0].installed = true;
+    try {
+      mount();
+      await waitFor(() => expect(screen.getByTestId('ti-providers-section')).toBeTruthy());
+      // Older sandboxed install is preserved so the user can manage/uninstall it.
+      expect(card('abuseipdb')).toBeTruthy();
+      // Non-agent / bundle data feed is never hidden by a provider slug match.
+      expect(card('tor-exit-nodes')).toBeTruthy();
+    } finally {
+      entries[0].installed = original;
+    }
   });
 });

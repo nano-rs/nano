@@ -16,6 +16,9 @@ import { cn } from '@/lib/utils';
 import { formatBytes, formatRelativeCompact, formatUTCCompact } from '@/lib/date-utils';
 import { AUTOMATIC_BACKUPS_DOCS_URL, BACKUP_STATUS_QUERY_KEY } from '@/lib/backup-status';
 import { Term } from '@/components/ui/term';
+import { useDeploymentFlags } from '@/hooks/use-air-gap';
+import { useTier } from '@/hooks/use-tier';
+import { isHostedHttpsOnlyIngest } from '@/lib/hosted-ingest';
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -107,6 +110,12 @@ function BackupDetails({ status }: { status: BackupStatusResponse }) {
 }
 
 export function LastBackupCard() {
+  const { managed } = useDeploymentFlags();
+  const { entitlement } = useTier();
+  const isHosted =
+    managed === true ||
+    isHostedHttpsOnlyIngest() ||
+    entitlement.operator === 'hosted';
   const { data: status, isLoading, isError } = useQuery({
     queryKey: BACKUP_STATUS_QUERY_KEY,
     queryFn: () => api.systemHealth.getBackupStatus(),
@@ -120,22 +129,30 @@ export function LastBackupCard() {
         <span className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium">Last <Term id="backup">backup</Term></span>
         {status?.configured && <StateBadge status={status} />}
         <div className="flex-1 h-px bg-border/60 mx-1" />
-        <a
-          href={AUTOMATIC_BACKUPS_DOCS_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-[10.5px] text-muted-foreground/70 hover:text-foreground hover:underline"
-        >
-          docs
-        </a>
+        {!isHosted && (
+          <a
+            href={AUTOMATIC_BACKUPS_DOCS_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[10.5px] text-muted-foreground/70 hover:text-foreground hover:underline"
+          >
+            docs
+          </a>
+        )}
       </div>
       <div className="rounded-lg border border-border/60 bg-card overflow-hidden">
         {isLoading && <div className="px-3 py-4 text-center text-[11px] text-muted-foreground">Loading…</div>}
         {isError && <div className="px-3 py-4 text-center text-[11px] text-muted-foreground">Backup status unavailable.</div>}
         {status && !status.configured && (
           <div className="px-3 py-3 text-[12px] text-muted-foreground leading-snug">
-            Automatic backups are off. Set them up with{' '}
-            <code className="font-mono text-[11px] text-foreground">scripts/nano backup-schedule --configure</code>.
+            {isHosted ? (
+              'Backups are managed by the nano platform. Contact support for backup schedule or restore requests.'
+            ) : (
+              <>
+                Automatic backups are off. Set them up with{' '}
+                <code className="font-mono text-[11px] text-foreground">scripts/nano backup-schedule --configure</code>.
+              </>
+            )}
           </div>
         )}
         {status?.configured && <BackupDetails status={status} />}

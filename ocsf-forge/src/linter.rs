@@ -1468,6 +1468,58 @@ fn extract_normalized_raw_timestamp(raw: &str, raw_json: Option<&Value>) -> Opti
         Regex::new(r"\b(\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2})\b")
             .expect("valid SEM-009 iso regex")
     });
+
+    // For structured JSON objects, prefer explicit top-level event timestamp fields over raw
+    // substring scanning so nested entity lifecycle dates (e.g. `data.envelopeSummary.created`
+    // sorting alphabetically before `generatedDateTime`, or `account_created_at` beside a bursty
+    // `timestamp`) never fool SEM-009 into hallucinating distinct event timestamps.
+    if let Some(Value::Object(map)) = raw_json {
+        const TOP_LEVEL_TS_KEYS: &[&str] = &[
+            "timestamp",
+            "@timestamp",
+            "time",
+            "eventtime",
+            "event_time",
+            "generateddatetime",
+            "occurred_at",
+            "occurredat",
+            "published",
+            "datetime",
+            "isotimestamp",
+            "iso_timestamp",
+            "utc_time",
+            "utctime",
+            "ts",
+            "edgestarttimestamp",
+            "requestreceivedtimestamp",
+            "stagetimestamp",
+            "calendartime",
+            "unixtime",
+            "date_create",
+        ];
+        for wanted in TOP_LEVEL_TS_KEYS {
+            if let Some((_, val)) = map.iter().find(|(k, _)| k.eq_ignore_ascii_case(wanted)) {
+                match val {
+                    Value::String(s) => {
+                        if let Some(cap) = re_iso.captures(s).and_then(|c| c.get(1)) {
+                            return Some(cap.as_str().to_string());
+                        }
+                        if let Some(sec) = parse_plausible_epoch_seconds(s, true) {
+                            return Some(format!("epoch:{sec}"));
+                        }
+                    }
+                    Value::Number(n) => {
+                        let s = n.to_string();
+                        if let Some(sec) = parse_plausible_epoch_seconds(&s, true) {
+                            return Some(format!("epoch:{sec}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     if let Some(cap) = re_iso.captures(raw).and_then(|c| c.get(1)) {
         return Some(cap.as_str().to_string());
     }

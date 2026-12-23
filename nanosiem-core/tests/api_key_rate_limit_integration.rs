@@ -56,6 +56,7 @@ async fn mint(svc: &ApiKeyService, pool: &PgPool, name: &str, rate_limit: Option
                 expires_at: None,
                 rate_limit,
                 preset: None,
+                agent_lane: false,
             },
             Some(create_user(pool).await),
             None,

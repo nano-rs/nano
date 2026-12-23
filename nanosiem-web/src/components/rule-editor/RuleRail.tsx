@@ -527,7 +527,7 @@ export function RuleRail({ rules, selectedId, draft, draftSelected, onSelect, on
             onClick={onCreateNew}
           >
             <Plus className="w-3 h-3" strokeWidth={2} />
-            New Rule
+            New rule
           </Button>
         </div>
         <div className="mt-2 relative">

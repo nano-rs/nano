@@ -84,7 +84,7 @@ vi.mock('@/hooks/use-api', () => ({
 }));
 
 vi.mock('@/hooks/use-air-gap', () => ({
-  useDeploymentFlags: () => ({ airGap: false, managed: false, aiGateway: false }),
+  useDeploymentFlags: () => ({ airGap: false, managed: false, aiGateway: false, storageEngine: 'clickhouse' }),
 }));
 
 vi.mock('@/enterprise/contexts/NotebookContext', () => ({ useNotebookOptional: () => null }));
@@ -107,7 +107,7 @@ vi.mock('@/enterprise/components/pivt/PivtShellOverlay', () => ({
 vi.mock('@/enterprise/components/pivt/PivtSummon', () => ({ PivtSummon: () => null }));
 vi.mock('@/enterprise/pages/Automation/automation-nav', () => ({
   AUTOMATION_SECTION_ICON: () => null,
-  useAutomationNav: () => ({ items: [], pendingApprovals: null }),
+  useAutomationNav: () => ({ items: [], pendingApprovals: null, soarEnabled: false, soarLoading: false }),
 }));
 vi.mock('@/enterprise/pages/Automation/ApprovalsBell', () => ({ ApprovalsBell: () => null }));
 vi.mock('@/enterprise/hooks/use-hunts-nav-counts', () => ({ useHuntsNavCounts: () => ({}) }));
@@ -256,7 +256,6 @@ describe('AppLayout Settings RBAC derivation & ⌘B editor protection', () => {
     ['source_scopes:view', '/settings/source-scopes'],
     ['agentlane:manage', '/settings/agentlane'],
     ['compliance:export', '/settings/compliance/evidence-pack'],
-    ['soar:view', '/settings/soar'],
   ])('role with only %s sees Settings rail link pointing at %s', (perm, expectedHref) => {
     mocks.perms = new Set([perm]);
     withProviders(<AppLayout><div>page</div></AppLayout>, ['/search']);
@@ -264,9 +263,14 @@ describe('AppLayout Settings RBAC derivation & ⌘B editor protection', () => {
     expect(link.getAttribute('href')).toBe(expectedHref);
   });
 
-  test('playbooks:view alone does not render a bogus Settings link pointing to /playbooks/repositories', () => {
+  test('playbooks:view or soar:view alone does not render a Settings rail link (both live under Automation)', () => {
     mocks.perms = new Set(['playbooks:view']);
     withProviders(<AppLayout><div>page</div></AppLayout>, ['/playbooks']);
+    expect(screen.queryByRole('link', { name: 'Settings' })).toBeNull();
+
+    cleanup();
+    mocks.perms = new Set(['soar:view']);
+    withProviders(<AppLayout><div>page</div></AppLayout>, ['/automation/runs']);
     expect(screen.queryByRole('link', { name: 'Settings' })).toBeNull();
   });
 
@@ -398,6 +402,10 @@ describe('NotificationBell error state, 4 new backend types, safe links & UTC to
     expect(resolveSafeNotificationLink('/cases/123', has(new Set()), hasAny(new Set()), { cases: true })).toBeNull();
     expect(resolveSafeNotificationLink('/cases/123', has(all), hasAny(all), { cases: true })).toBe('/cases/123');
     expect(resolveSafeNotificationLink('/alerts/abc', has(all), hasAny(all), {})).toBe('/alerts/abc');
+    // /automation/playbooks uses playbooks:view (not soar:view).
+    const pbOnly = new Set(['playbooks:view']);
+    expect(resolveSafeNotificationLink('/automation/playbooks', has(pbOnly), hasAny(pbOnly), { playbooks: true, soar: false })).toBe('/automation/playbooks');
+    expect(resolveSafeNotificationLink('/automation/runs', has(pbOnly), hasAny(pbOnly), { playbooks: true, soar: true })).toBeNull();
   });
 
   test('shows honest error alert instead of empty state on API failure and UTC tooltip on items', async () => {
@@ -458,6 +466,13 @@ describe('AppBreadcrumbs 404 title & route alignment', () => {
     cleanup();
     withProviders(<BreadcrumbProvider><TitleProbe /></BreadcrumbProvider>, ['/settings/compliance/evidence-pack']);
     expect(screen.getByTestId('page-title').textContent).toBe('Evidence Pack');
+
+    // Automation ancestor segment is non-clickable so partial-permission users never hit Access Denied.
+    cleanup();
+    withProviders(<BreadcrumbProvider><TitleProbe /></BreadcrumbProvider>, ['/automation/settings']);
+    expect(screen.getByTestId('page-title').textContent).toBe('Settings');
+    expect(screen.getByText('Automation')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Automation' })).toBeNull();
   });
 });
 
@@ -510,6 +525,39 @@ describe('MarketplaceShell ⌘K collision fix & RecentChangesDrawer Escape key',
     // Bare / outside an input focuses marketplace search
     fireEvent.keyDown(window, { key: '/' });
     expect(document.activeElement).toBe(input);
+  });
+
+  test('MarketplaceShell air-gap mode renders one direct import CTA without duplicate banner button or /settings/airgap-import links (UI-009)', () => {
+    const platformImportClick = vi.fn();
+    withProviders(
+      <MarketplacePageShell
+        totalCount={1}
+        repos={[]}
+        airGap
+        statsStrip={<div />}
+        coverage={
+          <button type="button" data-testid="platform-feeds-import" onClick={platformImportClick}>
+            Import file
+          </button>
+        }
+        chips={[]}
+        categoryFilter="all"
+        setCategoryFilter={() => undefined}
+        searchQuery=""
+        setSearchQuery={() => undefined}
+        installedOnly={false}
+        toggleInstalledOnly={() => undefined}
+        sourcesMenu={<div />}
+      >
+        <div />
+      </MarketplacePageShell>,
+    );
+
+    expect(document.querySelector('a[href="/settings/airgap-import"]')).toBeNull();
+    const cta = screen.getByTestId('marketplace-airgap-import');
+    expect(screen.queryByRole('button', { name: /^Import bundle$/i })).toBeNull();
+    fireEvent.click(cta);
+    expect(platformImportClick).toHaveBeenCalledTimes(1);
   });
 
   test('RecentChangesDrawer closes on Escape key', () => {

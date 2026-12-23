@@ -15,6 +15,8 @@ export { CLOUD_PULL_PATH, INGEST_CREDENTIALS_PATH };
 export const LOG_SOURCES_PATH = '/ingestion/log-sources';
 export const PULL_FEEDS_PATH = '/ingestion/log-sources/pull-feeds';
 export const REPOSITORIES_PATH = '/ingestion/log-sources/repositories';
+export const MIGRATION_PATH = '/ingestion/migration';
+export const SOURCE_ONBOARDING_PATH = '/ingestion/migration?tab=onboarding';
 
 /** A source configuration (pull transport or push listener) detail page. */
 export function sourceConfigPath(id: string): string {

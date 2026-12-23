@@ -261,7 +261,7 @@ export function categoryCounts(rules: RepoRuleView[]): CategoryCount[] {
     { id: 'updated', label: 'Updates', count: byStatus('UPDATED') },
     { id: 'imported', label: 'Imported', count: byStatus('IMPORTED') },
     { id: 'drift', label: 'Drift', count: byStatus('DRIFT') },
-    { id: 'deleted', label: 'Deleted', count: byStatus('DELETED') },
+    { id: 'deleted', label: 'Removed', count: byStatus('DELETED') },
   ];
 }
 

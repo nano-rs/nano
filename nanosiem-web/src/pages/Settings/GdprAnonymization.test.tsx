@@ -49,11 +49,17 @@ describe('GdprAnonymizationPage', () => {
     vi.useRealTimers();
   });
 
-  it('describes nanostore tombstone redaction and scrubbing honestly', () => {
+  it('explains erasure in plain English without exposing storage-engine internals (UI-019)', () => {
     render(<GdprAnonymizationPage />);
-    expect(screen.getByText(/\[REDACTED:GDPR\]/i)).toBeTruthy();
-    expect(screen.getByText(/tombstone identifier is scrubbed/i)).toBeTruthy();
-    expect(screen.queryByText(/never stores it/i)).toBeNull();
+    expect(
+      screen.getByText(
+        /This hides the person's details from search right away, then removes them from storage\. We keep only a scrambled fingerprint as proof\./i,
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/tombstone/i)).toBeNull();
+    expect(screen.queryByText(/salted hash/i)).toBeNull();
+    expect(screen.queryByText(/nanostore/i)).toBeNull();
+    expect(screen.queryByText(/ClickHouse/i)).toBeNull();
   });
 
   it('shows an error banner with Retry when listing requests fails', () => {

@@ -4,7 +4,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { Blocks, History, Stamp, Workflow } from 'lucide-react';
+import { Blocks, BookOpen, History, Stamp, Workflow } from 'lucide-react';
 import type { NavReadouts } from './use-nav-readouts';
 import {
   bucketHourly12,
@@ -29,9 +29,11 @@ const mock = vi.hoisted(() => ({
     melod: false,
   } as Record<string, boolean>,
   automationItems: [] as Array<{ name: string; href: string; icon: unknown }>,
+  soarEnabled: true,
   pendingApprovals: null as string | null,
   huntsCounts: {} as Record<string, string>,
   readouts: {} as NavReadouts,
+  navReadoutCalls: [] as Array<{ automationEnabled: boolean }>,
   resolvedTheme: 'catppuccin-mocha',
   setTheme: vi.fn(),
   isDemoUser: false,
@@ -56,6 +58,9 @@ vi.mock('@/contexts/AuthContext', () => ({
 }));
 
 vi.mock('@/hooks/use-api', () => ({ useOnboardingProgress: () => ({ data: null }) }));
+vi.mock('@/hooks/use-air-gap', () => ({
+  useDeploymentFlags: () => ({ airGap: false, managed: false, aiGateway: false, storageEngine: 'nanostore' }),
+}));
 vi.mock('@/hooks/use-capabilities', () => ({
   useCapabilities: () => ({
     edition: 'enterprise',
@@ -72,6 +77,8 @@ vi.mock('@/enterprise/pages/Automation/automation-nav', () => ({
   useAutomationNav: () => ({
     items: mock.automationItems,
     pendingApprovals: mock.pendingApprovals,
+    soarEnabled: mock.soarEnabled,
+    soarLoading: false,
   }),
 }));
 vi.mock('@/enterprise/hooks/use-hunts-nav-counts', () => ({
@@ -81,7 +88,10 @@ vi.mock('./use-nav-readouts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./use-nav-readouts')>();
   return {
     ...actual,
-    useNavReadouts: () => mock.readouts,
+    useNavReadouts: (opts: { automationEnabled: boolean }) => {
+      mock.navReadoutCalls.push({ automationEnabled: opts.automationEnabled });
+      return mock.readouts;
+    },
   };
 });
 vi.mock('@/enterprise/pages/Automation/ApprovalsBell', () => ({ ApprovalsBell: Nothing }));
@@ -97,7 +107,10 @@ vi.mock('@/components/BackupStatusBanner', () => ({ BackupStatusBanner: Nothing 
 vi.mock('@/components/DiskSpaceBanner', () => ({ DiskSpaceBanner: Nothing }));
 vi.mock('@/components/CapacityWarningBanner', () => ({ CapacityWarningBanner: Nothing }));
 vi.mock('@/components/enclave/EnclaveContextBanner', () => ({ EnclaveContextBanner: Nothing }));
-vi.mock('@/components/layout/AppBreadcrumbs', () => ({ AppBreadcrumbs: Nothing, useCurrentPageTitle: () => 'Search' }));
+vi.mock('@/components/layout/AppBreadcrumbs', () => ({
+  AppBreadcrumbs: () => <span data-testid="mock-breadcrumbs">Home /</span>,
+  useCurrentPageTitle: () => 'Search',
+}));
 vi.mock('@/components/layout/settings/SettingsLayout', () => ({ SettingsLayout: Nothing }));
 vi.mock('@/components/shared/CommandPalette', () => ({ CommandPalette: Nothing }));
 vi.mock('./StatusBar', () => ({ StatusBar: Nothing }));
@@ -140,12 +153,15 @@ beforeEach(() => {
   mock.automationItems = [
     { name: 'Runs', href: '/automation/runs', icon: History },
     { name: 'Flows', href: '/automation/flows', icon: Workflow },
+    { name: 'Playbooks', href: '/playbooks', icon: BookOpen },
     { name: 'Approvals', href: '/automation/approvals', icon: Stamp },
     { name: 'Capabilities', href: '/automation/capabilities', icon: Blocks },
   ];
+  mock.soarEnabled = true;
   mock.pendingApprovals = null;
   mock.huntsCounts = {};
   mock.readouts = {};
+  mock.navReadoutCalls = [];
   mock.resolvedTheme = 'catppuccin-mocha';
   mock.setTheme.mockReset();
   mock.isDemoUser = false;
@@ -191,7 +207,6 @@ describe('Left nav redesign structure, interactions, and readouts', () => {
     expect(within(screen.getByTestId('nav-cases-items')).getAllByRole('link').map((l) => l.textContent)).toEqual([
       'Investigate',
       'Case search',
-      'Playbooks',
     ]);
 
     fireEvent.click(within(nav).getByRole('button', { name: 'Automation (beta)' }));
@@ -200,6 +215,7 @@ describe('Left nav redesign structure, interactions, and readouts', () => {
     expect(within(screen.getByTestId('nav-automation-items')).getAllByRole('link').map((l) => l.textContent)).toEqual([
       'Runs',
       'Flows',
+      'Playbooks',
       'Approvals',
       'Capabilities',
     ]);
@@ -220,6 +236,7 @@ describe('Left nav redesign structure, interactions, and readouts', () => {
     expect(within(screen.getByTestId('nav-ingestion-items')).getAllByRole('link').map((l) => l.textContent)).toEqual([
       'Log Sources',
       'Pipelines',
+      'Migration',
       'Repositories',
     ]);
   });
@@ -357,6 +374,15 @@ describe('Left nav redesign structure, interactions, and readouts', () => {
     // Collapsed rail shows indicator dots (Alerts chip + Rules yellow count)
     expect(rail.querySelectorAll('.nano-nav-dot').length).toBeGreaterThanOrEqual(2);
   });
+
+  test('TopBar renders AppBreadcrumbs before the current page title (UI-031)', () => {
+    renderShell('/search');
+    const header = screen.getByTestId('topbar-breadcrumb');
+    const crumbs = within(header).getByTestId('mock-breadcrumbs');
+    const title = within(header).getByText('Search');
+    expect(title.getAttribute('aria-current')).toBe('page');
+    expect(crumbs.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
 });
 
 describe('use-nav-readouts pure helpers', () => {
@@ -425,5 +451,34 @@ describe('use-nav-readouts pure helpers', () => {
     expect(tailwindPos).toBeGreaterThanOrEqual(0);
     expect(leftNavPos).toBeGreaterThan(tailwindPos);
     expect(appLayoutSrc).not.toContain("import './left-nav.css'");
+  });
+
+  test.each(['/playbooks', '/playbooks/new', '/playbooks/repositories', '/automation/playbooks'])(
+    'route %s opens and highlights Automation → Playbooks instead of Cases',
+    (path) => {
+      renderShell(path);
+      // Automation group is auto-opened and Playbooks link carries aria-current="page".
+      const autoItems = screen.getByTestId('nav-automation-items');
+      const pbLink = within(autoItems).getByRole('link', { name: 'Playbooks' });
+      expect(pbLink.getAttribute('aria-current')).toBe('page');
+      // Cases group is closed and does not own Playbooks.
+      expect(screen.queryByTestId('nav-cases-items')).toBeNull();
+    },
+  );
+
+  test('collapsed Automation flyout uses isAutomationItemActive so /automation/playbooks lights Playbooks', () => {
+    localStorage.setItem('nanosiem-sidebar-collapsed', 'true');
+    renderShell('/automation/playbooks');
+    const trigger = screen.getByTestId('nav-automation').firstElementChild as HTMLElement;
+    fireEvent.mouseEnter(trigger);
+    const pbItem = screen.getByRole('menuitem', { name: 'Playbooks' });
+    expect(pbItem.getAttribute('aria-current')).toBe('page');
+  });
+
+  test('passes automationNav.soarEnabled (not automationItems.length > 0) to useNavReadouts', () => {
+    mock.automationItems = [{ name: 'Playbooks', href: '/playbooks', icon: BookOpen }];
+    mock.soarEnabled = false;
+    renderShell('/playbooks');
+    expect(mock.navReadoutCalls.at(-1)?.automationEnabled).toBe(false);
   });
 });

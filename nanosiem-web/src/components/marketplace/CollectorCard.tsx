@@ -155,7 +155,7 @@ export function CollectorCard({ spec, feeds, feedStatus, permissions }: Collecto
         <div className={sectionLabel}>Feeds · {feeds.length}</div>
         <div className="rounded border border-border">{feeds.map(feed => <FeedRow key={feed.id} feed={feed}
           onAdopt={canToggle && !adopt.isPending ? () => setAdoptTarget(feed) : undefined} />)}</div>
-        <p className="font-mono text-[10.5px] text-muted-foreground">{collectorDeliveryLabel({ slug: spec.name, name: spec.display_name })} → <Term id="hec">HEC</Term> → nanostore</p>
+        <p className="font-mono text-[10.5px] text-muted-foreground">{collectorDeliveryLabel({ slug: spec.name, name: spec.display_name })} → <Term id="hec">HEC</Term> → nano/spool</p>
         <p className={helpCls}>Stream resets and run history live on <Link to={PULL_FEEDS_PATH} className={textAction}><Term nested id="pull-feed">Pull feeds</Term></Link>.</p>
         {(feedStatus.isError || actionError) && <p role="alert" className="text-[11px] text-destructive">{actionError ?? 'Could not load feed status'}</p>}
         {failure?.fix && <Button asChild size="sm" variant="outline" className="h-7 text-[11.5px]"><Link to={pullFixSetupPath(failure.fix.feedId, failure.fix.kind)}>Fix setup</Link></Button>}

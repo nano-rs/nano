@@ -1272,6 +1272,7 @@ mod tests {
             name: "automation".to_string(),
             permissions: vec![],
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         });
 
         let err = require_session_auth(&api_key_ctx)
@@ -1315,6 +1316,7 @@ mod tests {
             name: "admin-tooling".to_string(),
             permissions: vec![ADMIN_RESET_MFA_PERMISSION.to_string()],
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         });
         assert!(holder.claims.has_permission(ADMIN_RESET_MFA_PERMISSION));
 
@@ -1323,6 +1325,7 @@ mod tests {
             name: "read-only".to_string(),
             permissions: vec![permissions::USERS_VIEW.to_string()],
             user_id: Some(Uuid::now_v7()),
+            agent_lane: false,
         });
         assert!(!viewer.claims.has_permission(ADMIN_RESET_MFA_PERMISSION));
     }

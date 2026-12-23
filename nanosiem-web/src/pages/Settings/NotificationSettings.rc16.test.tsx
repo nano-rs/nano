@@ -96,4 +96,12 @@ describe('NotificationSettings (P1/P2)', () => {
     expect(alert.textContent).toContain('Delivery log query failed');
     expect(screen.getByRole('button', { name: /Retry/i })).toBeTruthy();
   });
+
+  it('renders only one Add channel button when the channel list is empty (UI-024)', async () => {
+    mocks.listWebhooks.mockResolvedValueOnce([]);
+    render(<NotificationSettings />);
+    await screen.findByText('No notification channels');
+    expect(screen.getAllByRole('button', { name: /Add channel/i })).toHaveLength(1);
+    expect(screen.getAllByTestId('add-channel')).toHaveLength(1);
+  });
 });

@@ -223,7 +223,7 @@ export function PrevalenceSettings() {
 
       <SettingsGroup
         title="Tracking scope"
-        description="Turning off a category disables prevalence lookups and rarity discovery for that artifact type. On nanostore (nano-spool), process basenames and parent→child process pairs are tracked automatically alongside hashes, domains/eTLD+1, and public destination, source, and web client IPs."
+        description="Turning off a category disables prevalence lookups and rarity discovery for that artifact type. On nano/spool, process basenames and parent→child process pairs are tracked automatically alongside hashes, domains/eTLD+1, and public destination, source, and web client IPs."
       >
         <div className="flex flex-col">
           {TRACKING_OPTIONS.map(({ key, icon: Icon, color, label, hint }) => {
@@ -258,7 +258,7 @@ export function PrevalenceSettings() {
               snapshots; ClickHouse deployments use fixed schema TTLs. */}
           <SettingsRow
             label="Baseline window"
-            hint="Rolling retention window for prevalence host counts, managed by the storage engine (30 days on nanostore)."
+            hint="Rolling retention window for prevalence host counts, managed by the storage engine (30 days on nano/spool)."
             hintId={retentionDescId}
           >
             <span
@@ -275,7 +275,7 @@ export function PrevalenceSettings() {
             hint={
               <>
                 How long a ClickHouse lookup answer is reused (<Term id="cache-ttl">TTL</Term>). 0 turns the cache off.
-                nanostore serves lookups directly from in-memory snapshots. (0–3600 s)
+                nano/spool serves lookups directly from in-memory snapshots. (0–3600 s)
               </>
             }
             hintId={cacheDescId}

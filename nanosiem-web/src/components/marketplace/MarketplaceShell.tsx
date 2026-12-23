@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
 import { AlertTriangle, Bot, Check, ChevronDown, Cloud, Database, Package, Plug, RefreshCw, Search as SearchIcon, Shield, Star, Users, X as XIcon, Box, FileDown } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -70,13 +69,30 @@ export const SECTIONS: SectionDef[] = [
 
 export const SECTIONED_SLUGS = new Set(SECTIONS.flatMap(s => s.slugs));
 
-/** Where connectivity-required items + the hero CTA route to side-load bundles. */
-export const AIRGAP_IMPORT_ROUTE = '/settings/airgap-import';
+/**
+ * Open the Platform feeds "Import file" picker already mounted on Marketplace
+ * (UI-009), keeping air-gap imports on a single direct control without looping
+ * through a redirect stub.
+ */
+export function openPlatformFeedsImport(): boolean {
+  const importBtn = document.querySelector<HTMLButtonElement>('[data-testid="platform-feeds-import"]');
+  if (importBtn && !importBtn.disabled) {
+    importBtn.click();
+    return true;
+  }
+  const card = document.querySelector<HTMLElement>('[data-testid="platform-feeds-card"]');
+  if (card) {
+    card.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    return true;
+  }
+  return false;
+}
 
 interface MarketplacePageShellProps<Filter extends string> {
   totalCount: number;
   repos: EnrichmentMarketplaceRepo[];
   airGap: boolean;
+  onImportBundle?: () => void;
   headerActions?: React.ReactNode;
   statsStrip: React.ReactNode;
   coverage?: React.ReactNode;
@@ -94,7 +110,7 @@ interface MarketplacePageShellProps<Filter extends string> {
 }
 
 export function MarketplacePageShell<Filter extends string>({
-  totalCount, repos, airGap, headerActions, statsStrip, coverage, chips,
+  totalCount, repos, airGap, onImportBundle, headerActions, statsStrip, coverage, chips,
   categoryFilter, setCategoryFilter, searchQuery, setSearchQuery, installedOnly,
   toggleInstalledOnly, toggleLabel = 'installed only', sourcesMenu, children, overlays,
 }: MarketplacePageShellProps<Filter>) {
@@ -134,10 +150,10 @@ export function MarketplacePageShell<Filter extends string>({
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/80">
             <Package className="h-[11px] w-[11px]" />
-            Marketplace · SIEM
+            SIEM
           </div>
           <h1 className="mt-1 text-[20px] font-semibold tracking-[-0.015em] text-foreground">
-            <Term id="integration">Integrations</Term>
+            Marketplace
           </h1>
           <p className="mt-0.5 text-[12px] text-muted-foreground">
             <span className="tabular-nums text-foreground">{totalCount}</span> integrations from{' '}
@@ -154,13 +170,16 @@ export function MarketplacePageShell<Filter extends string>({
         <span className="flex-1" />
         <div className="flex items-center gap-2">
           {/* Air-gap: threat-intel/data comes in via signed bundles, so make
-              import a first-class, prominent CTA. */}
+              import a single direct CTA that opens Platform feeds Import file (UI-009). */}
           {airGap && (
-            <Link to={AIRGAP_IMPORT_ROUTE}>
-              <Button size="sm" className="h-8 rounded-md text-[12px]">
-                <FileDown className="w-3.5 h-3.5" /> Import enrichment bundle
-              </Button>
-            </Link>
+            <Button
+              size="sm"
+              className="h-8 rounded-md text-[12px]"
+              onClick={() => (onImportBundle ? onImportBundle() : openPlatformFeedsImport())}
+              data-testid="marketplace-airgap-import"
+            >
+              <FileDown className="w-3.5 h-3.5" /> Import feed bundle
+            </Button>
           )}
           {headerActions}
         </div>
@@ -177,21 +196,17 @@ export function MarketplacePageShell<Filter extends string>({
       {coverage}
 
       {/* Repository controls are hidden in air-gap mode (GitHub-backed,
-          egress-only). A side-load banner keeps that surface honest. */}
+          egress-only). A side-load banner keeps that surface honest without
+          repeating the header import button (UI-009). */}
       {airGap && (
         <div className="mt-4 bg-card border border-border/60 rounded-lg px-4 py-3 flex items-center gap-3 shadow-none">
           <FileDown className="w-[14px] h-[14px] text-primary shrink-0" />
           <div className="min-w-0 flex-1">
             <div className="text-[12.5px] text-foreground font-medium"><Term id="air-gapped">Air-gapped</Term> install</div>
             <div className="text-[11.5px] text-muted-foreground mt-0.5">
-              Repository sync is off. Import signed bundles instead.
+              Repository sync is off. Import signed <Term id="feed-bundle">feed bundles</Term> using Platform feeds or the import button above.
             </div>
           </div>
-          <Link to={AIRGAP_IMPORT_ROUTE} className="shrink-0">
-            <Button size="sm" className="h-7 rounded-md text-[11.5px]">
-              <FileDown className="w-3 h-3" /> Import bundle
-            </Button>
-          </Link>
         </div>
       )}
 

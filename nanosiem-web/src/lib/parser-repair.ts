@@ -56,18 +56,19 @@ function isRateLimitedError(err: unknown): boolean {
   return /too many requests|per-user limit|429/i.test(msg);
 }
 
-/** Run the parser on every sample, as the Tests pane shows it.
- *
- * Runs sequentially (1 sample at a time) so we never stampede the server's
- * 1-per-principal parser-test worker limit (`ADMISSION_WAIT = 2s` -> HTTP 429),
- * retrying once on a transient 429 from another tab.
- */
-export async function testParserVrl(
+function isBatchEndpointUnsupported(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null)?.status;
+  return status === 404 || status === 405;
+}
+
+const TEST_VRL_BATCH_CHUNK_SIZE = 20;
+
+async function testSamplesSequentially(
   vrl: string,
   samples: string[],
+  offset: number,
   options?: { ocsfAutoNormalize?: boolean },
 ): Promise<ParserSampleTest[]> {
-  if (!vrl.trim() || samples.length === 0) return [];
   const results: ParserSampleTest[] = [];
   for (let i = 0; i < samples.length; i++) {
     const sample = samples[i];
@@ -84,7 +85,7 @@ export async function testParserVrl(
         );
         const extracted = r.extracted_field_count ?? (r.output ? Object.keys(r.output).length : 0);
         results.push({
-          name: `sample ${i + 1}`,
+          name: `sample ${offset + i + 1}`,
           status: r.success ? 'pass' : 'fail',
           extracted,
           error: r.error,
@@ -102,11 +103,101 @@ export async function testParserVrl(
     }
     if (!done) {
       results.push({
-        name: `sample ${i + 1}`,
+        name: `sample ${offset + i + 1}`,
         status: 'fail',
         extracted: 0,
         error: lastErr instanceof Error ? lastErr.message : 'Test failed',
       });
+    }
+  }
+  return results;
+}
+
+/** Run the parser on every sample, as the Tests pane shows it.
+ *
+ * Uses single-compile batch execution (`POST /api/log-sources/test-vrl-batch`,
+ * chunked at 20 samples) whenever testing multiple samples so large VRL parsers
+ * compile once instead of once per sample. Falls back cleanly to sequential
+ * single-sample `testLogSourceVrl` on older servers (HTTP 404/405) or mocks
+ * without `testLogSourceVrlBatch`, retrying once on a transient HTTP 429.
+ */
+export async function testParserVrl(
+  vrl: string,
+  samples: string[],
+  options?: { ocsfAutoNormalize?: boolean },
+): Promise<ParserSampleTest[]> {
+  if (!vrl.trim() || samples.length === 0) return [];
+  if (samples.length === 1 || typeof api.testLogSourceVrlBatch !== 'function') {
+    return testSamplesSequentially(vrl, samples, 0, options);
+  }
+
+  const results: ParserSampleTest[] = [];
+  for (let offset = 0; offset < samples.length; offset += TEST_VRL_BATCH_CHUNK_SIZE) {
+    const chunk = samples.slice(offset, offset + TEST_VRL_BATCH_CHUNK_SIZE);
+    let lastErr: unknown = null;
+    let chunkResults: ParserSampleTest[] | null = null;
+    let unsupported = false;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const resp = await api.testLogSourceVrlBatch(
+          vrl,
+          chunk,
+          undefined,
+          options?.ocsfAutoNormalize,
+        );
+        const batchResults = Array.isArray(resp?.results) ? resp.results : [];
+        chunkResults = chunk.map((_, i) => {
+          const r = batchResults[i];
+          if (!r) {
+            return {
+              name: `sample ${offset + i + 1}`,
+              status: 'fail' as const,
+              extracted: 0,
+              error: 'Test failed',
+            };
+          }
+          const extracted = r.extracted_field_count ?? (r.output ? Object.keys(r.output).length : 0);
+          return {
+            name: `sample ${offset + i + 1}`,
+            status: r.success ? ('pass' as const) : ('fail' as const),
+            extracted,
+            error: r.error,
+          };
+        });
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (isBatchEndpointUnsupported(err)) {
+          unsupported = true;
+          break;
+        }
+        if (attempt === 0 && isRateLimitedError(err)) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (unsupported) {
+      const fallback = await testSamplesSequentially(vrl, samples.slice(offset), offset, options);
+      results.push(...fallback);
+      break;
+    }
+
+    if (chunkResults) {
+      results.push(...chunkResults);
+    } else {
+      const errorMsg = lastErr instanceof Error ? lastErr.message : 'Test failed';
+      for (let i = 0; i < chunk.length; i++) {
+        results.push({
+          name: `sample ${offset + i + 1}`,
+          status: 'fail',
+          extracted: 0,
+          error: errorMsg,
+        });
+      }
     }
   }
   return results;

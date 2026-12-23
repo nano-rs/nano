@@ -69,24 +69,29 @@ afterEach(() => {
   cleanup();
 });
 
-describe('SettingsStatusBar (P1)', () => {
-  it('reads overall_status and hides "changes replicated" when unhealthy or degraded', () => {
+describe('SettingsStatusBar (P1 / UI-013)', () => {
+  it('reports overall platform health linked to /platform/health without fake audit-log or replication claims', () => {
     mocks.health = { overall_status: 'unhealthy', status: 'healthy' };
     wrap(<SettingsStatusBar />);
-    expect(screen.getByText(/platform unhealthy/i)).toBeTruthy();
+    const unhealthyLink = screen.getByRole('link', { name: /platform unhealthy/i });
+    expect(unhealthyLink.getAttribute('href')).toBe('/platform/health');
     expect(screen.queryByText(/changes replicated/i)).toBeNull();
 
     cleanup();
     mocks.health = { overall_status: 'degraded', status: 'healthy' };
     wrap(<SettingsStatusBar />);
-    expect(screen.getByText(/audit log degraded/i)).toBeTruthy();
+    const warnLink = screen.getByRole('link', { name: /platform warning/i });
+    expect(warnLink.getAttribute('href')).toBe('/platform/health');
+    expect(screen.queryByText(/audit log degraded/i)).toBeNull();
     expect(screen.queryByText(/changes replicated/i)).toBeNull();
 
     cleanup();
     mocks.health = { overall_status: 'healthy', status: 'unhealthy' };
     wrap(<SettingsStatusBar />);
-    expect(screen.getByText(/audit log healthy/i)).toBeTruthy();
-    expect(screen.getByText(/changes replicated/i)).toBeTruthy();
+    const healthyLink = screen.getByRole('link', { name: /platform healthy/i });
+    expect(healthyLink.getAttribute('href')).toBe('/platform/health');
+    expect(screen.queryByText(/audit log healthy/i)).toBeNull();
+    expect(screen.queryByText(/changes replicated/i)).toBeNull();
   });
 });
 
@@ -112,12 +117,20 @@ describe('sections.ts RBAC & copy alignment (P1)', () => {
     expect(isSectionChildVisible(sessionsChild, ctx(new Set(['sessions:admin'])))).toBe(true);
   });
 
-  it('aligns AI Models and Monitoring child permissions and Source Scopes OCSF description', () => {
+  it('aligns AI Providers/Models permissions, drops Monitoring/Postgres/Airgap sidebar entries, and uses nano/spool copy', () => {
     const ai = SETTINGS_SECTIONS.find((s) => s.id === 'ai')!;
+    const providers = ai.children!.find((c) => c.id === 'ai-providers')!;
     const models = ai.children!.find((c) => c.id === 'ai-models')!;
-    const monitoring = ai.children!.find((c) => c.id === 'ai-monitoring')!;
+    expect(providers.permissions).toEqual(['settings:ai_providers', 'settings:system']);
     expect(models.permissions).toEqual(['settings:agent_models', 'settings:ai']);
-    expect(monitoring.permissions).toBe('settings:system');
+    expect(ai.children!.find((c) => c.id === 'ai-monitoring')).toBeUndefined();
+
+    const storage = SETTINGS_SECTIONS.find((s) => s.id === 'storage')!;
+    expect(storage.label).toBe('Storage & Retention');
+    expect(storage.href).toBe('/settings/storage');
+    expect(storage.children).toBeUndefined();
+
+    expect(SETTINGS_SECTIONS.find((s) => s.id === 'airgap-import')).toBeUndefined();
 
     const sourceScopes = SETTINGS_SECTIONS.find((s) => s.id === 'source-scopes')!;
     expect(sourceScopes.desc).toContain('metadata.log_source');
@@ -131,13 +144,16 @@ describe('SettingsLanding, SettingsRail, SettingsTopbar & RecentChangesDrawer (P
     mocks.recentAudit = { data: { logs: [] }, loading: false, error: { message: 'Audit service unreachable' } };
 
     wrap(<SettingsLanding />);
-    // Misleading ⌘K badge removed.
+    // Misleading ⌘K badge and hard-coded all-clear attention box removed (UI-003).
     expect(screen.queryByText('⌘K')).toBeNull();
+    expect(screen.queryByText(/Nothing needs attention right now/i)).toBeNull();
     // Recent changes failure renders visible alert instead of silent empty state.
     expect(screen.getByRole('alert').textContent).toContain('Audit service unreachable');
 
-    // LandingSearch must NOT leak unauthorized Sessions child to a users:view-only user.
+    // LandingSearch uses rounded-md (not rounded-xl, UI-033) and must NOT leak unauthorized Sessions child.
     const searchInput = screen.getByPlaceholderText(/Search all settings/i);
+    expect(searchInput.closest('.rounded-xl')).toBeNull();
+    expect(searchInput.closest('.rounded-md')).toBeTruthy();
     fireEvent.focus(searchInput);
     fireEvent.change(searchInput, { target: { value: 'Sessions' } });
     expect(screen.queryByText('Access Control › Sessions')).toBeNull();
@@ -189,5 +205,88 @@ describe('SettingsLanding, SettingsRail, SettingsTopbar & RecentChangesDrawer (P
     wrap(<RecentChangesDrawer open onClose={() => undefined} />);
     expect(screen.getByText(/Slack SOC/)).toBeTruthy();
     expect(screen.getByText(/AbuseIPDB/)).toBeTruthy();
+  });
+
+  it('hides duplicate sidebar search and header Recent changes on /settings landing, routes ⌘K to landing search, and keeps both on sub-pages (UI-022)', () => {
+    mocks.recentAudit = { data: { logs: [{ id: 'c1', timestamp: new Date().toISOString(), action: 'rule_created', success: true }] }, loading: false, error: null };
+
+    wrap(
+      <>
+        <SettingsRail onBackToApp={() => undefined} />
+        <SettingsTopbar
+          onOpenAudit={() => undefined}
+          auditOpen={false}
+          pivt={{ open: false, unread: 0, toggle: () => undefined } as never}
+        />
+        <SettingsLanding />
+      </>,
+      ['/settings'],
+    );
+
+    // On /settings landing: sidebar search & topbar Recent changes trigger are hidden.
+    expect(screen.queryByPlaceholderText('Search settings…')).toBeNull();
+    expect(screen.queryByTitle('Recent configuration changes')).toBeNull();
+
+    // ⌘K focuses the landing page search input.
+    const landingSearch = screen.getByPlaceholderText(/Search all settings/i);
+    expect(document.activeElement).not.toBe(landingSearch);
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(document.activeElement).toBe(landingSearch);
+
+    // On settings sub-pages: both sidebar search and topbar Recent changes trigger remain intact.
+    cleanup();
+    wrap(
+      <>
+        <SettingsRail onBackToApp={() => undefined} />
+        <SettingsTopbar
+          onOpenAudit={() => undefined}
+          auditOpen={false}
+          pivt={{ open: false, unread: 0, toggle: () => undefined } as never}
+        />
+      </>,
+      ['/settings/storage'],
+    );
+    const railSearch = screen.getByPlaceholderText('Search settings…');
+    expect(railSearch).toBeTruthy();
+    expect(screen.getByTitle('Recent configuration changes')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(document.activeElement).toBe(railSearch);
+  });
+
+  it('renders grouped blocked-request summary cleanly in SettingsLanding and RecentChangesDrawer (UI-021)', () => {
+    mocks.recentAudit = {
+      data: {
+        logs: [
+          {
+            id: 'summary:auth_denied',
+            timestamp: new Date().toISOString(),
+            action: 'auth_denied',
+            resource_type: 'audit_log',
+            resource_name: '46 blocked requests',
+            message: '46 blocked requests',
+            success: false,
+          },
+          {
+            id: 'c1',
+            timestamp: new Date().toISOString(),
+            action: 'webhook_updated',
+            resource_type: 'webhook',
+            resource_name: 'PagerDuty',
+            success: true,
+          },
+        ],
+      },
+      loading: false,
+      error: null,
+    };
+
+    wrap(<SettingsLanding />, ['/settings']);
+    expect(screen.getByTestId('recent-changes-blocked-summary').textContent).toContain('46 blocked requests');
+    expect(screen.getByText('PagerDuty')).toBeTruthy();
+
+    cleanup();
+    wrap(<RecentChangesDrawer open onClose={() => undefined} />, ['/settings/storage']);
+    expect(screen.getByTestId('drawer-blocked-summary').textContent).toContain('46 blocked requests');
+    expect(screen.getByText(/PagerDuty/)).toBeTruthy();
   });
 });

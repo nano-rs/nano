@@ -935,6 +935,18 @@ export function formatForgeProviderSummary(status: Pick<
   const backend = status.active_backend?.trim() || 'deterministic';
   const lower = backend.toLowerCase();
 
+  if (
+    provider?.toLowerCase() === 'nano_included' ||
+    model?.toLowerCase().startsWith('nano_included') ||
+    lower.includes('nano_included')
+  ) {
+    return {
+      modeLabel: 'Included pivt (AI)',
+      detail: 'Search & etch',
+      isOffline: false,
+    };
+  }
+
   if (status.via_melod) {
     const target = [provider, model].filter(Boolean).join(' / ') || backend;
     return {

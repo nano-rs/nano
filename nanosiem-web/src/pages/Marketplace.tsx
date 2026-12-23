@@ -103,11 +103,38 @@ export function Marketplace() {
   // Pull collectors (connector specs) also dedupe their catalog collector twins.
   const collectors = useConnectorCollectors({ pollFeeds: !['platform', 'custom', 'agent'].includes(params.get('category') ?? '') });
   const connectorNames = useMemo(() => new Set(collectors.rows.map(row => row.spec.name)), [collectors.rows]);
+  // Threat-intel lookup providers (enterprise): when enabled, ThreatIntelProvidersSection
+  // owns those official agent lookup cards (rate limits, usage, credentials).
+  const threatIntelEnabled = useThreatIntelEnabled();
+  const threatIntel = capabilities.threatIntel && threatIntelEnabled;
+  const threatIntelProvidersQuery = useThreatIntelProviders();
+  const threatIntelProviders = useMemo(
+    () => (threatIntel ? threatIntelProvidersQuery.data?.providers ?? [] : []) as Array<{ provider?: string; name?: string; installed?: boolean; enabled?: boolean }>,
+    [threatIntel, threatIntelProvidersQuery.data],
+  );
+  const threatIntelCount = threatIntelProviders.length;
+  const threatIntelSlugs = useMemo(
+    () => new Set(threatIntelProviders.map(p => (typeof p?.provider === 'string' ? p.provider.toLowerCase() : '')).filter(Boolean)),
+    [threatIntelProviders],
+  );
   // NAN-4948: nano's signed platform feed bundle (shared query with the panel).
   // Unavailable (no bundle support, or an error) leaves the cards untouched.
   const feedBundle = useQuery({ queryKey: PLATFORM_FEEDS_QUERY_KEY, queryFn: () => api.getPlatformFeeds(), enabled: hasPermission('enrichments:view'), staleTime: 60_000, retry: false, refetchOnWindowFocus: false });
-  const items = useMemo(() => applyFeedBundle(buildInventory(catalog.data?.entries ?? [], canListCustom ? customs.data ?? [] : [], repos, capabilities, edition, connectorNames), feedBundle.data),
+  const rawItems = useMemo(() => applyFeedBundle(buildInventory(catalog.data?.entries ?? [], canListCustom ? customs.data ?? [] : [], repos, capabilities, edition, connectorNames), feedBundle.data),
     [catalog.data, customs.data, canListCustom, repos, capabilities, edition, connectorNames, feedBundle.data]);
+  // UI-001: drop catalog agent cards whose slug is already owned by a threat-intel
+  // lookup provider, keeping older non-lookup (e.g. sandboxed) installs and
+  // bundle-provided data feeds intact. When threat-intel capability is off,
+  // every catalog card stays.
+  const items = useMemo(() => {
+    if (!threatIntel || threatIntelSlugs.size === 0) return rawItems;
+    return rawItems.filter(item => {
+      if (item.source !== 'catalog' || !item.entry) return true;
+      if (item.category !== 'agent' || item.provided_by_bundle) return true;
+      if (!threatIntelSlugs.has(item.entry.slug.toLowerCase())) return true;
+      return item.installed && item.entry.execution_backend !== 'lookup';
+    });
+  }, [rawItems, threatIntel, threatIntelSlugs]);
   const refreshInventory = () => {
     void client.invalidateQueries({ queryKey: catalogKey });
     void client.invalidateQueries({ queryKey: ['custom-enrichments', user?.id] });
@@ -231,9 +258,14 @@ export function Marketplace() {
     && (!installedOnly || cloudPull.sources.length > 0) && cloudPullMatches(searchQuery);
   const cloudPullCard = showCloudPull ? <CloudPullCard key="cloud-pull" sources={cloudPull.sources} /> : null;
   const pullCount = collectors.rows.length + (cloudPull.available ? 1 : 0);
-  const threatIntelEnabled = useThreatIntelEnabled();
-  const threatIntel = capabilities.threatIntel && threatIntelEnabled;
-  const threatIntelCount = useThreatIntelProviders().data?.providers.length ?? 0;
+  const visibleThreatIntelCount = (categoryFilter === 'all' || categoryFilter === 'agent')
+    ? threatIntelProviders.filter(p => {
+        if (installedOnly && !p.installed) return false;
+        const name = (p.name ?? '').toLowerCase();
+        const provider = (p.provider ?? '').toLowerCase();
+        return !q || name.includes(q) || provider.includes(q) || 'threat intel'.includes(q);
+      }).length
+    : 0;
   const threatIntelSection = threatIntel && (categoryFilter === 'all' || categoryFilter === 'agent')
     ? <ThreatIntelProvidersSection searchQuery={searchQuery} installedOnly={installedOnly} /> : null;
 
@@ -340,12 +372,13 @@ export function Marketplace() {
   const platformCount = items.filter(item => item.kind === 'platform').length;
   const customCount = items.filter(item => item.kind === 'custom').length;
   const agentCount = items.filter(item => item.category === 'agent').length + (threatIntel ? threatIntelCount : 0);
+  const allCount = items.length + pullCount + (threatIntel ? threatIntelCount : 0);
   // Live pull: enabled connector feeds plus enabled cloud pull source configurations.
   const installedPullCount = collectors.rows.reduce((n, row) => n + row.feeds.filter(feed => feed.enabled).length, 0) + cloudPull.sources.filter(source => source.enabled).length;
   const cards = (list: InventoryItem[]) => list.map(item => <InventoryCard key={item.id} item={item} airGap={airGap} onOpen={() => select(item.id)} />);
   const collectorCards = (list: CollectorRow[]) => list.map(row => <CollectorCard key={row.spec.name} {...row} feedStatus={collectors.feedStatus}
     permissions={collectors.permissionsFor(row.spec)} />);
-  const visibleCount = filtered.length + filteredCollectors.length + (showCloudPull ? 1 : 0);
+  const visibleCount = filtered.length + filteredCollectors.length + (showCloudPull ? 1 : 0) + visibleThreatIntelCount;
   const inventoryPending = catalog.isPending || (canListCustom && customs.isPending);
   // NAN-3761: a failed load is never rendered as "No integrations matched".
   const loadFailures = [...(catalog.isError ? ['the marketplace catalog'] : []), ...(collectors.isError ? ['pull collectors'] : [])];
@@ -369,15 +402,15 @@ export function Marketplace() {
   } : {};
 
   return <MarketplacePageShell
-    totalCount={items.length + collectors.rows.length + (cloudPull.available ? 1 : 0)} repos={repos} airGap={airGap}
+    totalCount={allCount} repos={repos} airGap={airGap}
     headerActions={canOpenCreate && <Button size="sm" variant={airGap ? 'outline' : 'default'} className="h-8 rounded-md text-[12px]" onClick={() => openAuthor('new')}>
       <Plus className="w-3.5 h-3.5" /> Create / Connect
     </Button>}
-    statsStrip={<StatsStrip stats={{ total_entries: items.length, installed_count: 0, data_count: 0, agent_count: 0, identity_count: 0, collector_count: 0 }} tiles={[
-      { label: 'Enabled', value: items.filter(item => item.enabled).length },
+    statsStrip={<StatsStrip stats={{ total_entries: allCount, installed_count: 0, data_count: 0, agent_count: 0, identity_count: 0, collector_count: 0 }} tiles={[
+      { label: 'Enabled', value: items.filter(item => item.enabled).length + threatIntelProviders.filter(p => p.installed && p.enabled).length },
       { label: 'Platform', value: platformCount },
       { label: 'Custom', value: customCount },
-      { label: 'Pull feeds', value: installedPullCount },
+      { label: 'Pull feeds on', value: installedPullCount },
     ]} />}
     coverage={<>
       {/* NAN-4948: nano's signed platform feed bundle (IPinfo Lite, ThreatFox, Tor): installed feeds, freshness, check now / air-gap import. */}
@@ -394,7 +427,7 @@ export function Marketplace() {
     </div>}
     </>}
     chips={[
-      { id: 'all' as const, label: 'All', icon: Box, count: items.length + pullCount + (threatIntel ? threatIntelCount : 0) },
+      { id: 'all' as const, label: 'All', icon: Box, count: allCount },
       { id: 'platform' as const, label: 'Platform', icon: Cloud, count: platformCount },
       { id: 'custom' as const, label: 'Custom', icon: Users, count: customCount },
       ...(pullCount ? [{ id: 'pull' as const, label: 'Pull', icon: ArrowDownToLine, count: pullCount }] : []),
@@ -436,7 +469,7 @@ export function Marketplace() {
     {mutation.isError && <p role="alert" className="mt-4 text-[12px] text-destructive">{mutation.error.message} Reloaded current provider state.</p>}
     {unavailable && <p className="mt-4 text-[12px] text-muted-foreground">That integration isn't available on this deployment.</p>}
     {collectors.isError && visibleCount > 0 && <p role="alert" className="mt-4 text-[12px] text-destructive">Could not load pull collectors. <button className="underline" onClick={collectors.refetch}>Retry</button></p>}
-    {categoryFilter === 'agent' && filtered.length === 0 && threatIntelSection ? (
+    {categoryFilter === 'agent' && filtered.length === 0 && threatIntelSection && visibleThreatIntelCount > 0 ? (
       <div className="mt-5">{threatIntelSection}</div>
     ) : inventoryPending && categoryFilter !== 'pull' ? (
       <div className="mt-8 flex items-center justify-center py-12"><LoadingIcon className="w-6 h-6 text-muted-foreground" /></div>
@@ -455,8 +488,10 @@ export function Marketplace() {
       </div>
     ) : (
       <>
-        <div className="mt-5 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">{cards(filtered)}{collectorCards(filteredCollectors)}{cloudPullCard}</div>
-        {threatIntelSection && <div className="mt-6">{threatIntelSection}</div>}
+        {(filtered.length > 0 || filteredCollectors.length > 0 || cloudPullCard) && (
+          <div className="mt-5 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">{cards(filtered)}{collectorCards(filteredCollectors)}{cloudPullCard}</div>
+        )}
+        {threatIntelSection && <div className={filtered.length > 0 || filteredCollectors.length > 0 || cloudPullCard ? 'mt-6' : 'mt-5'}>{threatIntelSection}</div>}
       </>
     )}
   </MarketplacePageShell>;

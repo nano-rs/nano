@@ -5,12 +5,12 @@
   "description": "Sanitized real enterprise attack telemetry imported from splunk/attack_data (sourcetype=cisco:asa, Apache-2.0).",
   "expected_format": "syslog",
   "expected_class_uids": [
-    4001
+    6003
   ],
   "required_ocsf_fields": [
     "time",
-    "src_endpoint.ip",
-    "dst_endpoint.ip"
+    "actor.user.name",
+    "api.operation"
   ],
   "source_repo": "splunk/attack_data",
   "source_license": "Apache-2.0",

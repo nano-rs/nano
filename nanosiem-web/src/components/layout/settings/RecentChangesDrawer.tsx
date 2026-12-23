@@ -14,7 +14,11 @@ import { useRecentAuditChanges } from '@/hooks/use-api';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities, type Capabilities } from '@/hooks/use-capabilities';
 import { SHELL_READ_PERMISSIONS } from '@/lib/shell-permissions';
-import { auditActorLabel } from '@/lib/audit-feed';
+import {
+  AUTH_DENIED_AUDIT_HREF,
+  auditActorLabel,
+  isAuthDeniedSummaryEntry,
+} from '@/lib/audit-feed';
 import { formatUTC } from '@/lib/date-utils';
 import type { AuditLogEntry } from '@/lib/api/types';
 
@@ -46,6 +50,9 @@ interface AuditEntryTarget {
  * Access Denied.
  */
 function targetForEntry(entry: AuditLogEntry): AuditEntryTarget | null {
+  if (isAuthDeniedSummaryEntry(entry)) {
+    return { href: AUTH_DENIED_AUDIT_HREF, permissions: 'audit:view' };
+  }
   const rt = (entry.resource_type || '').toLowerCase();
   switch (rt) {
     case 'user': return { href: '/settings/access-control?tab=users', permissions: 'users:view' };
@@ -169,6 +176,7 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
             </div>
           )}
           {entries.map(ev => {
+            const isBlockedSummary = isAuthDeniedSummaryEntry(ev);
             const target = resolveClickableTarget(ev);
             const tone = toneFor(ev);
             const detail = ev.message
@@ -178,6 +186,7 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
                 key={ev.id}
                 disabled={!target}
                 onClick={() => { if (target) { navigate(target); onClose(); } }}
+                data-testid={isBlockedSummary ? 'drawer-blocked-summary' : undefined}
                 className={cn(
                   'w-full text-left px-3 py-2.5 border-b border-border transition-colors',
                   target ? 'hover:bg-foreground/[0.03] cursor-pointer' : 'cursor-default opacity-90',
@@ -197,19 +206,34 @@ export function RecentChangesDrawer({ open, onClose }: RecentChangesDrawerProps)
                   >
                     {relativeAge(ev.timestamp)}
                   </span>
-                  <span className="font-mono text-[10.5px] text-foreground/80 truncate">
-                    {ev.api_key_name || ev.api_key_id ? auditActorLabel(ev) : ev.user_name || (ev.user_id ? ev.user_id.replace(/^user_/, '').slice(0, 8) : 'system')}
-                  </span>
-                  <span className="text-[10.5px] text-muted-foreground shrink-0">
-                    {ev.action || ''}
-                  </span>
-                  {ev.resource_type && (
-                    <span className="ml-auto text-[10.5px] text-foreground uppercase tracking-wider shrink-0">
-                      {ev.resource_type.replace(/_/g, ' ')}
-                    </span>
+                  {isBlockedSummary ? (
+                    <>
+                      <span className="text-[11px] font-medium text-foreground truncate">
+                        {detail}
+                      </span>
+                      <span className="ml-auto text-[10.5px] text-muted-foreground uppercase tracking-wider shrink-0">
+                        Audit log
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="font-mono text-[10.5px] text-foreground/80 truncate">
+                        {ev.api_key_name || ev.api_key_id ? auditActorLabel(ev) : ev.user_name || (ev.user_id ? ev.user_id.replace(/^user_/, '').slice(0, 8) : 'system')}
+                      </span>
+                      <span className="text-[10.5px] text-muted-foreground shrink-0">
+                        {ev.action || ''}
+                      </span>
+                      {ev.resource_type && (
+                        <span className="ml-auto text-[10.5px] text-foreground uppercase tracking-wider shrink-0">
+                          {ev.resource_type.replace(/_/g, ' ')}
+                        </span>
+                      )}
+                    </>
                   )}
                 </div>
-                <div className="text-[11px] text-muted-foreground mt-1 leading-snug truncate">{detail}</div>
+                {!isBlockedSummary && (
+                  <div className="text-[11px] text-muted-foreground mt-1 leading-snug truncate">{detail}</div>
+                )}
               </button>
             );
           })}

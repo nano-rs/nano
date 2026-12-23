@@ -29,6 +29,9 @@ vi.mock('@/contexts/AuthContext', () => ({
   }),
 }));
 vi.mock('@/hooks/use-api', () => ({ useOnboardingProgress: () => ({ data: null }) }));
+vi.mock('@/hooks/use-air-gap', () => ({
+  useDeploymentFlags: () => ({ airGap: false, managed: false, aiGateway: false, storageEngine: 'nanostore' }),
+}));
 vi.mock('@/hooks/use-capabilities', () => ({
   useCapabilities: () => ({
     edition: 'enterprise',
@@ -42,7 +45,7 @@ vi.mock('@/enterprise/hooks/use-pivt-state', () => ({
 }));
 vi.mock('@/enterprise/pages/Automation/automation-nav', () => ({
   AUTOMATION_SECTION_ICON: Workflow,
-  useAutomationNav: () => ({ items: [], pendingApprovals: null }),
+  useAutomationNav: () => ({ items: [], pendingApprovals: null, soarEnabled: false, soarLoading: false }),
 }));
 vi.mock('@/enterprise/hooks/use-hunts-nav-counts', () => ({
   useHuntsNavCounts: (enabled: boolean) => {
@@ -113,13 +116,18 @@ describe('Hunts rail group (NAN-5844)', () => {
     expect(screen.queryByRole('link', { name: /Hunt settings/ })).toBeNull();
   });
 
-  test('counts render beside Findings and Escalations only', () => {
+  test('counts render beside Findings, Escalations, and Actors when present (UI-017)', () => {
     renderShell('/hunts');
     const items = railItems();
     expect(items.getByRole('link', { name: /^Findings/ }).textContent).toBe('Findings7');
     expect(items.getByRole('link', { name: /^Escalations/ }).textContent).toBe('Escalations2');
     expect(items.getByRole('link', { name: /^Actors/ }).textContent).toBe('Actors');
     expect(mock.countsEnabled.every(Boolean)).toBe(true);
+
+    cleanup();
+    mock.counts = { '/hunts/leads': '7', '/hunts/escalations': '2', '/hunts/actors': '3' };
+    renderShell('/hunts');
+    expect(railItems().getByRole('link', { name: /^Actors/ }).textContent).toBe('Actors3');
   });
 
   test.each([

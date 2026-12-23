@@ -31,7 +31,10 @@ pub mod request_id;
 pub mod source_inventory;
 pub mod sse;
 
-pub use api_error::{error_chain, ApiError, ErrorDetail, ErrorResponse, ExpectedServerError, AI_NOT_CONFIGURED};
+pub use api_error::{
+    error_chain, ApiError, ErrorDetail, ErrorResponse, ExpectedServerError, AI_NOT_CONFIGURED,
+    BYO_AI_REQUIRED, BYO_AI_REQUIRED_MESSAGE,
+};
 pub use audit_ext::AuditExt;
 pub use auth_context::{
     check_all_permissions, check_any_permission, check_permission, ensure_any_permission,

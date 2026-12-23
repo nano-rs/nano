@@ -131,6 +131,7 @@ async fn key(pool: &PgPool, owner: Uuid, perms: &[&str]) -> AuthContext {
         name: "k".into(),
         permissions: perms.iter().map(|p| p.to_string()).collect(),
         user_id: Some(owner),
+        agent_lane: false,
     });
     auth.denied_sources = ScopeSet::unrestricted();
     auth

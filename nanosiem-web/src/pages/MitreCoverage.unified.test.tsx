@@ -88,15 +88,41 @@ describe('enterprise with hunts:view', () => {
     expect(screen.getByTestId('coverage-filter-hunted')).toBeTruthy();
   });
 
-  it('writes the view to the URL and shows gap chips in the Gaps view', () => {
+  it('writes the view to the URL and shows gap chips in the Highlight gaps view (UI-016)', () => {
     renderAt('/rules/coverage');
-    fireEvent.click(screen.getByTestId('coverage-view-gaps'));
+    const highlightGaps = screen.getByTestId('coverage-view-gaps');
+    expect(highlightGaps.textContent).toBe('Highlight gaps');
+    fireEvent.click(highlightGaps);
     expect(params().get('view')).toBe('gaps');
     fireEvent.click(screen.getByTestId('coverage-gap-chip-huntable_no_rule'));
     expect(params().get('gap')).toBe('huntable_no_rule');
     fireEvent.click(screen.getByTestId('coverage-view-hunts'));
     expect(params().get('view')).toBe('hunts');
     expect(screen.queryByTestId('coverage-gap-chip-huntable_no_rule')).toBeNull();
+  });
+
+  it('moves density, IDs, and sub-techniques into a Display menu on Matrix (UI-016)', async () => {
+    renderAt('/rules/coverage');
+    const trigger = screen.getByTestId('coverage-display-menu');
+    expect(trigger.textContent).toContain('Display');
+    expect(screen.queryByRole('button', { name: 'IDs' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'subs' })).toBeNull();
+    fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
+    expect(await screen.findByText('Compact')).toBeTruthy();
+    expect(screen.getByText('Default')).toBeTruthy();
+    expect(screen.getByText('Relaxed')).toBeTruthy();
+    expect(screen.getByText('Show IDs')).toBeTruthy();
+    expect(screen.getByText('Expand sub-techniques')).toBeTruthy();
+  });
+
+  it('hides Matrix-only controls and always shows gap-kind chips on the Gaps tab (UI-002)', () => {
+    renderAt('/rules/coverage?tab=gaps');
+    expect(screen.queryByTestId('coverage-view-detections')).toBeNull();
+    expect(screen.queryByTestId('coverage-view-gaps')).toBeNull();
+    expect(screen.queryByTestId('coverage-display-menu')).toBeNull();
+    expect(screen.getByTestId('coverage-gap-chip-huntable_no_rule')).toBeTruthy();
+    expect(screen.getByTestId('coverage-gap-chip-rule_no_telemetry')).toBeTruthy();
+    expect(screen.getByTestId('coverage-gap-chip-no_coverage')).toBeTruthy();
   });
 
   it('the hunted window changes the H layer (T1105 back-dated sweep)', () => {

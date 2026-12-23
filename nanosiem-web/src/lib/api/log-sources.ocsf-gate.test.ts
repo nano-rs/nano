@@ -69,6 +69,19 @@ describe('OCSF gate bodies (NAN-5079)', () => {
     });
   });
 
+  it('posts batch samples to /api/log-sources/test-vrl-batch with validate_ocsf enabled', async () => {
+    const { request, ls } = api();
+    await ls.testLogSourceVrlBatch('. = {}', ['raw 1', 'raw 2'], '.ext = 1', true);
+    expect(request.mock.calls[0][0]).toBe('/api/log-sources/test-vrl-batch');
+    expect(bodyOf(request.mock.calls[0])).toEqual({
+      vrl_code: '. = {}',
+      samples: ['raw 1', 'raw 2'],
+      validate_ocsf: true,
+      extension_vrl: '.ext = 1',
+      ocsf_auto_normalize: true,
+    });
+  });
+
   it('acknowledges an unattested go-live only on a first go-live with no sample', () => {
     const ack = { sample: '', acknowledgeUnattested: true };
     expect(ocsfGateRequest(ack, true)).toEqual({ ocsfSampleLogs: [], acknowledgeUnattested: true });

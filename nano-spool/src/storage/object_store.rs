@@ -276,6 +276,101 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     outer.finalize()
 }
 
+/// Pure-Rust RFC 5869 HKDF-SHA256 deriving a 32-byte key (reusing [`hmac_sha256`], zero external crates).
+pub(crate) fn hkdf_sha256_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
+    let prk = hmac_sha256(salt, ikm);
+    let mut expand_input = Vec::with_capacity(info.len() + 1);
+    expand_input.extend_from_slice(info);
+    expand_input.push(1u8);
+    hmac_sha256(&prk, &expand_input)
+}
+
+/// Pure-Rust RFC 1321 MD5 digest (zero external crates, zero `unsafe`).
+///
+/// Used ONLY for the S3 / Cloudflare R2 `x-amz-server-side-encryption-customer-key-MD5`
+/// integrity header required by the S3 SSE-C protocol — NEVER for cryptographic security.
+pub(crate) fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+        0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+        0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+        0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+        0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+        0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+        0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+        0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            let off = i * 4;
+            *word = u32::from_le_bytes([
+                chunk[off],
+                chunk[off + 1],
+                chunk[off + 2],
+                chunk[off + 3],
+            ]);
+        }
+
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let tmp = f
+                .wrapping_add(a)
+                .wrapping_add(K[i])
+                .wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(tmp.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
 // =============================================================================
 // Pure-Rust RFC 4648 Standard Base64 (zero external crates, zero `unsafe`)
 // =============================================================================
@@ -1820,6 +1915,192 @@ impl std::fmt::Display for S3SseAlgorithm {
     }
 }
 
+/// Domain separation salt for HKDF-SHA256 derivation of per-enclave S3 / Cloudflare R2 SSE-C keys.
+const ENCLAVE_SSE_C_HKDF_SALT: &[u8] = b"nano-cold-tier-sse-c-v1";
+
+/// Customer-provided 256-bit AES key for S3 / Cloudflare R2 **SSE-C**
+/// (`x-amz-server-side-encryption-customer-*`).
+///
+/// Split-key defense: the object-store provider only verifies the key's MD5 and never persists
+/// the raw AES-256 key, so compromising an R2/S3 bucket API token alone cannot decrypt any
+/// `.seg` object without this separate enclave key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct S3SseCustomerKey {
+    key_b64: String,
+    key_md5_b64: String,
+}
+
+impl std::fmt::Debug for S3SseCustomerKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("S3SseCustomerKey([REDACTED])")
+    }
+}
+
+impl Drop for S3SseCustomerKey {
+    fn drop(&mut self) {
+        let mut key_bytes = std::mem::take(&mut self.key_b64).into_bytes();
+        for b in &mut key_bytes {
+            *b = 0;
+        }
+        std::hint::black_box(&key_bytes);
+        let mut md5_bytes = std::mem::take(&mut self.key_md5_b64).into_bytes();
+        for b in &mut md5_bytes {
+            *b = 0;
+        }
+        std::hint::black_box(&md5_bytes);
+    }
+}
+
+fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
+    if raw.len() != 64 {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = match bytes[i * 2] {
+            b'0'..=b'9' => bytes[i * 2] - b'0',
+            b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+            b'A'..=b'F' => bytes[i * 2] - b'A' + 10,
+            _ => return None,
+        };
+        let lo = match bytes[i * 2 + 1] {
+            b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+            b'A'..=b'F' => bytes[i * 2 + 1] - b'A' + 10,
+            _ => return None,
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+impl S3SseCustomerKey {
+    /// Construct an SSE-C key from an exact 32-byte (256-bit) AES key.
+    pub fn from_raw_bytes(key: [u8; 32]) -> Self {
+        let key_b64 = base64_encode(&key);
+        let key_md5_b64 = base64_encode(&md5_digest(&key));
+        Self {
+            key_b64,
+            key_md5_b64,
+        }
+    }
+
+    /// Parse an explicit SSE-C key encoded as either 64 hex chars (32 bytes) or standard
+    /// base64 decoding to exactly 32 bytes. Fails closed on control characters or wrong length.
+    pub fn parse_encoded(raw: &str) -> Result<Self> {
+        if raw.bytes().any(|b| b.is_ascii_control()) || raw.chars().any(|c| c.is_control()) {
+            return Err(StorageError::ObjectStore {
+                backend: "ColdTierConfig",
+                detail: "NANO_COLD_TIER_SSE_C_KEY contains forbidden CR/LF/NUL or control characters"
+                    .into(),
+            });
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(StorageError::ObjectStore {
+                backend: "ColdTierConfig",
+                detail: "NANO_COLD_TIER_SSE_C_KEY cannot be empty".into(),
+            });
+        }
+        if let Some(bytes) = decode_hex_32(trimmed) {
+            return Ok(Self::from_raw_bytes(bytes));
+        }
+        let decoded = base64_decode(trimmed).map_err(|_| StorageError::ObjectStore {
+            backend: "ColdTierConfig",
+            detail: "NANO_COLD_TIER_SSE_C_KEY must be 64 hex characters or standard base64 decoding to exactly 32 bytes"
+                .into(),
+        })?;
+        let raw_32: [u8; 32] = decoded.try_into().map_err(|v: Vec<u8>| StorageError::ObjectStore {
+            backend: "ColdTierConfig",
+            detail: format!(
+                "NANO_COLD_TIER_SSE_C_KEY decoded to {} bytes (SSE-C AES256 requires exactly 32 bytes)",
+                v.len()
+            ),
+        })?;
+        Ok(Self::from_raw_bytes(raw_32))
+    }
+
+    /// Derive a domain-separated 256-bit SSE-C key for a hosted/MSSP enclave from
+    /// `NANOSIEM_ENCRYPTION_KEY` + `NANO_ENCLAVE_ID` using RFC 5869 HKDF-SHA256.
+    pub fn derive_enclave_hkdf(master_key: &str, enclave_id: &str) -> Result<Self> {
+        if master_key.bytes().any(|b| b.is_ascii_control())
+            || master_key.chars().any(|c| c.is_control())
+        {
+            return Err(StorageError::ObjectStore {
+                backend: "ColdTierConfig",
+                detail: "NANOSIEM_ENCRYPTION_KEY contains forbidden control characters for SSE-C key derivation"
+                    .into(),
+            });
+        }
+        let mk = master_key.trim();
+        if mk.len() < 32 {
+            return Err(StorageError::ObjectStore {
+                backend: "ColdTierConfig",
+                detail: "NANO_COLD_TIER_SSE_C_MODE=enclave_hkdf requires NANOSIEM_ENCRYPTION_KEY (>= 32 chars)"
+                    .into(),
+            });
+        }
+        let eid = validate_http_header_value("ColdTierConfig", "NANO_ENCLAVE_ID", enclave_id)?;
+        let info = format!("enclave:{eid}");
+        let derived = hkdf_sha256_32(ENCLAVE_SSE_C_HKDF_SALT, mk.as_bytes(), info.as_bytes());
+        Ok(Self::from_raw_bytes(derived))
+    }
+
+    /// Base64-encoded MD5 of the 32-byte key (non-secret integrity header value).
+    pub fn key_md5_b64(&self) -> &str {
+        &self.key_md5_b64
+    }
+
+    /// The three S3/R2 SSE-C request headers to attach and SigV4-sign.
+    pub(crate) fn headers(&self) -> [(&'static str, &str); 3] {
+        [
+            ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+            ("x-amz-server-side-encryption-customer-key", &self.key_b64),
+            (
+                "x-amz-server-side-encryption-customer-key-md5",
+                &self.key_md5_b64,
+            ),
+        ]
+    }
+}
+
+fn is_loopback_host(host_authority: &str) -> bool {
+    let trimmed = host_authority.trim();
+    let host_only = if trimmed.starts_with('[') {
+        match trimmed.find(']') {
+            Some(end) => &trimmed[1..end],
+            None => return false,
+        }
+    } else {
+        // Unbracketed IPv6 literal (multiple colons) vs host[:port].
+        match trimmed.matches(':').count() {
+            0 => trimmed,
+            1 => trimmed.split(':').next().unwrap_or(trimmed),
+            _ => trimmed,
+        }
+    };
+    if host_only.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host_only
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_sse_c_transport(backend: &'static str, endpoint: &ParsedEndpoint) -> Result<()> {
+    if endpoint.scheme != "https" && !is_loopback_host(&endpoint.host_authority) {
+        return Err(StorageError::ObjectStore {
+            backend,
+            detail: format!(
+                "SSE-C requires an https:// endpoint so customer encryption keys are never sent over plaintext HTTP (got {}://{})",
+                endpoint.scheme, endpoint.host_authority
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Validate a header value emitted for Layer 1 SSE / KMS / encryption-scope headers.
 /// Fails closed on any CR (`\r`), LF (`\n`), NUL (`\0`), ASCII/Unicode control character,
 /// empty/whitespace-only input, or invalid HTTP header byte sequence.
@@ -2278,6 +2559,13 @@ pub struct S3Config {
     pub bucket_key_enabled: Option<bool>,
     /// Optional per-tenant BYOK KMS key ARN map (`tenant-id -> arn:aws:kms:...`).
     pub tenant_kms_keys: BTreeMap<String, String>,
+    /// Optional S3 / Cloudflare R2 SSE-C customer-provided 256-bit key (redacted in `Debug`).
+    /// Mutually exclusive with `sse_algorithm`, `kms_key_id`, `bucket_key_enabled`, and `tenant_kms_keys`.
+    pub sse_c_key: Option<S3SseCustomerKey>,
+    /// When `true` alongside `sse_c_key`, if `HEAD`/`GET` returns HTTP 400 indicating a pre-upgrade
+    /// legacy object was not encrypted with SSE-C (never `403 AccessDenied` wrong-key errors),
+    /// retry the read once without SSE-C headers. All writes still enforce SSE-C.
+    pub sse_c_allow_legacy_unencrypted_reads: bool,
     /// Internal marker set by [`S3Config::for_gcs_hmac`] so `S3CompatObjectStore::new` fails closed
     /// if SSE/KMS headers are configured on GCS S3-interop HMAC even with a custom/proxy endpoint.
     pub(crate) is_gcs_hmac_preset: bool,
@@ -2310,6 +2598,11 @@ impl std::fmt::Debug for S3Config {
             .field("kms_key_id", &self.kms_key_id)
             .field("bucket_key_enabled", &self.bucket_key_enabled)
             .field("tenant_kms_keys_count", &self.tenant_kms_keys.len())
+            .field("has_sse_c_key", &self.sse_c_key.is_some())
+            .field(
+                "sse_c_allow_legacy_unencrypted_reads",
+                &self.sse_c_allow_legacy_unencrypted_reads,
+            )
             .field("auto_create_bucket", &self.auto_create_bucket)
             .finish()
     }
@@ -2343,6 +2636,8 @@ impl S3Config {
             kms_key_id: None,
             bucket_key_enabled: None,
             tenant_kms_keys: BTreeMap::new(),
+            sse_c_key: None,
+            sse_c_allow_legacy_unencrypted_reads: false,
             is_gcs_hmac_preset: false,
             auto_create_bucket: false,
         }
@@ -2416,6 +2711,16 @@ impl S3Config {
 
     pub fn with_tenant_kms_keys(mut self, tenant_kms_keys: BTreeMap<String, String>) -> Self {
         self.tenant_kms_keys = tenant_kms_keys;
+        self
+    }
+
+    pub fn with_sse_c_key(mut self, sse_c_key: S3SseCustomerKey) -> Self {
+        self.sse_c_key = Some(sse_c_key);
+        self
+    }
+
+    pub fn with_sse_c_allow_legacy_unencrypted_reads(mut self, allow: bool) -> Self {
+        self.sse_c_allow_legacy_unencrypted_reads = allow;
         self
     }
 
@@ -2816,6 +3121,10 @@ pub struct ColdTierConfig {
     pub tenant_kms_keys: BTreeMap<String, String>,
     /// Optional Azure Blob Storage encryption scope (`x-ms-encryption-scope`).
     pub encryption_scope: Option<String>,
+    /// Optional S3 / Cloudflare R2 SSE-C customer-provided 256-bit key (redacted in `Debug`).
+    pub sse_c_key: Option<S3SseCustomerKey>,
+    /// Allow read-only fallback for pre-upgrade unencrypted legacy objects when SSE-C is enabled.
+    pub sse_c_allow_legacy_unencrypted_reads: bool,
 }
 
 impl Default for ColdTierConfig {
@@ -2890,6 +3199,11 @@ impl std::fmt::Debug for ColdTierConfig {
             .field("bucket_key_enabled", &self.bucket_key_enabled)
             .field("tenant_kms_keys_count", &self.tenant_kms_keys.len())
             .field("encryption_scope", &self.encryption_scope)
+            .field("has_sse_c_key", &self.sse_c_key.is_some())
+            .field(
+                "sse_c_allow_legacy_unencrypted_reads",
+                &self.sse_c_allow_legacy_unencrypted_reads,
+            )
             .finish()
     }
 }
@@ -3254,6 +3568,8 @@ impl ColdTierConfig {
             bucket_key_enabled: None,
             tenant_kms_keys: BTreeMap::new(),
             encryption_scope: None,
+            sse_c_key: None,
+            sse_c_allow_legacy_unencrypted_reads: false,
         }
     }
 
@@ -3566,6 +3882,16 @@ impl ColdTierConfig {
 
     pub fn with_encryption_scope(mut self, scope: impl Into<String>) -> Self {
         self.encryption_scope = Some(scope.into());
+        self
+    }
+
+    pub fn with_sse_c_key(mut self, sse_c_key: S3SseCustomerKey) -> Self {
+        self.sse_c_key = Some(sse_c_key);
+        self
+    }
+
+    pub fn with_sse_c_allow_legacy_unencrypted_reads(mut self, allow: bool) -> Self {
+        self.sse_c_allow_legacy_unencrypted_reads = allow;
         self
     }
 
@@ -4061,6 +4387,63 @@ impl ColdTierConfig {
             Some(ref raw) => parse_tenant_kms_keys_json(raw)?,
             None => BTreeMap::new(),
         };
+        let raw_sse_c_key = lookup("NANO_COLD_TIER_SSE_C_KEY")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| lookup("NANO_OBJECT_STORE_SSE_C_KEY").filter(|s| !s.trim().is_empty()));
+        let raw_sse_c_mode = get_header_first(&[
+            "NANO_COLD_TIER_SSE_C_MODE",
+            "NANO_OBJECT_STORE_SSE_C_MODE",
+        ])?;
+        let sse_c_allow_legacy_unencrypted_reads = match get_header_first(&[
+            "NANO_COLD_TIER_SSE_C_ALLOW_LEGACY_UNENCRYPTED_READS",
+            "NANO_OBJECT_STORE_SSE_C_ALLOW_LEGACY_UNENCRYPTED_READS",
+        ])? {
+            Some(ref raw) => parse_env_bool(
+                raw,
+                "NANO_COLD_TIER_SSE_C_ALLOW_LEGACY_UNENCRYPTED_READS",
+            )?,
+            None => false,
+        };
+        let sse_c_key = match (raw_sse_c_key, raw_sse_c_mode.as_deref()) {
+            (Some(_), Some(mode)) if !matches!(mode.to_ascii_lowercase().as_str(), "key" | "explicit") => {
+                return Err(StorageError::ObjectStore {
+                    backend: "ColdTierConfig",
+                    detail: format!(
+                        "cannot combine explicit NANO_COLD_TIER_SSE_C_KEY with NANO_COLD_TIER_SSE_C_MODE={mode:?}"
+                    ),
+                });
+            }
+            (Some(ref raw_key), _) => Some(S3SseCustomerKey::parse_encoded(raw_key)?),
+            (None, Some(mode)) => match mode.to_ascii_lowercase().as_str() {
+                "off" | "none" | "disabled" => None,
+                "enclave_hkdf" => {
+                    let master_key = lookup("NANOSIEM_ENCRYPTION_KEY").ok_or_else(|| {
+                        StorageError::ObjectStore {
+                            backend: "ColdTierConfig",
+                            detail: "NANO_COLD_TIER_SSE_C_MODE=enclave_hkdf requires NANOSIEM_ENCRYPTION_KEY"
+                                .into(),
+                        }
+                    })?;
+                    let enclave_id = lookup("NANO_ENCLAVE_ID").ok_or_else(|| {
+                        StorageError::ObjectStore {
+                            backend: "ColdTierConfig",
+                            detail: "NANO_COLD_TIER_SSE_C_MODE=enclave_hkdf requires NANO_ENCLAVE_ID"
+                                .into(),
+                        }
+                    })?;
+                    Some(S3SseCustomerKey::derive_enclave_hkdf(&master_key, &enclave_id)?)
+                }
+                other => {
+                    return Err(StorageError::ObjectStore {
+                        backend: "ColdTierConfig",
+                        detail: format!(
+                            "unsupported NANO_COLD_TIER_SSE_C_MODE {other:?} (expected enclave_hkdf or off)"
+                        ),
+                    });
+                }
+            },
+            (None, None) => None,
+        };
         if provider.is_s3_compat() && sse_algorithm.is_none() && kms_key_id.is_some() {
             sse_algorithm = Some(S3SseAlgorithm::AwsKms);
         }
@@ -4105,6 +4488,8 @@ impl ColdTierConfig {
             bucket_key_enabled,
             tenant_kms_keys,
             encryption_scope,
+            sse_c_key,
+            sse_c_allow_legacy_unencrypted_reads,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -4517,6 +4902,7 @@ impl ColdTierConfig {
                     || self.gcs_kms_key_name.is_some()
                     || self.bucket_key_enabled.is_some()
                     || self.encryption_scope.is_some()
+                    || self.sse_c_key.is_some()
                     || !self.tenant_kms_keys.is_empty()
                 {
                     return Err(StorageError::ObjectStore {
@@ -4534,7 +4920,7 @@ impl ColdTierConfig {
                         self.provider
                     ),
                 })?;
-                let _ = parse_endpoint(&ep)?;
+                let parsed_ep = parse_endpoint(&ep)?;
                 let bucket = self
                     .bucket
                     .as_deref()
@@ -4560,6 +4946,19 @@ impl ColdTierConfig {
                         backend: "ColdTierConfig",
                         detail: "NANO_COLD_TIER_AZURE_ENCRYPTION_SCOPE is only supported for provider `azure`".into(),
                     });
+                }
+                if self.sse_c_key.is_some() {
+                    validate_sse_c_transport("ColdTierConfig", &parsed_ep)?;
+                    if self.sse_algorithm.is_some()
+                        || self.kms_key_id.is_some()
+                        || self.bucket_key_enabled.is_some()
+                        || !self.tenant_kms_keys.is_empty()
+                    {
+                        return Err(StorageError::ObjectStore {
+                            backend: "ColdTierConfig",
+                            detail: "SSE-C cannot be combined with SSE-S3/SSE-KMS (NANO_COLD_TIER_SSE, KMS_KEY_ID, BUCKET_KEY_ENABLED, or TENANT_KMS_KEYS)".into(),
+                        });
+                    }
                 }
                 let _ = validate_s3_sse_settings(
                     "ColdTierConfig",
@@ -4587,6 +4986,12 @@ impl ColdTierConfig {
                 validate_container_or_bucket_name("ColdTierConfig", bucket)?;
                 if !self.is_gcs_hmac_mode() {
                     let _ = self.resolve_gcs_auth()?;
+                }
+                if self.sse_c_key.is_some() {
+                    return Err(StorageError::ObjectStore {
+                        backend: "ColdTierConfig",
+                        detail: "SSE-C (NANO_COLD_TIER_SSE_C_KEY / NANO_COLD_TIER_SSE_C_MODE) is only supported for S3-compatible providers (s3, r2, rustfs)".into(),
+                    });
                 }
                 if self.sse_algorithm.is_some() {
                     return Err(StorageError::ObjectStore {
@@ -4653,6 +5058,12 @@ impl ColdTierConfig {
                     .clone()
                     .unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
                 let _ = parse_endpoint(&ep)?;
+                if self.sse_c_key.is_some() {
+                    return Err(StorageError::ObjectStore {
+                        backend: "ColdTierConfig",
+                        detail: "SSE-C (NANO_COLD_TIER_SSE_C_KEY / NANO_COLD_TIER_SSE_C_MODE) is only supported for S3-compatible providers (s3, r2, rustfs)".into(),
+                    });
+                }
                 if self.sse_algorithm.is_some() {
                     return Err(StorageError::ObjectStore {
                         backend: "ColdTierConfig",
@@ -4784,6 +5195,13 @@ impl ColdTierConfig {
                 }
                 if !self.tenant_kms_keys.is_empty() {
                     s3_cfg = s3_cfg.with_tenant_kms_keys(self.tenant_kms_keys.clone());
+                }
+                if let Some(ref sse_c_key) = self.sse_c_key {
+                    s3_cfg = s3_cfg
+                        .with_sse_c_key(sse_c_key.clone())
+                        .with_sse_c_allow_legacy_unencrypted_reads(
+                            self.sse_c_allow_legacy_unencrypted_reads,
+                        );
                 }
                 if self.provider == ColdTierProvider::RustFs {
                     s3_cfg = s3_cfg.with_auto_create_bucket(true);
@@ -5737,12 +6155,26 @@ impl S3CompatObjectStore {
         let has_any_sse = config.sse_algorithm.is_some()
             || config.kms_key_id.is_some()
             || config.bucket_key_enabled.is_some()
+            || config.sse_c_key.is_some()
             || !config.tenant_kms_keys.is_empty();
         if is_gcs_interop && has_any_sse {
             return Err(StorageError::ObjectStore {
                 backend: "S3CompatObjectStore",
                 detail: "GCS CMEK / SSE headers are not supported with GCS S3-interop HMAC (storage.googleapis.com rejects mixing AWS SigV4 x-amz-* headers with x-goog-encryption-kms-key-name); use native GcsObjectStore (Workload Identity, service-account JSON/ADC, or Bearer token) instead".into(),
             });
+        }
+        if config.sse_c_key.is_some() {
+            validate_sse_c_transport("S3CompatObjectStore", &endpoint)?;
+            if config.sse_algorithm.is_some()
+                || config.kms_key_id.is_some()
+                || config.bucket_key_enabled.is_some()
+                || !config.tenant_kms_keys.is_empty()
+            {
+                return Err(StorageError::ObjectStore {
+                    backend: "S3CompatObjectStore",
+                    detail: "SSE-C cannot be combined with SSE-S3/SSE-KMS headers".into(),
+                });
+            }
         }
         let (eff_alg, norm_kms, norm_tenants) = validate_s3_sse_settings(
             "S3CompatObjectStore",
@@ -6105,10 +6537,44 @@ impl S3CompatObjectStore {
         &self.config
     }
 
+    /// Resolve S3 / Cloudflare R2 SSE-C customer-key headers (required on PUT, CreateMultipartUpload,
+    /// UploadPart, HEAD, and GET when `sse_c_key` is configured).
+    fn resolve_sse_c_headers(&self) -> Vec<(&'static str, &str)> {
+        match self.config.sse_c_key {
+            Some(ref key) => key.headers().to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Return `true` ONLY when a `GET` with SSE-C headers hit a pre-upgrade legacy object that was
+    /// stored without SSE-C (never on `403 AccessDenied` wrong-key errors or on encrypted objects).
+    fn should_retry_legacy_unencrypted_read(&self, status: u16, body: &[u8]) -> bool {
+        if self.config.sse_c_key.is_none()
+            || !self.config.sse_c_allow_legacy_unencrypted_reads
+            || status != 400
+        {
+            return false;
+        }
+        let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+        // Never fall back when the server reports the object IS encrypted and requires SSE params.
+        if lower.contains("stored using a form of server side encryption") {
+            return false;
+        }
+        // Cloudflare R2: "The encryption parameters are not applicable to this object."
+        // AWS S3 / compatible stores: "was not encrypted" / "does not use" / "not sse-c".
+        lower.contains("not applicable to this object")
+            || lower.contains("was not encrypted")
+            || lower.contains("does not use")
+            || lower.contains("not sse-c")
+    }
+
     /// Resolve Layer 1 Server-Side Encryption headers for an object write (`PUT`, `put_if_match`,
-    /// or `CreateMultipartUpload`), including per-tenant BYOK KMS key lookup with fallback to
-    /// default `kms_key_id` / `sse_algorithm`.
+    /// or `CreateMultipartUpload`), including SSE-C or per-tenant BYOK KMS key lookup with
+    /// fallback to default `kms_key_id` / `sse_algorithm`.
     fn resolve_sse_headers<'a>(&'a self, norm: &str) -> Vec<(&'static str, &'a str)> {
+        if self.config.sse_c_key.is_some() {
+            return self.resolve_sse_c_headers();
+        }
         let mut out = Vec::new();
         let tenant_key = resolve_tenant_encryption_value(
             norm,
@@ -6520,6 +6986,7 @@ impl S3CompatObjectStore {
     fn execute_signed_get_to_path(
         &self,
         object_full_key: &str,
+        extra_headers: &[(&str, &str)],
         dest: &Path,
     ) -> Result<(u16, reqwest::header::HeaderMap, StreamDownloadOutcome)> {
         let payload_hash = EMPTY_SHA256_HEX.to_string();
@@ -6543,12 +7010,15 @@ impl S3CompatObjectStore {
             let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
             let date_stamp = now.format("%Y%m%d").to_string();
 
-            let mut sign_headers: Vec<(&str, &str)> = Vec::with_capacity(4);
+            let mut sign_headers: Vec<(&str, &str)> = Vec::with_capacity(extra_headers.len() + 4);
             sign_headers.push(("host", host_header.as_str()));
             sign_headers.push(("x-amz-content-sha256", payload_hash.as_str()));
             sign_headers.push(("x-amz-date", amz_date.as_str()));
             if let Some(ref tok) = session_token_opt {
                 sign_headers.push(("x-amz-security-token", tok.as_str()));
+            }
+            for &(k, v) in extra_headers {
+                sign_headers.push((k, v));
             }
 
             let sig = sign_sigv4_request(
@@ -6572,6 +7042,10 @@ impl S3CompatObjectStore {
             let failed_ak = access_key;
             let failed_tok = session_token_opt.clone();
             let session_token = session_token_opt;
+            let extra_owned: Vec<(String, String)> = extra_headers
+                .iter()
+                .map(|&(k, v)| (k.to_string(), v.to_string()))
+                .collect();
             let dest_owned = dest.to_path_buf();
 
             let send_res = run_s3_async(async move {
@@ -6585,6 +7059,9 @@ impl S3CompatObjectStore {
                 }
                 if let Some(tok) = session_token {
                     req = req.header("x-amz-security-token", tok);
+                }
+                for (k, v) in extra_owned {
+                    req = req.header(k, v);
                 }
                 let resp = match req.send().await {
                     Ok(r) => r,
@@ -6776,11 +7253,16 @@ impl S3CompatObjectStore {
         for (idx, chunk) in data.chunks(part_size).enumerate() {
             let part_number = idx + 1;
             let pn_str = part_number.to_string();
+            // Per AWS S3 & Cloudflare R2 SSE-C specification, UploadPart MUST carry SSE-C headers
+            // (unlike SSE-S3/SSE-KMS, which are sent only on CreateMultipartUpload).
+            let mut part_headers: Vec<(&str, &str)> =
+                vec![("content-type", "application/octet-stream")];
+            part_headers.extend(self.resolve_sse_c_headers());
             let part_res = self.execute_signed_with_timeout(
                 reqwest::Method::PUT,
                 Some(full),
                 &[("partNumber", pn_str.as_str()), ("uploadId", upload_id.as_str())],
-                &[("content-type", "application/octet-stream")],
+                &part_headers,
                 chunk.to_vec(),
                 upload_timeout,
             );
@@ -6979,8 +7461,24 @@ impl ObjectStore for S3CompatObjectStore {
     fn head(&self, key: &str) -> Result<ObjectMeta> {
         let norm = validate_object_key(key)?;
         let full = self.full_key(&norm);
-        let (status, headers, body) =
-            self.execute_signed(reqwest::Method::HEAD, Some(&full), &[], &[], Vec::new())?;
+        let sse_c_headers = self.resolve_sse_c_headers();
+        let (mut status, mut headers, mut body) = self.execute_signed(
+            reqwest::Method::HEAD,
+            Some(&full),
+            &[],
+            &sse_c_headers,
+            Vec::new(),
+        )?;
+        // HTTP HEAD has no body: a wrong SSE-C key returns 403, missing returns 404, while a
+        // pre-upgrade unencrypted legacy object returns 400 when SSE-C headers are sent.
+        // An SSE-C-encrypted object also returns 400 when retried without SSE-C headers.
+        if status == 400
+            && self.config.sse_c_key.is_some()
+            && self.config.sse_c_allow_legacy_unencrypted_reads
+        {
+            (status, headers, body) =
+                self.execute_signed(reqwest::Method::HEAD, Some(&full), &[], &[], Vec::new())?;
+        }
         match status {
             200..=299 => {
                 let size = headers
@@ -7024,13 +7522,24 @@ impl ObjectStore for S3CompatObjectStore {
             })?;
         let full = self.full_key(&norm);
         let range_val = format!("bytes={offset}-{end_inclusive}");
-        let (status, _headers, body) = self.execute_signed(
+        let mut req_headers: Vec<(&str, &str)> = vec![("range", &range_val)];
+        req_headers.extend(self.resolve_sse_c_headers());
+        let (mut status, mut _headers, mut body) = self.execute_signed(
             reqwest::Method::GET,
             Some(&full),
             &[],
-            &[("range", &range_val)],
+            &req_headers,
             Vec::new(),
         )?;
+        if self.should_retry_legacy_unencrypted_read(status, &body) {
+            (status, _headers, body) = self.execute_signed(
+                reqwest::Method::GET,
+                Some(&full),
+                &[],
+                &[("range", &range_val)],
+                Vec::new(),
+            )?;
+        }
         match status {
             206 => {
                 if body.len() != len {
@@ -7085,8 +7594,18 @@ impl ObjectStore for S3CompatObjectStore {
     fn get_all(&self, key: &str) -> Result<Vec<u8>> {
         let norm = validate_object_key(key)?;
         let full = self.full_key(&norm);
-        let (status, _headers, body) =
-            self.execute_signed(reqwest::Method::GET, Some(&full), &[], &[], Vec::new())?;
+        let sse_c_headers = self.resolve_sse_c_headers();
+        let (mut status, mut _headers, mut body) = self.execute_signed(
+            reqwest::Method::GET,
+            Some(&full),
+            &[],
+            &sse_c_headers,
+            Vec::new(),
+        )?;
+        if self.should_retry_legacy_unencrypted_read(status, &body) {
+            (status, _headers, body) =
+                self.execute_signed(reqwest::Method::GET, Some(&full), &[], &[], Vec::new())?;
+        }
         match status {
             200..=299 => Ok(body),
             404 => Err(StorageError::NotFound { key: norm }),
@@ -7103,7 +7622,15 @@ impl ObjectStore for S3CompatObjectStore {
     fn download_to_path(&self, key: &str, dest: &Path) -> Result<(u64, String)> {
         let norm = validate_object_key(key)?;
         let full = self.full_key(&norm);
-        let (status, _headers, outcome) = self.execute_signed_get_to_path(&full, dest)?;
+        let sse_c_headers = self.resolve_sse_c_headers();
+        let (mut status, mut _headers, mut outcome) =
+            self.execute_signed_get_to_path(&full, &sse_c_headers, dest)?;
+        if let StreamDownloadOutcome::ErrorBody(ref err_body) = outcome {
+            if self.should_retry_legacy_unencrypted_read(status, err_body) {
+                (status, _headers, outcome) =
+                    self.execute_signed_get_to_path(&full, &[], dest)?;
+            }
+        }
         match (status, outcome) {
             (200..=299, StreamDownloadOutcome::Downloaded { bytes, sha256 }) => Ok((bytes, sha256)),
             (404, _) => Err(StorageError::NotFound { key: norm }),
@@ -20282,5 +20809,569 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn test_md5_and_hkdf_vectors_and_sse_c_key_derivation() {
+        // RFC 1321 official test vectors for pure-Rust MD5 (used for SSE-C key-MD5 header).
+        assert_eq!(hex_encode(&md5_digest(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex_encode(&md5_digest(b"a")), "0cc175b9c0f1b6a831c399e269772661");
+        assert_eq!(hex_encode(&md5_digest(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            hex_encode(&md5_digest(b"message digest")),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+        assert_eq!(
+            hex_encode(&md5_digest(b"abcdefghijklmnopqrstuvwxyz")),
+            "c3fcd3d76192e4007dfb496cca67e13b"
+        );
+
+        // RFC 5869 Appendix A.1 (first 32 bytes of OKM for SHA-256).
+        let ikm = [0x0bu8; 22];
+        let salt = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c];
+        let info = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+        assert_eq!(
+            hex_encode(&hkdf_sha256_32(&salt, &ikm, &info)),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+        );
+
+        // Hex & base64 parsing produce identical SSE-C keys and NEVER leak key bytes in Debug.
+        let raw = [0x42u8; 32];
+        let k_hex = S3SseCustomerKey::parse_encoded(&hex_encode(&raw)).unwrap();
+        let k_b64 = S3SseCustomerKey::parse_encoded(&base64_encode(&raw)).unwrap();
+        assert_eq!(k_hex, k_b64);
+        assert_eq!(k_hex.key_md5_b64(), base64_encode(&md5_digest(&raw)));
+        let dbg = format!("{k_hex:?}");
+        assert!(dbg.contains("REDACTED"), "Debug must redact SSE-C key: {dbg}");
+        assert!(!dbg.contains(&base64_encode(&raw)));
+
+        // Reject wrong length / control characters fail-closed.
+        assert!(S3SseCustomerKey::parse_encoded("short").is_err());
+        assert!(S3SseCustomerKey::parse_encoded(&base64_encode(&[1u8; 16])).is_err());
+        assert!(S3SseCustomerKey::parse_encoded(&format!("{}\n", hex_encode(&raw))).is_err());
+
+        // Per-enclave HKDF isolation: different enclaves derive distinct keys even with same master key.
+        let master = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let e1 = S3SseCustomerKey::derive_enclave_hkdf(master, "enclave-1").unwrap();
+        let e2 = S3SseCustomerKey::derive_enclave_hkdf(master, "enclave-2").unwrap();
+        assert_ne!(e1, e2);
+        assert_eq!(
+            e1,
+            S3SseCustomerKey::derive_enclave_hkdf(master, "enclave-1").unwrap()
+        );
+        assert!(S3SseCustomerKey::derive_enclave_hkdf("too-short", "enclave-1").is_err());
+    }
+
+    #[test]
+    fn test_s3_sse_c_config_validation_fail_closed() {
+        let master = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6a7b8c9d0e1f2a3b4c5d6a7b8c9d0e1f2";
+        // Valid R2 + enclave_hkdf over HTTPS.
+        let env_ok: HashMap<&str, String> = HashMap::from([
+            ("NANO_COLD_TIER_PROVIDER", "r2".to_string()),
+            ("NANO_COLD_TIER_ENDPOINT", "https://acct.r2.cloudflarestorage.com".to_string()),
+            ("NANO_COLD_TIER_BUCKET", "nano-mssp-us-east-01-acme".to_string()),
+            ("NANO_COLD_TIER_ACCESS_KEY_ID", "ak".to_string()),
+            ("NANO_COLD_TIER_SECRET_ACCESS_KEY", "sk".to_string()),
+            ("NANO_COLD_TIER_SSE_C_MODE", "enclave_hkdf".to_string()),
+            ("NANO_COLD_TIER_SSE_C_ALLOW_LEGACY_UNENCRYPTED_READS", "true".to_string()),
+            ("NANOSIEM_ENCRYPTION_KEY", master.to_string()),
+            ("NANO_ENCLAVE_ID", "01950000-0000-7000-8000-000000000001".to_string()),
+        ]);
+        let cfg = ColdTierConfig::from_lookup(|k| env_ok.get(k).cloned()).unwrap();
+        assert!(cfg.sse_c_key.is_some());
+        assert!(cfg.sse_c_allow_legacy_unencrypted_reads);
+        assert!(format!("{cfg:?}").contains("has_sse_c_key: true"));
+        assert!(!format!("{cfg:?}").contains(master));
+
+        // Reject plaintext non-loopback HTTP endpoints (including 127.* domain spoofs) with SSE-C.
+        for bad_http in ["http://r2.example.com", "http://127.evil.com"] {
+            let mut env_http = env_ok.clone();
+            env_http.insert("NANO_COLD_TIER_ENDPOINT", bad_http.to_string());
+            assert!(
+                ColdTierConfig::from_lookup(|k| env_http.get(k).cloned()).is_err(),
+                "expected plaintext endpoint {bad_http} to be rejected for SSE-C"
+            );
+        }
+        // Localhost/IPv4/IPv6 loopback remains allowed for local integration tests.
+        for loopback_http in ["http://127.0.0.1:9000", "http://[::1]:9000"] {
+            let mut env_lb = env_ok.clone();
+            env_lb.insert("NANO_COLD_TIER_ENDPOINT", loopback_http.to_string());
+            assert!(
+                ColdTierConfig::from_lookup(|k| env_lb.get(k).cloned()).is_ok(),
+                "expected loopback endpoint {loopback_http} to be accepted for SSE-C"
+            );
+        }
+
+        // Reject mixing SSE-C with SSE-S3 / SSE-KMS.
+        let mut env_mix = env_ok.clone();
+        env_mix.insert("NANO_COLD_TIER_SSE", "AES256".to_string());
+        assert!(ColdTierConfig::from_lookup(|k| env_mix.get(k).cloned()).is_err());
+
+        // Reject enclave_hkdf without NANOSIEM_ENCRYPTION_KEY or NANO_ENCLAVE_ID.
+        let mut env_missing_mk = env_ok.clone();
+        env_missing_mk.remove("NANOSIEM_ENCRYPTION_KEY");
+        assert!(ColdTierConfig::from_lookup(|k| env_missing_mk.get(k).cloned()).is_err());
+        let mut env_missing_eid = env_ok.clone();
+        env_missing_eid.remove("NANO_ENCLAVE_ID");
+        assert!(ColdTierConfig::from_lookup(|k| env_missing_eid.get(k).cloned()).is_err());
+
+        // Reject SSE-C on GCS HMAC preset and Local provider.
+        let gcs_hmac_ssec = S3Config::for_gcs_hmac("bkt", "ak", "sk")
+            .with_sse_c_key(S3SseCustomerKey::from_raw_bytes([7u8; 32]));
+        assert!(S3CompatObjectStore::new(gcs_hmac_ssec).is_err());
+        let local_ssec = ColdTierConfig::local("/tmp/nano-local-ssec", 7, 30)
+            .with_sse_c_key(S3SseCustomerKey::from_raw_bytes([7u8; 32]));
+        assert!(local_ssec.validate().is_err());
+    }
+
+    #[test]
+    fn test_s3_sse_c_wire_headers_multipart_wrong_key_and_legacy_fallback() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        // Stateful in-memory mock S3/R2 server enforcing real Cloudflare R2 SSE-C semantics:
+        // - PUT / CreateMultipartUpload / UploadPart record SSE-C key MD5 on object
+        // - GET / HEAD on SSE-C object with matching key -> 200/206
+        // - GET / HEAD on SSE-C object with wrong key -> 403 AccessDenied
+        // - GET / HEAD on SSE-C object with NO key -> 400 InvalidRequest ("stored using a form of Server Side Encryption")
+        // - GET / HEAD on legacy unencrypted object WITH SSE-C headers -> 400 InvalidRequest ("not applicable to this object")
+        #[derive(Clone)]
+        struct Obj {
+            body: Vec<u8>,
+            sse_c_md5: Option<String>,
+        }
+        let objects: Arc<Mutex<HashMap<String, Obj>>> = Arc::new(Mutex::new(HashMap::new()));
+        let uploads: Arc<Mutex<HashMap<String, (String, Option<String>, Vec<(usize, Vec<u8>)>)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let recorded_headers: Arc<Mutex<Vec<(String, String, HashMap<String, String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let obj_bg = Arc::clone(&objects);
+        let up_bg = Arc::clone(&uploads);
+        let rec_bg = Arc::clone(&recorded_headers);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut chunk) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head_str = String::from_utf8_lossy(&raw[..pos]);
+                            for line in head_str.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if raw.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let Some(he) = header_end else { continue };
+                let head_str = String::from_utf8_lossy(&raw[..he - 4]).to_string();
+                let req_body = raw[he..raw.len().min(he + content_len)].to_vec();
+                let mut lines = head_str.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let target = parts.next().unwrap_or("").to_string();
+                let mut hdrs = HashMap::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                rec_bg
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), target.clone(), hdrs.clone()));
+                let req_md5 = hdrs
+                    .get("x-amz-server-side-encryption-customer-key-md5")
+                    .cloned();
+
+                let (status, reason, extra_hdrs, resp_body): (u16, &str, Vec<String>, Vec<u8>) =
+                    if method == "POST" && query.contains("uploads") {
+                        let uid = "up-ssec-1".to_string();
+                        up_bg
+                            .lock()
+                            .unwrap()
+                            .insert(uid.clone(), (path.to_string(), req_md5, Vec::new()));
+                        (
+                            200,
+                            "OK",
+                            vec![],
+                            format!("<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>").into_bytes(),
+                        )
+                    } else if method == "PUT" && query.contains("uploadId=") {
+                        let mut ups = up_bg.lock().unwrap();
+                        let entry = ups.get_mut("up-ssec-1").unwrap();
+                        if entry.1 != req_md5 {
+                            (
+                                400,
+                                "Bad Request",
+                                vec![],
+                                b"<Error><Code>InvalidArgument</Code><Message>UploadPart missing matching SSE-C key</Message></Error>".to_vec(),
+                            )
+                        } else {
+                            let pn = entry.2.len() + 1;
+                            entry.2.push((pn, req_body));
+                            (200, "OK", vec![format!("ETag: \"part-{pn}\"")], Vec::new())
+                        }
+                    } else if method == "POST" && query.contains("uploadId=") {
+                        let entry = up_bg.lock().unwrap().remove("up-ssec-1").unwrap();
+                        let mut combined = Vec::new();
+                        for (_, part_bytes) in entry.2 {
+                            combined.extend_from_slice(&part_bytes);
+                        }
+                        obj_bg.lock().unwrap().insert(
+                            entry.0,
+                            Obj {
+                                body: combined,
+                                sse_c_md5: entry.1,
+                            },
+                        );
+                        (
+                            200,
+                            "OK",
+                            vec![],
+                            b"<CompleteMultipartUploadResult><ETag>\"mp-etag\"</ETag></CompleteMultipartUploadResult>".to_vec(),
+                        )
+                    } else if method == "PUT" {
+                        obj_bg.lock().unwrap().insert(
+                            path.to_string(),
+                            Obj {
+                                body: req_body,
+                                sse_c_md5: req_md5,
+                            },
+                        );
+                        (200, "OK", vec!["ETag: \"put-etag\"".to_string()], Vec::new())
+                    } else if method == "GET" || method == "HEAD" {
+                        let map = obj_bg.lock().unwrap();
+                        match map.get(path) {
+                            None => (404, "Not Found", vec![], Vec::new()),
+                            Some(obj) => match (&obj.sse_c_md5, &req_md5) {
+                                (Some(exp), Some(got)) if exp == got => {
+                                    if method == "HEAD" {
+                                        (
+                                            200,
+                                            "OK",
+                                            vec![
+                                                format!("Content-Length: {}", obj.body.len()),
+                                                "ETag: \"e\"".to_string(),
+                                            ],
+                                            Vec::new(),
+                                        )
+                                    } else if let Some(range) = hdrs.get("range") {
+                                        let r = range.trim_start_matches("bytes=");
+                                        let (s, e) = r.split_once('-').unwrap();
+                                        let s: usize = s.parse().unwrap();
+                                        let e: usize = e.parse().unwrap();
+                                        (206, "Partial Content", vec![], obj.body[s..=e].to_vec())
+                                    } else {
+                                        (200, "OK", vec![], obj.body.clone())
+                                    }
+                                }
+                                (Some(_), Some(_)) => (
+                                    403,
+                                    "Forbidden",
+                                    vec![],
+                                    if method == "HEAD" {
+                                        Vec::new()
+                                    } else {
+                                        b"<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>".to_vec()
+                                    },
+                                ),
+                                (Some(_), None) => (
+                                    400,
+                                    "Bad Request",
+                                    vec![],
+                                    if method == "HEAD" {
+                                        Vec::new()
+                                    } else {
+                                        b"<Error><Code>InvalidRequest</Code><Message>The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object.</Message></Error>".to_vec()
+                                    },
+                                ),
+                                (None, Some(_)) => (
+                                    400,
+                                    "Bad Request",
+                                    vec![],
+                                    if method == "HEAD" {
+                                        Vec::new()
+                                    } else {
+                                        b"<Error><Code>InvalidRequest</Code><Message>The encryption parameters are not applicable to this object.</Message></Error>".to_vec()
+                                    },
+                                ),
+                                (None, None) => {
+                                    if method == "HEAD" {
+                                        (
+                                            200,
+                                            "OK",
+                                            vec![
+                                                format!("Content-Length: {}", obj.body.len()),
+                                                "ETag: \"legacy\"".to_string(),
+                                            ],
+                                            Vec::new(),
+                                        )
+                                    } else if let Some(range) = hdrs.get("range") {
+                                        let r = range.trim_start_matches("bytes=");
+                                        let (s, e) = r.split_once('-').unwrap();
+                                        let s: usize = s.parse().unwrap();
+                                        let e: usize = e.parse().unwrap();
+                                        (206, "Partial Content", vec![], obj.body[s..=e].to_vec())
+                                    } else {
+                                        (200, "OK", vec![], obj.body.clone())
+                                    }
+                                }
+                            },
+                        }
+                    } else {
+                        (200, "OK", vec![], Vec::new())
+                    };
+
+                let mut resp = format!("HTTP/1.1 {status} {reason}\r\n");
+                let has_cl = extra_hdrs
+                    .iter()
+                    .any(|h| h.to_ascii_lowercase().starts_with("content-length:"));
+                if !has_cl {
+                    resp.push_str(&format!("Content-Length: {}\r\n", resp_body.len()));
+                }
+                for h in extra_hdrs {
+                    resp.push_str(&h);
+                    resp.push_str("\r\n");
+                }
+                resp.push_str("Connection: close\r\n\r\n");
+                let _ = stream.write_all(resp.as_bytes());
+                if method != "HEAD" {
+                    let _ = stream.write_all(&resp_body);
+                }
+            }
+        });
+
+        let endpoint = format!("http://{addr}");
+        let key1 = S3SseCustomerKey::derive_enclave_hkdf(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "enclave-a",
+        )
+        .unwrap();
+        let key2 = S3SseCustomerKey::derive_enclave_hkdf(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "enclave-b",
+        )
+        .unwrap();
+
+        let plain_store = S3CompatObjectStore::new(
+            S3Config::new(&endpoint, "bkt", "auto", "ak", "sk").with_path_style(true),
+        )
+        .unwrap();
+        let ssec_strict = S3CompatObjectStore::new(
+            S3Config::new(&endpoint, "bkt", "auto", "ak", "sk")
+                .with_path_style(true)
+                .with_sse_c_key(key1.clone())
+                .with_multipart_threshold_bytes(16)
+                .with_multipart_part_size_bytes(8),
+        )
+        .unwrap();
+        let ssec_compat = S3CompatObjectStore::new(
+            S3Config::new(&endpoint, "bkt", "auto", "ak", "sk")
+                .with_path_style(true)
+                .with_sse_c_key(key1.clone())
+                .with_sse_c_allow_legacy_unencrypted_reads(true),
+        )
+        .unwrap();
+        let ssec_wrong_key = S3CompatObjectStore::new(
+            S3Config::new(&endpoint, "bkt", "auto", "ak", "sk")
+                .with_path_style(true)
+                .with_sse_c_key(key2)
+                .with_sse_c_allow_legacy_unencrypted_reads(true),
+        )
+        .unwrap();
+
+        // 1. Pre-existing legacy unencrypted object
+        plain_store.put("legacy.seg", b"legacy-payload-12345").unwrap();
+
+        // 2. New SSE-C single-part + multipart objects
+        ssec_strict.put("enc.seg", b"secret-0123").unwrap();
+        ssec_strict
+            .put("mp.seg", b"multipart-encrypted-segment-bytes!")
+            .unwrap();
+
+        // 3. Matching key reads HEAD, get_all, get_range, download_to_path cleanly
+        assert_eq!(ssec_strict.head("enc.seg").unwrap().size, 11);
+        assert_eq!(ssec_strict.get_all("enc.seg").unwrap(), b"secret-0123");
+        assert_eq!(ssec_strict.get_range("enc.seg", 7, 4).unwrap(), b"0123");
+        assert_eq!(
+            ssec_strict.get_all("mp.seg").unwrap(),
+            b"multipart-encrypted-segment-bytes!"
+        );
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let (dl_bytes, _) = ssec_strict.download_to_path("enc.seg", tmp.path()).unwrap();
+        assert_eq!(dl_bytes, 11);
+        assert_eq!(std::fs::read(tmp.path()).unwrap(), b"secret-0123");
+
+        // 4. Stolen R2 key WITHOUT enclave SSE-C key cannot read encrypted objects!
+        assert!(plain_store.get_all("enc.seg").is_err());
+        assert!(plain_store.head("enc.seg").is_err());
+        assert!(plain_store.get_range("enc.seg", 0, 4).is_err());
+
+        // 5. Wrong enclave key gets 403 and NEVER falls back even with legacy fallback enabled!
+        assert!(ssec_wrong_key.get_all("enc.seg").is_err());
+        assert!(ssec_wrong_key.head("enc.seg").is_err());
+        assert!(ssec_wrong_key.get_range("enc.seg", 0, 4).is_err());
+        assert!(ssec_wrong_key.download_to_path("enc.seg", tmp.path()).is_err());
+
+        // 6. Strict mode refuses legacy unencrypted objects; compat mode reads them seamlessly!
+        assert!(ssec_strict.get_all("legacy.seg").is_err());
+        assert!(ssec_strict.head("legacy.seg").is_err());
+        assert_eq!(ssec_compat.head("legacy.seg").unwrap().size, 20);
+        assert_eq!(ssec_compat.get_all("legacy.seg").unwrap(), b"legacy-payload-12345");
+        assert_eq!(ssec_compat.get_range("legacy.seg", 7, 7).unwrap(), b"payload");
+        let (legacy_dl, _) = ssec_compat
+            .download_to_path("legacy.seg", tmp.path())
+            .unwrap();
+        assert_eq!(legacy_dl, 20);
+        assert_eq!(std::fs::read(tmp.path()).unwrap(), b"legacy-payload-12345");
+
+        // 7. Verify CompleteMultipartUpload did NOT carry SSE-C headers while UploadPart DID
+        let recs = recorded_headers.lock().unwrap();
+        let complete_req = recs
+            .iter()
+            .find(|(m, t, _)| m == "POST" && t.contains("uploadId="))
+            .expect("CompleteMultipartUpload recorded");
+        assert!(!complete_req
+            .2
+            .contains_key("x-amz-server-side-encryption-customer-key"));
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    #[ignore = "requires live NANO_LIVE_R2_* credentials (endpoint, bucket, access_key_id, secret_access_key)"]
+    fn test_s3_sse_c_live_cloudflare_r2_roundtrip() {
+        let endpoint = std::env::var("NANO_LIVE_R2_ENDPOINT").expect("NANO_LIVE_R2_ENDPOINT");
+        let bucket = std::env::var("NANO_LIVE_R2_BUCKET").expect("NANO_LIVE_R2_BUCKET");
+        let ak = std::env::var("NANO_LIVE_R2_ACCESS_KEY_ID").expect("NANO_LIVE_R2_ACCESS_KEY_ID");
+        let sk = std::env::var("NANO_LIVE_R2_SECRET_ACCESS_KEY")
+            .expect("NANO_LIVE_R2_SECRET_ACCESS_KEY");
+
+        let master = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let key_a = S3SseCustomerKey::derive_enclave_hkdf(master, "live-enclave-a").unwrap();
+        let key_b = S3SseCustomerKey::derive_enclave_hkdf(master, "live-enclave-b").unwrap();
+
+        let plain = S3CompatObjectStore::new(
+            S3Config::new(&endpoint, &bucket, "auto", &ak, &sk).with_path_style(true),
+        )
+        .unwrap();
+        let ssec_a = S3CompatObjectStore::new(
+            S3Config::new(&endpoint, &bucket, "auto", &ak, &sk)
+                .with_path_style(true)
+                .with_sse_c_key(key_a.clone())
+                .with_multipart_threshold_bytes(5 * 1024 * 1024)
+                .with_multipart_part_size_bytes(5 * 1024 * 1024),
+        )
+        .unwrap();
+        let ssec_a_compat = S3CompatObjectStore::new(
+            S3Config::new(&endpoint, &bucket, "auto", &ak, &sk)
+                .with_path_style(true)
+                .with_sse_c_key(key_a)
+                .with_sse_c_allow_legacy_unencrypted_reads(true),
+        )
+        .unwrap();
+        let ssec_b_compat = S3CompatObjectStore::new(
+            S3Config::new(&endpoint, &bucket, "auto", &ak, &sk)
+                .with_path_style(true)
+                .with_sse_c_key(key_b)
+                .with_sse_c_allow_legacy_unencrypted_reads(true),
+        )
+        .unwrap();
+
+        // 1. Pre-upgrade legacy unencrypted object
+        let legacy_payload = b"live-r2-legacy-unencrypted-segment-v271";
+        plain.put("live/legacy.seg", legacy_payload).unwrap();
+
+        // 2. Single-part SSE-C object
+        let enc_payload = b"live-r2-ssec-encrypted-segment-v272";
+        ssec_a.put("live/enc.seg", enc_payload).unwrap();
+
+        // 3. Multipart (>5 MiB) SSE-C object (2 real R2 parts: 5 MiB + 512 KiB)
+        let mp_len = 5 * 1024 * 1024 + 512 * 1024;
+        let mp_payload: Vec<u8> = (0..mp_len).map(|i| (i % 251) as u8).collect();
+        ssec_a.put("live/mp.seg", &mp_payload).unwrap();
+
+        // 4. Matching enclave key reads single-part, range, download_to_path, and multipart
+        assert_eq!(ssec_a.head("live/enc.seg").unwrap().size, enc_payload.len() as u64);
+        assert_eq!(ssec_a.get_all("live/enc.seg").unwrap(), enc_payload);
+        assert_eq!(ssec_a.get_range("live/enc.seg", 8, 4).unwrap(), b"ssec");
+        assert_eq!(ssec_a.head("live/mp.seg").unwrap().size, mp_len as u64);
+        assert_eq!(
+            ssec_a.get_range("live/mp.seg", 5 * 1024 * 1024 - 8, 16).unwrap(),
+            &mp_payload[5 * 1024 * 1024 - 8..5 * 1024 * 1024 + 8]
+        );
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let (dl_bytes, _) = ssec_a.download_to_path("live/enc.seg", tmp.path()).unwrap();
+        assert_eq!(dl_bytes, enc_payload.len() as u64);
+        assert_eq!(std::fs::read(tmp.path()).unwrap(), enc_payload);
+
+        // 5. Stolen R2 token WITHOUT SSE-C key CANNOT read encrypted objects!
+        assert!(plain.head("live/enc.seg").is_err());
+        assert!(plain.get_all("live/enc.seg").is_err());
+        assert!(plain.get_range("live/enc.seg", 0, 8).is_err());
+        assert!(plain.get_range("live/mp.seg", 0, 8).is_err());
+
+        // 6. Wrong enclave key gets 403 and NEVER falls back even with legacy fallback enabled!
+        assert!(ssec_b_compat.head("live/enc.seg").is_err());
+        assert!(ssec_b_compat.get_all("live/enc.seg").is_err());
+        assert!(ssec_b_compat.get_range("live/enc.seg", 0, 8).is_err());
+        assert!(ssec_b_compat.download_to_path("live/enc.seg", tmp.path()).is_err());
+
+        // 7. Strict SSE-C refuses legacy unencrypted object; compat mode reads it seamlessly!
+        assert!(ssec_a.head("live/legacy.seg").is_err());
+        assert!(ssec_a.get_all("live/legacy.seg").is_err());
+        assert_eq!(
+            ssec_a_compat.head("live/legacy.seg").unwrap().size,
+            legacy_payload.len() as u64
+        );
+        assert_eq!(ssec_a_compat.get_all("live/legacy.seg").unwrap(), legacy_payload);
+        assert_eq!(ssec_a_compat.get_range("live/legacy.seg", 8, 6).unwrap(), b"legacy");
+        let (legacy_dl, _) = ssec_a_compat
+            .download_to_path("live/legacy.seg", tmp.path())
+            .unwrap();
+        assert_eq!(legacy_dl, legacy_payload.len() as u64);
+        assert_eq!(std::fs::read(tmp.path()).unwrap(), legacy_payload);
+
+        // 8. Cleanup all test objects
+        ssec_a.delete("live/enc.seg").unwrap();
+        ssec_a.delete("live/mp.seg").unwrap();
+        plain.delete("live/legacy.seg").unwrap();
     }
 }

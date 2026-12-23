@@ -383,6 +383,7 @@ fn key_request(name: &str) -> CreateApiKeyRequest {
         expires_at: None,
         rate_limit: None,
         preset: None,
+        agent_lane: false,
     }
 }
 

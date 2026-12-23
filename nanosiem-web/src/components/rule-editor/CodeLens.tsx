@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // NAN-484 — CODE lens. Thin chrome around the existing CodeMirror editor.
-// Toolbar surfaces detection_mode + validation state; CodeMirror handles
-// syntax, autocomplete, and linting as before.
+// Toolbar surfaces detection_mode; validation status lives in the BottomTray
+// header. CodeMirror handles syntax, autocomplete, and linting as before.
 
 import { forwardRef } from 'react';
 import {
-  Check,
   Circle,
   Terminal,
-  AlertCircle,
   Copy,
   ClipboardPaste,
   Scissors,
@@ -39,15 +37,12 @@ interface CodeLensProps {
   archived?: boolean;
   /** Extracted from the YAML frontmatter; purely for the tone of the toolbar badge. */
   detectionMode?: 'realtime' | 'scheduled' | null;
-  validation?: ValidationState | null;
-  /** Click handler on the Valid/Invalid toolbar badge — opens the details dialog. */
-  onOpenValidationDetails?: () => void;
   /** Triggered by the context menu Format Query entry. */
   onFormat?: () => void;
 }
 
 export const CodeLens = forwardRef<CodeMirrorEditorRef, CodeLensProps>(function CodeLens(
-  { value, onChange, onValidationChange, readOnly, archived, detectionMode, validation, onOpenValidationDetails, onFormat },
+  { value, onChange, onValidationChange, readOnly, archived, detectionMode, onFormat },
   ref,
 ) {
   // Context menu actions. We defer Cut/Copy/Paste/Select All/Undo/Redo to the
@@ -72,18 +67,6 @@ export const CodeLens = forwardRef<CodeMirrorEditorRef, CodeLensProps>(function 
       : detectionMode === 'realtime'
         ? 'checks events as they arrive'
         : 'detection mode not set';
-
-  const valStatus: 'valid' | 'invalid' | 'unchecked' = validation
-    ? validation.valid
-      ? 'valid'
-      : 'invalid'
-    : 'unchecked';
-  const valTone =
-    valStatus === 'valid'
-      ? 'text-[var(--success)]'
-      : valStatus === 'invalid'
-        ? 'text-[var(--destructive)]'
-        : 'text-muted-foreground';
 
   return (
     <div className="flex-1 min-w-0 h-full flex flex-col min-h-0">
@@ -110,34 +93,6 @@ export const CodeLens = forwardRef<CodeMirrorEditorRef, CodeLensProps>(function 
           <span>{modeLabel}</span>
           <span className="text-muted-foreground/60">{modeHint}</span>
         </span>
-
-        <div className="flex-1" />
-
-        <button
-          type="button"
-          onClick={onOpenValidationDetails}
-          disabled={!onOpenValidationDetails}
-          data-testid="rule-validation-status"
-          data-status={valStatus}
-          title={valStatus === 'invalid' ? 'Click to see why' : 'Validation details'}
-          className={cn(
-            'inline-flex items-center gap-1 rounded px-1 -mx-1 transition-colors',
-            valTone,
-            onOpenValidationDetails && 'hover:bg-foreground/5 cursor-pointer',
-            !onOpenValidationDetails && 'cursor-default',
-          )}
-        >
-          {valStatus === 'valid' ? (
-            <Check className="w-3 h-3" strokeWidth={1.75} />
-          ) : valStatus === 'invalid' ? (
-            <AlertCircle className="w-3 h-3" strokeWidth={1.75} />
-          ) : (
-            <Circle className="w-3 h-3" strokeWidth={1.5} />
-          )}
-          <span className="font-semibold">
-            {valStatus === 'valid' ? 'Valid' : valStatus === 'invalid' ? 'Invalid' : 'Unchecked'}
-          </span>
-        </button>
       </div>
 
       <ContextMenu>

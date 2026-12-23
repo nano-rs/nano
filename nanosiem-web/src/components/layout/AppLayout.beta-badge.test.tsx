@@ -26,6 +26,9 @@ vi.mock('@/contexts/AuthContext', () => ({
   }),
 }));
 vi.mock('@/hooks/use-api', () => ({ useOnboardingProgress: () => ({ data: null }) }));
+vi.mock('@/hooks/use-air-gap', () => ({
+  useDeploymentFlags: () => ({ airGap: false, managed: false, aiGateway: false, storageEngine: 'nanostore' }),
+}));
 vi.mock('@/hooks/use-capabilities', () => ({
   useCapabilities: () => ({
     edition: 'enterprise',
@@ -39,7 +42,7 @@ vi.mock('@/enterprise/hooks/use-pivt-state', () => ({
 }));
 vi.mock('@/enterprise/pages/Automation/automation-nav', () => ({
   AUTOMATION_SECTION_ICON: Workflow,
-  useAutomationNav: () => ({ items: mock.automationItems, pendingApprovals: null }),
+  useAutomationNav: () => ({ items: mock.automationItems, pendingApprovals: null, soarEnabled: mock.automationItems.length > 0, soarLoading: false }),
 }));
 vi.mock('@/enterprise/hooks/use-hunts-nav-counts', () => ({ useHuntsNavCounts: () => ({}) }));
 vi.mock('@/enterprise/pages/Automation/ApprovalsBell', () => ({ ApprovalsBell: Nothing }));

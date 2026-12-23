@@ -91,11 +91,13 @@ it('enabling a feed whose log sources are missing offers Fix setup on Pull feeds
   expect(fix.getAttribute('href')).toBe('/ingestion/log-sources/pull-feeds?fix=cfeed_7&action=resume');
 });
 
-it('the manage sheet sets up another feed on Pull feeds too', async () => {
+it('the manage sheet sets up another feed on Pull feeds and labels storage as nano/spool (UI-029)', async () => {
   renderCard([{ ...pausedFeed, enabled: true }]);
   fireEvent.click(screen.getByText(/Installed/));
   const link = await screen.findByRole('link', { name: 'Set up in Pull' });
   expect(link.getAttribute('href')).toBe('/ingestion/log-sources/pull-feeds?new=okta_system_log');
+  expect(screen.getByText(/→ nano\/spool/)).toBeTruthy();
+  expect(screen.queryByText(/nanostore/i)).toBeNull();
 });
 
 it('a refused adopt links Fix setup with the adopt action, so Pull feeds repeats the adopt', async () => {

@@ -14,7 +14,6 @@ const items: Item[] = [
 const filter = (overrides: Partial<Parameters<typeof filterRepositoryItems<Item>>[1]> = {}) =>
   filterRepositoryItems(items, {
     query: '',
-    importStatus: 'all',
     selectedSourceTypes: new Set(),
     sourceTypes: (item) => item.sources,
     searchText: (item) => item.name,
@@ -23,19 +22,14 @@ const filter = (overrides: Partial<Parameters<typeof filterRepositoryItems<Item>
   }).map((item) => item.id);
 
 describe('repository filters', () => {
-  it('uses the import flag so updated items still count as imported', () => {
-    expect(filter({ importStatus: 'imported' })).toEqual(['b', 'c']);
-    expect(filter({ importStatus: 'not-imported' })).toEqual(['a']);
-  });
-
-  it('composes category, search, import status, and multiple source types', () => {
+  it('composes category pills, search query, and multiple source types (UI-018)', () => {
     expect(filter({
       query: 'WINDOWS',
-      importStatus: 'imported',
       selectedSourceTypes: new Set(['linux', 'windows']),
       inCategory: (item) => item.category === 'updated',
     })).toEqual(['b']);
     expect(filter({ selectedSourceTypes: new Set(['identity']) })).toEqual(['a', 'c']);
+    expect(filter({ inCategory: (item) => item.category === 'imported' })).toEqual(['c']);
   });
 
   it('counts each source type once per item and includes all rule targets', () => {
@@ -48,10 +42,11 @@ describe('repository filters', () => {
   it('limits bulk selection to rows still visible after filtering', () => {
     const selected = new Set(['a', 'b']);
     const visible = filterRepositoryItems(items, {
-      query: '', importStatus: 'imported', selectedSourceTypes: new Set(['windows']),
+      query: '',
+      selectedSourceTypes: new Set(['windows']),
       sourceTypes: (item) => item.sources,
       searchText: (item) => item.name,
-      inCategory: () => true,
+      inCategory: (item) => item.category === 'updated',
     });
     expect(visible.filter((item) => selected.has(item.id)).map((item) => item.id)).toEqual(['b']);
   });

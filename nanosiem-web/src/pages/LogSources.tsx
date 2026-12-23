@@ -113,7 +113,12 @@ export function LogSources() {
   const { hasPermission } = useAuth();
 
   const { data: logSources, loading, error: logSourcesError, refetch } = useLogSources();
-  const { data: ingestionHistory } = useIngestionHistory(24);
+  const {
+    data: ingestionHistory,
+    loading: ingestionHistoryLoading,
+    error: ingestionHistoryError,
+    refetch: refetchIngestionHistory,
+  } = useIngestionHistory(24);
   const { mutate: deleteLogSource } = useDeleteLogSource();
   const { mutate: toggleLogSource } = useToggleLogSource();
   const { mutate: deployLogSource } = useDeployLogSource();
@@ -434,10 +439,15 @@ export function LogSources() {
           scroller. A fill-height column gave the table only the height left
           over by the chart, often ~0, and nothing scrolled. */}
       <LogSourcesPageShell active="sources" testId="log-sources-page">
-        <HeroStrip stats={stats} unknown={!!logSourcesError} />
+        <HeroStrip />
 
         <div className="shrink-0 border-b border-border bg-background px-4 pt-3 pb-3 flex flex-col gap-3">
-          <IngestionActivityChart history={ingestionHistory ?? []} />
+          <IngestionActivityChart
+            history={ingestionHistory ?? []}
+            loading={ingestionHistoryLoading && ingestionHistory == null}
+            error={ingestionHistoryError}
+            onRetry={() => void refetchIngestionHistory()}
+          />
         </div>
 
         <Toolbar
@@ -446,6 +456,7 @@ export function LogSources() {
           filter={filter}
           onFilterChange={setFilter}
           stats={stats}
+          unknown={!!logSourcesError}
           onRefresh={refetch}
           canCreate={canCreate}
           onNew={() => navigate(ADD_DATA_PATH)}
@@ -553,30 +564,16 @@ export function LogSources() {
 
 // ----- Hero strip -----
 
-function HeroStrip({ stats, unknown = false }: { stats: { total: number; deployed: number; ready: number; warn: number }; unknown?: boolean }) {
-  // A failed list load has unknown counts, never 0/0/0/0.
-  const v = (n: number) => (unknown ? '—' : n);
+function HeroStrip() {
   return (
     <div className="shrink-0 border-b border-border bg-card/40 px-5 py-4 flex items-center gap-4">
       <div className="w-[38px] h-[38px] rounded-lg border border-border bg-card flex items-center justify-center shrink-0">
         <Rss className="w-[18px] h-[18px] text-muted-foreground" />
       </div>
       <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <div className="text-[16.5px] font-semibold tracking-[-0.01em] text-foreground"><Term id="log-source">Log sources</Term></div>
-          <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1.5 py-px whitespace-nowrap">
-            Feed index
-          </span>
+        <div className="text-[16.5px] font-semibold tracking-[-0.01em] text-foreground">
+          <Term id="log-source">Log sources</Term>
         </div>
-      </div>
-      <div className="hidden md:flex items-center gap-4 shrink-0">
-        <HeroStat value={v(stats.deployed)} label="Deployed" />
-        <div className="w-px h-8 bg-border" />
-        <HeroStat value={v(stats.ready)} label="Ready" />
-        <div className="w-px h-8 bg-border" />
-        <HeroStat value={v(stats.total)} label="Sources" />
-        <div className="w-px h-8 bg-border" />
-        <HeroStat value={v(stats.warn)} label="Pending deploy" warn={!unknown && stats.warn > 0} />
       </div>
     </div>
   );
@@ -592,22 +589,6 @@ function isRestrictedSource(
   return keys.some((k) => restricted.has(k.trim().toLowerCase()));
 }
 
-function HeroStat({ value, label, warn }: { value: number | string; label: string; warn?: boolean }) {
-  return (
-    <div className="flex flex-col items-end">
-      <div
-        className={cn(
-          'font-mono text-[14px] tabular-nums',
-          warn ? 'text-amber-500' : 'text-foreground',
-        )}
-      >
-        {value}
-      </div>
-      <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">{label}</div>
-    </div>
-  );
-}
-
 // ----- Toolbar -----
 
 function Toolbar({
@@ -616,6 +597,7 @@ function Toolbar({
   filter,
   onFilterChange,
   stats,
+  unknown = false,
   onRefresh,
   canCreate,
   onNew,
@@ -625,6 +607,7 @@ function Toolbar({
   filter: FilterId;
   onFilterChange: (id: FilterId) => void;
   stats: { total: number; deployed: number; ready: number; warn: number; draft: number };
+  unknown?: boolean;
   onRefresh: () => void;
   canCreate: boolean;
   onNew: () => void;
@@ -648,29 +631,42 @@ function Toolbar({
         />
       </div>
       <div className="flex items-center gap-0.5 bg-card rounded-md p-0.5 border border-border">
-        {items.map((it) => (
-          <button
-            key={it.id}
-            type="button"
-            onClick={() => onFilterChange(it.id)}
-            className={cn(
-              'h-[26px] px-2.5 rounded-[4px] text-[11px] font-medium flex items-center gap-1.5 transition-colors',
-              filter === it.id
-                ? 'bg-primary/15 text-primary'
-                : 'text-foreground/80 hover:text-foreground hover:bg-foreground/5',
-            )}
-          >
-            {it.label}
-            <span
+        {items.map((it) => {
+          const warnHighlight = it.id === 'warn' && !unknown && it.count > 0;
+          const active = filter === it.id;
+          return (
+            <button
+              key={it.id}
+              type="button"
+              onClick={() => onFilterChange(it.id)}
+              data-warn={warnHighlight ? 'true' : undefined}
               className={cn(
-                'font-mono text-[10px] tabular-nums',
-                filter === it.id ? 'text-primary/80' : 'text-muted-foreground/70',
+                'h-[26px] px-2.5 rounded-[4px] text-[11px] font-medium flex items-center gap-1.5 transition-colors',
+                warnHighlight
+                  ? active
+                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                    : 'text-amber-600 dark:text-amber-400 hover:bg-amber-500/10'
+                  : active
+                    ? 'bg-primary/15 text-primary'
+                    : 'text-foreground/80 hover:text-foreground hover:bg-foreground/5',
               )}
             >
-              {it.count}
-            </span>
-          </button>
-        ))}
+              {it.label}
+              <span
+                className={cn(
+                  'font-mono text-[10px] tabular-nums',
+                  warnHighlight
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : active
+                      ? 'text-primary/80'
+                      : 'text-muted-foreground/70',
+                )}
+              >
+                {unknown ? '—' : it.count}
+              </span>
+            </button>
+          );
+        })}
       </div>
       <div className="flex-1" />
       <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={onRefresh}>

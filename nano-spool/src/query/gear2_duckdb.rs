@@ -1387,6 +1387,416 @@ impl StreamBatchReceiver {
     }
 }
 
+/// Deterministically disambiguate column names so every returned identifier is strictly unique
+/// ASCII case-insensitively (matching DuckDB's ASCII case-insensitive catalog and binder rules)
+/// and never collides ASCII case-insensitively with any name in `reserved`.
+///
+/// - Preserves 1:1 positional order (zero columns or values dropped).
+/// - Fast-path: when every name in `names` is already pairwise ASCII-case-insensitively unique
+///   and disjoint from `reserved`, returns `names` verbatim.
+/// - Canonical winner rule: when multiple names share the same `.to_ascii_lowercase()`, the exact
+///   all-lowercase spelling wins if present (OCSF keys are snake_case, so `unmapped.auid` always
+///   beats `unmapped.AUID` even when inputs come from a sorted `BTreeSet` where `'A' < 'a'`);
+///   ties break by earliest index.
+/// - Pass 2 reserves all `reserved` names AND all winning folded names BEFORE assigning `_2`,
+///   `_3`, ... suffixes to colliding siblings so generated suffixes can never collide with later
+///   columns (e.g. `["unmapped.AUID", "unmapped.AUID_2", "unmapped.auid"]` ->
+///   `["unmapped.AUID_3", "unmapped.AUID_2", "unmapped.auid"]`).
+pub fn disambiguate_duckdb_column_names_with_reserved<S, R>(
+    names: &[S],
+    reserved: &[R],
+) -> Vec<String>
+where
+    S: AsRef<str>,
+    R: AsRef<str>,
+{
+    let reserved_lower: HashSet<String> = reserved
+        .iter()
+        .map(|r| r.as_ref().to_ascii_lowercase())
+        .collect();
+
+    let mut quick_seen: HashSet<String> =
+        HashSet::with_capacity(names.len().saturating_add(reserved_lower.len()));
+    let mut has_collision = false;
+    for n in names {
+        let folded = n.as_ref().to_ascii_lowercase();
+        if reserved_lower.contains(&folded) || !quick_seen.insert(folded) {
+            has_collision = true;
+            break;
+        }
+    }
+    if !has_collision {
+        return names.iter().map(|n| n.as_ref().to_string()).collect();
+    }
+
+    let folded_names: Vec<String> = names
+        .iter()
+        .map(|n| n.as_ref().to_ascii_lowercase())
+        .collect();
+    let mut winner_by_lower: HashMap<String, usize> = HashMap::with_capacity(names.len());
+    for (idx, (raw, folded)) in names.iter().zip(&folded_names).enumerate() {
+        if reserved_lower.contains(folded) {
+            continue;
+        }
+        let raw_s = raw.as_ref();
+        match winner_by_lower.get_mut(folded) {
+            None => {
+                winner_by_lower.insert(folded.clone(), idx);
+            }
+            Some(cur_idx) => {
+                let cur_s = names[*cur_idx].as_ref();
+                let cur_is_lower = cur_s == folded.as_str();
+                let new_is_lower = raw_s == folded.as_str();
+                if new_is_lower && !cur_is_lower {
+                    *cur_idx = idx;
+                }
+            }
+        }
+    }
+
+    let mut used_lower: HashSet<String> =
+        HashSet::with_capacity(reserved_lower.len().saturating_add(names.len()));
+    used_lower.extend(reserved_lower);
+    for folded in winner_by_lower.keys() {
+        used_lower.insert(folded.clone());
+    }
+
+    let mut out = Vec::with_capacity(names.len());
+    for (idx, (raw, folded)) in names.iter().zip(&folded_names).enumerate() {
+        let raw_s = raw.as_ref();
+        if winner_by_lower.get(folded).copied() == Some(idx) {
+            out.push(raw_s.to_string());
+            continue;
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{raw_s}_{suffix}");
+            if used_lower.insert(candidate.to_ascii_lowercase()) {
+                out.push(candidate);
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    out
+}
+
+/// Convenience wrapper around [`disambiguate_duckdb_column_names_with_reserved`] with no reserved
+/// prefix columns.
+pub fn disambiguate_duckdb_column_names<S: AsRef<str>>(names: &[S]) -> Vec<String> {
+    disambiguate_duckdb_column_names_with_reserved(names, &[] as &[&str])
+}
+
+fn sanitize_data_type_for_duckdb(dt: &DataType) -> (DataType, bool) {
+    match dt {
+        DataType::Struct(fields) => {
+            let orig_names: Vec<&str> = fields.iter().map(|f| f.name().as_str()).collect();
+            let disambig = disambiguate_duckdb_column_names(&orig_names);
+            let mut changed = false;
+            let mut new_fields = Vec::with_capacity(fields.len());
+            for (f, new_name) in fields.iter().zip(disambig) {
+                let (child_dt, child_changed) = sanitize_data_type_for_duckdb(f.data_type());
+                if new_name != f.name().as_str() || child_changed {
+                    changed = true;
+                    let mut nf = Field::new(new_name, child_dt, f.is_nullable());
+                    if !f.metadata().is_empty() {
+                        nf = nf.with_metadata(f.metadata().clone());
+                    }
+                    new_fields.push(Arc::new(nf));
+                } else {
+                    new_fields.push(Arc::clone(f));
+                }
+            }
+            if changed {
+                (DataType::Struct(new_fields.into()), true)
+            } else {
+                (dt.clone(), false)
+            }
+        }
+        DataType::List(inner) => {
+            let (inner_dt, changed) = sanitize_data_type_for_duckdb(inner.data_type());
+            if changed {
+                let mut nf = Field::new(inner.name(), inner_dt, inner.is_nullable());
+                if !inner.metadata().is_empty() {
+                    nf = nf.with_metadata(inner.metadata().clone());
+                }
+                (DataType::List(Arc::new(nf)), true)
+            } else {
+                (dt.clone(), false)
+            }
+        }
+        DataType::LargeList(inner) => {
+            let (inner_dt, changed) = sanitize_data_type_for_duckdb(inner.data_type());
+            if changed {
+                let mut nf = Field::new(inner.name(), inner_dt, inner.is_nullable());
+                if !inner.metadata().is_empty() {
+                    nf = nf.with_metadata(inner.metadata().clone());
+                }
+                (DataType::LargeList(Arc::new(nf)), true)
+            } else {
+                (dt.clone(), false)
+            }
+        }
+        DataType::FixedSizeList(inner, size) => {
+            let (inner_dt, changed) = sanitize_data_type_for_duckdb(inner.data_type());
+            if changed {
+                let mut nf = Field::new(inner.name(), inner_dt, inner.is_nullable());
+                if !inner.metadata().is_empty() {
+                    nf = nf.with_metadata(inner.metadata().clone());
+                }
+                (DataType::FixedSizeList(Arc::new(nf), *size), true)
+            } else {
+                (dt.clone(), false)
+            }
+        }
+        DataType::Map(entries, sorted) => {
+            let (entries_dt, changed) = sanitize_data_type_for_duckdb(entries.data_type());
+            if changed {
+                let mut nf = Field::new(entries.name(), entries_dt, entries.is_nullable());
+                if !entries.metadata().is_empty() {
+                    nf = nf.with_metadata(entries.metadata().clone());
+                }
+                (DataType::Map(Arc::new(nf), *sorted), true)
+            } else {
+                (dt.clone(), false)
+            }
+        }
+        _ => (dt.clone(), false),
+    }
+}
+
+/// Build bidirectional `(logical_to_duckdb, duckdb_to_logical)` maps containing ONLY entries where
+/// DuckDB disambiguation changed the physical column name (`logical != duckdb`).
+pub(crate) fn build_duckdb_col_maps(
+    logical_cols: &[String],
+    duckdb_cols: &[String],
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut logical_to_duckdb = HashMap::new();
+    let mut duckdb_to_logical = HashMap::new();
+    for (orig, dname) in logical_cols.iter().zip(duckdb_cols.iter()) {
+        if orig != dname {
+            logical_to_duckdb.insert(orig.clone(), dname.clone());
+            duckdb_to_logical.insert(dname.clone(), orig.clone());
+        }
+    }
+    (logical_to_duckdb, duckdb_to_logical)
+}
+
+/// Sanitize an Arrow [`Schema`] so every top-level column (and nested `Struct` field) has a
+/// strictly unique ASCII-lowercased name compatible with DuckDB's case-insensitive binder/catalog.
+///
+/// Returns `(sanitized_schema, changed, logical_to_duckdb, duckdb_to_logical)`.
+pub fn sanitize_arrow_schema_for_duckdb_with_maps(
+    schema: &Schema,
+) -> (Schema, bool, HashMap<String, String>, HashMap<String, String>) {
+    let orig_names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    let disambig = disambiguate_duckdb_column_names(&orig_names);
+    let mut changed = false;
+    let mut logical_to_duckdb = HashMap::new();
+    let mut duckdb_to_logical = HashMap::new();
+    let mut new_fields = Vec::with_capacity(schema.fields().len());
+    for (f, new_name) in schema.fields().iter().zip(disambig) {
+        let (new_dt, dt_changed) = sanitize_data_type_for_duckdb(f.data_type());
+        if new_name != f.name().as_str() {
+            logical_to_duckdb.insert(f.name().clone(), new_name.clone());
+            duckdb_to_logical.insert(new_name.clone(), f.name().clone());
+        }
+        if new_name != f.name().as_str() || dt_changed {
+            changed = true;
+            let mut nf = Field::new(new_name, new_dt, f.is_nullable());
+            if !f.metadata().is_empty() {
+                nf = nf.with_metadata(f.metadata().clone());
+            }
+            new_fields.push(nf);
+        } else {
+            new_fields.push((**f).clone());
+        }
+    }
+    if changed {
+        (
+            Schema::new_with_metadata(new_fields, schema.metadata().clone()),
+            true,
+            logical_to_duckdb,
+            duckdb_to_logical,
+        )
+    } else {
+        (schema.clone(), false, logical_to_duckdb, duckdb_to_logical)
+    }
+}
+
+/// Sanitize an Arrow [`Schema`] so every top-level column (and nested `Struct` field) has a
+/// strictly unique ASCII-lowercased name compatible with DuckDB's case-insensitive binder/catalog.
+///
+/// Returns `(sanitized_schema, changed)`. When `changed == false`, no names were modified.
+pub fn sanitize_arrow_schema_for_duckdb(schema: &Schema) -> (Schema, bool) {
+    let (sanitized, changed, _, _) = sanitize_arrow_schema_for_duckdb_with_maps(schema);
+    (sanitized, changed)
+}
+
+pub(crate) fn sanitize_arrow_schema_for_duckdb_arc(
+    schema: Arc<Schema>,
+) -> (Arc<Schema>, bool, HashMap<String, String>, HashMap<String, String>) {
+    let (sanitized, changed, logical_to_duckdb, duckdb_to_logical) =
+        sanitize_arrow_schema_for_duckdb_with_maps(schema.as_ref());
+    if changed {
+        (
+            Arc::new(sanitized),
+            true,
+            logical_to_duckdb,
+            duckdb_to_logical,
+        )
+    } else {
+        (schema, false, logical_to_duckdb, duckdb_to_logical)
+    }
+}
+
+/// Restore original logical column names on an Arrow `RecordBatch` using `duckdb_to_logical`
+/// (zero-copy over column array buffers; fast-paths unchanged batches without allocation).
+fn restore_record_batch_logical_column_names(
+    batch: RecordBatch,
+    duckdb_to_logical: &HashMap<String, String>,
+) -> Result<RecordBatch> {
+    if duckdb_to_logical.is_empty() {
+        return Ok(batch);
+    }
+    let schema = batch.schema();
+    if !schema
+        .fields()
+        .iter()
+        .any(|f| duckdb_to_logical.contains_key(f.name()))
+    {
+        return Ok(batch);
+    }
+    let new_fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            let logical = duckdb_to_logical
+                .get(f.name())
+                .map(String::as_str)
+                .unwrap_or_else(|| f.name().as_str());
+            let mut nf = Field::new(logical, f.data_type().clone(), f.is_nullable());
+            if !f.metadata().is_empty() {
+                nf = nf.with_metadata(f.metadata().clone());
+            }
+            nf
+        })
+        .collect();
+    let new_schema = Arc::new(Schema::new_with_metadata(
+        new_fields,
+        schema.metadata().clone(),
+    ));
+    RecordBatch::try_new(new_schema, batch.columns().to_vec())
+        .map_err(|e| anyhow!("failed restoring logical column names on RecordBatch: {e}"))
+}
+
+fn relabel_array_for_target_type(col: &ArrayRef, target_dt: &DataType) -> Result<ArrayRef> {
+    use crate::arrow::array::{FixedSizeListArray, MapArray, StructArray};
+
+    if col.data_type() == target_dt {
+        return Ok(Arc::clone(col));
+    }
+    match (col.data_type(), target_dt) {
+        (DataType::Struct(_), DataType::Struct(target_fields)) => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| anyhow!("expected StructArray for DuckDB schema relabeling"))?;
+            let mut child_cols = Vec::with_capacity(target_fields.len());
+            for (child, tf) in arr.columns().iter().zip(target_fields.iter()) {
+                child_cols.push(relabel_array_for_target_type(child, tf.data_type())?);
+            }
+            Ok(Arc::new(StructArray::try_new(
+                target_fields.clone(),
+                child_cols,
+                arr.nulls().cloned(),
+            )?))
+        }
+        (DataType::List(_), DataType::List(target_inner)) => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| anyhow!("expected ListArray for DuckDB schema relabeling"))?;
+            let new_vals = relabel_array_for_target_type(arr.values(), target_inner.data_type())?;
+            Ok(Arc::new(ListArray::try_new(
+                Arc::clone(target_inner),
+                arr.offsets().clone(),
+                new_vals,
+                arr.nulls().cloned(),
+            )?))
+        }
+        (DataType::LargeList(_), DataType::LargeList(target_inner)) => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<LargeListArray>()
+                .ok_or_else(|| anyhow!("expected LargeListArray for DuckDB schema relabeling"))?;
+            let new_vals = relabel_array_for_target_type(arr.values(), target_inner.data_type())?;
+            Ok(Arc::new(LargeListArray::try_new(
+                Arc::clone(target_inner),
+                arr.offsets().clone(),
+                new_vals,
+                arr.nulls().cloned(),
+            )?))
+        }
+        (DataType::FixedSizeList(_, _), DataType::FixedSizeList(target_inner, width)) => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .ok_or_else(|| anyhow!("expected FixedSizeListArray for DuckDB schema relabeling"))?;
+            let new_vals = relabel_array_for_target_type(arr.values(), target_inner.data_type())?;
+            Ok(Arc::new(FixedSizeListArray::try_new(
+                Arc::clone(target_inner),
+                *width,
+                new_vals,
+                arr.nulls().cloned(),
+            )?))
+        }
+        (DataType::Map(_, _), DataType::Map(target_entries, ordered)) => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .ok_or_else(|| anyhow!("expected MapArray for DuckDB schema relabeling"))?;
+            let entries_ref: ArrayRef = Arc::new(arr.entries().clone());
+            let relabeled =
+                relabel_array_for_target_type(&entries_ref, target_entries.data_type())?;
+            let entries_struct = relabeled
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| anyhow!("expected StructArray for Map entries relabeling"))?
+                .clone();
+            Ok(Arc::new(MapArray::try_new(
+                Arc::clone(target_entries),
+                arr.offsets().clone(),
+                entries_struct,
+                arr.nulls().cloned(),
+                *ordered,
+            )?))
+        }
+        _ => Ok(Arc::clone(col)),
+    }
+}
+
+fn relabel_record_batch_to_schema(
+    batch: RecordBatch,
+    target_schema: &Arc<Schema>,
+) -> Result<RecordBatch> {
+    if batch.schema().as_ref() == target_schema.as_ref() {
+        return Ok(batch);
+    }
+    if batch.num_columns() != target_schema.fields().len() {
+        bail!(
+            "RecordBatch column count {} does not match DuckDB table schema column count {}",
+            batch.num_columns(),
+            target_schema.fields().len()
+        );
+    }
+    let mut cols = Vec::with_capacity(batch.num_columns());
+    for (col, tf) in batch.columns().iter().zip(target_schema.fields().iter()) {
+        cols.push(relabel_array_for_target_type(col, tf.data_type())?);
+    }
+    Ok(RecordBatch::try_new(Arc::clone(target_schema), cols)?)
+}
+
 struct StreamSlot {
     schema: Arc<Schema>,
     rx: Arc<Mutex<StreamBatchReceiver>>,
@@ -1446,6 +1856,10 @@ impl StreamRegistrationGuard {
         cancel: Option<Arc<AtomicBool>>,
         first_pull: Option<Arc<(Mutex<bool>, Condvar)>>,
     ) -> Self {
+        // Defense-in-depth: DuckDB table function result columns are ASCII case-insensitive, so
+        // sanitize every Arrow schema before registering in `STREAM_SLOTS` so `StreamArrowVTab`
+        // can NEVER hit `Binder Error: table "ocsf_stream_arrow" has duplicate column name`.
+        let (schema, _, _, _) = sanitize_arrow_schema_for_duckdb_arc(schema);
         let mut guard = STREAM_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut token = mint_csprng_stream_token();
         while guard.contains_key(&token) {
@@ -1965,6 +2379,7 @@ pub struct QueryResult {
 pub struct ArrowTableStream<'conn> {
     app: Appender<'conn>,
     rows_appended: usize,
+    sanitized_schema: Option<Arc<Schema>>,
 }
 
 impl<'conn> ArrowTableStream<'conn> {
@@ -1973,6 +2388,10 @@ impl<'conn> ArrowTableStream<'conn> {
         if n == 0 {
             return Ok(0);
         }
+        let batch = match self.sanitized_schema {
+            Some(ref target) => relabel_record_batch_to_schema(batch, target)?,
+            None => batch,
+        };
         self.app.append_record_batch(batch)?;
         self.rows_appended += n;
         Ok(n)
@@ -3701,8 +4120,13 @@ impl DuckDbExecutor {
     /// Create (or replace) `table_name` from `schema` and return an `ArrowTableStream` for bounded,
     /// zero-buffer stripe-by-stripe streaming directly into DuckDB!
     pub fn begin_table_stream(&self, table_name: &str, schema: &Schema) -> Result<ArrowTableStream<'_>> {
-        let mut cols_ddl = Vec::with_capacity(schema.fields().len());
-        for f in schema.fields() {
+        // Defense-in-depth: DuckDB table columns are ASCII case-insensitive, so disambiguate any
+        // colliding Arrow column names (e.g. `unmapped.auid` + `unmapped.AUID`) before DDL and
+        // zero-copy relabel incoming batches in lockstep on append.
+        let (sanitized, changed) = sanitize_arrow_schema_for_duckdb(schema);
+        let effective_schema = if changed { &sanitized } else { schema };
+        let mut cols_ddl = Vec::with_capacity(effective_schema.fields().len());
+        for f in effective_schema.fields() {
             let duck_ty = arrow_type_to_duckdb_sql(f.data_type())?;
             cols_ddl.push(format!("{} {}", quote_ident(f.name()), duck_ty));
         }
@@ -3721,6 +4145,7 @@ impl DuckDbExecutor {
         Ok(ArrowTableStream {
             app,
             rows_appended: 0,
+            sanitized_schema: changed.then(|| Arc::new(sanitized)),
         })
     }
 
@@ -3896,6 +4321,21 @@ impl DuckDbExecutor {
 
     /// Like [`Self::execute_plan_over_stream_with_array_leaves`], with an optional atomic cancel
     /// flag polled inside `StreamArrowVTab::func` so blocked `rx.recv_timeout` unblocks promptly.
+    #[inline(never)]
+    fn remap_array_leaf_cols_for_sanitized_schema(
+        orig_schema: &Schema,
+        sanitized_schema: &Schema,
+        array_leaf_cols: &HashSet<String>,
+    ) -> Box<HashSet<String>> {
+        let mut mapped = HashSet::with_capacity(array_leaf_cols.len());
+        for (orig_f, new_f) in orig_schema.fields().iter().zip(sanitized_schema.fields().iter()) {
+            if array_leaf_cols.contains(orig_f.name()) {
+                mapped.insert(new_f.name().clone());
+            }
+        }
+        Box::new(mapped)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn execute_plan_over_stream_with_array_leaves_and_cancel(
         &self,
@@ -3907,21 +4347,90 @@ impl DuckDbExecutor {
         started_at: Instant,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<QueryResult> {
+        let empty = HashMap::new();
+        self.execute_plan_over_stream_with_array_leaves_cancel_and_maps(
+            plan,
+            schema,
+            rx,
+            array_leaf_cols,
+            &empty,
+            &empty,
+            rows_scanned,
+            started_at,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_plan_over_stream_with_array_leaves_cancel_and_maps(
+        &self,
+        plan: &OptimizedNplPlan,
+        schema: Arc<Schema>,
+        rx: Receiver<Result<RecordBatch>>,
+        array_leaf_cols: &HashSet<String>,
+        initial_logical_to_duckdb: &HashMap<String, String>,
+        initial_duckdb_to_logical: &HashMap<String, String>,
+        rows_scanned: usize,
+        started_at: Instant,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<QueryResult> {
         if self.sandboxed {
             bail!(
                 "streaming Arrow table function `{STREAM_ARROW_VTAB_NAME}` is disabled on sandboxed DuckDbExecutor"
             );
         }
-        let _reg = StreamRegistrationGuard::register_with_cancel(Arc::clone(&schema), rx, cancel);
+        let (sanitized_schema, changed, san_l2d, san_d2l) =
+            sanitize_arrow_schema_for_duckdb_arc(Arc::clone(&schema));
+        let (eff_l2d, eff_d2l) = if !changed {
+            (
+                initial_logical_to_duckdb.clone(),
+                initial_duckdb_to_logical.clone(),
+            )
+        } else if initial_logical_to_duckdb.is_empty() && initial_duckdb_to_logical.is_empty() {
+            (san_l2d, san_d2l)
+        } else {
+            // Compose pre-sanitized maps (logical -> mid) with schema sanitization (mid -> final).
+            let mut l2d = HashMap::new();
+            let mut d2l = HashMap::new();
+            for (orig_f, new_f) in schema.fields().iter().zip(sanitized_schema.fields().iter()) {
+                let mid = orig_f.name();
+                let final_name = new_f.name();
+                let logical = initial_duckdb_to_logical
+                    .get(mid)
+                    .map(String::as_str)
+                    .unwrap_or(mid.as_str());
+                if logical != final_name.as_str() {
+                    l2d.insert(logical.to_string(), final_name.clone());
+                    d2l.insert(final_name.clone(), logical.to_string());
+                }
+            }
+            (l2d, d2l)
+        };
+        let remapped_leaves = if changed && !array_leaf_cols.is_empty() {
+            Some(Self::remap_array_leaf_cols_for_sanitized_schema(
+                schema.as_ref(),
+                sanitized_schema.as_ref(),
+                array_leaf_cols,
+            ))
+        } else {
+            None
+        };
+        let effective_array_leaves: &HashSet<String> = remapped_leaves
+            .as_deref()
+            .unwrap_or(array_leaf_cols);
+        let _reg =
+            StreamRegistrationGuard::register_with_cancel(Arc::clone(&sanitized_schema), rx, cancel);
         let (tok_hi, tok_lo) = _reg.split_u64();
         let base_rel = format!(
             "{STREAM_ARROW_VTAB_NAME}(CAST({tok_hi} AS UBIGINT), CAST({tok_lo} AS UBIGINT))"
         );
-        self.execute_plan_over_relation(
+        self.execute_plan_over_relation_with_col_maps(
             &base_rel,
             plan,
-            &schema,
-            array_leaf_cols,
+            &sanitized_schema,
+            effective_array_leaves,
+            &eff_l2d,
+            &eff_d2l,
             rows_scanned,
             started_at,
         )
@@ -4058,30 +4567,38 @@ impl DuckDbExecutor {
         started_at: Instant,
     ) -> Result<QueryResult> {
         let base_rel = quote_ident(table_name);
-        self.execute_plan_over_relation(
+        let (sanitized, _changed, l2d, d2l) = sanitize_arrow_schema_for_duckdb_with_maps(schema);
+        self.execute_plan_over_relation_with_col_maps(
             &base_rel,
             plan,
-            schema,
+            &sanitized,
             &HashSet::new(),
+            &l2d,
+            &d2l,
             rows_scanned,
             started_at,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_plan_over_custom_relation(
         &self,
         base_rel_sql: &str,
         plan: &OptimizedNplPlan,
         schema: &Schema,
         array_leaf_cols: &HashSet<String>,
+        logical_to_duckdb: &HashMap<String, String>,
+        duckdb_to_logical: &HashMap<String, String>,
         rows_scanned: usize,
         started_at: Instant,
     ) -> Result<QueryResult> {
-        self.execute_plan_over_relation(
+        self.execute_plan_over_relation_with_col_maps(
             base_rel_sql,
             plan,
             schema,
             array_leaf_cols,
+            logical_to_duckdb,
+            duckdb_to_logical,
             rows_scanned,
             started_at,
         )
@@ -4092,12 +4609,15 @@ impl DuckDbExecutor {
     /// **ZERO** whole-result `Vec<RecordBatch>` buffering (Carbon #482 #4).
     ///
     /// Returns `Ok((stopped_early, rows_emitted))`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_plan_over_custom_relation_arrow_only(
         &self,
         base_rel_sql: &str,
         plan: &OptimizedNplPlan,
         schema: &Schema,
         array_leaf_cols: &HashSet<String>,
+        logical_to_duckdb: &HashMap<String, String>,
+        duckdb_to_logical: &HashMap<String, String>,
         on_batch: &mut dyn FnMut(RecordBatch) -> Result<bool>,
     ) -> Result<(bool, usize)> {
         let input_cols: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
@@ -4129,7 +4649,7 @@ impl DuckDbExecutor {
         }
 
         let keep_all_text_leaves = plan.required_columns.contains(ALL_TEXT_LEAVES_COL);
-        let (sql, _final_cols, _final_array_leaves) =
+        let (sql, _final_cols, _final_array_leaves, final_d2l) =
             compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 base_rel_sql,
                 &input_cols,
@@ -4138,13 +4658,15 @@ impl DuckDbExecutor {
                 &plan.stages,
                 &right_schemas,
                 keep_all_text_leaves,
+                logical_to_duckdb,
+                duckdb_to_logical,
             )?;
 
         let trimmed = validate_readonly_select_or_with_sql(&sql)?;
         let mut stmt = self.conn.prepare(trimmed)?;
         let mut rows_emitted = 0usize;
         for rb_res in stmt.stream_arrow([])? {
-            let rb = rb_res?;
+            let rb = restore_record_batch_logical_column_names(rb_res?, &final_d2l)?;
             let n = rb.num_rows();
             if n == 0 {
                 continue;
@@ -4157,12 +4679,15 @@ impl DuckDbExecutor {
         Ok((false, rows_emitted))
     }
 
-    fn execute_plan_over_relation(
+    #[allow(clippy::too_many_arguments)]
+    fn execute_plan_over_relation_with_col_maps(
         &self,
         base_rel_sql: &str,
         plan: &OptimizedNplPlan,
         schema: &Schema,
         array_leaf_cols: &HashSet<String>,
+        logical_to_duckdb: &HashMap<String, String>,
+        duckdb_to_logical: &HashMap<String, String>,
         rows_scanned: usize,
         started_at: Instant,
     ) -> Result<QueryResult> {
@@ -4197,20 +4722,47 @@ impl DuckDbExecutor {
             }
         }
 
-        let (sql, final_cols, final_array_leaves) =
-            compile_stages_to_duckdb_sql_and_cols_over_relation(
+        let (sql, final_cols, final_array_leaves, final_d2l) =
+            compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 base_rel_sql,
                 &input_cols,
                 &input_col_types,
                 array_leaf_cols,
                 &plan.stages,
                 &right_schemas,
+                false,
+                logical_to_duckdb,
+                duckdb_to_logical,
             )?;
         let probe_limit = self.result_limit.saturating_add(1);
         let raw_batches = self.query_arrow_batches_limited(&sql, probe_limit)?;
         let total_rows: usize = raw_batches.iter().map(|b| b.num_rows()).sum();
         let arrow_truncated = total_rows > self.result_limit || self.take_result_bytes_capped();
         let arrow_batches = truncate_record_batches(raw_batches, self.result_limit);
+        let arrow_batches: Vec<RecordBatch> = if final_d2l.is_empty() {
+            arrow_batches
+        } else {
+            arrow_batches
+                .into_iter()
+                .map(|rb| restore_record_batch_logical_column_names(rb, &final_d2l))
+                .collect::<Result<Vec<_>>>()?
+        };
+        let restored_array_leaves: HashSet<String> = if final_d2l.is_empty() {
+            final_array_leaves
+        } else {
+            final_array_leaves
+                .into_iter()
+                .map(|c| final_d2l.get(&c).cloned().unwrap_or(c))
+                .collect()
+        };
+        let restored_final_cols: Vec<String> = if final_d2l.is_empty() {
+            final_cols
+        } else {
+            final_cols
+                .into_iter()
+                .map(|c| final_d2l.get(&c).cloned().unwrap_or(c))
+                .collect()
+        };
         let byte_cap = self
             .result_byte_cap
             .load(std::sync::atomic::Ordering::Acquire);
@@ -4218,12 +4770,12 @@ impl DuckDbExecutor {
             materialize_rows_within_byte_cap(
                 arrow_batches,
                 self.result_limit,
-                &final_array_leaves,
+                &restored_array_leaves,
                 byte_cap,
             );
         let truncated = arrow_truncated || rows_bytes_capped;
         if columns.is_empty() {
-            columns = final_cols;
+            columns = restored_final_cols;
         }
 
         Ok(QueryResult {
@@ -6872,6 +7424,173 @@ fn compile_spillable_stats_sql(
     ))
 }
 
+#[inline]
+fn resolve_logical_col<'a>(col: &'a str, logical_to_duckdb: &'a HashMap<String, String>) -> &'a str {
+    logical_to_duckdb
+        .get(col)
+        .map(String::as_str)
+        .unwrap_or(col)
+}
+
+#[inline]
+fn logical_name_of<'a>(
+    duckdb_col: &'a str,
+    duckdb_to_logical: &'a HashMap<String, String>,
+) -> &'a str {
+    duckdb_to_logical
+        .get(duckdb_col)
+        .map(String::as_str)
+        .unwrap_or(duckdb_col)
+}
+
+fn alloc_duckdb_col_name(logical: &str, used_lower: &mut HashSet<String>) -> String {
+    if used_lower.insert(logical.to_ascii_lowercase()) {
+        return logical.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let cand = format!("{logical}_{suffix}");
+        if used_lower.insert(cand.to_ascii_lowercase()) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
+fn remap_filter_expr_cols(
+    expr: &FilterExpr,
+    logical_to_duckdb: &HashMap<String, String>,
+) -> FilterExpr {
+    if logical_to_duckdb.is_empty() {
+        return expr.clone();
+    }
+    match expr {
+        FilterExpr::Compare { field, op, value } => FilterExpr::Compare {
+            field: resolve_logical_col(field, logical_to_duckdb).to_string(),
+            op: op.clone(),
+            value: value.clone(),
+        },
+        FilterExpr::InSet { field, values } => FilterExpr::InSet {
+            field: resolve_logical_col(field, logical_to_duckdb).to_string(),
+            values: Arc::clone(values),
+        },
+        FilterExpr::ArrayElemMatch {
+            array_path,
+            predicates,
+        } => FilterExpr::ArrayElemMatch {
+            array_path: array_path.clone(),
+            predicates: predicates.clone(),
+        },
+        FilterExpr::Keyword(k) => FilterExpr::Keyword(k.clone()),
+        FilterExpr::And(items) => FilterExpr::And(
+            items
+                .iter()
+                .map(|e| remap_filter_expr_cols(e, logical_to_duckdb))
+                .collect(),
+        ),
+        FilterExpr::Or(items) => FilterExpr::Or(
+            items
+                .iter()
+                .map(|e| remap_filter_expr_cols(e, logical_to_duckdb))
+                .collect(),
+        ),
+        FilterExpr::Not(inner) => {
+            FilterExpr::Not(Box::new(remap_filter_expr_cols(inner, logical_to_duckdb)))
+        }
+        FilterExpr::True => FilterExpr::True,
+    }
+}
+
+fn remap_eval_expr_cols(
+    expr: &EvalExpr,
+    logical_to_duckdb: &HashMap<String, String>,
+) -> EvalExpr {
+    if logical_to_duckdb.is_empty() {
+        return expr.clone();
+    }
+    match expr {
+        EvalExpr::Field(f) => EvalExpr::Field(resolve_logical_col(f, logical_to_duckdb).to_string()),
+        EvalExpr::StrLit(s) => EvalExpr::StrLit(s.clone()),
+        EvalExpr::NumLit(n) => EvalExpr::NumLit(*n),
+        EvalExpr::BoolLit(b) => EvalExpr::BoolLit(*b),
+        EvalExpr::FuncCall { name, args } => EvalExpr::FuncCall {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|a| remap_eval_expr_cols(a, logical_to_duckdb))
+                .collect(),
+        },
+        EvalExpr::Unary { op, expr } => EvalExpr::Unary {
+            op: *op,
+            expr: Box::new(remap_eval_expr_cols(expr, logical_to_duckdb)),
+        },
+        EvalExpr::Binary { op, left, right } => EvalExpr::Binary {
+            op: *op,
+            left: Box::new(remap_eval_expr_cols(left, logical_to_duckdb)),
+            right: Box::new(remap_eval_expr_cols(right, logical_to_duckdb)),
+        },
+    }
+}
+
+fn remap_agg_func_cols(func: &AggFunc, logical_to_duckdb: &HashMap<String, String>) -> AggFunc {
+    if logical_to_duckdb.is_empty() {
+        return func.clone();
+    }
+    let m = |f: &String| resolve_logical_col(f, logical_to_duckdb).to_string();
+    match func {
+        AggFunc::Count => AggFunc::Count,
+        AggFunc::CountField(f) => AggFunc::CountField(m(f)),
+        AggFunc::CountEval(expr) => {
+            AggFunc::CountEval(Box::new(remap_filter_expr_cols(expr, logical_to_duckdb)))
+        }
+        AggFunc::CountEvalExpr(expr) => {
+            AggFunc::CountEvalExpr(Box::new(remap_eval_expr_cols(expr, logical_to_duckdb)))
+        }
+        AggFunc::Sum(f) => AggFunc::Sum(m(f)),
+        AggFunc::Avg(f) => AggFunc::Avg(m(f)),
+        AggFunc::Min(f) => AggFunc::Min(m(f)),
+        AggFunc::Max(f) => AggFunc::Max(m(f)),
+        AggFunc::DistinctCount(f) => AggFunc::DistinctCount(m(f)),
+        AggFunc::EstDistinctCount(f) => AggFunc::EstDistinctCount(m(f)),
+        AggFunc::Earliest(f) => AggFunc::Earliest(m(f)),
+        AggFunc::Latest(f) => AggFunc::Latest(m(f)),
+        AggFunc::First(f) => AggFunc::First(m(f)),
+        AggFunc::Last(f) => AggFunc::Last(m(f)),
+        AggFunc::Stdev(f) => AggFunc::Stdev(m(f)),
+        AggFunc::Var(f) => AggFunc::Var(m(f)),
+        AggFunc::Range(f) => AggFunc::Range(m(f)),
+        AggFunc::Values(f) => AggFunc::Values(m(f)),
+        AggFunc::List(f) => AggFunc::List(m(f)),
+        AggFunc::Median(f) => AggFunc::Median(m(f)),
+        AggFunc::Percentile(f, p) => AggFunc::Percentile(m(f), *p),
+        AggFunc::Filtered { inner, filter } => AggFunc::Filtered {
+            inner: Box::new(remap_agg_func_cols(inner, logical_to_duckdb)),
+            filter: Box::new(remap_filter_expr_cols(filter, logical_to_duckdb)),
+        },
+        AggFunc::EvalArg { kind, expr } => AggFunc::EvalArg {
+            kind: *kind,
+            expr: Box::new(remap_eval_expr_cols(expr, logical_to_duckdb)),
+        },
+    }
+}
+
+fn format_sort_order_sql_with_map(
+    keys: &[crate::query::npl::SortKey],
+    logical_to_duckdb: &HashMap<String, String>,
+) -> String {
+    keys.iter()
+        .map(|k| {
+            let resolved = resolve_logical_col(&k.field, logical_to_duckdb);
+            format!(
+                "{} {} NULLS LAST",
+                quote_ident(resolved),
+                if k.descending { "DESC" } else { "ASC" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn compile_stages_to_duckdb_sql_and_cols_over_relation(
     base_rel_sql: &str,
     input_cols: &[String],
@@ -6880,7 +7599,8 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation(
     stages: &[PipeStage],
     right_schemas: &BTreeMap<String, Vec<(String, DataType)>>,
 ) -> Result<(String, Vec<String>, HashSet<String>)> {
-    compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
+    let empty = HashMap::new();
+    let (sql, cols, leaves, _d2l) = compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
         base_rel_sql,
         input_cols,
         input_col_types,
@@ -6888,9 +7608,13 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation(
         stages,
         right_schemas,
         false,
-    )
+        &empty,
+        &empty,
+    )?;
+    Ok((sql, cols, leaves))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
     base_rel_sql: &str,
     input_cols: &[String],
@@ -6899,7 +7623,9 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
     stages: &[PipeStage],
     right_schemas: &BTreeMap<String, Vec<(String, DataType)>>,
     keep_all_text_leaves: bool,
-) -> Result<(String, Vec<String>, HashSet<String>)> {
+    initial_logical_to_duckdb: &HashMap<String, String>,
+    initial_duckdb_to_logical: &HashMap<String, String>,
+) -> Result<(String, Vec<String>, HashSet<String>, HashMap<String, String>)> {
     let should_strip_col =
         |c: &str| is_internal_helper_col(c) && !(keep_all_text_leaves && c == ALL_TEXT_LEAVES_COL);
     let base_is_subquery = base_rel_sql.starts_with('(');
@@ -6920,12 +7646,14 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 format!("SELECT {} FROM {from_clause}", visible.join(", ")),
                 visible_names,
                 input_array_leaves.clone(),
+                initial_duckdb_to_logical.clone(),
             ));
         }
         return Ok((
             format!("SELECT * FROM {from_clause}"),
             visible_names,
             input_array_leaves.clone(),
+            initial_duckdb_to_logical.clone(),
         ));
     }
 
@@ -6940,6 +7668,8 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
     let mut cur_cols: Vec<String> = input_cols.to_vec();
     let mut cur_types: HashMap<String, DataType> = input_col_types.clone();
     let mut cur_array_leaves: HashSet<String> = input_array_leaves.clone();
+    let mut cur_logical_to_duckdb: HashMap<String, String> = initial_logical_to_duckdb.clone();
+    let mut cur_duckdb_to_logical: HashMap<String, String> = initial_duckdb_to_logical.clone();
 
     let mut idx = 0usize;
     while idx < stages.len() {
@@ -6988,7 +7718,7 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
         // `ORDER BY ... LIMIT n` CTE so DuckDB executes streaming `PhysicalTopN(n)` (O(n) heap
         // memory) instead of full-sorting all rows across a CTE boundary!
         if let PipeStage::Sort(keys) = stage {
-            let order_sql = format_sort_order_sql(keys);
+            let order_sql = format_sort_order_sql_with_map(keys, &cur_logical_to_duckdb);
             match (stages.get(idx + 1), stages.get(idx + 2)) {
                 (Some(PipeStage::Head(n)), _) => {
                     let body = format!("SELECT * FROM {prev_rel} ORDER BY {order_sql} LIMIT {n}");
@@ -7002,9 +7732,38 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                         format!("SELECT * FROM {prev_rel} ORDER BY {order_sql} LIMIT {n}");
                     ctes.push(format!("{cte_q} AS ({topn_body})"));
                     let tbl_cte_q = quote_ident(&format!("_s{}", idx + 1));
-                    let proj: Vec<String> = cols.iter().map(|c| quote_ident(c)).collect();
-                    cur_cols = cols.clone();
-                    cur_array_leaves.retain(|c| cols.iter().any(|keep| keep == c));
+                    let mut used_lower = HashSet::with_capacity(cols.len());
+                    let mut next_cols = Vec::with_capacity(cols.len());
+                    let mut next_types = HashMap::new();
+                    let mut next_leaves = HashSet::new();
+                    let mut next_l2d = HashMap::new();
+                    let mut next_d2l = HashMap::new();
+                    let mut proj = Vec::with_capacity(cols.len());
+                    for c_log in cols {
+                        let src_duck = resolve_logical_col(c_log, &cur_logical_to_duckdb);
+                        let out_duck = alloc_duckdb_col_name(c_log, &mut used_lower);
+                        if out_duck != *c_log {
+                            next_l2d.insert(c_log.clone(), out_duck.clone());
+                            next_d2l.insert(out_duck.clone(), c_log.clone());
+                        }
+                        if src_duck == out_duck {
+                            proj.push(quote_ident(src_duck));
+                        } else {
+                            proj.push(format!("{} AS {}", quote_ident(src_duck), quote_ident(&out_duck)));
+                        }
+                        if let Some(dt) = cur_types.get(src_duck) {
+                            next_types.insert(out_duck.clone(), dt.clone());
+                        }
+                        if cur_array_leaves.contains(src_duck) {
+                            next_leaves.insert(out_duck.clone());
+                        }
+                        next_cols.push(out_duck);
+                    }
+                    cur_cols = next_cols;
+                    cur_types = next_types;
+                    cur_array_leaves = next_leaves;
+                    cur_logical_to_duckdb = next_l2d;
+                    cur_duckdb_to_logical = next_d2l;
                     ctes.push(format!(
                         "{tbl_cte_q} AS (SELECT {} FROM {cte_q})",
                         proj.join(", ")
@@ -7019,15 +7778,21 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
 
         let body = match stage {
             PipeStage::Where(expr) => {
+                let mapped_expr = remap_filter_expr_cols(expr, &cur_logical_to_duckdb);
                 let float_cols: HashSet<String> = cur_types
                     .iter()
                     .filter(|(_, t)| matches!(t, DataType::Float64 | DataType::Float32))
                     .map(|(k, _)| k.clone())
                     .collect();
-                let pred = filter_expr_to_duckdb_sql_with_float_cols(expr, &float_cols)?;
+                let pred = filter_expr_to_duckdb_sql_with_float_cols(&mapped_expr, &float_cols)?;
                 let mut referenced = BTreeSet::new();
                 let mut ignored_arrs = BTreeSet::new();
-                collect_filter_requirements(expr, &mut referenced, &mut ignored_arrs, &mut false);
+                collect_filter_requirements(
+                    &mapped_expr,
+                    &mut referenced,
+                    &mut ignored_arrs,
+                    &mut false,
+                );
                 let consumed_where_cols: Vec<String> = cur_cols
                     .iter()
                     .filter(|c| c.starts_with("__nano_where_") && referenced.contains(*c))
@@ -7040,6 +7805,9 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                     for drop_c in &consumed_where_cols {
                         cur_types.remove(drop_c);
                         cur_array_leaves.remove(drop_c);
+                        if let Some(log) = cur_duckdb_to_logical.remove(drop_c) {
+                            cur_logical_to_duckdb.remove(&log);
+                        }
                     }
                     let proj: Vec<String> = cur_cols.iter().map(|c| quote_ident(c)).collect();
                     if proj.is_empty() {
@@ -7058,71 +7826,99 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                         overwritten_targets.insert(new.as_str());
                     }
                 }
-                // Build deduplicated projection (if `rename a as b` and `b` already exists,
-                // overwrite `b` with `a AS b` instead of emitting duplicate `"b"` columns!).
-                let mut entries: Vec<(String, String)> = Vec::new();
-                for c in &cur_cols {
-                    if let Some(&new_name) = rename_map.get(c.as_str()) {
-                        let expr = format!("{} AS {}", quote_ident(c), quote_ident(new_name));
-                        if let Some(slot) = entries.iter_mut().find(|(n, _)| n == new_name) {
-                            slot.1 = expr;
+                // Track logical output columns & their source DuckDB column names (if `rename a as b`
+                // and `b` already exists, overwrite `b` instead of emitting duplicates), then
+                // disambiguate output DuckDB names case-insensitively!
+                let mut logical_entries: Vec<(String, String)> = Vec::new();
+                for src_duck in &cur_cols {
+                    let c_log = logical_name_of(src_duck, &cur_duckdb_to_logical);
+                    if let Some(&new_log) = rename_map.get(c_log) {
+                        if let Some(slot) = logical_entries.iter_mut().find(|(n, _)| n == new_log) {
+                            slot.1 = src_duck.clone();
                         } else {
-                            entries.push((new_name.to_string(), expr));
+                            logical_entries.push((new_log.to_string(), src_duck.clone()));
                         }
-                    } else if overwritten_targets.contains(c.as_str()) {
-                        // Drop old column overwritten by an incoming rename target!
+                    } else if overwritten_targets.contains(c_log) {
                         continue;
-                    } else if !entries.iter().any(|(n, _)| n == c) {
-                        entries.push((c.clone(), quote_ident(c)));
+                    } else if !logical_entries.iter().any(|(n, _)| n == c_log) {
+                        logical_entries.push((c_log.to_string(), src_duck.clone()));
                     }
                 }
+                let out_logical_names: Vec<&str> =
+                    logical_entries.iter().map(|(n, _)| n.as_str()).collect();
+                let out_duck_names = disambiguate_duckdb_column_names(&out_logical_names);
+                let mut next_cols = Vec::with_capacity(logical_entries.len());
                 let mut next_types = HashMap::new();
                 let mut next_array_leaves = HashSet::new();
-                for (old, new) in pairs {
-                    if let Some(dt) = cur_types.get(old) {
-                        next_types.insert(new.clone(), dt.clone());
+                let mut next_l2d = HashMap::new();
+                let mut next_d2l = HashMap::new();
+                let mut proj = Vec::with_capacity(logical_entries.len());
+                for ((log_name, src_duck), out_duck) in
+                    logical_entries.into_iter().zip(out_duck_names)
+                {
+                    if out_duck != log_name {
+                        next_l2d.insert(log_name.clone(), out_duck.clone());
+                        next_d2l.insert(out_duck.clone(), log_name);
                     }
-                    if cur_array_leaves.contains(old) {
-                        next_array_leaves.insert(new.clone());
+                    if src_duck == out_duck {
+                        proj.push(quote_ident(&src_duck));
+                    } else {
+                        proj.push(format!(
+                            "{} AS {}",
+                            quote_ident(&src_duck),
+                            quote_ident(&out_duck)
+                        ));
                     }
-                }
-                for (n, _) in &entries {
-                    if !next_types.contains_key(n) {
-                        if let Some(dt) = cur_types.get(n) {
-                            next_types.insert(n.clone(), dt.clone());
-                        }
+                    if let Some(dt) = cur_types.get(&src_duck) {
+                        next_types.insert(out_duck.clone(), dt.clone());
                     }
-                    if !overwritten_targets.contains(n.as_str()) && cur_array_leaves.contains(n) {
-                        next_array_leaves.insert(n.clone());
+                    if cur_array_leaves.contains(&src_duck) {
+                        next_array_leaves.insert(out_duck.clone());
                     }
+                    next_cols.push(out_duck);
                 }
                 cur_types = next_types;
                 cur_array_leaves = next_array_leaves;
-                cur_cols = entries.iter().map(|(n, _)| n.clone()).collect();
-                let proj: Vec<String> = entries.into_iter().map(|(_, e)| e).collect();
+                cur_cols = next_cols;
+                cur_logical_to_duckdb = next_l2d;
+                cur_duckdb_to_logical = next_d2l;
                 format!("SELECT {} FROM {prev_rel}", proj.join(", "))
             }
             PipeStage::Eval { target, expr } => {
-                let sql_expr = eval_expr_to_duckdb_sql(expr, &cur_types)?;
-                let mut proj = Vec::new();
-                let mut replaced = false;
+                let mapped_expr = remap_eval_expr_cols(expr, &cur_logical_to_duckdb);
+                let sql_expr = eval_expr_to_duckdb_sql(&mapped_expr, &cur_types)?;
+                let mut proj = Vec::with_capacity(cur_cols.len() + 1);
+                let mut replaced_duck: Option<String> = None;
                 for c in &cur_cols {
-                    if c == target {
-                        proj.push(format!("{sql_expr} AS {}", quote_ident(target)));
-                        replaced = true;
+                    if logical_name_of(c, &cur_duckdb_to_logical) == target.as_str() {
+                        proj.push(format!("{sql_expr} AS {}", quote_ident(c)));
+                        replaced_duck = Some(c.clone());
                     } else {
                         proj.push(quote_ident(c));
                     }
                 }
-                if !replaced {
-                    proj.push(format!("{sql_expr} AS {}", quote_ident(target)));
-                    cur_cols.push(target.clone());
-                }
-                cur_types.insert(target.clone(), infer_eval_output_type(expr, &cur_types));
-                if matches!(expr, EvalExpr::Field(src) if cur_array_leaves.contains(src)) {
-                    cur_array_leaves.insert(target.clone());
+                let out_duck = if let Some(existing) = replaced_duck {
+                    existing
                 } else {
-                    cur_array_leaves.remove(target);
+                    let mut used_lower: HashSet<String> =
+                        cur_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+                    let allocated = alloc_duckdb_col_name(target, &mut used_lower);
+                    if allocated != *target {
+                        cur_logical_to_duckdb.insert(target.clone(), allocated.clone());
+                        cur_duckdb_to_logical.insert(allocated.clone(), target.clone());
+                    }
+                    proj.push(format!("{sql_expr} AS {}", quote_ident(&allocated)));
+                    cur_cols.push(allocated.clone());
+                    allocated
+                };
+                cur_types.insert(
+                    out_duck.clone(),
+                    infer_eval_output_type(&mapped_expr, &cur_types),
+                );
+                if matches!(&mapped_expr, EvalExpr::Field(src) if cur_array_leaves.contains(src)) {
+                    cur_array_leaves.insert(out_duck);
+                } else {
+                    cur_array_leaves.remove(&out_duck);
                 }
                 format!("SELECT {} FROM {prev_rel}", proj.join(", "))
             }
@@ -7134,38 +7930,62 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                         uniq_by.push(g.clone());
                     }
                 }
-                let mut next_cols = Vec::new();
+                let mut used_lower: HashSet<String> =
+                    HashSet::with_capacity(uniq_by.len() + aggs.len());
+                let mut next_cols = Vec::with_capacity(uniq_by.len() + aggs.len());
                 let mut next_types = HashMap::new();
                 let mut next_array_leaves = HashSet::new();
+                let mut next_l2d = HashMap::new();
+                let mut next_d2l = HashMap::new();
                 let mut group_specs: Vec<(String, String)> = Vec::with_capacity(uniq_by.len());
-                for g in &uniq_by {
-                    next_cols.push(g.clone());
-                    group_specs.push((g.clone(), quote_ident(g)));
-                    if let Some(dt) = cur_types.get(g) {
-                        next_types.insert(g.clone(), dt.clone());
+                for g_log in &uniq_by {
+                    let src_duck = resolve_logical_col(g_log, &cur_logical_to_duckdb);
+                    let out_duck = alloc_duckdb_col_name(g_log, &mut used_lower);
+                    if out_duck != *g_log {
+                        next_l2d.insert(g_log.clone(), out_duck.clone());
+                        next_d2l.insert(out_duck.clone(), g_log.clone());
                     }
-                    if cur_array_leaves.contains(g) {
-                        next_array_leaves.insert(g.clone());
+                    next_cols.push(out_duck.clone());
+                    group_specs.push((out_duck.clone(), quote_ident(src_duck)));
+                    if let Some(dt) = cur_types.get(src_duck) {
+                        next_types.insert(out_duck.clone(), dt.clone());
+                    }
+                    if cur_array_leaves.contains(src_duck) {
+                        next_array_leaves.insert(out_duck);
                     }
                 }
+                let mut mapped_aggs = Vec::with_capacity(aggs.len());
                 for a in aggs {
-                    next_cols.push(a.alias.clone());
-                    next_types.insert(a.alias.clone(), infer_agg_output_type(&a.func, &cur_types));
+                    let mapped_func = remap_agg_func_cols(&a.func, &cur_logical_to_duckdb);
+                    let out_alias = alloc_duckdb_col_name(&a.alias, &mut used_lower);
+                    if out_alias != a.alias {
+                        next_l2d.insert(a.alias.clone(), out_alias.clone());
+                        next_d2l.insert(out_alias.clone(), a.alias.clone());
+                    }
+                    next_cols.push(out_alias.clone());
+                    next_types.insert(
+                        out_alias.clone(),
+                        infer_agg_output_type(&mapped_func, &cur_types),
+                    );
+                    mapped_aggs.push(AggSpec {
+                        func: mapped_func,
+                        alias: out_alias,
+                    });
                 }
 
                 let mut sql_body = compile_spillable_stats_sql(
                     &prev_rel,
-                    aggs,
+                    &mapped_aggs,
                     &group_specs,
                     &cur_cols,
                     &cur_types,
                 )?;
                 // Wave 6B: groups in key order (ascending), as Gear-1 and the
                 // adapter emit them, instead of hash order.
-                if !uniq_by.is_empty() {
-                    let order_by: Vec<String> = uniq_by
+                if !group_specs.is_empty() {
+                    let order_by: Vec<String> = group_specs
                         .iter()
-                        .map(|g| format!("{} ASC NULLS LAST", quote_ident(g)))
+                        .map(|(out_duck, _)| format!("{} ASC NULLS LAST", quote_ident(out_duck)))
                         .collect();
                     sql_body = format!(
                         "SELECT * FROM ({sql_body}) AS \"_stats_out\" ORDER BY {}",
@@ -7175,12 +7995,19 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 cur_cols = next_cols;
                 cur_types = next_types;
                 cur_array_leaves = next_array_leaves;
+                cur_logical_to_duckdb = next_l2d;
+                cur_duckdb_to_logical = next_d2l;
                 sql_body
             }
             PipeStage::Timechart { span_ms, aggs, by } => {
+                let ts_col = resolve_logical_col("event_time_ms", &cur_logical_to_duckdb);
                 let bucket_expr = format!(
-                    "(CAST(FLOOR(CAST(\"event_time_ms\" AS DOUBLE) / {span_ms}.0) AS BIGINT) * {span_ms})"
+                    "(CAST(FLOOR(CAST({} AS DOUBLE) / {span_ms}.0) AS BIGINT) * {span_ms})",
+                    quote_ident(ts_col)
                 );
+                let mut used_lower: HashSet<String> =
+                    HashSet::with_capacity(by.len() + aggs.len() + 1);
+                used_lower.insert("_time_bucket_ms".to_string());
                 let mut group_specs: Vec<(String, String)> = Vec::with_capacity(by.len() + 1);
                 group_specs.push(("_time_bucket_ms".to_string(), bucket_expr));
                 let mut seen_by: HashSet<&str> = HashSet::with_capacity(by.len() + 1);
@@ -7188,31 +8015,53 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 let mut next_cols = vec!["_time_bucket_ms".to_string()];
                 let mut next_types = HashMap::new();
                 let mut next_array_leaves = HashSet::new();
+                let mut next_l2d = HashMap::new();
+                let mut next_d2l = HashMap::new();
                 next_types.insert("_time_bucket_ms".to_string(), DataType::Int64);
                 let mut order_by = vec!["\"_time_bucket_ms\" ASC".to_string()];
-                for g in by {
-                    if seen_by.insert(g.as_str()) {
-                        group_specs.push((g.clone(), quote_ident(g)));
-                        next_cols.push(g.clone());
-                        order_by.push(format!("{} ASC NULLS LAST", quote_ident(g)));
-                        if let Some(dt) = cur_types.get(g) {
-                            next_types.insert(g.clone(), dt.clone());
+                for g_log in by {
+                    if seen_by.insert(g_log.as_str()) {
+                        let src_duck = resolve_logical_col(g_log, &cur_logical_to_duckdb);
+                        let out_duck = alloc_duckdb_col_name(g_log, &mut used_lower);
+                        if out_duck != *g_log {
+                            next_l2d.insert(g_log.clone(), out_duck.clone());
+                            next_d2l.insert(out_duck.clone(), g_log.clone());
                         }
-                        if cur_array_leaves.contains(g) {
-                            next_array_leaves.insert(g.clone());
+                        group_specs.push((out_duck.clone(), quote_ident(src_duck)));
+                        next_cols.push(out_duck.clone());
+                        order_by.push(format!("{} ASC NULLS LAST", quote_ident(&out_duck)));
+                        if let Some(dt) = cur_types.get(src_duck) {
+                            next_types.insert(out_duck.clone(), dt.clone());
+                        }
+                        if cur_array_leaves.contains(src_duck) {
+                            next_array_leaves.insert(out_duck);
                         }
                     }
                 }
+                let mut mapped_aggs = Vec::with_capacity(aggs.len());
                 for a in aggs {
-                    next_cols.push(a.alias.clone());
-                    next_types.insert(a.alias.clone(), infer_agg_output_type(&a.func, &cur_types));
+                    let mapped_func = remap_agg_func_cols(&a.func, &cur_logical_to_duckdb);
+                    let out_alias = alloc_duckdb_col_name(&a.alias, &mut used_lower);
+                    if out_alias != a.alias {
+                        next_l2d.insert(a.alias.clone(), out_alias.clone());
+                        next_d2l.insert(out_alias.clone(), a.alias.clone());
+                    }
+                    next_cols.push(out_alias.clone());
+                    next_types.insert(
+                        out_alias.clone(),
+                        infer_agg_output_type(&mapped_func, &cur_types),
+                    );
+                    mapped_aggs.push(AggSpec {
+                        func: mapped_func,
+                        alias: out_alias,
+                    });
                 }
 
                 let mut tc_types = cur_types.clone();
                 tc_types.insert("_time_bucket_ms".to_string(), DataType::Int64);
                 let stats_sql = compile_spillable_stats_sql(
                     &prev_rel,
-                    aggs,
+                    &mapped_aggs,
                     &group_specs,
                     &cur_cols,
                     &tc_types,
@@ -7224,6 +8073,8 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 cur_cols = next_cols;
                 cur_types = next_types;
                 cur_array_leaves = next_array_leaves;
+                cur_logical_to_duckdb = next_l2d;
+                cur_duckdb_to_logical = next_d2l;
                 sql_body
             }
             PipeStage::Top {
@@ -7231,49 +8082,151 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 fields,
                 show_percent,
             } => {
-                let f_idents: Vec<String> = fields.iter().map(|f| quote_ident(f)).collect();
-                let f_list = f_idents.join(", ");
-                let mut order_by = vec!["\"count\" DESC".to_string()];
-                for fi in &f_idents {
+                let mut used_lower = HashSet::with_capacity(fields.len() + 2);
+                let mut next_cols = Vec::with_capacity(fields.len() + 2);
+                let mut next_types = HashMap::new();
+                let mut next_leaves = HashSet::new();
+                let mut next_l2d = HashMap::new();
+                let mut next_d2l = HashMap::new();
+                let mut inner_group = Vec::with_capacity(fields.len());
+                let mut inner_proj = Vec::with_capacity(fields.len());
+                let mut outer_fields = Vec::with_capacity(fields.len());
+                for f_log in fields {
+                    let src_duck = resolve_logical_col(f_log, &cur_logical_to_duckdb);
+                    let out_duck = alloc_duckdb_col_name(f_log, &mut used_lower);
+                    if out_duck != *f_log {
+                        next_l2d.insert(f_log.clone(), out_duck.clone());
+                        next_d2l.insert(out_duck.clone(), f_log.clone());
+                    }
+                    let src_q = quote_ident(src_duck);
+                    let out_q = quote_ident(&out_duck);
+                    inner_group.push(src_q.clone());
+                    if src_duck == out_duck {
+                        inner_proj.push(src_q);
+                    } else {
+                        inner_proj.push(format!("{src_q} AS {out_q}"));
+                    }
+                    outer_fields.push(out_q);
+                    if let Some(dt) = cur_types.get(src_duck) {
+                        next_types.insert(out_duck.clone(), dt.clone());
+                    }
+                    if cur_array_leaves.contains(src_duck) {
+                        next_leaves.insert(out_duck.clone());
+                    }
+                    next_cols.push(out_duck);
+                }
+                let cnt_out = alloc_duckdb_col_name("count", &mut used_lower);
+                if cnt_out != "count" {
+                    next_l2d.insert("count".to_string(), cnt_out.clone());
+                    next_d2l.insert(cnt_out.clone(), "count".to_string());
+                }
+                let cnt_q = quote_ident(&cnt_out);
+                next_cols.push(cnt_out.clone());
+                next_types.insert(cnt_out, DataType::Int64);
+
+                let mut order_by = vec![format!("{cnt_q} DESC")];
+                for fi in &outer_fields {
                     order_by.push(format!("{fi} ASC NULLS LAST"));
                 }
-                let mut next_cols = fields.clone();
-                next_cols.push("count".to_string());
+                let outer_f_list = outer_fields.join(", ");
                 let outer_proj = if *show_percent {
-                    next_cols.push("percent".to_string());
+                    let pct_out = alloc_duckdb_col_name("percent", &mut used_lower);
+                    if pct_out != "percent" {
+                        next_l2d.insert("percent".to_string(), pct_out.clone());
+                        next_d2l.insert(pct_out.clone(), "percent".to_string());
+                    }
+                    let pct_q = quote_ident(&pct_out);
+                    next_cols.push(pct_out.clone());
+                    next_types.insert(pct_out, DataType::Float64);
                     format!(
-                        "{f_list}, \"__top_cnt\" AS \"count\", \
-                         (CAST(\"__top_cnt\" AS DOUBLE) * 100.0 / CAST(SUM(\"__top_cnt\") OVER () AS DOUBLE)) AS \"percent\""
+                        "{outer_f_list}, \"__top_cnt\" AS {cnt_q}, \
+                         (CAST(\"__top_cnt\" AS DOUBLE) * 100.0 / CAST(SUM(\"__top_cnt\") OVER () AS DOUBLE)) AS {pct_q}"
                     )
                 } else {
-                    format!("{f_list}, \"__top_cnt\" AS \"count\"")
+                    format!("{outer_f_list}, \"__top_cnt\" AS {cnt_q}")
                 };
                 cur_cols = next_cols;
-                cur_array_leaves.retain(|c| fields.iter().any(|f| f == c));
+                cur_types = next_types;
+                cur_array_leaves = next_leaves;
+                cur_logical_to_duckdb = next_l2d;
+                cur_duckdb_to_logical = next_d2l;
                 format!(
                     "SELECT {outer_proj} FROM \
-                     (SELECT {f_list}, CAST(COUNT(*) AS BIGINT) AS \"__top_cnt\" FROM {prev_rel} GROUP BY {f_list}) AS \"_top_agg\" \
+                     (SELECT {}, CAST(COUNT(*) AS BIGINT) AS \"__top_cnt\" FROM {prev_rel} GROUP BY {}) AS \"_top_agg\" \
                      ORDER BY {} LIMIT {limit}",
+                    inner_proj.join(", "),
+                    inner_group.join(", "),
                     order_by.join(", ")
                 )
             }
             PipeStage::Rare { limit, fields } => {
-                let f_idents: Vec<String> = fields.iter().map(|f| quote_ident(f)).collect();
-                let f_list = f_idents.join(", ");
-                let mut order_by = vec!["\"count\" ASC".to_string()];
-                for fi in &f_idents {
+                let mut used_lower = HashSet::with_capacity(fields.len() + 2);
+                let mut next_cols = Vec::with_capacity(fields.len() + 2);
+                let mut next_types = HashMap::new();
+                let mut next_leaves = HashSet::new();
+                let mut next_l2d = HashMap::new();
+                let mut next_d2l = HashMap::new();
+                let mut inner_group = Vec::with_capacity(fields.len());
+                let mut inner_proj = Vec::with_capacity(fields.len());
+                let mut outer_fields = Vec::with_capacity(fields.len());
+                for f_log in fields {
+                    let src_duck = resolve_logical_col(f_log, &cur_logical_to_duckdb);
+                    let out_duck = alloc_duckdb_col_name(f_log, &mut used_lower);
+                    if out_duck != *f_log {
+                        next_l2d.insert(f_log.clone(), out_duck.clone());
+                        next_d2l.insert(out_duck.clone(), f_log.clone());
+                    }
+                    let src_q = quote_ident(src_duck);
+                    let out_q = quote_ident(&out_duck);
+                    inner_group.push(src_q.clone());
+                    if src_duck == out_duck {
+                        inner_proj.push(src_q);
+                    } else {
+                        inner_proj.push(format!("{src_q} AS {out_q}"));
+                    }
+                    outer_fields.push(out_q);
+                    if let Some(dt) = cur_types.get(src_duck) {
+                        next_types.insert(out_duck.clone(), dt.clone());
+                    }
+                    if cur_array_leaves.contains(src_duck) {
+                        next_leaves.insert(out_duck.clone());
+                    }
+                    next_cols.push(out_duck);
+                }
+                let cnt_out = alloc_duckdb_col_name("count", &mut used_lower);
+                if cnt_out != "count" {
+                    next_l2d.insert("count".to_string(), cnt_out.clone());
+                    next_d2l.insert(cnt_out.clone(), "count".to_string());
+                }
+                let pct_out = alloc_duckdb_col_name("percent", &mut used_lower);
+                if pct_out != "percent" {
+                    next_l2d.insert("percent".to_string(), pct_out.clone());
+                    next_d2l.insert(pct_out.clone(), "percent".to_string());
+                }
+                let cnt_q = quote_ident(&cnt_out);
+                let pct_q = quote_ident(&pct_out);
+                next_cols.push(cnt_out.clone());
+                next_cols.push(pct_out.clone());
+                next_types.insert(cnt_out, DataType::Int64);
+                next_types.insert(pct_out, DataType::Float64);
+
+                let mut order_by = vec![format!("{cnt_q} ASC")];
+                for fi in &outer_fields {
                     order_by.push(format!("{fi} ASC NULLS LAST"));
                 }
-                let mut next_cols = fields.clone();
-                next_cols.push("count".to_string());
-                next_cols.push("percent".to_string());
                 cur_cols = next_cols;
-                cur_array_leaves.retain(|c| fields.iter().any(|f| f == c));
+                cur_types = next_types;
+                cur_array_leaves = next_leaves;
+                cur_logical_to_duckdb = next_l2d;
+                cur_duckdb_to_logical = next_d2l;
                 format!(
-                    "SELECT {f_list}, \"__rare_cnt\" AS \"count\", \
-                     (CAST(\"__rare_cnt\" AS DOUBLE) * 100.0 / CAST(SUM(\"__rare_cnt\") OVER () AS DOUBLE)) AS \"percent\" \
-                     FROM (SELECT {f_list}, CAST(COUNT(*) AS BIGINT) AS \"__rare_cnt\" FROM {prev_rel} GROUP BY {f_list}) AS \"_rare_agg\" \
+                    "SELECT {}, \"__rare_cnt\" AS {cnt_q}, \
+                     (CAST(\"__rare_cnt\" AS DOUBLE) * 100.0 / CAST(SUM(\"__rare_cnt\") OVER () AS DOUBLE)) AS {pct_q} \
+                     FROM (SELECT {}, CAST(COUNT(*) AS BIGINT) AS \"__rare_cnt\" FROM {prev_rel} GROUP BY {}) AS \"_rare_agg\" \
                      ORDER BY {} LIMIT {limit}",
+                    outer_fields.join(", "),
+                    inner_proj.join(", "),
+                    inner_group.join(", "),
                     order_by.join(", ")
                 )
             }
@@ -7286,21 +8239,32 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 if fields.is_empty() {
                     format!("SELECT DISTINCT {} FROM {prev_rel}", out_cols.join(", "))
                 } else {
-                    let part_cols: Vec<String> = fields.iter().map(|f| quote_ident(f)).collect();
+                    let resolved_fields: Vec<&str> = fields
+                        .iter()
+                        .map(|f| resolve_logical_col(f, &cur_logical_to_duckdb))
+                        .collect();
+                    let part_cols: Vec<String> =
+                        resolved_fields.iter().map(|f| quote_ident(f)).collect();
                     let mut order_terms: Vec<String> = part_cols
                         .iter()
                         .map(|c| format!("{c} ASC NULLS LAST"))
                         .collect();
-                    let has_ts = cur_cols.iter().any(|c| c == "event_time_ms");
-                    let has_id = cur_cols.iter().any(|c| c == "_id");
+                    let ts_col = resolve_logical_col("event_time_ms", &cur_logical_to_duckdb);
+                    let id_col = resolve_logical_col("_id", &cur_logical_to_duckdb);
+                    let has_ts = cur_cols.iter().any(|c| c == ts_col);
+                    let has_id = cur_cols.iter().any(|c| c == id_col);
                     if has_ts {
-                        order_terms.push("\"event_time_ms\" DESC NULLS LAST".to_string());
+                        order_terms.push(format!("{} DESC NULLS LAST", quote_ident(ts_col)));
                     }
                     if has_id {
-                        order_terms.push("\"_id\" ASC NULLS LAST".to_string());
+                        order_terms.push(format!("{} ASC NULLS LAST", quote_ident(id_col)));
                     }
                     if !has_ts && !has_id {
-                        for c in cur_cols.iter().filter(|c| !fields.iter().any(|f| f == *c)).take(4) {
+                        for c in cur_cols
+                            .iter()
+                            .filter(|c| !resolved_fields.iter().any(|f| *f == c.as_str()))
+                            .take(4)
+                        {
                             order_terms.push(format!("{} ASC NULLS LAST", quote_ident(c)));
                         }
                     }
@@ -7317,6 +8281,8 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 // live `ArcSwap<PrevalenceSnapshot>`; `QueryEngine` splits at `Prevalence` and
                 // evaluates it directly against the immutable snapshot!
                 let mut proj: Vec<String> = cur_cols.iter().map(|c| quote_ident(c)).collect();
+                let mut used_lower: HashSet<String> =
+                    cur_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
                 for (cname, expr) in [
                     ("prevalence_host_count", "CAST(0 AS UINTEGER)"),
                     ("prevalence_is_exact", "FALSE"),
@@ -7327,9 +8293,17 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                     ("is_rare", "FALSE"),
                     ("total_occurrences", "CAST(0 AS UBIGINT)"),
                 ] {
-                    if !cur_cols.iter().any(|c| c == cname) {
-                        proj.push(format!("{expr} AS {}", quote_ident(cname)));
-                        cur_cols.push(cname.to_string());
+                    if !cur_cols
+                        .iter()
+                        .any(|c| logical_name_of(c, &cur_duckdb_to_logical) == cname)
+                    {
+                        let out_duck = alloc_duckdb_col_name(cname, &mut used_lower);
+                        if out_duck != cname {
+                            cur_logical_to_duckdb.insert(cname.to_string(), out_duck.clone());
+                            cur_duckdb_to_logical.insert(out_duck.clone(), cname.to_string());
+                        }
+                        proj.push(format!("{expr} AS {}", quote_ident(&out_duck)));
+                        cur_cols.push(out_duck);
                     }
                 }
                 format!("SELECT {} FROM {prev_rel}", proj.join(", "))
@@ -7341,10 +8315,11 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 let agg_cte_name = format!("{cte_name}_evagg");
                 let agg_cte_q = quote_ident(&agg_cte_name);
 
-                let mut uniq_by: Vec<&String> = Vec::new();
-                for g in by {
-                    if !uniq_by.iter().any(|seen| *seen == g) {
-                        uniq_by.push(g);
+                let mut uniq_by_duck: Vec<String> = Vec::new();
+                for g_log in by {
+                    let src_duck = resolve_logical_col(g_log, &cur_logical_to_duckdb);
+                    if !uniq_by_duck.iter().any(|seen| seen == src_duck) {
+                        uniq_by_duck.push(src_duck.to_string());
                     }
                 }
 
@@ -7352,20 +8327,20 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                     cur_cols
                         .iter()
                         .map(String::as_str)
-                        .chain(uniq_by.iter().map(|s| s.as_str()))
+                        .chain(uniq_by_duck.iter().map(String::as_str))
                         .chain(aggs.iter().map(|a| a.alias.as_str())),
                 );
                 let ev_aggs: Vec<AggSpec> = aggs
                     .iter()
                     .enumerate()
                     .map(|(ai, a)| AggSpec {
-                        func: a.func.clone(),
+                        func: remap_agg_func_cols(&a.func, &cur_logical_to_duckdb),
                         alias: format!("{ev_pfx}evagg_{ai}"),
                     })
                     .collect();
-                let group_specs: Vec<(String, String)> = uniq_by
+                let group_specs: Vec<(String, String)> = uniq_by_duck
                     .iter()
-                    .map(|s| ((*s).clone(), quote_ident(s)))
+                    .map(|s| (s.clone(), quote_ident(s)))
                     .collect();
                 let agg_body = compile_spillable_stats_sql(
                     &prev_rel,
@@ -7379,29 +8354,43 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                     .iter()
                     .map(|c| format!("l.{}", quote_ident(c)))
                     .collect();
+                let mut used_lower: HashSet<String> =
+                    cur_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
                 for (ai, a) in aggs.iter().enumerate() {
                     let internal_alias = format!("{ev_pfx}evagg_{ai}");
                     let internal_q = quote_ident(&internal_alias);
-                    let target_q = quote_ident(&a.alias);
-                    let out_expr = format!("r.{internal_q} AS {target_q}");
-                    if let Some(pos) = cur_cols.iter().position(|c| c == &a.alias) {
-                        join_select[pos] = out_expr;
+                    let out_duck = if let Some(pos) = cur_cols
+                        .iter()
+                        .position(|c| logical_name_of(c, &cur_duckdb_to_logical) == a.alias.as_str())
+                    {
+                        let existing = cur_cols[pos].clone();
+                        join_select[pos] = format!("r.{internal_q} AS {}", quote_ident(&existing));
+                        existing
                     } else {
-                        join_select.push(out_expr);
-                        cur_cols.push(a.alias.clone());
-                    }
-                    cur_types.insert(a.alias.clone(), infer_agg_output_type(&a.func, &cur_types));
+                        let allocated = alloc_duckdb_col_name(&a.alias, &mut used_lower);
+                        if allocated != a.alias {
+                            cur_logical_to_duckdb.insert(a.alias.clone(), allocated.clone());
+                            cur_duckdb_to_logical.insert(allocated.clone(), a.alias.clone());
+                        }
+                        join_select.push(format!("r.{internal_q} AS {}", quote_ident(&allocated)));
+                        cur_cols.push(allocated.clone());
+                        allocated
+                    };
+                    cur_types.insert(
+                        out_duck,
+                        infer_agg_output_type(&ev_aggs[ai].func, &cur_types),
+                    );
                 }
 
                 ctes.push(format!("{agg_cte_q} AS ({agg_body})"));
 
-                if uniq_by.is_empty() {
+                if uniq_by_duck.is_empty() {
                     format!(
                         "SELECT {} FROM {prev_rel} AS l CROSS JOIN {agg_cte_q} AS r",
                         join_select.join(", ")
                     )
                 } else {
-                    let on_clause: Vec<String> = uniq_by
+                    let on_clause: Vec<String> = uniq_by_duck
                         .iter()
                         .map(|g| {
                             let q = quote_ident(g);
@@ -7418,26 +8407,61 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
             PipeStage::Sort(keys) => {
                 format!(
                     "SELECT * FROM {prev_rel} ORDER BY {}",
-                    format_sort_order_sql(keys)
+                    format_sort_order_sql_with_map(keys, &cur_logical_to_duckdb)
                 )
             }
             PipeStage::Head(n) => format!("SELECT * FROM {prev_rel} LIMIT {n}"),
             PipeStage::Table(cols) => {
-                let proj: Vec<String> = cols.iter().map(|c| quote_ident(c)).collect();
-                cur_cols = cols.clone();
-                cur_array_leaves.retain(|c| cols.iter().any(|keep| keep == c));
+                let mut used_lower = HashSet::with_capacity(cols.len());
+                let mut next_cols = Vec::with_capacity(cols.len());
+                let mut next_types = HashMap::new();
+                let mut next_leaves = HashSet::new();
+                let mut next_l2d = HashMap::new();
+                let mut next_d2l = HashMap::new();
+                let mut proj = Vec::with_capacity(cols.len());
+                for c_log in cols {
+                    let src_duck = resolve_logical_col(c_log, &cur_logical_to_duckdb);
+                    let out_duck = alloc_duckdb_col_name(c_log, &mut used_lower);
+                    if out_duck != *c_log {
+                        next_l2d.insert(c_log.clone(), out_duck.clone());
+                        next_d2l.insert(out_duck.clone(), c_log.clone());
+                    }
+                    if src_duck == out_duck {
+                        proj.push(quote_ident(src_duck));
+                    } else {
+                        proj.push(format!("{} AS {}", quote_ident(src_duck), quote_ident(&out_duck)));
+                    }
+                    if let Some(dt) = cur_types.get(src_duck) {
+                        next_types.insert(out_duck.clone(), dt.clone());
+                    }
+                    if cur_array_leaves.contains(src_duck) {
+                        next_leaves.insert(out_duck.clone());
+                    }
+                    next_cols.push(out_duck);
+                }
+                cur_cols = next_cols;
+                cur_types = next_types;
+                cur_array_leaves = next_leaves;
+                cur_logical_to_duckdb = next_l2d;
+                cur_duckdb_to_logical = next_d2l;
                 format!("SELECT {} FROM {prev_rel}", proj.join(", "))
             }
             PipeStage::DropColumns(drop_cols) => {
-                let drop_set: BTreeSet<&str> = drop_cols.iter().map(String::as_str).collect();
+                let drop_set: BTreeSet<String> = drop_cols
+                    .iter()
+                    .map(|d| resolve_logical_col(d, &cur_logical_to_duckdb).to_string())
+                    .collect();
                 let next_cols: Vec<String> = cur_cols
                     .iter()
                     .filter(|c| !drop_set.contains(c.as_str()))
                     .cloned()
                     .collect();
                 cur_array_leaves.retain(|c| !drop_set.contains(c.as_str()));
-                for d in drop_cols {
+                for d in &drop_set {
                     cur_types.remove(d);
+                    if let Some(log) = cur_duckdb_to_logical.remove(d) {
+                        cur_logical_to_duckdb.remove(&log);
+                    }
                 }
                 if next_cols.is_empty() {
                     cur_cols.clear();
@@ -7454,18 +8478,24 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                     .parse::<f64>()
                     .ok()
                     .filter(|f| f.is_finite());
-                let target_set: Option<BTreeSet<&str>> = if fields.is_empty() {
+                let target_set: Option<BTreeSet<String>> = if fields.is_empty() {
                     None
                 } else {
-                    Some(fields.iter().map(String::as_str).collect())
+                    Some(
+                        fields
+                            .iter()
+                            .map(|f| resolve_logical_col(f, &cur_logical_to_duckdb).to_string())
+                            .collect(),
+                    )
                 };
                 let mut proj: Vec<String> = Vec::with_capacity(cur_cols.len() + fields.len());
                 for c in &cur_cols {
+                    let c_log = logical_name_of(c, &cur_duckdb_to_logical);
                     let should_fill = match &target_set {
                         Some(set) => set.contains(c.as_str()),
-                        None => !is_internal_helper_col(c)
+                        None => !is_internal_helper_col(c_log)
                             && !matches!(
-                                c.as_str(),
+                                c_log,
                                 "event_time_ms"
                                     | "ingest_time_ms"
                                     | "class_uid"
@@ -7495,25 +8525,45 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                         proj.push(quote_ident(c));
                     }
                 }
-                for f in fields {
-                    if !cur_cols.iter().any(|c| c == f) {
-                        if let Some(nv) = num_fill {
-                            proj.push(format!("{nv:?} AS {}", quote_ident(f)));
-                            cur_types.insert(f.clone(), DataType::Float64);
-                        } else {
-                            proj.push(format!("{} AS {}", sql_string_lit(value), quote_ident(f)));
-                            cur_types.insert(f.clone(), DataType::Utf8);
+                let mut used_lower: HashSet<String> =
+                    cur_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+                for f_log in fields {
+                    if !cur_cols
+                        .iter()
+                        .any(|c| logical_name_of(c, &cur_duckdb_to_logical) == f_log.as_str())
+                    {
+                        let out_duck = alloc_duckdb_col_name(f_log, &mut used_lower);
+                        if out_duck != *f_log {
+                            cur_logical_to_duckdb.insert(f_log.clone(), out_duck.clone());
+                            cur_duckdb_to_logical.insert(out_duck.clone(), f_log.clone());
                         }
-                        cur_cols.push(f.clone());
+                        if let Some(nv) = num_fill {
+                            proj.push(format!("{nv:?} AS {}", quote_ident(&out_duck)));
+                            cur_types.insert(out_duck.clone(), DataType::Float64);
+                        } else {
+                            proj.push(format!(
+                                "{} AS {}",
+                                sql_string_lit(value),
+                                quote_ident(&out_duck)
+                            ));
+                            cur_types.insert(out_duck.clone(), DataType::Utf8);
+                        }
+                        cur_cols.push(out_duck);
                     }
                 }
                 format!("SELECT {} FROM {prev_rel}", proj.join(", "))
             }
             PipeStage::Bin { field, span, alias } => {
-                let out_col = alias
+                let src_duck = resolve_logical_col(field, &cur_logical_to_duckdb).to_string();
+                let out_logical = alias
                     .clone()
                     .unwrap_or_else(|| match span {
-                        BinSpec::TimeMs(_) if matches!(field.as_str(), "event_time_ms" | "time" | "_time" | "timestamp") => {
+                        BinSpec::TimeMs(_)
+                            if matches!(
+                                field.as_str(),
+                                "event_time_ms" | "time" | "_time" | "timestamp"
+                            ) =>
+                        {
                             "time_bucket".to_string()
                         }
                         _ => field.clone(),
@@ -7521,7 +8571,7 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 let (expr_sql, out_dt) = match span {
                     BinSpec::TimeMs(span_ms) => {
                         let step = (*span_ms).max(1_000);
-                        let src_num = col_as_double_sql(field, &cur_types);
+                        let src_num = col_as_double_sql(&src_duck, &cur_types);
                         (
                             format!("(CAST(FLOOR(({src_num}) / {step}.0) AS BIGINT) * {step})"),
                             DataType::Int64,
@@ -7533,22 +8583,43 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                         } else {
                             1.0
                         };
-                        let src_num = col_as_double_sql(field, &cur_types);
-                        (format!("(FLOOR(({src_num}) / {s:?}) * {s:?})"), DataType::Float64)
+                        let src_num = col_as_double_sql(&src_duck, &cur_types);
+                        (
+                            format!("(FLOOR(({src_num}) / {s:?}) * {s:?})"),
+                            DataType::Float64,
+                        )
                     }
                 };
                 let mut proj: Vec<(String, String)> = cur_cols
                     .iter()
                     .map(|c| (c.clone(), quote_ident(c)))
                     .collect();
-                let item = format!("{expr_sql} AS {}", quote_ident(&out_col));
-                if let Some(slot) = proj.iter_mut().find(|(n, _)| n == &out_col) {
-                    slot.1 = item;
+                let out_duck = if let Some(pos) = cur_cols
+                    .iter()
+                    .position(|c| logical_name_of(c, &cur_duckdb_to_logical) == out_logical.as_str())
+                {
+                    let existing = cur_cols[pos].clone();
+                    proj[pos].1 = format!("{expr_sql} AS {}", quote_ident(&existing));
+                    existing
                 } else {
-                    proj.push((out_col.clone(), item));
-                    cur_cols.push(out_col.clone());
-                }
-                cur_types.insert(out_col, out_dt);
+                    let mut used_lower: HashSet<String> =
+                        cur_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+                    let allocated = alloc_duckdb_col_name(&out_logical, &mut used_lower);
+                    if allocated != out_logical {
+                        cur_logical_to_duckdb.insert(out_logical, allocated.clone());
+                        cur_duckdb_to_logical.insert(allocated.clone(), alias.clone().unwrap_or_else(|| match span {
+                            BinSpec::TimeMs(_) if matches!(field.as_str(), "event_time_ms" | "time" | "_time" | "timestamp") => "time_bucket".to_string(),
+                            _ => field.clone(),
+                        }));
+                    }
+                    proj.push((
+                        allocated.clone(),
+                        format!("{expr_sql} AS {}", quote_ident(&allocated)),
+                    ));
+                    cur_cols.push(allocated.clone());
+                    allocated
+                };
+                cur_types.insert(out_duck, out_dt);
                 let cols_sql: Vec<String> = proj.into_iter().map(|(_, s)| s).collect();
                 format!("SELECT {} FROM {prev_rel}", cols_sql.join(", "))
             }
@@ -7558,8 +8629,9 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 sed_replacement,
                 max_match,
             } => {
-                let src_sql = if cur_cols.iter().any(|c| c == field) {
-                    format!("COALESCE(CAST({} AS VARCHAR), '')", quote_ident(field))
+                let src_duck = resolve_logical_col(field, &cur_logical_to_duckdb).to_string();
+                let src_sql = if cur_cols.iter().any(|c| c == &src_duck) {
+                    format!("COALESCE(CAST({} AS VARCHAR), '')", quote_ident(&src_duck))
                 } else {
                     "''".to_string()
                 };
@@ -7567,21 +8639,41 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                     .iter()
                     .map(|c| (c.clone(), quote_ident(c)))
                     .collect();
+                let mut used_lower: HashSet<String> =
+                    cur_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
                 let re2_pat = pcre_named_groups_to_re2(pattern);
                 if let Some(repl) = sed_replacement {
-                    let expr = format!(
-                        "regexp_replace({src_sql}, {}, {}, 'g') AS {}",
-                        sql_string_lit(&re2_pat),
-                        sql_string_lit(repl),
-                        quote_ident(field)
-                    );
-                    if let Some(slot) = proj.iter_mut().find(|(n, _)| n == field) {
-                        slot.1 = expr;
+                    let out_duck = if let Some(pos) = cur_cols
+                        .iter()
+                        .position(|c| logical_name_of(c, &cur_duckdb_to_logical) == field.as_str())
+                    {
+                        let existing = cur_cols[pos].clone();
+                        proj[pos].1 = format!(
+                            "regexp_replace({src_sql}, {}, {}, 'g') AS {}",
+                            sql_string_lit(&re2_pat),
+                            sql_string_lit(repl),
+                            quote_ident(&existing)
+                        );
+                        existing
                     } else {
-                        proj.push((field.clone(), expr));
-                        cur_cols.push(field.clone());
-                    }
-                    cur_types.insert(field.clone(), DataType::Utf8);
+                        let allocated = alloc_duckdb_col_name(field, &mut used_lower);
+                        if allocated != *field {
+                            cur_logical_to_duckdb.insert(field.clone(), allocated.clone());
+                            cur_duckdb_to_logical.insert(allocated.clone(), field.clone());
+                        }
+                        proj.push((
+                            allocated.clone(),
+                            format!(
+                                "regexp_replace({src_sql}, {}, {}, 'g') AS {}",
+                                sql_string_lit(&re2_pat),
+                                sql_string_lit(repl),
+                                quote_ident(&allocated)
+                            ),
+                        ));
+                        cur_cols.push(allocated.clone());
+                        allocated
+                    };
+                    cur_types.insert(out_duck, DataType::Utf8);
                 } else {
                     let cap_names = extract_rex_capture_names(pattern);
                     if cap_names.is_empty() {
@@ -7597,18 +8689,37 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                         } else {
                             (*max_match).min(crate::query::npl::GEAR1_REX_MAX_MATCHES)
                         };
-                        let expr = format!(
-                            "list_slice(regexp_extract_all({src_sql}, {}, {g_idx}), 1, {cap_limit}) AS \"rex_matches\"",
-                            sql_string_lit(&re2_pat)
-                        );
-                        if let Some(slot) = proj.iter_mut().find(|(n, _)| n == "rex_matches") {
-                            slot.1 = expr;
+                        let out_duck = if let Some(pos) = cur_cols.iter().position(|c| {
+                            logical_name_of(c, &cur_duckdb_to_logical) == "rex_matches"
+                        }) {
+                            let existing = cur_cols[pos].clone();
+                            proj[pos].1 = format!(
+                                "list_slice(regexp_extract_all({src_sql}, {}, {g_idx}), 1, {cap_limit}) AS {}",
+                                sql_string_lit(&re2_pat),
+                                quote_ident(&existing)
+                            );
+                            existing
                         } else {
-                            proj.push(("rex_matches".to_string(), expr));
-                            cur_cols.push("rex_matches".to_string());
-                        }
+                            let allocated = alloc_duckdb_col_name("rex_matches", &mut used_lower);
+                            if allocated != "rex_matches" {
+                                cur_logical_to_duckdb
+                                    .insert("rex_matches".to_string(), allocated.clone());
+                                cur_duckdb_to_logical
+                                    .insert(allocated.clone(), "rex_matches".to_string());
+                            }
+                            proj.push((
+                                allocated.clone(),
+                                format!(
+                                    "list_slice(regexp_extract_all({src_sql}, {}, {g_idx}), 1, {cap_limit}) AS {}",
+                                    sql_string_lit(&re2_pat),
+                                    quote_ident(&allocated)
+                                ),
+                            ));
+                            cur_cols.push(allocated.clone());
+                            allocated
+                        };
                         cur_types.insert(
-                            "rex_matches".to_string(),
+                            out_duck,
                             DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
                         );
                     } else {
@@ -7620,12 +8731,25 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                             (*max_match).min(crate::query::npl::GEAR1_REX_MAX_MATCHES)
                         };
                         for (name, g_idx) in group_indices {
+                            let existing_pos = cur_cols.iter().position(|c| {
+                                logical_name_of(c, &cur_duckdb_to_logical) == name.as_str()
+                            });
+                            let out_duck = if let Some(pos) = existing_pos {
+                                cur_cols[pos].clone()
+                            } else {
+                                let allocated = alloc_duckdb_col_name(&name, &mut used_lower);
+                                if allocated != name {
+                                    cur_logical_to_duckdb.insert(name.clone(), allocated.clone());
+                                    cur_duckdb_to_logical.insert(allocated.clone(), name.clone());
+                                }
+                                allocated
+                            };
                             let (expr, dt) = if is_multi {
                                 (
                                     format!(
                                         "list_slice(regexp_extract_all({src_sql}, {}, {g_idx}), 1, {cap_limit}) AS {}",
                                         sql_string_lit(&re2_pat),
-                                        quote_ident(&name)
+                                        quote_ident(&out_duck)
                                     ),
                                     DataType::List(Arc::new(Field::new(
                                         "item",
@@ -7638,18 +8762,18 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                                     format!(
                                         "COALESCE(regexp_extract({src_sql}, {}, {g_idx}), '') AS {}",
                                         sql_string_lit(&re2_pat),
-                                        quote_ident(&name)
+                                        quote_ident(&out_duck)
                                     ),
                                     DataType::Utf8,
                                 )
                             };
-                            if let Some(slot) = proj.iter_mut().find(|(n, _)| n == &name) {
-                                slot.1 = expr;
+                            if let Some(pos) = existing_pos {
+                                proj[pos].1 = expr;
                             } else {
-                                proj.push((name.clone(), expr));
-                                cur_cols.push(name.clone());
+                                proj.push((out_duck.clone(), expr));
+                                cur_cols.push(out_duck.clone());
                             }
-                            cur_types.insert(name, dt);
+                            cur_types.insert(out_duck, dt);
                         }
                     }
                 }
@@ -7667,12 +8791,17 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 };
                 let conds: Vec<String> = on_keys
                     .iter()
-                    .map(|(l, r)| format!("l.{} = r.{}", quote_ident(l), quote_ident(r)))
+                    .map(|(l, r)| {
+                        let l_duck = resolve_logical_col(l, &cur_logical_to_duckdb);
+                        format!("l.{} = r.{}", quote_ident(l_duck), quote_ident(r))
+                    })
                     .collect();
                 let excluded_r: BTreeSet<&str> = on_keys.iter().map(|(_, r)| r.as_str()).collect();
                 let proj = build_join_projection(
                     &mut cur_cols,
                     &mut cur_types,
+                    &mut cur_logical_to_duckdb,
+                    &mut cur_duckdb_to_logical,
                     right_schemas.get(right_table),
                     &excluded_r,
                     matches!(kind, JoinKind::Left),
@@ -7690,9 +8819,13 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
             } => {
                 let mut excluded_r = BTreeSet::new();
                 excluded_r.insert(eq_key.1.as_str());
+                let l_eq = resolve_logical_col(&eq_key.0, &cur_logical_to_duckdb).to_string();
+                let l_time = resolve_logical_col(&time_key.0, &cur_logical_to_duckdb).to_string();
                 let proj = build_join_projection(
                     &mut cur_cols,
                     &mut cur_types,
+                    &mut cur_logical_to_duckdb,
+                    &mut cur_duckdb_to_logical,
                     right_schemas.get(right_table),
                     &excluded_r,
                     true,
@@ -7701,9 +8834,9 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                     "SELECT {proj} FROM {prev_rel} AS l \
                      ASOF LEFT JOIN {} AS r ON l.{} = r.{} AND l.{} >= r.{}",
                     quote_ident(right_table),
-                    quote_ident(&eq_key.0),
+                    quote_ident(&l_eq),
                     quote_ident(&eq_key.1),
-                    quote_ident(&time_key.0),
+                    quote_ident(&l_time),
                     quote_ident(&time_key.1),
                 )
             }
@@ -7733,6 +8866,7 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
                 ),
                 visible_names,
                 cur_array_leaves,
+                cur_duckdb_to_logical,
             ));
         }
     }
@@ -7741,25 +8875,15 @@ fn compile_stages_to_duckdb_sql_and_cols_over_relation_with_opts(
         format!("WITH {} SELECT * FROM {prev_rel}", ctes.join(", ")),
         visible_names,
         cur_array_leaves,
+        cur_duckdb_to_logical,
     ))
-}
-
-fn format_sort_order_sql(keys: &[crate::query::npl::SortKey]) -> String {
-    keys.iter()
-        .map(|k| {
-            format!(
-                "{} {} NULLS LAST",
-                quote_ident(&k.field),
-                if k.descending { "DESC" } else { "ASC" }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn build_join_projection(
     cur_cols: &mut Vec<String>,
     cur_types: &mut HashMap<String, DataType>,
+    cur_logical_to_duckdb: &mut HashMap<String, String>,
+    cur_duckdb_to_logical: &mut HashMap<String, String>,
     right_cols: Option<&Vec<(String, DataType)>>,
     excluded_right_keys: &BTreeSet<&str>,
     is_left_join: bool,
@@ -7772,28 +8896,43 @@ fn build_join_projection(
         return format!("l.*, r.* EXCLUDE ({})", ex.join(", "));
     };
 
-    let existing_left: BTreeSet<String> = cur_cols.iter().cloned().collect();
+    let existing_left_logical: BTreeSet<String> = cur_cols
+        .iter()
+        .map(|c| logical_name_of(c, cur_duckdb_to_logical).to_string())
+        .collect();
+    let mut used_lower: HashSet<String> = cur_cols.iter().map(|c| c.to_ascii_lowercase()).collect();
     let mut items: Vec<String> = cur_cols
         .iter()
         .map(|c| format!("l.{}", quote_ident(c)))
         .collect();
 
     for (r_name, dt) in r_cols {
-        if excluded_right_keys.contains(r_name.as_str()) || existing_left.contains(r_name) {
+        if excluded_right_keys.contains(r_name.as_str()) || existing_left_logical.contains(r_name) {
             continue;
+        }
+        let out_duck = alloc_duckdb_col_name(r_name, &mut used_lower);
+        if out_duck != *r_name {
+            cur_logical_to_duckdb.insert(r_name.clone(), out_duck.clone());
+            cur_duckdb_to_logical.insert(out_duck.clone(), r_name.clone());
         }
         let is_varchar = matches!(dt, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
         if is_left_join && is_varchar {
             items.push(format!(
                 "COALESCE(r.{}, '') AS {}",
                 quote_ident(r_name),
-                quote_ident(r_name)
+                quote_ident(&out_duck)
+            ));
+        } else if out_duck != *r_name {
+            items.push(format!(
+                "r.{} AS {}",
+                quote_ident(r_name),
+                quote_ident(&out_duck)
             ));
         } else {
             items.push(format!("r.{}", quote_ident(r_name)));
         }
-        cur_cols.push(r_name.clone());
-        cur_types.insert(r_name.clone(), dt.clone());
+        cur_cols.push(out_duck.clone());
+        cur_types.insert(out_duck, dt.clone());
     }
 
     items.join(", ")
@@ -12130,13 +13269,15 @@ fn stream_owned_rows_into_duckdb_table(
         Utf8,
     }
 
-    let mut col_kinds: Vec<(String, StreamColKind)> = Vec::with_capacity(effective_cols.len());
+    let duckdb_cols = disambiguate_duckdb_column_names(&effective_cols);
+    let mut col_kinds: Vec<(String, String, StreamColKind)> =
+        Vec::with_capacity(effective_cols.len());
     let mut fields: Vec<Field> = Vec::with_capacity(effective_cols.len());
     let mut col_types: HashMap<String, DataType> = HashMap::with_capacity(effective_cols.len());
 
-    for col in &effective_cols {
+    for (src_col, duck_col) in effective_cols.iter().zip(duckdb_cols) {
         if matches!(
-            col.as_str(),
+            src_col.as_str(),
             "event_time_ms"
                 | "_event_time_ms"
                 | "ingest_time_ms"
@@ -12146,12 +13287,12 @@ fn stream_owned_rows_into_duckdb_table(
                 | "source_type_id"
                 | "_source_type_id"
         ) {
-            col_kinds.push((col.clone(), StreamColKind::SystemInt64));
-            fields.push(Field::new(col, DataType::Int64, false));
-            col_types.insert(col.clone(), DataType::Int64);
+            col_kinds.push((src_col.clone(), duck_col.clone(), StreamColKind::SystemInt64));
+            fields.push(Field::new(&duck_col, DataType::Int64, false));
+            col_types.insert(duck_col, DataType::Int64);
             continue;
         }
-        let kind = match classify_json_col_kind(rows.iter().map(|r| r.get(col))) {
+        let kind = match classify_json_col_kind(rows.iter().map(|r| r.get(src_col))) {
             InferredColKind::Int64 => StreamColKind::OptInt64,
             InferredColKind::UInt64 => StreamColKind::OptUInt64,
             InferredColKind::Float64 => StreamColKind::OptFloat64,
@@ -12166,9 +13307,9 @@ fn stream_owned_rows_into_duckdb_table(
             StreamColKind::OptBool => (DataType::Boolean, true),
             StreamColKind::Utf8 => (DataType::Utf8, false),
         };
-        col_kinds.push((col.clone(), kind));
-        fields.push(Field::new(col, dt.clone(), nullable));
-        col_types.insert(col.clone(), dt);
+        col_kinds.push((src_col.clone(), duck_col.clone(), kind));
+        fields.push(Field::new(&duck_col, dt.clone(), nullable));
+        col_types.insert(duck_col, dt);
     }
 
     let schema = Arc::new(Schema::new(fields));
@@ -12190,13 +13331,13 @@ fn stream_owned_rows_into_duckdb_table(
         }
         let n = chunk.len();
         let mut cols_out: Vec<(String, ColumnBuffer)> = Vec::with_capacity(col_kinds.len());
-        for (col, kind) in &col_kinds {
+        for (src_col, duck_col, kind) in &col_kinds {
             let buf = match kind {
                 StreamColKind::SystemInt64 => {
                     let mut vals = Vec::with_capacity(n);
                     for row in &mut chunk {
                         let v = row
-                            .remove(col)
+                            .remove(src_col)
                             .and_then(|v| {
                                 v.as_i64()
                                     .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
@@ -12210,14 +13351,14 @@ fn stream_owned_rows_into_duckdb_table(
                 StreamColKind::OptInt64 => {
                     let mut vals = Vec::with_capacity(n);
                     for row in &mut chunk {
-                        vals.push(row.remove(col).and_then(|v| v.as_i64()));
+                        vals.push(row.remove(src_col).and_then(|v| v.as_i64()));
                     }
                     ColumnBuffer::OptInt64(vals)
                 }
                 StreamColKind::OptUInt64 => {
                     let mut vals = Vec::with_capacity(n);
                     for row in &mut chunk {
-                        vals.push(row.remove(col).and_then(|v| v.as_u64()));
+                        vals.push(row.remove(src_col).and_then(|v| v.as_u64()));
                     }
                     ColumnBuffer::OptUInt64(vals)
                 }
@@ -12225,7 +13366,7 @@ fn stream_owned_rows_into_duckdb_table(
                     let mut vals = Vec::with_capacity(n);
                     for row in &mut chunk {
                         vals.push(
-                            row.remove(col)
+                            row.remove(src_col)
                                 .and_then(|v| v.as_f64())
                                 .filter(|f| f.is_finite()),
                         );
@@ -12235,14 +13376,14 @@ fn stream_owned_rows_into_duckdb_table(
                 StreamColKind::OptBool => {
                     let mut vals = Vec::with_capacity(n);
                     for row in &mut chunk {
-                        vals.push(row.remove(col).and_then(|v| v.as_bool()));
+                        vals.push(row.remove(src_col).and_then(|v| v.as_bool()));
                     }
                     ColumnBuffer::OptBool(vals)
                 }
                 StreamColKind::Utf8 => {
                     let mut vals = Vec::with_capacity(n);
                     for row in &mut chunk {
-                        let s = match row.remove(col) {
+                        let s = match row.remove(src_col) {
                             Some(Value::String(s)) => s,
                             Some(Value::Null) | None => String::new(),
                             Some(Value::Array(arr)) => {
@@ -12255,7 +13396,7 @@ fn stream_owned_rows_into_duckdb_table(
                     ColumnBuffer::Utf8(vals)
                 }
             };
-            cols_out.push((col.clone(), buf));
+            cols_out.push((duck_col.clone(), buf));
         }
         drop(chunk);
         let batch = build_arrow_batch(cols_out)?;
@@ -14023,12 +15164,23 @@ where
             unified_specs.push(spec);
         }
 
+        let helper_names: Vec<String> = post_where_arrays
+            .iter()
+            .map(|arr| array_json_col_name(arr))
+            .collect();
+        let unified_duckdb_names = disambiguate_duckdb_column_names_with_reserved(
+            &logical_cols,
+            &helper_names,
+        );
+        let (unified_l2d, unified_d2l) =
+            build_duckdb_col_maps(&logical_cols, &unified_duckdb_names);
         let mut schema_fields: Vec<Field> = unified_specs
             .iter()
-            .map(|s| Field::new(&s.name, s.dtype.clone(), s.nullable))
+            .zip(&unified_duckdb_names)
+            .map(|(s, dname)| Field::new(dname, s.dtype.clone(), s.nullable))
             .collect();
-        for arr in &post_where_arrays {
-            schema_fields.push(Field::new(array_json_col_name(arr), DataType::Utf8, false));
+        for helper in &helper_names {
+            schema_fields.push(Field::new(helper, DataType::Utf8, false));
         }
         let unified_schema = Schema::new(schema_fields);
         let array_leaf_cols: HashSet<String> = HashSet::new();
@@ -14042,7 +15194,7 @@ where
 
             let mut select_items: Vec<String> =
                 Vec::with_capacity(unified_specs.len() + post_where_arrays.len());
-            for spec in &unified_specs {
+            for (spec, dname) in unified_specs.iter().zip(&unified_duckdb_names) {
                 let expr = cold_parquet_select_expr(
                     &spec.name,
                     &spec.dtype,
@@ -14050,7 +15202,7 @@ where
                     cref,
                     pq_cols,
                 );
-                select_items.push(format!("{expr} AS {}", quote_ident(&spec.name)));
+                select_items.push(format!("{expr} AS {}", quote_ident(dname)));
             }
             for arr in &post_where_arrays {
                 let helper = array_json_col_name(arr);
@@ -14090,6 +15242,8 @@ where
             &post_plan,
             &unified_schema,
             &array_leaf_cols,
+            &unified_l2d,
+            &unified_d2l,
             &mut on_batch,
         );
         drop(pinned_cold);
@@ -14302,11 +15456,14 @@ where
             cold_select_items.join(", ")
         );
         let array_leaf_cols: HashSet<String> = HashSet::new();
+        let empty_map: HashMap<String, String> = HashMap::new();
         let exec_res = exec.execute_plan_over_custom_relation_arrow_only(
             &base_rel,
             &post_plan,
             &cold_schema,
             &array_leaf_cols,
+            &empty_map,
+            &empty_map,
             &mut on_batch,
         );
         let _ = exec.drop_table_if_exists("_cold_json_rows");
@@ -14996,7 +16153,7 @@ fn execute_federated_plan_core(
 
             let mut select_items: Vec<String> =
                 Vec::with_capacity(unified_specs.len() + post_where_arrays.len());
-            for spec in &unified_specs {
+            for (idx, spec) in unified_specs.iter().enumerate() {
                 let expr = cold_parquet_select_expr(
                     &spec.name,
                     &spec.dtype,
@@ -15004,7 +16161,12 @@ fn execute_federated_plan_core(
                     cref,
                     pq_cols,
                 );
-                select_items.push(format!("{expr} AS {}", quote_ident(&spec.name)));
+                let out_name = unified_schema
+                    .fields()
+                    .get(idx)
+                    .map(|f| f.name().as_str())
+                    .unwrap_or(spec.name.as_str());
+                select_items.push(format!("{expr} AS {}", quote_ident(out_name)));
             }
             for arr in &post_where_arrays {
                 let helper = array_json_col_name(arr);
@@ -15044,6 +16206,8 @@ fn execute_federated_plan_core(
             &post_plan,
             &unified_schema,
             &array_leaf_cols,
+            &hot_stream.logical_to_duckdb,
+            &hot_stream.duckdb_to_logical,
             scan_stats.rows_evaluated.saturating_add(cold_stats.cold_rows_scanned),
             t0,
         );
@@ -15365,6 +16529,8 @@ fn execute_federated_plan_core(
             &post_plan,
             &unified_schema,
             &array_leaf_cols,
+            &hot_stream.logical_to_duckdb,
+            &hot_stream.duckdb_to_logical,
             scan_stats
                 .rows_evaluated
                 .saturating_add(cold_stats.cold_rows_scanned),
@@ -23781,5 +24947,266 @@ mod tests {
             json!(1),
             "Gear-2 DuckDB is_public_ip / is_private_ip must classify 2001:4860:4860::8888 as public and fe80::1 as private"
         );
+    }
+
+    #[test]
+    fn disambiguate_duckdb_column_names_handles_case_collisions_reserved_and_suffixes() {
+        // Sorted input puts uppercase `unmapped.AUID` before `unmapped.auid`; canonical lowercase
+        // MUST win and colliding uppercase gets deterministic `_2` suffix.
+        let out = disambiguate_duckdb_column_names(&[
+            "unmapped.AUID",
+            "unmapped.UID",
+            "unmapped.auid",
+            "unmapped.uid",
+        ]);
+        assert_eq!(
+            out,
+            vec!["unmapped.AUID_2", "unmapped.UID_2", "unmapped.auid", "unmapped.uid"]
+        );
+
+        // Pre-existing `_2` column forces suffix bump to `_3` with zero collision.
+        let out_bump = disambiguate_duckdb_column_names(&[
+            "unmapped.AUID",
+            "unmapped.AUID_2",
+            "unmapped.auid",
+        ]);
+        assert_eq!(
+            out_bump,
+            vec!["unmapped.AUID_3", "unmapped.AUID_2", "unmapped.auid"]
+        );
+
+        // Reserved canonical columns (`message`, `class_uid`) must never be stolen by mixed-case extras.
+        let out_res = disambiguate_duckdb_column_names_with_reserved(
+            &["Message", "unmapped.AUID", "unmapped.auid"],
+            &["message", "class_uid"],
+        );
+        assert_eq!(
+            out_res,
+            vec!["Message_2", "unmapped.AUID_2", "unmapped.auid"]
+        );
+
+        // Nested Struct field collisions are also disambiguated by `sanitize_arrow_schema_for_duckdb`.
+        let nested_schema = Schema::new(vec![
+            Field::new("unmapped.AUID", DataType::Utf8, false),
+            Field::new("unmapped.auid", DataType::Utf8, false),
+            Field::new(
+                "meta",
+                DataType::Struct(
+                    vec![
+                        Field::new("UID", DataType::Utf8, false),
+                        Field::new("uid", DataType::Utf8, false),
+                    ]
+                    .into(),
+                ),
+                true,
+            ),
+        ]);
+        let (sanitized, changed) = sanitize_arrow_schema_for_duckdb(&nested_schema);
+        assert!(changed);
+        assert_eq!(sanitized.field(0).name(), "unmapped.AUID_2");
+        assert_eq!(sanitized.field(1).name(), "unmapped.auid");
+        if let DataType::Struct(fields) = sanitized.field(2).data_type() {
+            assert_eq!(fields[0].name(), "UID_2");
+            assert_eq!(fields[1].name(), "uid");
+        } else {
+            panic!("expected Struct field");
+        }
+    }
+
+    #[test]
+    fn stream_arrow_vtab_and_table_stream_handle_case_colliding_auditd_columns() {
+        let exec = DuckDbExecutor::open(DuckDbConfig::default()).unwrap();
+
+        // Build an Arrow batch carrying BOTH `unmapped.AUID` and `unmapped.auid` (plus `UID`/`uid`)
+        // with uppercase placed first (matching sorted BTreeSet order).
+        let colliding_batch = build_arrow_batch(vec![
+            ("event_time_ms".into(), ColumnBuffer::Int64(vec![1_765_000_000_000])),
+            ("unmapped.AUID".into(), ColumnBuffer::Utf8(vec!["opsadmin".into()])),
+            ("unmapped.UID".into(), ColumnBuffer::Utf8(vec!["root".into()])),
+            ("unmapped.auid".into(), ColumnBuffer::Utf8(vec!["1000".into()])),
+            ("unmapped.uid".into(), ColumnBuffer::Utf8(vec!["0".into()])),
+        ])
+        .unwrap();
+        let colliding_schema = colliding_batch.schema();
+
+        // 1. Single-stream `ocsf_stream_arrow` (`StreamArrowVTab`) succeeds cleanly and preserves all 4 columns.
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        tx.send(Ok(colliding_batch.clone())).unwrap();
+        drop(tx);
+        let (batches, _sql) = exec
+            .query_sql_over_stream_limited(
+                Arc::clone(&colliding_schema),
+                rx,
+                |rel| {
+                    Ok(format!(
+                        "SELECT \"unmapped.auid\", \"unmapped.AUID_2\", \"unmapped.uid\", \"unmapped.UID_2\" FROM {rel}"
+                    ))
+                },
+                10,
+            )
+            .expect("ocsf_stream_arrow single-stream must disambiguate case-colliding columns");
+        let (_cols, rows) = record_batches_to_rows(&batches);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["unmapped.auid"], json!("1000"));
+        assert_eq!(rows[0]["unmapped.AUID_2"], json!("opsadmin"));
+        assert_eq!(rows[0]["unmapped.uid"], json!("0"));
+        assert_eq!(rows[0]["unmapped.UID_2"], json!("root"));
+
+        // 2. Multi-stream `query_sql_over_streams_limited_with_cancel` (`ocsf_stream_arrow`) succeeds cleanly.
+        let (tx_m, rx_m) = std::sync::mpsc::sync_channel(2);
+        tx_m.send(Ok(colliding_batch.clone())).unwrap();
+        drop(tx_m);
+        let first_pull = Arc::new((Mutex::new(false), Condvar::new()));
+        let (cols_m, rows_m, _trunc) = exec
+            .query_sql_over_streams_limited_with_cancel(
+                vec![DuckDbStreamInput {
+                    schema: Arc::clone(&colliding_schema),
+                    rx: rx_m,
+                    first_pull,
+                }],
+                |tokens| {
+                    let (hi, lo) = tokens[0];
+                    Ok(format!(
+                        "SELECT \"unmapped.auid\", \"unmapped.AUID_2\" FROM ocsf_stream_arrow(CAST({hi} AS UBIGINT), CAST({lo} AS UBIGINT))"
+                    ))
+                },
+                10,
+                None,
+            )
+            .expect("multi-stream ocsf_stream_arrow must handle case-colliding columns");
+        assert_eq!(cols_m, vec!["unmapped.auid", "unmapped.AUID_2"]);
+        assert_eq!(rows_m.len(), 1);
+        assert_eq!(rows_m[0][0], json!("1000"));
+        assert_eq!(rows_m[0][1], json!("opsadmin"));
+
+        // 3. `execute_plan_over_batches` (Gear-2 nPL execution over `ocsf_stream_arrow`) succeeds cleanly
+        // and restores original logical column names on output (`unmapped.AUID` / `unmapped.UID`)!
+        let plan = parse_and_optimize(r#"* | sort -event_time_ms | head 5"#).unwrap();
+        let qr = exec
+            .execute_plan_over_batches(&plan, colliding_schema.as_ref(), [colliding_batch.clone()], 1)
+            .expect("Gear-2 execute_plan_over_batches with case-colliding columns must succeed");
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(qr.rows[0]["unmapped.auid"], json!("1000"));
+        assert_eq!(qr.rows[0]["unmapped.AUID"], json!("opsadmin"));
+        assert_eq!(qr.rows[0]["unmapped.uid"], json!("0"));
+        assert_eq!(qr.rows[0]["unmapped.UID"], json!("root"));
+
+        // 4. `begin_table_stream` + `append_batch` (`CREATE TABLE` + Arrow Appender) succeeds cleanly.
+        let mut tstream = exec
+            .begin_table_stream("auditd_ci_tbl", colliding_schema.as_ref())
+            .expect("begin_table_stream must disambiguate case-colliding columns");
+        tstream
+            .append_batch(colliding_batch)
+            .expect("append_batch must relabel batch in lockstep with sanitized table schema");
+        assert_eq!(tstream.finish().unwrap(), 1);
+        let tbl_batches = exec
+            .query_arrow_batches(
+                r#"SELECT "unmapped.auid", "unmapped.AUID_2", "unmapped.uid", "unmapped.UID_2" FROM "auditd_ci_tbl""#,
+            )
+            .unwrap();
+        let (_tbl_cols, tbl_rows) = record_batches_to_rows(&tbl_batches);
+        assert_eq!(tbl_rows.len(), 1);
+        assert_eq!(tbl_rows[0]["unmapped.auid"], json!("1000"));
+        assert_eq!(tbl_rows[0]["unmapped.AUID_2"], json!("opsadmin"));
+        assert_eq!(tbl_rows[0]["unmapped.uid"], json!("0"));
+        assert_eq!(tbl_rows[0]["unmapped.UID_2"], json!("root"));
+    }
+
+    #[test]
+    fn p1_2_gear2_npl_where_stats_eval_rename_table_over_case_colliding_columns() {
+        let exec = DuckDbExecutor::open(DuckDbConfig::default()).unwrap();
+
+        let batch = build_arrow_batch(vec![
+            (
+                "event_time_ms".into(),
+                ColumnBuffer::Int64(vec![1_765_000_000_000, 1_765_000_001_000, 1_765_000_002_000]),
+            ),
+            (
+                "unmapped.AUID".into(),
+                ColumnBuffer::Utf8(vec!["opsadmin".into(), "secops".into(), "opsadmin".into()]),
+            ),
+            (
+                "unmapped.auid".into(),
+                ColumnBuffer::Utf8(vec!["1000".into(), "1001".into(), "1000".into()]),
+            ),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+
+        // 1. WHERE unmapped.AUID = "opsadmin" must resolve the disambiguated column and NOT
+        //    silently filter on unmapped.auid ("1000"), AND restore logical names on output.
+        //    Attach `PipeStage::Where` explicitly (since `parse_and_optimize` pushes bare leading
+        //    WHERE filters into `scan_filter`, while `execute_plan_over_batches` runs `plan.stages`)
+        //    AND also test a post-eval `| eval ... | where unmapped.AUID = "opsadmin"` pipeline!
+        let mut where_plan = parse_and_optimize(r#"* | sort event_time_ms"#).unwrap();
+        where_plan.stages.insert(
+            0,
+            PipeStage::Where(FilterExpr::Compare {
+                field: "unmapped.AUID".to_string(),
+                op: CmpOp::Eq,
+                value: "opsadmin".to_string(),
+            }),
+        );
+        let qr_where = exec
+            .execute_plan_over_batches(&where_plan, schema.as_ref(), [batch.clone()], 3)
+            .expect("WHERE on case-colliding unmapped.AUID must succeed");
+        assert_eq!(qr_where.rows.len(), 2);
+        for row in &qr_where.rows {
+            assert_eq!(row["unmapped.AUID"], json!("opsadmin"));
+            assert_eq!(row["unmapped.auid"], json!("1000"));
+        }
+
+        let eval_where_plan = parse_and_optimize(
+            r#"* | eval marker = unmapped.AUID | where marker = "opsadmin" AND unmapped.AUID = "opsadmin" | sort event_time_ms"#,
+        )
+        .unwrap();
+        let qr_eval_where = exec
+            .execute_plan_over_batches(&eval_where_plan, schema.as_ref(), [batch.clone()], 3)
+            .expect("post-eval WHERE on case-colliding unmapped.AUID must succeed");
+        assert_eq!(qr_eval_where.rows.len(), 2);
+        for row in &qr_eval_where.rows {
+            assert_eq!(row["unmapped.AUID"], json!("opsadmin"));
+            assert_eq!(row["unmapped.auid"], json!("1000"));
+            assert_eq!(row["marker"], json!("opsadmin"));
+        }
+
+        // 2. stats count by unmapped.AUID must group by the disambiguated column and restore
+        //    logical column name `unmapped.AUID`.
+        let stats_plan = parse_and_optimize(r#"* | stats count by unmapped.AUID"#).unwrap();
+        let qr_stats = exec
+            .execute_plan_over_batches(&stats_plan, schema.as_ref(), [batch.clone()], 3)
+            .expect("stats count by unmapped.AUID must succeed");
+        assert_eq!(qr_stats.columns, vec!["unmapped.AUID", "count"]);
+        assert_eq!(qr_stats.rows.len(), 2);
+        assert_eq!(qr_stats.rows[0]["unmapped.AUID"], json!("opsadmin"));
+        assert_eq!(qr_stats.rows[0]["count"], json!(2));
+        assert_eq!(qr_stats.rows[1]["unmapped.AUID"], json!("secops"));
+        assert_eq!(qr_stats.rows[1]["count"], json!(1));
+
+        // 3. stats count by BOTH unmapped.auid and unmapped.AUID preserves both distinct logical names.
+        let both_plan =
+            parse_and_optimize(r#"* | stats count by unmapped.auid, unmapped.AUID"#).unwrap();
+        let qr_both = exec
+            .execute_plan_over_batches(&both_plan, schema.as_ref(), [batch.clone()], 3)
+            .expect("stats by both unmapped.auid and unmapped.AUID must succeed");
+        assert_eq!(qr_both.columns, vec!["unmapped.auid", "unmapped.AUID", "count"]);
+        assert_eq!(qr_both.rows.len(), 2);
+        assert_eq!(qr_both.rows[0]["unmapped.auid"], json!("1000"));
+        assert_eq!(qr_both.rows[0]["unmapped.AUID"], json!("opsadmin"));
+        assert_eq!(qr_both.rows[0]["count"], json!(2));
+
+        // 4. eval + rename + table + sort over disambiguated column all resolve & restore cleanly.
+        let pipe_plan = parse_and_optimize(
+            r#"* | eval actor_label = unmapped.AUID | rename unmapped.AUID as actor_name | table unmapped.auid, actor_name, actor_label | sort actor_name"#,
+        )
+        .unwrap();
+        let qr_pipe = exec
+            .execute_plan_over_batches(&pipe_plan, schema.as_ref(), [batch], 3)
+            .expect("eval/rename/table/sort over case-colliding columns must succeed");
+        assert_eq!(qr_pipe.columns, vec!["unmapped.auid", "actor_name", "actor_label"]);
+        assert_eq!(qr_pipe.rows.len(), 3);
+        assert_eq!(qr_pipe.rows[0]["unmapped.auid"], json!("1000"));
+        assert_eq!(qr_pipe.rows[0]["actor_name"], json!("opsadmin"));
+        assert_eq!(qr_pipe.rows[0]["actor_label"], json!("opsadmin"));
     }
 }

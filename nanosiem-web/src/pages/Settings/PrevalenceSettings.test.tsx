@@ -42,10 +42,11 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-test('renders nanostore 30-day rolling baseline window and saves updated rarity threshold', async () => {
+test('renders nano/spool 30-day rolling baseline window and saves updated rarity threshold', async () => {
   render(<PrevalenceSettings />);
   expect(screen.getByTestId('prevalence-retention-days').textContent).toBe('30');
-  expect(screen.getByText(/30 days on nanostore/i)).toBeTruthy();
+  expect(screen.getByText(/30 days on nano\/spool/i)).toBeTruthy();
+  expect(screen.queryByText(/nanostore/i)).toBeNull();
 
   const input = screen.getByLabelText('Host count threshold');
   fireEvent.change(input, { target: { value: '7' } });

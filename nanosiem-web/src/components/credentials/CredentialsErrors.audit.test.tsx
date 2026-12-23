@@ -58,6 +58,12 @@ describe('Credentials error state audit fixes', () => {
     expect(err.textContent).toContain('KMS unreachable');
     expect(screen.queryByText(/No credentials stored yet/i)).toBeNull();
 
+    // UI-007: no duplicate unlabeled refresh icon button in CredentialsManager toolbar
+    const unlabeledButtons = screen
+      .getAllByRole('button')
+      .filter((btn) => !btn.textContent?.trim() && !btn.getAttribute('aria-label'));
+    expect(unlabeledButtons).toHaveLength(0);
+
     mocks.listCredentials.mockResolvedValueOnce({ credentials: [] });
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(screen.queryByTestId('credentials-load-error')).toBeNull());

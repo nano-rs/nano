@@ -25,6 +25,8 @@ const BACKUP_MUTATION_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock_shared($1)"
 /// for an entire earlier handler (including uploads and streams) to finish.
 const FENCE_LOCK_POOL_CONNECTIONS: u32 = 1;
 const FENCE_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Keep idle lock-pool sockets below PlanetScale's ~60s proxy recycle window.
+const FENCE_LOCK_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Default)]
 struct FenceState {
@@ -55,6 +57,7 @@ impl BackupMutationFence {
         let lock_pool = PgPoolOptions::new()
             .max_connections(FENCE_LOCK_POOL_CONNECTIONS)
             .acquire_timeout(FENCE_LOCK_ACQUIRE_TIMEOUT)
+            .idle_timeout(FENCE_LOCK_IDLE_TIMEOUT)
             .connect_lazy(database_url)
             .expect("validated DATABASE_URL must create the backup mutation lock pool");
         Self {
@@ -67,6 +70,10 @@ impl BackupMutationFence {
     }
 
     async fn enter(&self) -> Result<Option<MutationLease>, sqlx::Error> {
+        retry_once_on_transient_fence_error(|| self.enter_once()).await
+    }
+
+    async fn enter_once(&self) -> Result<Option<MutationLease>, sqlx::Error> {
         let mut state = self.inner.state.lock().await;
 
         if state.transaction.is_some() {
@@ -226,12 +233,65 @@ fn is_fence_exempt(method: &Method, path: &str) -> bool {
     // by X-Nano-Internal-Token before parsing or touching PostgreSQL, so an
     // unauthenticated POST must cost zero fence DB round-trips. Writes only
     // PG-only `storage_migration_jobs` bookkeeping (no PG-to-CH pointer).
+    // Strictly read-only VRL sandbox endpoints (`validate-vrl`, `test-vrl-batch`)
+    // never write to PostgreSQL or ClickHouse, so they cannot create a torn
+    // snapshot and skip the fence's DB round-trips (NANO-SERVER-21).
+    // Note: `POST /api/log-sources/test-vrl` stays fenced because it may persist
+    // an OCSF attestation receipt when `log_source_id` is provided.
     is_safe_method(method)
         || is_authentication_lifecycle(method, path)
         || (*method == Method::POST && path == "/api/internal/backup-status")
         || (*method == Method::POST && path == "/api/internal/storage-migration/start")
         || (*method == Method::POST && path == "/api/internal/storage-migration/pause")
         || (*method == Method::POST && path == AGENTLANE_GATE_STATUS_PATH)
+        || (*method == Method::POST && path == "/api/log-sources/validate-vrl")
+        || (*method == Method::POST && path == "/api/log-sources/test-vrl-batch")
+}
+
+/// Returns `true` for transient PG transport, protocol/SSL handshake, or
+/// admin-termination (`57P01`) errors (e.g. a remote PlanetScale proxy recycle
+/// or `unexpected response from SSLRequest: 0x00`) where a single retry on a
+/// fresh socket avoids a false 503.
+fn is_transient_fence_db_error(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_) | sqlx::Error::Protocol(_) | sqlx::Error::Tls(_) => true,
+        sqlx::Error::Database(db_err) => {
+            if db_err.code().as_deref() == Some("57P01") {
+                return true;
+            }
+            db_err
+                .message()
+                .to_ascii_lowercase()
+                .contains("terminating connection")
+        }
+        _ => {
+            let lower = err.to_string().to_ascii_lowercase();
+            lower.contains("57p01")
+                || lower.contains("terminating connection")
+                || lower.contains("connection closed")
+                || lower.contains("unexpected eof")
+                || lower.contains("broken pipe")
+                || lower.contains("reset by peer")
+        }
+    }
+}
+
+async fn retry_once_on_transient_fence_error<T, F, Fut>(mut op: F) -> Result<T, sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+{
+    match op().await {
+        Ok(value) => Ok(value),
+        Err(err) if is_transient_fence_db_error(&err) => {
+            tracing::warn!(
+                error = %err,
+                "transient database error in backup mutation fence; retrying once"
+            );
+            op().await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// The Agent Lane gate heartbeat route (enterprise; the path is only a
@@ -443,7 +503,93 @@ mod tests {
             fence.inner.lock_pool.options().get_acquire_timeout(),
             FENCE_LOCK_ACQUIRE_TIMEOUT
         );
+        assert_eq!(
+            fence.inner.lock_pool.options().get_idle_timeout(),
+            Some(FENCE_LOCK_IDLE_TIMEOUT)
+        );
         assert_eq!(FENCE_LOCK_POOL_CONNECTIONS, 1);
+    }
+
+    #[test]
+    fn readonly_vrl_sandbox_routes_bypass_the_fence_while_attesting_test_vrl_stays_fenced() {
+        assert!(is_fence_exempt(&Method::POST, "/api/log-sources/validate-vrl"));
+        assert!(is_fence_exempt(&Method::POST, "/api/log-sources/test-vrl-batch"));
+        // Single-sample test-vrl can persist an OCSF attestation receipt in PG when log_source_id is set.
+        assert!(!is_fence_exempt(&Method::POST, "/api/log-sources/test-vrl"));
+        assert!(!is_fence_exempt(&Method::PUT, "/api/log-sources/validate-vrl"));
+        assert!(!is_fence_exempt(&Method::POST, "/api/log-sources/validate-vrl/extra"));
+        assert!(!is_fence_exempt(&Method::POST, "/api/log-sources/test-vrl-batch/extra"));
+    }
+
+    #[test]
+    fn classifies_transient_fence_db_errors_accurately() {
+        assert!(is_transient_fence_db_error(&sqlx::Error::Protocol(
+            "unexpected response from SSLRequest: 0x00".into()
+        )));
+        assert!(is_transient_fence_db_error(&sqlx::Error::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection reset by peer")
+        )));
+        assert!(is_transient_fence_db_error(&sqlx::Error::Tls(
+            Box::new(std::io::Error::other("tls unexpected eof"))
+        )));
+        assert!(is_transient_fence_db_error(&sqlx::Error::Configuration(
+            Box::new(std::io::Error::other(
+                "57P01: terminating connection due to administrator command"
+            ))
+        )));
+        assert!(!is_transient_fence_db_error(&sqlx::Error::RowNotFound));
+        assert!(!is_transient_fence_db_error(&sqlx::Error::PoolTimedOut));
+    }
+
+    #[tokio::test]
+    async fn retries_once_on_transient_fence_protocol_or_io_error_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Protocol error on attempt 1 -> retries once and succeeds.
+        let attempts = AtomicUsize::new(0);
+        let ok = retry_once_on_transient_fence_error(|| {
+            let n = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err(sqlx::Error::Protocol(
+                        "unexpected response from SSLRequest: 0x00".into(),
+                    ))
+                } else {
+                    Ok(42usize)
+                }
+            }
+        })
+        .await
+        .expect("single retry after transient protocol error must succeed");
+        assert_eq!(ok, 42);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // 2. Persistent transient error stops after 1 retry (2 attempts total).
+        let persistent = AtomicUsize::new(0);
+        let err = retry_once_on_transient_fence_error(|| {
+            persistent.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err::<(), _>(sqlx::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                )))
+            }
+        })
+        .await
+        .expect_err("persistent error must fail closed after 1 retry");
+        assert!(matches!(err, sqlx::Error::Io(_)));
+        assert_eq!(persistent.load(Ordering::SeqCst), 2);
+
+        // 3. Non-transient error fails closed immediately (1 attempt total).
+        let non_transient = AtomicUsize::new(0);
+        let err = retry_once_on_transient_fence_error(|| {
+            non_transient.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(sqlx::Error::PoolTimedOut) }
+        })
+        .await
+        .expect_err("non-transient error must not retry");
+        assert!(matches!(err, sqlx::Error::PoolTimedOut));
+        assert_eq!(non_transient.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

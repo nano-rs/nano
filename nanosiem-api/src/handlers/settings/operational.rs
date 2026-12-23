@@ -280,6 +280,7 @@ mod organizational_context_authorization_tests {
             name: "hunt-sweep".to_string(),
             permissions: permissions.iter().map(ToString::to_string).collect(),
             user_id: Some(uuid::Uuid::nil()),
+            agent_lane: false,
         })
     }
 

@@ -240,15 +240,8 @@ export function GdprAnonymizationPage() {
           </div>
         </div>
         <p className="text-[11.5px] text-muted-foreground mb-3 max-w-[720px]">
-          Anonymizes or removes records matching one username, email, or IP address across logs,
-          identity observations, cloud activity, and the user directory. On nanostore, matching{' '}
-          <Term id="ocsf">OCSF</Term> events are immediately redacted to{' '}
-          <code className="font-mono text-[10.5px]">[REDACTED:GDPR]</code> at read time via a
-          tenant-scoped tombstone while background segment rewrite physically purges the identifier
-          (after which the tombstone identifier is scrubbed, leaving only its salted hash) and
-          PostgreSQL <code className="font-mono text-[10.5px]">user_registry</code> entries are
-          anonymized. On ClickHouse, matching OCSF rows are deleted and only the salted hash is
-          stored.
+          This hides the person&apos;s details from search right away, then removes them from
+          storage. We keep only a scrambled fingerprint as proof.
         </p>
 
         <div className="flex flex-col">
@@ -287,8 +280,7 @@ export function GdprAnonymizationPage() {
                 Identifier value
               </label>
               <div className="text-[11px] text-muted-foreground mt-0.5">
-                Hashed with the deployment salt; in nanostore mode, staged on the erasure tombstone
-                only until background segment rewrite completes, then scrubbed.
+                Enter the exact username, email, or IP address to erase.
               </div>
             </div>
             <Input

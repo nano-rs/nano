@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[package]
+name = "nano-migrate"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Standalone SIEM Migration Hub engine: SSRF-hardened read-only vendor rule pullers (8 SIEM APIs + 9 offline formats), versioned OCSF 1.10 Detection Engineering Skill, and deterministic 4-Gate Synthetic Proof Engine with CEGIS auto-repair"
+
+# Open-core crate: no `enterprise` feature. Nothing enterprise-only lives here.
+[features]
+default = []
+# Test-only constructors (e.g. `PullNetworkPolicy::loopback_test_only`) for
+# integration tests under `tests/`. Enabled ONLY by this crate's own
+# dev-dependency below so no production binary ever compiles loopback HTTP
+# pull overrides (same pattern as `nanosiem-core`'s NAN-5789 `test-support`).
+test-support = []
+
+[dependencies]
+# Shared nPL parser, OCSF 1.10 schema contract oracle, in-process post-processing
+# evaluator, and canonical SSRF validator (`SsrfValidator`).
+nanosiem-core = { path = "../nanosiem-core" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+utoipa = { workspace = true }
+async-trait = "0.1"
+regex = "1.12"
+reqwest = { version = "0.13", features = ["json", "form", "gzip", "stream"] }
+url = "2.5"
+base64 = "0.22"
+zeroize = "1.8"
+
+[dev-dependencies]
+# Integration tests link the crate with its test-only loopback mock helper.
+nano-migrate = { path = ".", features = ["test-support"] }
+wiremock = "0.6"
+tokio = { workspace = true, features = ["test-util"] }

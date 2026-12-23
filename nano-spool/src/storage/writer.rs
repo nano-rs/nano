@@ -3807,12 +3807,113 @@ pub fn is_prevalence_excluded_class(class_uid: u32) -> bool {
     class_uid == PREVALENCE_EXCLUDED_FINDING_CLASS_UID
 }
 
+const SRC_IP_OBSERVER_PATHS: [&[&str]; 7] = [
+    &["device", "hostname"],
+    &["device", "uid"],
+    &["dst_endpoint", "hostname"],
+    &["http_request", "url", "hostname"],
+    &["dst_endpoint", "ip"],
+    &["cloud", "account", "uid"],
+    &["cloud", "account", "name"],
+];
+
+/// Resolve the endpoint-side observer host hash (`device.hostname` -> `device.uid` ->
+/// `src_endpoint.hostname` -> private/internal `src_endpoint.ip`).
+///
+/// Public `src_endpoint.ip` values are intentionally excluded so external internet clients in
+/// hostless cloud/WAF telemetry are never treated as internal endpoint observers.
+fn resolve_endpoint_observer_hash(root: &Map<String, Value>) -> Option<u64> {
+    if let Some(raw) = get_nested_str(root, &["device", "hostname"])
+        .or_else(|| get_nested_str(root, &["device", "uid"]))
+        .or_else(|| get_nested_str(root, &["src_endpoint", "hostname"]))
+    {
+        let norm = raw.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            return Some(xxh3_64(norm.as_bytes()));
+        }
+    }
+    if let Some(ip_s) = get_nested_str(root, &["src_endpoint", "ip"]) {
+        if let Ok(parsed) = ip_s.trim().parse::<std::net::IpAddr>() {
+            let canon = crate::types::canonicalize_ip(parsed);
+            if !crate::types::is_public_ip(canon) {
+                return Some(xxh3_64(canon.to_string().as_bytes()));
+            }
+        }
+    }
+    None
+}
+
+const SRC_IP_USER_OBSERVER_PATHS: [&[&str]; 4] = [
+    &["actor", "user", "uid"],
+    &["actor", "user", "name"],
+    &["user", "uid"],
+    &["user", "name"],
+];
+
+/// Resolve an independent observer hash for `SrcIp` and `WebSrcIp` observations.
+///
+/// MUST NEVER fall back to `src_endpoint.ip` or `src_endpoint.hostname`, and MUST NEVER equal
+/// `observed_ip` (self-observation guard) — otherwise external IPs in hostless cloud/WAF logs
+/// count against themselves and permanently fabricate `host_count = 1`.
+///
+/// For non-web `SrcIp` (e.g. Okta / Entra ID / Google Workspace sign-ins lacking `device.*`,
+/// `dst_endpoint.*`, and `cloud.account.*`), falls back to `actor.user.uid` -> `actor.user.name`
+/// -> `user.uid` -> `user.name` hashed with a `"user:"` domain prefix so it never collides with
+/// hostnames while still rejecting empty or self-IP values.
+fn resolve_src_ip_observer_hash(
+    root: &Map<String, Value>,
+    observed_ip: &str,
+    allow_user_fallback: bool,
+) -> Option<u64> {
+    let normalize_non_self = |raw: &str| -> Option<String> {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        let canonical = match norm.parse::<std::net::IpAddr>() {
+            Ok(ip) => crate::types::canonicalize_ip(ip).to_string(),
+            Err(_) => norm,
+        };
+        if canonical == observed_ip {
+            return None;
+        }
+        Some(canonical)
+    };
+
+    for path in SRC_IP_OBSERVER_PATHS {
+        let Some(raw) = get_nested_str(root, path) else {
+            continue;
+        };
+        if let Some(canonical) = normalize_non_self(raw) {
+            return Some(xxh3_64(canonical.as_bytes()));
+        }
+    }
+    if allow_user_fallback {
+        for path in SRC_IP_USER_OBSERVER_PATHS {
+            let Some(raw) = get_nested_str(root, path) else {
+                continue;
+            };
+            if let Some(canonical) = normalize_non_self(raw) {
+                if matches!(canonical.as_str(), "unknown" | "-" | "none" | "null" | "n/a") {
+                    continue;
+                }
+                let mut prefixed = String::with_capacity(5 + canonical.len());
+                prefixed.push_str("user:");
+                prefixed.push_str(&canonical);
+                return Some(xxh3_64(prefixed.as_bytes()));
+            }
+        }
+    }
+    None
+}
+
 /// Extract deduplicated `(kind, normalized_lowercase_value, host_hash)` observations from one OCSF
 /// record during segment write for all 8 `PrevalenceEntityKind` variants (`FileHash`, `Domain`,
 /// `RegisteredDomain`, `DestIp`, `SrcIp`, `WebSrcIp`, `ProcessName`, and `ParentChildProcess`),
 /// deliberately excluding unbounded-cardinality `process.cmd_line` and `http_request.url.path`.
 /// Shared with the multi-VM catalog compaction / cold-tier sidecar builder so both paths apply
-/// identical rules (including the `class_uid = 2004` exclusion and hostless-row skipping).
+/// identical rules (including the `class_uid = 2004` exclusion and independent `SrcIp`/`WebSrcIp`
+/// observer attribution).
 pub(crate) fn collect_record_prevalence_observations(
     rec: &OcsfRecord,
     out: &mut HashMap<(PrevalenceEntityKind, String, u64), (i64, u32)>,
@@ -3827,95 +3928,142 @@ pub(crate) fn collect_record_prevalence_observations(
         return;
     };
 
-    // Host identity hash: normalized `device.hostname` (fallback to `device.uid`/`src_endpoint.hostname`/`src_endpoint.ip`).
-    // Skip hostless rows completely so they never collide on phantom `xxh3_64(b"")`!
-    let host_raw = get_nested_str(root, &["device", "hostname"])
-        .or_else(|| get_nested_str(root, &["device", "uid"]))
-        .or_else(|| get_nested_str(root, &["src_endpoint", "hostname"]))
-        .or_else(|| get_nested_str(root, &["src_endpoint", "ip"]))
-        .unwrap_or("");
-    let host_norm = host_raw.trim().to_ascii_lowercase();
-    if host_norm.is_empty() {
+    // Endpoint-side observer (for FileHash/Domain/RegisteredDomain/DestIp/ProcessName/ParentChildProcess)
+    // and independent observer (for SrcIp/WebSrcIp). Only bail early when NEITHER exists so hostless
+    // cloud/WAF events (e.g. Cloudflare HTTP with `dst_endpoint.hostname` or CloudTrail with
+    // `cloud.account.uid`) still record truthful `WebSrcIp`/`SrcIp` observations without self-observing.
+    let endpoint_host_hash = resolve_endpoint_observer_hash(root);
+    let src_ip_obs: Option<(PrevalenceEntityKind, String, u64)> =
+        if crate::types::is_web_prevalence_event(rec.class_uid, root) {
+            crate::types::extract_web_src_ip(root).and_then(|ip| {
+                let observer_hash = resolve_src_ip_observer_hash(root, &ip, false)?;
+                Some((PrevalenceEntityKind::WebSrcIp, ip, observer_hash))
+            })
+        } else {
+            get_nested_str(root, &["src_endpoint", "ip"])
+                .and_then(crate::types::canonical_public_ip)
+                .and_then(|(_, pub_ip)| {
+                    let observer_hash = resolve_src_ip_observer_hash(root, &pub_ip, true)?;
+                    Some((PrevalenceEntityKind::SrcIp, pub_ip, observer_hash))
+                })
+        };
+    if endpoint_host_hash.is_none() && src_ip_obs.is_none() {
         return;
     }
-    let host_hash = xxh3_64(host_norm.as_bytes());
-    let ev_ts = rec.event_time_ms;
 
-    let mut record_obs = |kind: PrevalenceEntityKind, val: String| {
-        let entry = out.entry((kind, val, host_hash)).or_insert((ev_ts, 0));
+    let ev_ts = rec.event_time_ms;
+    let mut record_obs = |kind: PrevalenceEntityKind, val: String, observer_hash: u64| {
+        let entry = out.entry((kind, val, observer_hash)).or_insert((ev_ts, 0));
         if ev_ts > entry.0 {
             entry.0 = ev_ts;
         }
         entry.1 = entry.1.saturating_add(1);
     };
 
-    // 1. FileHash: `file.hashes[].value`, `process.file.hashes[].value`,
-    //    `actor.process.file.hashes[].value` (len >= 32 hex; covers Sysmon EventID 23).
-    for hashes_arr in [
-        get_nested_array(root, &["file", "hashes"]),
-        get_nested_array(root, &["process", "file", "hashes"]),
-        get_nested_array(root, &["actor", "process", "file", "hashes"]),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for item in hashes_arr {
-            if let Some(h) = item.get("value").and_then(|v| v.as_str()) {
-                if let Some(norm) = crate::types::normalize_prevalence_hex_hash(h) {
-                    record_obs(PrevalenceEntityKind::FileHash, norm);
+    if let Some(host_hash) = endpoint_host_hash {
+        // 1. FileHash: `file.hashes[].value`, `process.file.hashes[].value`,
+        //    `actor.process.file.hashes[].value` (len >= 32 hex; covers Sysmon EventID 23).
+        for hashes_arr in [
+            get_nested_array(root, &["file", "hashes"]),
+            get_nested_array(root, &["process", "file", "hashes"]),
+            get_nested_array(root, &["actor", "process", "file", "hashes"]),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for item in hashes_arr {
+                if let Some(h) = item.get("value").and_then(|v| v.as_str()) {
+                    if let Some(norm) = crate::types::normalize_prevalence_hex_hash(h) {
+                        record_obs(PrevalenceEntityKind::FileHash, norm, host_hash);
+                    }
                 }
             }
         }
-    }
 
-    // 2. Domain & 3. RegisteredDomain: `query.hostname`, `http_request.url.hostname`,
-    //    `dst_endpoint.domain`, `dst_endpoint.hostname` (covers HTTP proxy / network domains;
-    //    IP literals excluded). Both `Domain` and folded PSL eTLD+1 `RegisteredDomain` are
-    //    deduplicated per event.
-    let mut seen_domains: [Option<String>; 4] = [None, None, None, None];
-    let mut seen_dom_len = 0usize;
-    for dom_opt in [
-        get_nested_str(root, &["query", "hostname"]),
-        get_nested_str(root, &["http_request", "url", "hostname"]),
-        get_nested_str(root, &["dst_endpoint", "domain"]),
-        get_nested_str(root, &["dst_endpoint", "hostname"]),
-    ] {
-        if let Some(d) = dom_opt.and_then(crate::types::normalize_prevalence_domain) {
-            if !seen_domains[..seen_dom_len]
-                .iter()
-                .any(|prev| prev.as_deref() == Some(d.as_str()))
-            {
-                seen_domains[seen_dom_len] = Some(d);
-                seen_dom_len += 1;
+        // 2. Domain & 3. RegisteredDomain: `query.hostname`, `http_request.url.hostname`,
+        //    `dst_endpoint.domain`, `dst_endpoint.hostname` (covers HTTP proxy / network domains;
+        //    IP literals excluded). Both `Domain` and folded PSL eTLD+1 `RegisteredDomain` are
+        //    deduplicated per event.
+        let mut seen_domains: [Option<String>; 4] = [None, None, None, None];
+        let mut seen_dom_len = 0usize;
+        for dom_opt in [
+            get_nested_str(root, &["query", "hostname"]),
+            get_nested_str(root, &["http_request", "url", "hostname"]),
+            get_nested_str(root, &["dst_endpoint", "domain"]),
+            get_nested_str(root, &["dst_endpoint", "hostname"]),
+        ] {
+            if let Some(d) = dom_opt.and_then(crate::types::normalize_prevalence_domain) {
+                if !seen_domains[..seen_dom_len]
+                    .iter()
+                    .any(|prev| prev.as_deref() == Some(d.as_str()))
+                {
+                    seen_domains[seen_dom_len] = Some(d);
+                    seen_dom_len += 1;
+                }
             }
         }
-    }
-    let mut seen_reg_domains: [Option<String>; 4] = [None, None, None, None];
-    let mut seen_reg_len = 0usize;
-    for d in seen_domains[..seen_dom_len].iter_mut().filter_map(Option::take) {
-        if let Some(reg) = crate::types::extract_registered_domain(&d) {
-            if !seen_reg_domains[..seen_reg_len]
-                .iter()
-                .any(|prev| prev.as_deref() == Some(reg.as_str()))
-            {
-                seen_reg_domains[seen_reg_len] = Some(reg);
-                seen_reg_len += 1;
+        let mut seen_reg_domains: [Option<String>; 4] = [None, None, None, None];
+        let mut seen_reg_len = 0usize;
+        for d in seen_domains[..seen_dom_len].iter_mut().filter_map(Option::take) {
+            if let Some(reg) = crate::types::extract_registered_domain(&d) {
+                if !seen_reg_domains[..seen_reg_len]
+                    .iter()
+                    .any(|prev| prev.as_deref() == Some(reg.as_str()))
+                {
+                    seen_reg_domains[seen_reg_len] = Some(reg);
+                    seen_reg_len += 1;
+                }
+            }
+            record_obs(PrevalenceEntityKind::Domain, d, host_hash);
+        }
+        for reg in seen_reg_domains[..seen_reg_len]
+            .iter_mut()
+            .filter_map(Option::take)
+        {
+            record_obs(PrevalenceEntityKind::RegisteredDomain, reg, host_hash);
+        }
+
+        // 4. DestIp: canonical public IP only (unwraps `::ffff:` IPv4-mapped IPv6 and rejects
+        //    RFC1918/loopback/link-local/CGNAT/ULA/RFC3849 `2001:db8::/32`/NAT64 `64:ff9b::/96`).
+        if let Some(ip_s) = get_nested_str(root, &["dst_endpoint", "ip"]) {
+            if let Some((_, pub_ip)) = crate::types::canonical_public_ip(ip_s) {
+                record_obs(PrevalenceEntityKind::DestIp, pub_ip, host_hash);
             }
         }
-        record_obs(PrevalenceEntityKind::Domain, d);
-    }
-    for reg in seen_reg_domains[..seen_reg_len]
-        .iter_mut()
-        .filter_map(Option::take)
-    {
-        record_obs(PrevalenceEntityKind::RegisteredDomain, reg);
-    }
 
-    // 4. DestIp: canonical public IP only (unwraps `::ffff:` IPv4-mapped IPv6 and rejects
-    //    RFC1918/loopback/link-local/CGNAT/ULA/RFC3849 `2001:db8::/32`/NAT64 `64:ff9b::/96`).
-    if let Some(ip_s) = get_nested_str(root, &["dst_endpoint", "ip"]) {
-        if let Some((_, pub_ip)) = crate::types::canonical_public_ip(ip_s) {
-            record_obs(PrevalenceEntityKind::DestIp, pub_ip);
+        // 6. ProcessName & 7. ParentChildProcess: normalize executable basename from `process.name`
+        //    -> `process.file.name` -> `process.file.path`, and parent from `process.parent_process.*`
+        //    -> `actor.process.*`. Explicitly excludes `process.cmd_line` and `http_request.url.path`.
+        let child_proc: Option<(&str, String)> = [
+            &["process", "name"][..],
+            &["process", "file", "name"][..],
+            &["process", "file", "path"][..],
+        ]
+        .into_iter()
+        .find_map(|path| {
+            let raw = get_nested_str(root, path)?;
+            let norm = crate::types::normalize_process_basename(raw)?;
+            Some((raw, norm))
+        });
+        if let Some((child_raw, proc_name)) = child_proc {
+            record_obs(PrevalenceEntityKind::ProcessName, proc_name, host_hash);
+
+            let parent_child = [
+                &["process", "parent_process", "name"][..],
+                &["process", "parent_process", "file", "name"][..],
+                &["process", "parent_process", "file", "path"][..],
+                &["actor", "process", "name"][..],
+                &["actor", "process", "file", "name"][..],
+                &["actor", "process", "file", "path"][..],
+            ]
+            .into_iter()
+            .find_map(|path| {
+                let parent_raw = get_nested_str(root, path)?;
+                crate::types::format_parent_child_process(parent_raw, child_raw)
+            });
+            if let Some(pair) = parent_child {
+                record_obs(PrevalenceEntityKind::ParentChildProcess, pair, host_hash);
+            }
         }
     }
 
@@ -3923,49 +4071,10 @@ pub(crate) fn collect_record_prevalence_observations(
     //    object present) prefer direct public `src_endpoint.ip`; ONLY inspect `x_forwarded_for`
     //    (selecting the rightmost public hop) when `src_endpoint.ip` is private/loopback/missing
     //    (anti-spoofing, P2). Non-web events extract public `src_endpoint.ip` into `SrcIp`.
-    if crate::types::is_web_prevalence_event(rec.class_uid, root) {
-        if let Some(ip) = crate::types::extract_web_src_ip(root) {
-            record_obs(PrevalenceEntityKind::WebSrcIp, ip);
-        }
-    } else if let Some((_, pub_ip)) =
-        get_nested_str(root, &["src_endpoint", "ip"]).and_then(crate::types::canonical_public_ip)
-    {
-        record_obs(PrevalenceEntityKind::SrcIp, pub_ip);
-    }
-
-    // 6. ProcessName & 7. ParentChildProcess: normalize executable basename from `process.name`
-    //    -> `process.file.name` -> `process.file.path`, and parent from `process.parent_process.*`
-    //    -> `actor.process.*`. Explicitly excludes `process.cmd_line` and `http_request.url.path`.
-    let child_proc: Option<(&str, String)> = [
-        &["process", "name"][..],
-        &["process", "file", "name"][..],
-        &["process", "file", "path"][..],
-    ]
-    .into_iter()
-    .find_map(|path| {
-        let raw = get_nested_str(root, path)?;
-        let norm = crate::types::normalize_process_basename(raw)?;
-        Some((raw, norm))
-    });
-    if let Some((child_raw, proc_name)) = child_proc {
-        record_obs(PrevalenceEntityKind::ProcessName, proc_name);
-
-        let parent_child = [
-            &["process", "parent_process", "name"][..],
-            &["process", "parent_process", "file", "name"][..],
-            &["process", "parent_process", "file", "path"][..],
-            &["actor", "process", "name"][..],
-            &["actor", "process", "file", "name"][..],
-            &["actor", "process", "file", "path"][..],
-        ]
-        .into_iter()
-        .find_map(|path| {
-            let parent_raw = get_nested_str(root, path)?;
-            crate::types::format_parent_child_process(parent_raw, child_raw)
-        });
-        if let Some(pair) = parent_child {
-            record_obs(PrevalenceEntityKind::ParentChildProcess, pair);
-        }
+    //    Always attributed to an independent observer (never `src_endpoint.ip` / `src_endpoint.hostname`
+    //    and never equal to the observed IP itself).
+    if let Some((kind, ip, observer_hash)) = src_ip_obs {
+        record_obs(kind, ip, observer_hash);
     }
 }
 
@@ -9838,6 +9947,306 @@ mod tests {
                 "expected entity kind {kind:?} to be extracted"
             );
         }
+    }
+
+    #[test]
+    fn phase0_src_ip_and_web_src_ip_use_independent_observers_and_never_self_observe() {
+        let base_ts = 1_786_050_000_000i64;
+        let mk_rec = |seq: u64, class_uid: u32, payload: Value| OcsfRecord {
+            id: mint_uuidv8(base_ts + seq as i64, class_uid, 1, seq),
+            event_time_ms: base_ts + seq as i64,
+            ingest_time_ms: base_ts + seq as i64,
+            class_uid,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "telemetry".into(),
+            payload,
+            wire_bytes: 256,
+            matched_rule_ids: Vec::new(),
+        };
+
+        let client_ip = "203.0.113.88";
+        let self_hash = xxh3_64(client_ip.as_bytes());
+
+        // 1. Hostless Cloudflare HTTP events from "203.0.113.88" hitting "shop.example.com" and
+        //    "api.example.com" MUST produce 2 distinct observer hashes, NEVER xxh3_64("203.0.113.88").
+        let mut cf_obs = HashMap::new();
+        collect_record_prevalence_observations(
+            &mk_rec(
+                1,
+                4002,
+                json!({
+                    "class_uid": 4002,
+                    "src_endpoint": {"ip": client_ip},
+                    "dst_endpoint": {"hostname": "SHOP.Example.Com", "ip": "192.0.2.55"},
+                    "http_request": {"url": {"hostname": "shop.example.com"}}
+                }),
+            ),
+            &mut cf_obs,
+        );
+        collect_record_prevalence_observations(
+            &mk_rec(
+                2,
+                4002,
+                json!({
+                    "class_uid": 4002,
+                    "src_endpoint": {"ip": client_ip},
+                    "dst_endpoint": {"hostname": "api.example.com", "ip": "192.0.2.56"},
+                    "http_request": {"url": {"hostname": "api.example.com"}}
+                }),
+            ),
+            &mut cf_obs,
+        );
+        let shop_hash = xxh3_64(b"shop.example.com");
+        let api_hash = xxh3_64(b"api.example.com");
+        assert_eq!(
+            cf_obs.get(&(PrevalenceEntityKind::WebSrcIp, client_ip.into(), shop_hash)),
+            Some(&(base_ts + 1, 1)),
+            "Cloudflare HTTP must observe WebSrcIp against dst_endpoint.hostname (shop.example.com)"
+        );
+        assert_eq!(
+            cf_obs.get(&(PrevalenceEntityKind::WebSrcIp, client_ip.into(), api_hash)),
+            Some(&(base_ts + 2, 1)),
+            "Cloudflare HTTP must observe WebSrcIp against dst_endpoint.hostname (api.example.com)"
+        );
+        assert!(
+            !cf_obs
+                .keys()
+                .any(|(_, _, h)| *h == self_hash),
+            "WebSrcIp must NEVER self-observe against src_endpoint.ip hash, got {cf_obs:?}"
+        );
+        assert_eq!(
+            cf_obs.len(),
+            2,
+            "hostless Cloudflare HTTP with public src_endpoint.ip must NOT emit endpoint-side kinds attributed to public client IP, got {cf_obs:?}"
+        );
+
+        // 2. Hostless CloudTrail API Activity (6003) from "203.0.113.88" in two cloud.account.uids
+        //    MUST produce 2 distinct observer hashes, NEVER self-observed.
+        let mut ct_obs = HashMap::new();
+        collect_record_prevalence_observations(
+            &mk_rec(
+                3,
+                6003,
+                json!({
+                    "class_uid": 6003,
+                    "src_endpoint": {"ip": client_ip},
+                    "cloud": {"account": {"uid": "111122223333", "name": "prod-us"}}
+                }),
+            ),
+            &mut ct_obs,
+        );
+        collect_record_prevalence_observations(
+            &mk_rec(
+                4,
+                6003,
+                json!({
+                    "class_uid": 6003,
+                    "src_endpoint": {"ip": client_ip},
+                    "cloud": {"account": {"uid": "444455556666", "name": "prod-eu"}}
+                }),
+            ),
+            &mut ct_obs,
+        );
+        let acct1_hash = xxh3_64(b"111122223333");
+        let acct2_hash = xxh3_64(b"444455556666");
+        assert_eq!(
+            ct_obs.get(&(PrevalenceEntityKind::SrcIp, client_ip.into(), acct1_hash)),
+            Some(&(base_ts + 3, 1))
+        );
+        assert_eq!(
+            ct_obs.get(&(PrevalenceEntityKind::SrcIp, client_ip.into(), acct2_hash)),
+            Some(&(base_ts + 4, 1))
+        );
+        assert!(!ct_obs.keys().any(|(_, _, h)| *h == self_hash));
+
+        // 3. Hostless event with ONLY src_endpoint.ip (or src_endpoint.hostname) and no independent
+        //    observer MUST emit ZERO SrcIp / WebSrcIp observations.
+        let mut bare_obs = HashMap::new();
+        collect_record_prevalence_observations(
+            &mk_rec(
+                5,
+                4001,
+                json!({
+                    "class_uid": 4001,
+                    "src_endpoint": {"ip": client_ip}
+                }),
+            ),
+            &mut bare_obs,
+        );
+        collect_record_prevalence_observations(
+            &mk_rec(
+                6,
+                4002,
+                json!({
+                    "class_uid": 4002,
+                    "src_endpoint": {"ip": client_ip, "hostname": "attacker.example.net"},
+                    "http_request": {"http_method": "GET"}
+                }),
+            ),
+            &mut bare_obs,
+        );
+        assert!(
+            !bare_obs
+                .keys()
+                .any(|(k, _, _)| matches!(k, PrevalenceEntityKind::SrcIp | PrevalenceEntityKind::WebSrcIp)),
+            "events without an independent observer must emit 0 SrcIp/WebSrcIp observations, got {bare_obs:?}"
+        );
+
+        // 4. Self-IP guard: dst_endpoint.ip == src_endpoint.ip (including IPv4-mapped IPv6 form)
+        //    with no other observer MUST emit ZERO SrcIp / WebSrcIp observations.
+        let mut self_ip_obs = HashMap::new();
+        collect_record_prevalence_observations(
+            &mk_rec(
+                7,
+                4001,
+                json!({
+                    "class_uid": 4001,
+                    "src_endpoint": {"ip": client_ip},
+                    "dst_endpoint": {"ip": client_ip}
+                }),
+            ),
+            &mut self_ip_obs,
+        );
+        collect_record_prevalence_observations(
+            &mk_rec(
+                8,
+                4002,
+                json!({
+                    "class_uid": 4002,
+                    "src_endpoint": {"ip": client_ip},
+                    "dst_endpoint": {"ip": format!("::ffff:{client_ip}")},
+                    "http_request": {"http_method": "GET"}
+                }),
+            ),
+            &mut self_ip_obs,
+        );
+        assert!(
+            self_ip_obs.is_empty(),
+            "self-IP observer (dst_endpoint.ip == src_endpoint.ip) must emit 0 observations, got {self_ip_obs:?}"
+        );
+
+        // 5. Internal/private src_endpoint.ip still works as endpoint-side observer for DestIp/Domain.
+        let mut priv_obs = HashMap::new();
+        collect_record_prevalence_observations(
+            &mk_rec(
+                9,
+                4001,
+                json!({
+                    "class_uid": 4001,
+                    "src_endpoint": {"ip": "10.0.4.22"},
+                    "dst_endpoint": {"ip": "198.51.100.77"}
+                }),
+            ),
+            &mut priv_obs,
+        );
+        assert_eq!(
+            priv_obs.get(&(
+                PrevalenceEntityKind::DestIp,
+                "198.51.100.77".into(),
+                xxh3_64(b"10.0.4.22")
+            )),
+            Some(&(base_ts + 9, 1)),
+            "private/internal src_endpoint.ip must remain a valid endpoint-side observer"
+        );
+
+        // 6. Hostless SaaS/IdP auth events (Okta / Entra ID) lacking device.*, dst_endpoint.*,
+        //    and cloud.account.* fall back for non-web SrcIp to actor.user.uid/name -> user.uid/name
+        //    with a `"user:"` domain prefix (so corporate VPN IPs hitting N users get host_count = N
+        //    and never collide with hostnames or self-observe!).
+        let mut idp_obs = HashMap::new();
+        collect_record_prevalence_observations(
+            &mk_rec(
+                10,
+                3002,
+                json!({
+                    "class_uid": 3002,
+                    "src_endpoint": {"ip": client_ip},
+                    "actor": {"user": {"uid": "00uAlice", "name": "alice@example.com"}}
+                }),
+            ),
+            &mut idp_obs,
+        );
+        collect_record_prevalence_observations(
+            &mk_rec(
+                11,
+                3002,
+                json!({
+                    "class_uid": 3002,
+                    "src_endpoint": {"ip": client_ip},
+                    "user": {"uid": "entra-bob-uid", "name": "bob@example.com"}
+                }),
+            ),
+            &mut idp_obs,
+        );
+        // Self-IP guard STILL rejects user fields equal to observed_ip!
+        collect_record_prevalence_observations(
+            &mk_rec(
+                12,
+                3002,
+                json!({
+                    "class_uid": 3002,
+                    "src_endpoint": {"ip": client_ip},
+                    "actor": {"user": {"name": client_ip}}
+                }),
+            ),
+            &mut idp_obs,
+        );
+        // Placeholder user names ("unknown" from Entra fallback) MUST NOT fabricate phantom observers!
+        collect_record_prevalence_observations(
+            &mk_rec(
+                14,
+                3002,
+                json!({
+                    "class_uid": 3002,
+                    "src_endpoint": {"ip": client_ip},
+                    "user": {"name": "Unknown"}
+                }),
+            ),
+            &mut idp_obs,
+        );
+        // WebSrcIp MUST NOT use the user fallback when device/dst/url/cloud are all absent.
+        collect_record_prevalence_observations(
+            &mk_rec(
+                13,
+                4002,
+                json!({
+                    "class_uid": 4002,
+                    "src_endpoint": {"ip": client_ip},
+                    "actor": {"user": {"uid": "00uWebOnly"}},
+                    "http_request": {"http_method": "GET"}
+                }),
+            ),
+            &mut idp_obs,
+        );
+        assert_eq!(
+            idp_obs.get(&(
+                PrevalenceEntityKind::SrcIp,
+                client_ip.into(),
+                xxh3_64(b"user:00ualice")
+            )),
+            Some(&(base_ts + 10, 1)),
+            "Okta-style actor.user.uid must hash with user: prefix"
+        );
+        assert_eq!(
+            idp_obs.get(&(
+                PrevalenceEntityKind::SrcIp,
+                client_ip.into(),
+                xxh3_64(b"user:entra-bob-uid")
+            )),
+            Some(&(base_ts + 11, 1)),
+            "Entra-style user.uid must hash with user: prefix"
+        );
+        assert_eq!(
+            idp_obs.len(),
+            2,
+            "self-IP user name and web event without host/dst/cloud must emit 0 extra observations, got {idp_obs:?}"
+        );
+        assert_ne!(
+            xxh3_64(b"user:ws-01"),
+            xxh3_64(b"ws-01"),
+            "user: prefix must domain-separate user observers from hostnames"
+        );
     }
 
     #[test]

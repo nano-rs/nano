@@ -2564,6 +2564,28 @@ pub(crate) fn is_truncation_warning_code(code: &str) -> bool {
     ) || code.contains("TRUNCATED")
 }
 
+/// Capture the caller's task-local security & isolation context (`request_actor`, `query_class`,
+/// `wait_budget`, `denied_source_audit`, `search_audit_caller`, tracing span, and `gdpr_tenant`)
+/// and re-bind it inside a `tokio::spawn`-ed Agent Lane worker task so GDPR redaction, audit
+/// attribution, and `QueryClass::Agent` enforcement never silently drop across task boundaries.
+fn inherit_agentlane_task_locals<F>(
+    future: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send>>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let gdpr_tenant = nanosiem_core::search::external_executor::current_gdpr_tenant();
+    let wrapped: std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send>> =
+        match gdpr_tenant {
+            Some(tenant) => Box::pin(async move {
+                nanosiem_core::search::external_executor::with_gdpr_tenant(tenant, future).await
+            }),
+            None => Box::pin(future),
+        };
+    nanosiem_core::search::request_actor::inherit(wrapped)
+}
+
 impl AgentLaneExecutor {
     /// Construct an isolated executor with the given [`AgentLaneQuota`].
     pub fn new(quota: AgentLaneQuota) -> Self {
@@ -2788,12 +2810,12 @@ impl AgentLaneExecutor {
         let backend_clone = Arc::clone(backend);
         let scope_clone = scope.clone();
 
-        let mut handle = tokio::spawn(async move {
+        let mut handle = tokio::spawn(inherit_agentlane_task_locals(async move {
             let _permit_guard = permit;
             backend_clone
                 .execute_search_with_cancel(&search_req, &scope_clone, Some(worker_cancel))
                 .await
-        });
+        }));
 
         let resp: SearchResponse =
             match tokio::time::timeout(Duration::from_secs(timeout_secs), &mut handle).await {
@@ -2868,6 +2890,97 @@ impl AgentLaneExecutor {
             execution_time_ms: started.elapsed().as_secs_f64() * 1000.0,
             quota: eff_quota.clone(),
         })
+    }
+
+    /// Execute a standard `/api/search` nPL request inside the isolated Agent Lane pool
+    /// (per-principal QPM rate limit, per-principal + global concurrency permits, hard
+    /// timeout, `max_rows` clamp, and `QueryLane::Background` isolation) while preserving
+    /// the full [`SearchResponse`] wire shape for `/api/search` callers.
+    pub async fn execute_npl_search_response(
+        &self,
+        backend: &Arc<NanoOcsfBackend>,
+        principal_id: &str,
+        req: &SearchRequest,
+        scope: &ScopeSet,
+        cancel_override: Option<Arc<AgentLaneCancelToken>>,
+        quota_override: Option<&AgentLaneQuota>,
+    ) -> Result<SearchResponse, AgentLaneError> {
+        let query = req.query.trim();
+        if query.is_empty() {
+            return Err(AgentLaneError::BadRequest(
+                "nPL query must not be empty".to_string(),
+            ));
+        }
+        req.time_range
+            .validate()
+            .map_err(|e| AgentLaneError::BadRequest(e.to_string()))?;
+
+        let eff_quota = quota_override.unwrap_or(&self.quota);
+        let permit = self.acquire_budget(principal_id, eff_quota)?;
+
+        let effective_limit = req
+            .limit
+            .unwrap_or(eff_quota.max_rows)
+            .clamp(1, eff_quota.max_rows);
+        let mut bounded_req = req.clone();
+        bounded_req.limit = Some(effective_limit);
+        bounded_req.async_mode = false;
+        bounded_req.priority = Some("background".to_string());
+
+        let timeout_secs = eff_quota.timeout_secs.max(1);
+        let cancel = cancel_override.unwrap_or_else(|| Arc::new(AgentLaneCancelToken::new()));
+        let mut drop_cancel = crate::nano_ocsf::CancelTokenDropGuard::new(Some(Arc::clone(&cancel)));
+        let worker_cancel = Arc::clone(&cancel);
+        let backend_clone = Arc::clone(backend);
+        let scope_clone = scope.clone();
+
+        let mut handle = tokio::spawn(inherit_agentlane_task_locals(async move {
+            let _permit_guard = permit;
+            backend_clone
+                .execute_search_with_cancel(&bounded_req, &scope_clone, Some(worker_cancel))
+                .await
+        }));
+
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), &mut handle).await {
+            Ok(Ok(Ok(resp))) => {
+                drop_cancel.disarm();
+                Ok(resp)
+            }
+            Ok(Ok(Err(e))) => {
+                drop_cancel.disarm();
+                Err(match e {
+                    crate::error::SearchError::BadRequest(m)
+                    | crate::error::SearchError::ParseError(m) => AgentLaneError::BadRequest(m),
+                    crate::error::SearchError::StructuredParseError { formatted, .. } => {
+                        AgentLaneError::BadRequest(formatted)
+                    }
+                    other => AgentLaneError::QueryFailed(other.to_string()),
+                })
+            }
+            Ok(Err(join_err)) => {
+                drop_cancel.disarm();
+                Err(AgentLaneError::Internal(format!(
+                    "Agent Lane nPL worker panicked: {join_err}"
+                )))
+            }
+            Err(_) => {
+                cancel.cancel();
+                let cancel_started = Instant::now();
+                if tokio::time::timeout(Duration::from_millis(250), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        principal = %principal_id,
+                        timeout_secs,
+                        grace_ms = cancel_started.elapsed().as_millis() as u64,
+                        "Agent Lane /api/search nPL worker outlived timeout grace; holding concurrency permits until exit"
+                    );
+                }
+                self.timed_out.fetch_add(1, Ordering::Relaxed);
+                Err(AgentLaneError::QueryTimeout { timeout_secs })
+            }
+        }
     }
 
     /// Execute a strictly read-only DuckDB SQL query over materialized OCSF `1.10.0` views
@@ -3478,7 +3591,7 @@ fn materialize_agentlane_records_sync(
                 break;
             }
             let stripe_records = read_stripe_records(seg, s_idx).map_err(|e| {
-                AgentLaneError::QueryFailed(format!("Failed reading nanostore segment stripe: {e}"))
+                AgentLaneError::QueryFailed(format!("Failed reading nano/spool segment stripe: {e}"))
             })?;
             for (rec_idx, rec) in stripe_records.into_iter().enumerate() {
                 if rec_idx & 1023 == 0 {
@@ -3831,7 +3944,11 @@ fn execute_materialized_duckdb_sql_sync(
     // Build Arrow schema + batch(es) and stream into `ocsf_events`, DRAINING & freeing Rust
     // `OcsfRecord` DOMs progressively in `8,192`-row chunks (NEVER holding all 250k+ ASTs live
     // alongside DuckDB `:memory:` buffers during load or SQL execution — Carbon #480 #1).
-    let schema = build_ocsf_events_schema(&extra_col_list);
+    // Disambiguate extra column names ASCII case-insensitively against `CANONICAL_PROMOTED_COLUMNS`
+    // and each other (e.g., Linux `auditd` `unmapped.auid` + `unmapped.AUID`) while reading each
+    // column from its exact case-sensitive `source_path` so zero values are dropped.
+    let extra_bindings = plan_extra_ocsf_columns(&extra_col_list);
+    let schema = build_ocsf_events_schema(&extra_bindings);
     if records.is_empty() {
         let stream = executor
             .begin_table_stream("ocsf_events", &schema)
@@ -3849,7 +3966,7 @@ fn execute_materialized_duckdb_sql_sync(
             check_cancelled()?;
             let take = record_queue.len().min(CHUNK_ROWS);
             let chunk: Vec<OcsfRecord> = record_queue.drain(..take).collect();
-            let batch = records_to_arrow_batch(&chunk, &extra_col_list).map_err(|e| {
+            let batch = records_to_arrow_batch(&chunk, &extra_bindings).map_err(|e| {
                 AgentLaneError::Internal(format!("Failed materializing Arrow batch: {e}"))
             })?;
             drop(chunk);
@@ -4129,7 +4246,32 @@ where
     Ok(())
 }
 
-fn build_ocsf_events_schema(extra_cols: &[String]) -> Schema {
+/// Binding between an ASCII-case-insensitively unique DuckDB column name on `ocsf_events`
+/// and the exact case-sensitive JSON field path read from each `OcsfRecord.payload`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtraColBinding {
+    duckdb_name: String,
+    source_path: String,
+}
+
+fn plan_extra_ocsf_columns(extra_cols: &[String]) -> Vec<ExtraColBinding> {
+    let canonical_names: Vec<&str> = CANONICAL_PROMOTED_COLUMNS.iter().map(|c| c.name).collect();
+    let duckdb_names =
+        nano_spool::query::gear2_duckdb::disambiguate_duckdb_column_names_with_reserved(
+            extra_cols,
+            &canonical_names,
+        );
+    extra_cols
+        .iter()
+        .zip(duckdb_names)
+        .map(|(source_path, duckdb_name)| ExtraColBinding {
+            duckdb_name,
+            source_path: source_path.clone(),
+        })
+        .collect()
+}
+
+fn build_ocsf_events_schema(extra_cols: &[ExtraColBinding]) -> Schema {
     let mut fields = Vec::with_capacity(CANONICAL_PROMOTED_COLUMNS.len() + extra_cols.len());
     for spec in CANONICAL_PROMOTED_COLUMNS {
         let (dt, nullable) = match spec.kind {
@@ -4139,15 +4281,15 @@ fn build_ocsf_events_schema(extra_cols: &[String]) -> Schema {
         };
         fields.push(Field::new(spec.name, dt, nullable));
     }
-    for name in extra_cols {
-        fields.push(Field::new(name, DataType::Utf8, false));
+    for col in extra_cols {
+        fields.push(Field::new(&col.duckdb_name, DataType::Utf8, false));
     }
     Schema::new(fields)
 }
 
 fn records_to_arrow_batch(
     records: &[OcsfRecord],
-    extra_cols: &[String],
+    extra_cols: &[ExtraColBinding],
 ) -> anyhow::Result<nano_spool::arrow::array::RecordBatch> {
     let n = records.len();
     let mut columns: Vec<(String, ColumnBuffer)> =
@@ -4196,9 +4338,9 @@ fn records_to_arrow_batch(
     for col in extra_cols {
         let mut vals = Vec::with_capacity(n);
         for rec in records {
-            vals.push(extract_json_str(&rec.payload, col));
+            vals.push(extract_json_str(&rec.payload, &col.source_path));
         }
-        columns.push((col.clone(), ColumnBuffer::Utf8(vals)));
+        columns.push((col.duckdb_name.clone(), ColumnBuffer::Utf8(vals)));
     }
 
     build_arrow_batch(columns)
@@ -4525,33 +4667,41 @@ fn build_live_schema_for_backend(
         }
     }
 
-    let mut seen_cols: BTreeSet<String> = base
+    let base_col_names: Vec<String> = base
         .promoted_columns
         .iter()
         .map(|c| c.name.clone())
         .collect();
-    let mut dynamic_added = 0usize;
+    let base_col_set: BTreeSet<&str> = base_col_names.iter().map(String::as_str).collect();
+    let mut dynamic_cols: BTreeSet<String> = BTreeSet::new();
     for (_, rec) in newest_sample_by_class.into_iter().take(16) {
-        if dynamic_added >= 256 {
+        if dynamic_cols.len() >= 256 {
             break;
         }
         if let Some(reader) = backend.open_remote_catalog_segment(rec) {
             for col in reader.scalar_columns() {
                 if !is_internal_segment_col(col)
-                    && dynamic_added < 256
-                    && seen_cols.insert(col.clone())
+                    && !base_col_set.contains(col.as_str())
+                    && dynamic_cols.len() < 256
                 {
-                    base.promoted_columns.push(AgentLaneColumnSpec {
-                        name: col.clone(),
-                        duckdb_type: "VARCHAR".to_string(),
-                        category: "Live Segment Field".to_string(),
-                        description: "Observed scalar OCSF column in active nanostore segments"
-                            .to_string(),
-                    });
-                    dynamic_added += 1;
+                    dynamic_cols.insert(col.clone());
                 }
             }
         }
+    }
+    let dynamic_raw: Vec<String> = dynamic_cols.into_iter().collect();
+    let dynamic_duckdb_names =
+        nano_spool::query::gear2_duckdb::disambiguate_duckdb_column_names_with_reserved(
+            &dynamic_raw,
+            &base_col_names,
+        );
+    for col in dynamic_duckdb_names {
+        base.promoted_columns.push(AgentLaneColumnSpec {
+            name: col,
+            duckdb_type: "VARCHAR".to_string(),
+            category: "Live Segment Field".to_string(),
+            description: "Observed scalar OCSF column in active nano/spool segments".to_string(),
+        });
     }
 
     let active_source_types: Vec<LiveSourceTypeInfo> = source_map
@@ -5082,15 +5232,17 @@ fn build_live_schema_from_snapshot(
             }
         })
         .collect();
-    for col in live_dynamic_cols {
-        if seen_cols.insert(col.clone()) {
-            promoted_columns.push(AgentLaneColumnSpec {
-                name: col,
-                duckdb_type: "VARCHAR".to_string(),
-                category: "Live Segment Field".to_string(),
-                description: "Observed scalar OCSF column in active nanostore segments".to_string(),
-            });
-        }
+    let dynamic_raw: Vec<String> = live_dynamic_cols
+        .into_iter()
+        .filter(|col| !seen_cols.contains(col))
+        .collect();
+    for col in plan_extra_ocsf_columns(&dynamic_raw) {
+        promoted_columns.push(AgentLaneColumnSpec {
+            name: col.duckdb_name,
+            duckdb_type: "VARCHAR".to_string(),
+            category: "Live Segment Field".to_string(),
+            description: "Observed scalar OCSF column in active nano/spool segments".to_string(),
+        });
     }
 
     let time_coverage = LiveTimeCoverage {
@@ -5163,9 +5315,9 @@ pub fn build_ocsf_1_10_skill_pack_with_enrichment_access(
     let mut md = String::with_capacity(3072);
     md.push_str("---\n");
     md.push_str("name: nano-agentlane-ocsf-1.10\n");
-    md.push_str("description: Query NanoSIEM nanostore OCSF 1.10.0 security telemetry safely over /api/agentlane/{npl,sql,schema}\n");
+    md.push_str("description: Query NanoSIEM nano/spool OCSF 1.10.0 security telemetry safely over /api/agentlane/{npl,sql,schema}\n");
     md.push_str("---\n\n");
-    md.push_str("# NanoSIEM Native Agent Lane (OCSF 1.10.0 / nanostore)\n\n");
+    md.push_str("# NanoSIEM Native Agent Lane (OCSF 1.10.0 / nano/spool)\n\n");
     md.push_str("Use NanoSIEM's isolated Agent Lane HTTP endpoints to hunt and analyze OCSF 1.10.0 security telemetry without impacting interactive SOC analysts.\n\n");
 
     md.push_str("## Endpoints & Authentication\n\n");
@@ -7639,5 +7791,186 @@ mod hunt_entity_column_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sql_search_handles_case_colliding_auditd_unmapped_columns() {
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::OcsfVersion;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_agentlane_auditd_ci_cols_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let t_now = chrono::Utc::now().timestamp_millis();
+        // Write >= 2 rows so `SegmentWriter` shreds BOTH `unmapped.auid` and `unmapped.AUID`
+        // (plus `unmapped.uid` and `unmapped.UID`) into promoted `seg.scalar_columns()`,
+        // reproducing the exact RC4 live E2E Catalog Error crash path!
+        let make_auditd_rec = |seq: u8, ts: i64, auid: &str, auid_name: &str, uid: &str, uid_name: &str| {
+            let mut id = [0u8; 16];
+            id[15] = seq;
+            OcsfRecord {
+                id,
+                event_time_ms: ts,
+                ingest_time_ms: ts + 500,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "linux_auditd".to_string(),
+                payload: serde_json::json!({
+                    "class_uid": 1007,
+                    "activity_id": 1,
+                    "message": "canon-msg",
+                    "Message": "alt-msg",
+                    "device": { "hostname": "prod-linux-01" },
+                    "process": { "name": "sudo", "pid": 4242 },
+                    "unmapped": {
+                        "auid": auid,
+                        "AUID": auid_name,
+                        "uid": uid,
+                        "UID": uid_name
+                    }
+                }),
+                wire_bytes: 256,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+        let recs = vec![
+            make_auditd_rec(1, t_now - 2_000, "1000", "opsadmin", "0", "root"),
+            make_auditd_rec(2, t_now - 1_000, "1001", "deploy", "1001", "deploy"),
+        ];
+        let coord = ManifestCoordinator::open(&dir).expect("open manifest");
+        let file_name = "seg_auditd_ci.seg".to_string();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join(&file_name),
+            recs,
+            WriterConfig {
+                segment_id: "seg_auditd_ci".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .expect("write auditd segment");
+        let seg_reader = nano_spool::storage::SegmentReader::open_local(&dir.join(&file_name))
+            .expect("open written auditd segment");
+        assert!(
+            seg_reader.scalar_columns().iter().any(|p| p == "unmapped.auid")
+                && seg_reader.scalar_columns().iter().any(|p| p == "unmapped.AUID"),
+            "segment must shred BOTH unmapped.auid and unmapped.AUID to reproduce Catalog Error: {:?}",
+            seg_reader.scalar_columns()
+        );
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, file_name, "l0"), None)
+            .expect("commit segment");
+
+        let backend = NanoOcsfBackend::open(&dir).unwrap();
+        let quota = AgentLaneQuota::default();
+        let cancel = AgentLaneCancelToken::new();
+        let tr = TimeRangeInput::new(
+            DateTime::<Utc>::from_timestamp_millis(t_now - 3_600_000).unwrap(),
+            DateTime::<Utc>::from_timestamp_millis(t_now + 60_000).unwrap(),
+        );
+
+        // 1. `SELECT *` on `ocsf_events` must succeed with zero Catalog Error!
+        let all_out = execute_sandboxed_duckdb_sql_sync_with_options(
+            &backend,
+            "SELECT * FROM ocsf_events ORDER BY event_time_ms ASC LIMIT 10",
+            Some(&tr),
+            &ScopeSet::unrestricted(),
+            &quota,
+            10,
+            &cancel,
+            false,
+            None,
+        )
+        .expect("SELECT * from ocsf_events with colliding unmapped.auid + unmapped.AUID must succeed");
+        assert_eq!(all_out.row_count, 2);
+        assert_eq!(all_out.rows[0]["unmapped.auid"], serde_json::json!("1000"));
+        assert_eq!(all_out.rows[0]["unmapped.AUID_2"], serde_json::json!("opsadmin"));
+        assert_eq!(all_out.rows[0]["unmapped.uid"], serde_json::json!("0"));
+        assert_eq!(all_out.rows[0]["unmapped.UID_2"], serde_json::json!("root"));
+        assert_eq!(all_out.rows[0]["message"], serde_json::json!("canon-msg"));
+        assert_eq!(all_out.rows[0]["Message_2"], serde_json::json!("alt-msg"));
+
+        // 2. Targeted SQL querying both the canonical lowercase and disambiguated uppercase columns.
+        let sel_out = execute_sandboxed_duckdb_sql_sync_with_options(
+            &backend,
+            r#"SELECT "unmapped.auid", "unmapped.AUID_2", "unmapped.uid", "unmapped.UID_2" FROM ocsf_events WHERE "unmapped.auid" = '1000' LIMIT 10"#,
+            Some(&tr),
+            &ScopeSet::unrestricted(),
+            &quota,
+            10,
+            &cancel,
+            false,
+            None,
+        )
+        .expect("targeted SELECT on disambiguated auditd columns must succeed");
+        assert_eq!(sel_out.row_count, 1);
+        assert_eq!(sel_out.rows[0]["unmapped.auid"], serde_json::json!("1000"));
+        assert_eq!(sel_out.rows[0]["unmapped.AUID_2"], serde_json::json!("opsadmin"));
+        assert_eq!(sel_out.rows[0]["unmapped.uid"], serde_json::json!("0"));
+        assert_eq!(sel_out.rows[0]["unmapped.UID_2"], serde_json::json!("root"));
+
+        // 3. Live schema introspection advertises strictly unique ASCII-lowercased column names.
+        let live_schema = build_live_schema_for_backend(
+            &backend,
+            &ScopeSet::unrestricted(),
+            &quota,
+            Utc::now(),
+            false,
+        );
+        let mut seen_lower = std::collections::HashSet::new();
+        for col in &live_schema.promoted_columns {
+            assert!(
+                seen_lower.insert(col.name.to_ascii_lowercase()),
+                "live schema advertised duplicate ASCII-case-insensitive column `{}`",
+                col.name
+            );
+        }
+        assert!(live_schema.promoted_columns.iter().any(|c| c.name == "unmapped.auid"));
+        assert!(live_schema.promoted_columns.iter().any(|c| c.name == "unmapped.AUID_2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p2_1_inherit_agentlane_task_locals_propagates_actor_gdpr_tenant_and_query_class() {
+        use nanosiem_core::search::{
+            admission::{current_query_class, with_query_class, QueryClass},
+            external_executor::{current_gdpr_tenant, with_gdpr_tenant},
+            request_actor::{current_request_actor, with_request_actor},
+        };
+
+        let actor_id = uuid::Uuid::now_v7();
+        let (seen_actor, seen_tenant, seen_class) = with_request_actor(
+            actor_id,
+            with_gdpr_tenant(
+                "tenant-acme",
+                with_query_class(QueryClass::Agent, async move {
+                    tokio::spawn(inherit_agentlane_task_locals(async move {
+                        (
+                            current_request_actor(),
+                            current_gdpr_tenant(),
+                            current_query_class(),
+                        )
+                    }))
+                    .await
+                    .expect("spawned worker must complete")
+                }),
+            ),
+        )
+        .await;
+
+        assert_eq!(seen_actor, Some(actor_id));
+        assert_eq!(seen_tenant.as_deref(), Some("tenant-acme"));
+        assert_eq!(seen_class, QueryClass::Agent);
     }
 }

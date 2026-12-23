@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use nano_spool::arrow::datatypes::{DataType, Field, Schema};
+#[cfg(test)]
+use nano_spool::arrow::datatypes::Field;
+use nano_spool::arrow::datatypes::{DataType, Schema};
 use nano_spool::arrow::record_batch::RecordBatch;
 use nano_spool::query::gear1::{query_cpu_pool_par_map, QueryTelemetry};
 use nano_spool::query::gear2_duckdb::{
@@ -43,13 +45,14 @@ use super::duckdb_pushdown::{
     collect_narrow_late_mat_columns, collect_required_columns_for_duckdb,
     collect_restricted_2004_cold_rows, compile_duckdb_stage_sequence,
     compute_wide_output_columns_and_drops, decode_array_leaf_json_value, decode_hot_stripe_task,
-    decode_row_addr, dtype_to_sql_val_type, epoch_ms_rfc3339_sql, hot_stripe_wave_size_for,
-    infer_column_specs, is_internal_envelope_disk_col, is_late_materialization_eligible,
-    is_non_empty_json, json_value_cost, merge_types, needs_unmapped_tail_for_logical,
-    probe_cold_parquet_schema, push_array_paths_for_logical, push_physical_cols_for_logical,
-    quote_ident, resolve_array_leaf_in_stripe, result_column_names, split_duckdb_memory_limit,
-    stream_cold_parquet_into_channel, stripe_view_cell_to_json, unpack_unmapped_tail_into_row,
-    unwind_query_parts, val_to_i64, val_to_u64, CompiledDuckDbSql, DuckDbPushdownResult,
+    decode_row_addr, dtype_to_sql_val_type, epoch_ms_rfc3339_sql,
+    finalize_scan_col_specs_and_schema, hot_stripe_wave_size_for, infer_column_specs,
+    is_internal_envelope_disk_col, is_late_materialization_eligible, is_non_empty_json,
+    json_value_cost, merge_types, needs_unmapped_tail_for_logical, probe_cold_parquet_schema,
+    push_array_paths_for_logical, push_physical_cols_for_logical, quote_ident,
+    resolve_array_leaf_in_stripe, restore_duckdb_col_names, result_column_names,
+    split_duckdb_memory_limit, stream_cold_parquet_into_channel, stripe_view_cell_to_json,
+    unpack_unmapped_tail_into_row, unwind_query_parts, val_to_i64, val_to_u64, CompiledDuckDbSql, DuckDbPushdownResult,
     HotStripeDecodeOutcome, LateMatMode, PooledInterruptScope, PushdownStripeView, ScanColSpec,
     SearchLane, SqlCompileState, SqlValType, HOT_STRIPE_CHANNEL_CAP, HYDRATE_CHUNK_ROWS,
     MAX_DUCKDB_SUBSEARCH_BRANCHES, ROW_ADDR_COL,
@@ -362,6 +365,8 @@ pub(super) struct CompiledBranchInput<'a> {
     pub(super) input_cols: &'a [String],
     pub(super) input_types: &'a HashMap<String, DataType>,
     pub(super) array_leaf_cols: &'a HashSet<String>,
+    pub(super) logical_to_duckdb: &'a HashMap<String, String>,
+    pub(super) duckdb_to_logical: &'a HashMap<String, String>,
     pub(super) stages: &'a [Command],
     pub(super) start_ms: Option<i64>,
     pub(super) end_ms: Option<i64>,
@@ -569,6 +574,7 @@ pub(super) fn compile_multi_branch_duckdb_pipeline(
         } else {
             st.array_leaf_cols
         },
+        output_duckdb_to_logical: st.duckdb_to_logical,
         is_aggregated,
     })
 }
@@ -601,6 +607,8 @@ fn compile_branch_pipeline(
         agg_alias_by_call: HashMap::new(),
         time_bucket_aliases: HashSet::new(),
         epoch_ms_cols: HashSet::new(),
+        logical_to_duckdb: b.logical_to_duckdb.clone(),
+        duckdb_to_logical: b.duckdb_to_logical.clone(),
     };
 
     let stages = stages_override.unwrap_or(b.stages);
@@ -763,9 +771,9 @@ fn compile_in_subsearch_sql(
         } else if rhs_st.has_col(rf) {
             Some(rf.clone())
         } else {
-            udm_filter_candidate_fields(rf, rhs_st.class_uid_hint)
+            rhs_st
+                .resolve_filter_candidates(rf)
                 .into_iter()
-                .map(|c| c.into_owned())
                 .find(|c| rhs_st.has_col(c))
         }
     } else {
@@ -776,9 +784,9 @@ fn compile_in_subsearch_sql(
             rhs_st.has_col(&r).then_some(r)
         });
         let cand_match = resolved_match.or_else(|| {
-            udm_filter_candidate_fields(trimmed, rhs_st.class_uid_hint)
+            rhs_st
+                .resolve_filter_candidates(trimmed)
                 .into_iter()
-                .map(|c| c.into_owned())
                 .find(|c| rhs_st.has_col(c))
         });
         // Fallback for projected subsearches (`| fields`, `| table`, `| stats`): pick the single
@@ -832,17 +840,7 @@ fn compile_in_subsearch_sql(
     ctes.push(format!("{keys_cte_q} AS MATERIALIZED ({keys_body})"));
 
     // Resolve outer LHS candidates (expanding cross-class legacy aliases like `user`/`domain`).
-    let trimmed = outer_field.trim();
-    let candidates: Vec<String> = if lhs_st.derived_fields.contains(trimmed)
-        || lhs_st.has_col(trimmed)
-    {
-        vec![trimmed.to_string()]
-    } else {
-        udm_filter_candidate_fields(trimmed, lhs_st.class_uid_hint)
-            .into_iter()
-            .map(|c| c.into_owned())
-            .collect()
-    };
+    let candidates: Vec<String> = lhs_st.resolve_filter_candidates(outer_field);
 
     let mut pred_parts = Vec::with_capacity(candidates.len());
     for col in &candidates {
@@ -947,7 +945,7 @@ fn compile_join_cte(
     // 2. Compute output column projection & mutate `lhs_st` cleanly for downstream stages.
     let same_name_key_set: HashSet<&str> = keys
         .iter()
-        .filter(|k| k.l_col == k.r_col)
+        .filter(|k| lhs_st.logical_name(&k.l_col) == rhs.st.logical_name(&k.r_col))
         .map(|k| k.l_col.as_str())
         .collect();
     let rhs_visible_cols: Vec<String> = rhs
@@ -957,20 +955,25 @@ fn compile_join_cte(
         .filter(|c| !is_stripped_rhs_internal_col(c))
         .cloned()
         .collect();
-    let rhs_visible_set: HashSet<&str> = rhs_visible_cols.iter().map(String::as_str).collect();
+    let rhs_by_logical: HashMap<String, String> = rhs_visible_cols
+        .iter()
+        .map(|rc| (rhs.st.logical_name(rc).to_string(), rc.clone()))
+        .collect();
     let lhs_orig_cols: Vec<String> = lhs_st
         .cur_cols
         .iter()
         .filter(|c| !c.starts_with("__nano_"))
         .cloned()
         .collect();
-    let lhs_col_set: HashSet<&str> = lhs_orig_cols.iter().map(String::as_str).collect();
 
     let mut proj_exprs: Vec<String> = Vec::with_capacity(lhs_orig_cols.len() + rhs_visible_cols.len());
     let mut next_cols: Vec<String> = Vec::with_capacity(lhs_orig_cols.len() + rhs_visible_cols.len());
     let mut next_types: HashMap<String, SqlValType> = HashMap::new();
     let mut next_array_leaves: HashSet<String> = HashSet::new();
     let mut next_epoch_ms: HashSet<String> = HashSet::new();
+    let mut consumed_rhs_cols: HashSet<String> = HashSet::new();
+    let mut used_out_lower: HashSet<String> =
+        HashSet::with_capacity(lhs_orig_cols.len() + rhs_visible_cols.len());
 
     // 2a. LHS columns (coalescing colliding RHS columns according to `overwrite`, and coalescing
     // `_id` envelope metadata for unmatched `Outer` RHS rows).
@@ -978,6 +981,7 @@ fn compile_join_cte(
         let q = quote_ident(c);
         let l_ty = lhs_st.col_type(c);
         let l_arr_leaf = lhs_st.array_leaf_cols.contains(c);
+        used_out_lower.insert(c.to_ascii_lowercase());
         if c == "_id" {
             let expr = if join_type == JoinType::Outer && rhs.st.has_col("_id") {
                 if use_array_path {
@@ -995,7 +999,8 @@ fn compile_join_cte(
             next_types.insert(c.clone(), l_ty);
             continue;
         }
-        if !rhs_visible_set.contains(c.as_str()) {
+        let l_logical = lhs_st.logical_name(c);
+        let Some(r_col) = rhs_by_logical.get(l_logical) else {
             proj_exprs.push(format!("l.{q} AS {q}"));
             next_cols.push(c.clone());
             next_types.insert(c.clone(), l_ty);
@@ -1006,11 +1011,13 @@ fn compile_join_cte(
                 next_epoch_ms.insert(c.clone());
             }
             continue;
-        }
+        };
+        consumed_rhs_cols.insert(r_col.clone());
 
-        // Column exists on BOTH LHS and RHS.
-        let r_ty = rhs.st.col_type(c);
-        let r_arr_leaf = rhs.st.array_leaf_cols.contains(c);
+        // Column exists on BOTH LHS and RHS (matched by logical OCSF field name).
+        let rq = quote_ident(r_col);
+        let r_ty = rhs.st.col_type(r_col);
+        let r_arr_leaf = rhs.st.array_leaf_cols.contains(r_col);
         let unified_ty = merge_types(&[l_ty, r_ty]);
 
         if same_name_key_set.contains(c.as_str()) && join_type != JoinType::Outer {
@@ -1026,7 +1033,7 @@ fn compile_join_cte(
         }
 
         let l_expr = coerce_join_col_expr(format!("l.{q}"), l_ty, unified_ty, l_arr_leaf);
-        let r_expr = coerce_join_col_expr(format!("r.{q}"), r_ty, unified_ty, r_arr_leaf);
+        let r_expr = coerce_join_col_expr(format!("r.{rq}"), r_ty, unified_ty, r_arr_leaf);
 
         let prefer_rhs = overwrite && !same_name_key_set.contains(c.as_str());
         let merged_expr = match unified_ty {
@@ -1052,28 +1059,51 @@ fn compile_join_cte(
         if unified_ty == SqlValType::Str && (l_arr_leaf || r_arr_leaf) {
             next_array_leaves.insert(c.clone());
         }
-        if lhs_st.epoch_ms_cols.contains(c) || rhs.st.epoch_ms_cols.contains(c) {
+        if lhs_st.epoch_ms_cols.contains(c) || rhs.st.epoch_ms_cols.contains(r_col) {
             next_epoch_ms.insert(c.clone());
         }
     }
 
-    // 2b. RHS-only visible columns (appended in RHS column order).
+    // 2b. RHS-only visible columns (appended in RHS column order, disambiguating ASCII
+    // case-insensitive collisions with LHS columns so the join CTE never emits duplicate aliases).
     for c in &rhs_visible_cols {
-        if lhs_col_set.contains(c.as_str()) {
+        if consumed_rhs_cols.contains(c) {
             continue;
         }
-        let q = quote_ident(c);
-        proj_exprs.push(format!("r.{q} AS {q}"));
-        next_cols.push(c.clone());
-        next_types.insert(c.clone(), rhs.st.col_type(c));
+        let r_logical = rhs.st.logical_name(c).to_string();
+        let out_c = if used_out_lower.insert(r_logical.to_ascii_lowercase()) {
+            r_logical.clone()
+        } else {
+            let mut suffix = 2usize;
+            loop {
+                let cand = format!("{r_logical}_{suffix}");
+                if used_out_lower.insert(cand.to_ascii_lowercase()) {
+                    break cand;
+                }
+                suffix += 1;
+            }
+        };
+        if out_c != r_logical {
+            lhs_st
+                .logical_to_duckdb
+                .insert(r_logical.clone(), out_c.clone());
+            lhs_st.duckdb_to_logical.insert(out_c.clone(), r_logical);
+        } else {
+            lhs_st.logical_to_duckdb.remove(&r_logical);
+        }
+        let rq = quote_ident(c);
+        let out_q = quote_ident(&out_c);
+        proj_exprs.push(format!("r.{rq} AS {out_q}"));
+        next_cols.push(out_c.clone());
+        next_types.insert(out_c.clone(), rhs.st.col_type(c));
         if rhs.st.array_leaf_cols.contains(c) {
-            next_array_leaves.insert(c.clone());
+            next_array_leaves.insert(out_c.clone());
         }
         if rhs.st.epoch_ms_cols.contains(c) {
-            next_epoch_ms.insert(c.clone());
+            next_epoch_ms.insert(out_c.clone());
         }
         if rhs.st.derived_fields.contains(c) {
-            lhs_st.derived_fields.insert(c.clone());
+            lhs_st.derived_fields.insert(out_c);
         }
     }
 
@@ -1465,6 +1495,8 @@ struct PreparedBranch {
     pass1_needs_all_text: bool,
     cold_needed_cols: BTreeSet<String>,
     array_leaf_cols: HashSet<String>,
+    logical_to_duckdb: HashMap<String, String>,
+    duckdb_to_logical: HashMap<String, String>,
     schema: Arc<Schema>,
     input_cols: Vec<String>,
     input_types: HashMap<String, DataType>,
@@ -1976,7 +2008,7 @@ pub(crate) fn execute_duckdb_pushdown_multi_branch(
             (!cold_types.is_empty()).then_some(&cold_types),
         );
 
-        let (pass1_col_specs, pass1_needs_all_text) = if use_two_pass {
+        let (mut pass1_col_specs, pass1_needs_all_text) = if use_two_pass {
             let mut p1_cols: Vec<String> = Vec::with_capacity(narrow_late_mat_cols.len() + 1);
             p1_cols.push(ROW_ADDR_COL.to_string());
             p1_cols.extend(narrow_late_mat_cols);
@@ -1988,20 +2020,13 @@ pub(crate) fn execute_duckdb_pushdown_multi_branch(
             (wide_col_specs.clone(), needs_all_text)
         };
 
+        let (schema, logical_to_duckdb, duckdb_to_logical) =
+            finalize_scan_col_specs_and_schema(&mut pass1_col_specs, pass1_needs_all_text);
         let array_leaf_cols: HashSet<String> = pass1_col_specs
             .iter()
             .filter(|s| s.is_array_leaf)
-            .map(|s| s.name.clone())
+            .map(|s| s.duckdb_name.clone())
             .collect();
-
-        let mut schema_fields: Vec<Field> = pass1_col_specs
-            .iter()
-            .map(|s| Field::new(&s.name, s.dtype.clone(), s.nullable))
-            .collect();
-        if pass1_needs_all_text {
-            schema_fields.push(Field::new("_all_text_leaves", DataType::Utf8, false));
-        }
-        let schema = Arc::new(Schema::new(schema_fields));
         let input_cols: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
         let input_types: HashMap<String, DataType> = schema
             .fields()
@@ -2021,6 +2046,8 @@ pub(crate) fn execute_duckdb_pushdown_multi_branch(
             pass1_needs_all_text,
             cold_needed_cols,
             array_leaf_cols,
+            logical_to_duckdb,
+            duckdb_to_logical,
             schema,
             input_cols,
             input_types,
@@ -2127,7 +2154,13 @@ pub(crate) fn execute_duckdb_pushdown_multi_branch(
         producers_meta.push((tx, first_pull));
     }
 
-    let mut compiled_meta: Option<(String, Vec<String>, HashSet<String>, bool)> = None;
+    let mut compiled_meta: Option<(
+        String,
+        Vec<String>,
+        HashSet<String>,
+        HashMap<String, String>,
+        bool,
+    )> = None;
     let prepared_ref = &prepared;
     let cold_cfg_ref = &cold_stream_duckdb_cfg;
 
@@ -2390,6 +2423,8 @@ pub(crate) fn execute_duckdb_pushdown_multi_branch(
                         input_cols: &prep.input_cols,
                         input_types: &prep.input_types,
                         array_leaf_cols: &prep.array_leaf_cols,
+                        logical_to_duckdb: &prep.logical_to_duckdb,
+                        duckdb_to_logical: &prep.duckdb_to_logical,
                         stages: br.stages,
                         start_ms: br.time_range.0,
                         end_ms: br.time_range.1,
@@ -2409,6 +2444,7 @@ pub(crate) fn execute_duckdb_pushdown_multi_branch(
                     c.sql,
                     c.output_cols,
                     c.output_array_leaf_cols,
+                    c.output_duckdb_to_logical,
                     c.is_aggregated,
                 ));
                 Ok(sql)
@@ -2519,8 +2555,14 @@ pub(crate) fn execute_duckdb_pushdown_multi_branch(
     drop(pooled_exec);
     drop(_duck_permit);
 
-    let (executed_sql, compiled_output_cols, output_array_leaf_cols, is_aggregated) = compiled_meta
-        .unwrap_or_else(|| (String::new(), Vec::new(), HashSet::new(), false));
+    let (
+        executed_sql,
+        compiled_output_cols,
+        output_array_leaf_cols,
+        output_duckdb_to_logical,
+        is_aggregated,
+    ) = compiled_meta
+        .unwrap_or_else(|| (String::new(), Vec::new(), HashSet::new(), HashMap::new(), false));
 
     let lhs_prep = &prepared[0];
     let use_two_pass = lhs_prep.use_two_pass;
@@ -2561,18 +2603,39 @@ pub(crate) fn execute_duckdb_pushdown_multi_branch(
         } else {
             (Vec::new(), HashSet::new())
         };
+        let restored_raw_cols =
+            restore_duckdb_col_names(raw_cols.clone(), &output_duckdb_to_logical);
+        let restored_array_leaf_cols: HashSet<String> = if output_duckdb_to_logical.is_empty() {
+            output_array_leaf_cols.clone()
+        } else {
+            let mut mapped = HashSet::with_capacity(output_array_leaf_cols.len());
+            for (raw_c, restored_c) in raw_cols.iter().zip(&restored_raw_cols) {
+                if output_array_leaf_cols.contains(raw_c) {
+                    mapped.insert(restored_c.clone());
+                }
+            }
+            for c in &output_array_leaf_cols {
+                mapped.insert(
+                    output_duckdb_to_logical
+                        .get(c)
+                        .cloned()
+                        .unwrap_or_else(|| c.clone()),
+                );
+            }
+            mapped
+        };
         let (cols_out, rows_out, json_budget_hit) = value_rows_to_ui_json_rows(
-            raw_cols,
+            restored_raw_cols,
             raw_rows,
             result_limit,
             is_raw,
             is_timechart,
-            &output_array_leaf_cols,
+            &restored_array_leaf_cols,
             &dropped_cols,
             effective_byte_budget,
         );
         let cols = if cols_out.is_empty() {
-            compiled_output_cols
+            restore_duckdb_col_names(compiled_output_cols, &output_duckdb_to_logical)
         } else {
             cols_out
         };
@@ -4932,5 +4995,346 @@ mod tests {
             vec!["mid-host", "new-host"],
             "maxout=2 must deterministically keep the 2 newest RHS rows by event_time_ms DESC"
         );
+    }
+
+    #[test]
+    fn join_and_in_subsearch_handle_case_colliding_auditd_columns() {
+        use crate::nano_ocsf::adapter::{compile_parsed_query_for_scope, QueryPreprocessMeta};
+        use nanosiem_core::query::parse_query;
+
+        let base_ms: i64 = 1_765_000_000_000;
+        let auditd_lhs = build_segment(
+            "auditd_ci_lhs",
+            vec![
+                make_record(
+                    1,
+                    base_ms + 1_000,
+                    1007,
+                    1,
+                    "linux_auditd",
+                    json!({
+                        "class_uid": 1007,
+                        "device": { "hostname": "prod-linux-01" },
+                        "process": { "name": "sudo" },
+                        "unmapped": {
+                            "auid": "1000",
+                            "AUID": "opsadmin",
+                            "uid": "0",
+                            "UID": "root"
+                        }
+                    }),
+                ),
+                make_record(
+                    2,
+                    base_ms + 2_000,
+                    1007,
+                    1,
+                    "linux_auditd",
+                    json!({
+                        "class_uid": 1007,
+                        "device": { "hostname": "prod-linux-02" },
+                        "process": { "name": "bash" },
+                        "unmapped": {
+                            "auid": "1001",
+                            "AUID": "deploy",
+                            "uid": "1001",
+                            "UID": "deploy"
+                        }
+                    }),
+                ),
+            ],
+        );
+        let rhs_seg = build_segment(
+            "auditd_ci_rhs",
+            vec![
+                make_record(
+                    10,
+                    base_ms + 1_500,
+                    3002,
+                    2,
+                    "okta",
+                    json!({
+                        "class_uid": 3002,
+                        "device": { "hostname": "prod-linux-01" },
+                        "user": { "name": "opsadmin" },
+                        "unmapped": {
+                            "auid": "1000",
+                            "AUID": "opsadmin",
+                            "department": "sre"
+                        }
+                    }),
+                ),
+                make_record(
+                    11,
+                    base_ms + 1_600,
+                    3002,
+                    2,
+                    "okta",
+                    json!({
+                        "class_uid": 3002,
+                        "device": { "hostname": "prod-linux-99" },
+                        "user": { "name": "other" },
+                        "unmapped": {
+                            "auid": "1099",
+                            "AUID": "other",
+                            "department": "eng"
+                        }
+                    }),
+                ),
+            ],
+        );
+        assert!(
+            auditd_lhs.scalar_columns().iter().any(|c| c == "unmapped.auid")
+                && auditd_lhs.scalar_columns().iter().any(|c| c == "unmapped.AUID"),
+            "LHS segment must shred BOTH unmapped.auid and unmapped.AUID into scalar_columns: {:?}",
+            auditd_lhs.scalar_columns()
+        );
+        assert!(
+            rhs_seg.scalar_columns().iter().any(|c| c == "unmapped.auid")
+                && rhs_seg.scalar_columns().iter().any(|c| c == "unmapped.AUID")
+                && rhs_seg.scalar_columns().iter().any(|c| c == "unmapped.department"),
+            "RHS segment must shred unmapped.auid, unmapped.AUID, and unmapped.department: {:?}",
+            rhs_seg.scalar_columns()
+        );
+
+        let rbac = RbacScope::default();
+        let scope = ScopeSet::unrestricted();
+
+        // 1. Lookup-style `| join` where BOTH LHS and RHS carry `unmapped.auid` + `unmapped.AUID`
+        //    (plus `unmapped.uid` + `unmapped.UID`) streaming through `ocsf_stream_arrow`.
+        let ast = parse_query(
+            "class_uid=1007 | join type=left device.hostname [class_uid=3002]",
+        )
+        .unwrap();
+        let compiled = compile_parsed_query_for_scope(
+            &ast,
+            None,
+            None,
+            base_ms + 10_000,
+            Some("logs".into()),
+            QueryPreprocessMeta::default(),
+            String::new(),
+            false,
+        )
+        .unwrap();
+        let res = execute_duckdb_pushdown_multi_branch(
+            &[
+                DuckDbBranchInput {
+                    branch_id: 0,
+                    scan_filter: &compiled.plan.scan_filter,
+                    stages: &compiled.duckdb_stages,
+                    segments: std::slice::from_ref(&auditd_lhs),
+                    cold_segments: &[],
+                    rbac: &rbac,
+                    time_range: (None, None),
+                    class_uid_hint: Some(1007),
+                    is_raw_output: true,
+                    required_cols_override: None,
+                },
+                DuckDbBranchInput {
+                    branch_id: 1,
+                    scan_filter: &FilterExpr::True,
+                    stages: &[],
+                    segments: std::slice::from_ref(&rhs_seg),
+                    cold_segments: &[],
+                    rbac: &rbac,
+                    time_range: (None, None),
+                    class_uid_hint: Some(3002),
+                    is_raw_output: true,
+                    required_cols_override: None,
+                },
+            ],
+            None,
+            None,
+            &scope,
+            DuckDbConfig::default(),
+            base_ms + 10_000,
+            false,
+            100,
+            None,
+            SearchLane::Interactive,
+            None,
+        )
+        .expect("join over auditd segments with unmapped.auid + unmapped.AUID must not fail with Binder Error");
+        assert_eq!(res.rows.len(), 2);
+        let row1 = res
+            .rows
+            .iter()
+            .find(|r| r["device.hostname"] == "prod-linux-01")
+            .expect("prod-linux-01 row");
+        assert_eq!(row1["unmapped.auid"], json!("1000"));
+        assert_eq!(row1["unmapped.AUID"], json!("opsadmin"));
+        assert_eq!(row1["unmapped.uid"], json!("0"));
+        assert_eq!(row1["unmapped.UID"], json!("root"));
+        assert_eq!(row1["unmapped.department"], json!("sre"));
+
+        // 2. Post-join `| where unmapped.AUID="opsadmin"` accurately targets the uppercase column.
+        let ast_where = parse_query(
+            r#"class_uid=1007 | join type=left device.hostname [class_uid=3002] | where unmapped.AUID="opsadmin""#,
+        )
+        .unwrap();
+        let compiled_where = compile_parsed_query_for_scope(
+            &ast_where,
+            None,
+            None,
+            base_ms + 10_000,
+            Some("logs".into()),
+            QueryPreprocessMeta::default(),
+            String::new(),
+            false,
+        )
+        .unwrap();
+        let res_where = execute_duckdb_pushdown_multi_branch(
+            &[
+                DuckDbBranchInput {
+                    branch_id: 0,
+                    scan_filter: &compiled_where.plan.scan_filter,
+                    stages: &compiled_where.duckdb_stages,
+                    segments: std::slice::from_ref(&auditd_lhs),
+                    cold_segments: &[],
+                    rbac: &rbac,
+                    time_range: (None, None),
+                    class_uid_hint: Some(1007),
+                    is_raw_output: true,
+                    required_cols_override: None,
+                },
+                DuckDbBranchInput {
+                    branch_id: 1,
+                    scan_filter: &FilterExpr::True,
+                    stages: &[],
+                    segments: std::slice::from_ref(&rhs_seg),
+                    cold_segments: &[],
+                    rbac: &rbac,
+                    time_range: (None, None),
+                    class_uid_hint: Some(3002),
+                    is_raw_output: true,
+                    required_cols_override: None,
+                },
+            ],
+            None,
+            None,
+            &scope,
+            DuckDbConfig::default(),
+            base_ms + 10_000,
+            false,
+            100,
+            None,
+            SearchLane::Interactive,
+            None,
+        )
+        .expect("post-join where on unmapped.AUID must succeed");
+        assert_eq!(res_where.rows.len(), 1);
+        assert_eq!(res_where.rows[0]["unmapped.auid"], json!("1000"));
+        assert_eq!(res_where.rows[0]["unmapped.AUID"], json!("opsadmin"));
+
+        // 3. Cross-branch case collision: LHS has ONLY `unmapped.auid`, RHS has ONLY `unmapped.AUID`
+        //    (>= 2 rows per segment so both are shredded scalar columns!).
+        let lhs_lower_only = build_segment(
+            "auditd_ci_lhs_lower",
+            vec![
+                make_record(
+                    20,
+                    base_ms + 3_000,
+                    1007,
+                    1,
+                    "linux_auditd",
+                    json!({
+                        "class_uid": 1007,
+                        "device": { "hostname": "prod-linux-03" },
+                        "unmapped": { "auid": "2000" }
+                    }),
+                ),
+                make_record(
+                    22,
+                    base_ms + 3_100,
+                    1007,
+                    1,
+                    "linux_auditd",
+                    json!({
+                        "class_uid": 1007,
+                        "device": { "hostname": "prod-linux-04" },
+                        "unmapped": { "auid": "2001" }
+                    }),
+                ),
+            ],
+        );
+        let rhs_upper_only = build_segment(
+            "auditd_ci_rhs_upper",
+            vec![
+                make_record(
+                    21,
+                    base_ms + 3_500,
+                    3002,
+                    2,
+                    "okta",
+                    json!({
+                        "class_uid": 3002,
+                        "device": { "hostname": "prod-linux-03" },
+                        "unmapped": { "AUID": "secops" }
+                    }),
+                ),
+                make_record(
+                    23,
+                    base_ms + 3_600,
+                    3002,
+                    2,
+                    "okta",
+                    json!({
+                        "class_uid": 3002,
+                        "device": { "hostname": "prod-linux-04" },
+                        "unmapped": { "AUID": "netops" }
+                    }),
+                ),
+            ],
+        );
+        assert!(lhs_lower_only.scalar_columns().iter().any(|c| c == "unmapped.auid"));
+        assert!(rhs_upper_only.scalar_columns().iter().any(|c| c == "unmapped.AUID"));
+        let res_cross = execute_duckdb_pushdown_multi_branch(
+            &[
+                DuckDbBranchInput {
+                    branch_id: 0,
+                    scan_filter: &compiled.plan.scan_filter,
+                    stages: &compiled.duckdb_stages,
+                    segments: std::slice::from_ref(&lhs_lower_only),
+                    cold_segments: &[],
+                    rbac: &rbac,
+                    time_range: (None, None),
+                    class_uid_hint: Some(1007),
+                    is_raw_output: true,
+                    required_cols_override: None,
+                },
+                DuckDbBranchInput {
+                    branch_id: 1,
+                    scan_filter: &FilterExpr::True,
+                    stages: &[],
+                    segments: std::slice::from_ref(&rhs_upper_only),
+                    cold_segments: &[],
+                    rbac: &rbac,
+                    time_range: (None, None),
+                    class_uid_hint: Some(3002),
+                    is_raw_output: true,
+                    required_cols_override: None,
+                },
+            ],
+            None,
+            None,
+            &scope,
+            DuckDbConfig::default(),
+            base_ms + 10_000,
+            false,
+            100,
+            None,
+            SearchLane::Interactive,
+            None,
+        )
+        .expect("cross-branch unmapped.auid vs unmapped.AUID join must succeed cleanly");
+        assert_eq!(res_cross.rows.len(), 2);
+        let r3 = res_cross
+            .rows
+            .iter()
+            .find(|r| r["device.hostname"] == "prod-linux-03")
+            .expect("prod-linux-03 row");
+        assert_eq!(r3["unmapped.auid"], json!("2000"));
+        assert_eq!(r3["unmapped.AUID"], json!("secops"));
     }
 }

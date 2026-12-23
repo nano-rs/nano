@@ -10,6 +10,7 @@ fn key() -> AuthContext {
         name: "fixture".into(),
         permissions: vec!["log_sources:create".into()],
         user_id: Some(Uuid::now_v7()),
+        agent_lane: false,
     })
 }
 

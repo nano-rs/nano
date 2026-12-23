@@ -908,7 +908,7 @@ export function UserSettings() {
               }
               desc={
                 canSql
-                  ? 'Full analytical SQL over nanostore.'
+                  ? 'Full analytical SQL over nano/spool.'
                   : 'Requires the search:sql permission. Contact your administrator.'
               }
               chips={[

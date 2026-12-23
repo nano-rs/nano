@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MarketplaceCatalogEntry } from '@/lib/api/marketplace';
 
 const mocks = vi.hoisted(() => ({
+  airGap: false,
   permissions: new Set<string>([
     'enrichments:view',
     'enrichments:configure',
@@ -26,6 +27,9 @@ vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({
     hasPermission: (p: string) => mocks.permissions.has(p),
   }),
+  useAuthOptional: () => ({
+    hasPermission: (p: string) => mocks.permissions.has(p),
+  }),
 }));
 
 vi.mock('@/hooks/use-toast', () => ({
@@ -33,7 +37,7 @@ vi.mock('@/hooks/use-toast', () => ({
 }));
 
 vi.mock('@/hooks/use-air-gap', () => ({
-  useAirGap: () => false,
+  useAirGap: () => mocks.airGap,
 }));
 
 vi.mock('@/hooks/use-capabilities', () => ({
@@ -122,6 +126,7 @@ function renderDrawer(props: Partial<React.ComponentProps<typeof MarketplaceDraw
 describe('MarketplaceDrawer', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.airGap = false;
     mocks.permissions = new Set([
       'enrichments:view',
       'enrichments:configure',
@@ -223,5 +228,39 @@ describe('MarketplaceDrawer', () => {
 
     expect(screen.queryByRole('button', { name: /Connections/i })).toBeNull();
     expect(screen.queryByTestId('connections-tab')).toBeNull();
+  });
+
+  it('opens Platform feeds Import file directly in air-gap mode instead of linking to /settings/airgap-import (UI-009)', async () => {
+    mocks.airGap = true;
+    mocks.getCatalogEntry.mockResolvedValue(
+      makeEntry({
+        slug: 'custom-feed',
+        name: 'Custom Feed',
+        category: 'data',
+        execution_backend: 'deno',
+        requires_network: true,
+        requires_credential: 'none',
+        credential_fields: [],
+        config: { key_field: 'ip' },
+      }),
+    );
+
+    const onOpenChange = vi.fn();
+    const platformImportClick = vi.fn();
+    const stubBtn = document.createElement('button');
+    stubBtn.setAttribute('data-testid', 'platform-feeds-import');
+    stubBtn.addEventListener('click', platformImportClick);
+    document.body.appendChild(stubBtn);
+
+    try {
+      renderDrawer({ slug: 'custom-feed', onOpenChange });
+      const importBtn = await screen.findByRole('button', { name: /Import file/i });
+      expect(importBtn.closest('a')).toBeNull();
+      fireEvent.click(importBtn);
+      expect(platformImportClick).toHaveBeenCalledTimes(1);
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+    } finally {
+      stubBtn.remove();
+    }
   });
 });

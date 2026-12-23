@@ -506,6 +506,7 @@ mod tests {
                 name: "leases-test-key".to_string(),
                 permissions: perms.iter().map(ToString::to_string).collect(),
                 user_id: Some(Uuid::now_v7()),
+                agent_lane: false,
             })
         };
 

@@ -492,6 +492,54 @@ fn workstream4_all_ocsf_parser_fixes_regression_gate() {
         let rec_dns_rfc = reg.parse_raw(Some("cloudflare"), &cf_dns_rfc, ingest_now, 0);
         assert_eq!(rec_dns_rfc.class_uid, 4003);
         assert_eq!(rec_dns_rfc.event_time_ms, ts_ms("2026-08-18T10:26:00Z"));
+
+        // BotScore -> risk_score truthfulness: absent/null/0/empty must NEVER fabricate risk_score=100;
+        // only computed Cloudflare BotScore 1..=99 sets risk_score = 100 - BotScore, while raw
+        // 0..=99 is preserved in unmapped.bot_score.
+        assert!(
+            rec.payload.get("risk_score").is_none(),
+            "absent BotScore must not fabricate risk_score, got {:?}",
+            rec.payload.get("risk_score")
+        );
+        assert!(
+            rec.payload.pointer("/unmapped/bot_score").is_none(),
+            "absent BotScore must not emit unmapped.bot_score"
+        );
+        for (bot_score, exp_risk, exp_unmapped) in [
+            (json!(null), None, None),
+            (json!(0), None, Some(0i64)),
+            (json!(1), Some(99i64), Some(1i64)),
+            (json!(34), Some(66i64), Some(34i64)),
+            (json!(99), Some(1i64), Some(99i64)),
+            (json!("34"), Some(66i64), Some(34i64)),
+            (json!("0"), None, Some(0i64)),
+            (json!(""), None, None),
+            (json!(100), None, None),
+        ] {
+            let ev = json!({
+                "EdgeStartTimestamp": 1787048760i64,
+                "ClientIP": "203.0.113.88",
+                "ClientRequestHost": "shop.example.com",
+                "ClientRequestMethod": "GET",
+                "ClientRequestURI": "/bot-check",
+                "EdgeResponseStatus": 200,
+                "RayID": "cf-bot-01",
+                "BotScore": bot_score,
+            })
+            .to_string();
+            let parsed = reg.parse_raw(Some("cloudflare"), &ev, ingest_now, 0);
+            assert_eq!(parsed.class_uid, 4002);
+            assert_eq!(
+                parsed.payload.get("risk_score").and_then(Value::as_i64),
+                exp_risk,
+                "unexpected risk_score for BotScore={bot_score}"
+            );
+            assert_eq!(
+                parsed.payload.pointer("/unmapped/bot_score").and_then(Value::as_i64),
+                exp_unmapped,
+                "unexpected unmapped.bot_score for BotScore={bot_score}"
+            );
+        }
     }
 
     // -------------------------------------------------------------------------

@@ -412,21 +412,6 @@ async fn async_main() -> Result<()> {
         state.add_task_handle(supervisor).await;
     }
 
-    // Case investigation recovery. Phase 3.2 (NAN-744): cases moved to
-    // enterprise; only register when the enterprise feature is enabled.
-    // NAN-5957 review: no case_changes listener here. Its only subscriber is
-    // nano-api's SSE stream, so in nano-jobs it held a PostgreSQL session for
-    // nothing.
-    #[cfg(feature = "enterprise")]
-    {
-        let supervisor = state.start_component_worker_supervisor(
-            nanosiem_api::license_admission::WorkerCapability::Cases,
-            "jobs_cases",
-            |state| vec![state.start_shadow_investigation_recovery()],
-        );
-        state.add_task_handle(supervisor).await;
-    }
-
     // === Leader-only tasks ===
     if leader_election_enabled {
         // NAN-4933 (port of main NAN-4699 step 4): a PG lease. Renew 2 s,

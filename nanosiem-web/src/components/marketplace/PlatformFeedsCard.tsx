@@ -21,7 +21,7 @@
  * Renders nothing where the status is unavailable: the page works without it.
  */
 
-import { Fragment, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useRef, type ReactNode } from 'react';
 import { RefreshCw, TriangleAlert, Upload } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -29,7 +29,6 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { InfoTip } from '@/components/ui/info-tip';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { CopyButton } from '@/components/add-data/CopyButton';
-import { copyText } from '@/lib/clipboard';
 import { formatNumber, formatRelativeCompact, formatUntil, formatUTCCompact } from '@/lib/date-utils';
 import type { PlatformFeedState, PlatformFeedStatus, PlatformFeedsStatus } from '@/lib/api/enrichment';
 import { parseFeedNotice, type FeedNotice } from '@/lib/platform-feed-notice';
@@ -67,28 +66,51 @@ function Pill({ state, children, testId }: { state: keyof typeof STATE_PILL; chi
   return <span className={cn(PILL, STATE_PILL[state].cls)} data-testid={testId}>{STATE_PILL[state].label}{children}</span>;
 }
 
-/** Truncated hash; the full value is in the tooltip and a click copies it. */
-function Hash({ value }: { value: string }) {
-  const [copied, setCopied] = useState(false);
+/** Support metadata (sequence number and SHA-256) tucked behind a subtle popover (UI-031). */
+function BundleDetailsPopover({ sequence, sha256 }: { sequence?: number | null; sha256?: string | null }) {
+  if (sequence == null && !sha256) return null;
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
+    <Popover>
+      <PopoverTrigger asChild>
         <button
           type="button"
-          data-testid="platform-feeds-hash"
-          aria-label={`Bundle SHA-256 ${value}`}
-          className="font-mono text-foreground/80 hover:text-foreground"
-          onClick={async () => { setCopied(await copyText(value)); }}
-          onMouseLeave={() => setCopied(false)}
+          data-testid="platform-feeds-details-trigger"
+          aria-label="Bundle details"
+          className="inline-flex items-center rounded border border-border/70 px-1.5 py-px font-mono text-[10px] text-muted-foreground hover:text-foreground hover:bg-foreground/5 transition-colors"
         >
-          {value.slice(0, 12)}
+          Details
         </button>
-      </TooltipTrigger>
-      <TooltipContent className="max-w-[340px] px-2.5 py-1.5">
-        <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">bundle sha-256{copied ? ' · copied' : ' · click to copy'}</div>
-        <div className="mt-0.5 font-mono text-[10.5px] break-all text-popover-foreground">{value}</div>
-      </TooltipContent>
-    </Tooltip>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-[340px] p-0" data-testid="platform-feeds-details">
+        <div className="px-3 py-2 border-b border-border font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
+          Bundle details
+        </div>
+        <div className="px-3 py-2.5 space-y-2 text-[11px]">
+          {sequence != null && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-muted-foreground">Sequence</span>
+              <span className="font-mono text-foreground tabular-nums" data-testid="platform-feeds-sequence">
+                {sequence}
+              </span>
+            </div>
+          )}
+          {sha256 && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">SHA-256</span>
+                <CopyButton text={sha256} />
+              </div>
+              <div
+                data-testid="platform-feeds-hash"
+                className="font-mono text-[10.5px] break-all text-foreground/90"
+              >
+                {sha256}
+              </div>
+            </div>
+          )}
+        </div>
+      </PopoverContent>
+    </Popover>
   );
 }
 
@@ -185,8 +207,6 @@ export function PlatformFeedsCard({ status, onCheck, onImport, busy }: PlatformF
                 <>
                   {status.channel && <span className="text-foreground/80">{CHANNEL_LABEL[status.channel] ?? status.channel}</span>}
                   {status.installed_at && <>{status.channel && sep}<span title={status.installed_at}>installed {formatUTCCompact(status.installed_at)}</span></>}
-                  {status.sequence != null && <>{sep}<span>seq <span className="text-foreground/80 tabular-nums">{status.sequence}</span></span></>}
-                  {status.bundle_sha256 && <>{sep}<Hash value={status.bundle_sha256} /></>}
                 </>
               ) : (
                 <span className="inline-flex items-center gap-1">
@@ -204,6 +224,12 @@ export function PlatformFeedsCard({ status, onCheck, onImport, busy }: PlatformF
                   {status.next_check_at && !checking && (
                     <>{sep}<span data-testid="platform-feeds-next-check" title={status.next_check_at}>next {formatUntil(status.next_check_at)}</span></>
                   )}
+                </>
+              )}
+              {status.installed && (status.sequence != null || status.bundle_sha256) && (
+                <>
+                  {sep}
+                  <BundleDetailsPopover sequence={status.sequence} sha256={status.bundle_sha256} />
                 </>
               )}
               {status.auto_update === false && (

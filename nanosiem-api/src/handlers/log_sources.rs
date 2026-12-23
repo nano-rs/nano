@@ -17,6 +17,7 @@
 //! - GET /api/log-sources/ingestion-history - Get ingestion history for chart
 //! - POST /api/log-sources/validate-vrl - Validate VRL code
 //! - POST /api/log-sources/test-vrl - Test VRL against sample
+//! - POST /api/log-sources/test-vrl-batch - Test VRL against a batch of samples (single compile)
 //! - POST /api/log-sources/deploy-all - Deploy all enabled
 //! - GET /api/log-sources/delivery-status?generation=N - Re-check a role-split deploy
 
@@ -1383,37 +1384,8 @@ pub async fn test_vrl(
     .await?
     .map_err(parser_test_error)?;
 
-    if auto_normalize && result.success {
-        if let Some(output) = result.output.as_mut() {
-            ocsf_forge::ocsf_normalize::normalize_ocsf_event_in_place_with_hints(
-                output,
-                ocsf_forge::OcsfContract::global(),
-                ocsf_forge::OcsfNormalizeOptions::all(),
-                ocsf_forge::OcsfNormalizeHints {
-                    vendor_name: Some("Custom"),
-                    product_name: Some("Custom Parser"),
-                },
-            );
-            result.extracted_field_count = output
-                .as_object()
-                .map(|m| m.len() as u32)
-                .unwrap_or(0);
-            if validate_ocsf {
-                let validation = nanosiem_core::parsers::validate_ocsf_event(output);
-                if !validation.valid {
-                    let summary = validation
-                        .errors
-                        .iter()
-                        .take(5)
-                        .map(|error| format!("{}: {}", error.attribute_path, error.message))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    result.success = false;
-                    result.error = Some(format!("OCSF validation failed: {summary}"));
-                }
-                result.schema_validation = Some(validation);
-            }
-        }
+    if auto_normalize {
+        apply_auto_normalize_and_ocsf_validation(&mut result, validate_ocsf);
     }
 
     // NAN-5079: a passing OCSF test of the STORED generation is a receipt.
@@ -1434,6 +1406,163 @@ pub async fn test_vrl(
         }
     }
     Ok(Json(result))
+}
+
+/// Apply opt-in post-VRL OCSF auto-normalization (and optional OCSF validation)
+/// to a single passing `ParserTestResult`, shared by `test_vrl` and `test_vrl_batch`.
+fn apply_auto_normalize_and_ocsf_validation(
+    result: &mut ParserTestResult,
+    validate_ocsf: bool,
+) {
+    if !result.success {
+        return;
+    }
+    if let Some(output) = result.output.as_mut() {
+        ocsf_forge::ocsf_normalize::normalize_ocsf_event_in_place_with_hints(
+            output,
+            ocsf_forge::OcsfContract::global(),
+            ocsf_forge::OcsfNormalizeOptions::all(),
+            ocsf_forge::OcsfNormalizeHints {
+                vendor_name: Some("Custom"),
+                product_name: Some("Custom Parser"),
+            },
+        );
+        result.extracted_field_count = output
+            .as_object()
+            .map(|m| m.len() as u32)
+            .unwrap_or(0);
+        if validate_ocsf {
+            let validation = nanosiem_core::parsers::validate_ocsf_event(output);
+            if !validation.valid {
+                let summary = validation
+                    .errors
+                    .iter()
+                    .take(5)
+                    .map(|error| format!("{}: {}", error.attribute_path, error.message))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                result.success = false;
+                result.error = Some(format!("OCSF validation failed: {summary}"));
+            }
+            result.schema_validation = Some(validation);
+        }
+    }
+}
+
+/// Maximum number of raw samples accepted by `POST /api/log-sources/test-vrl-batch`.
+pub const MAX_TEST_VRL_BATCH_SAMPLES: usize = 20;
+
+/// Maximum combined raw sample bytes across one `POST /api/log-sources/test-vrl-batch` request.
+pub const MAX_TEST_VRL_BATCH_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+fn validate_test_vrl_batch_samples(samples: &[String]) -> Result<(), ApiError> {
+    if samples.is_empty() {
+        return Err(ApiError::BadRequest(
+            "samples must contain at least 1 event".into(),
+        ));
+    }
+    if samples.len() > MAX_TEST_VRL_BATCH_SAMPLES {
+        return Err(ApiError::BadRequest(format!(
+            "samples contains {} events; a batch parser test accepts at most {MAX_TEST_VRL_BATCH_SAMPLES} samples",
+            samples.len()
+        )));
+    }
+    let mut total_bytes = 0usize;
+    for sample in samples {
+        check_test_sample(sample)?;
+        total_bytes = total_bytes.saturating_add(sample.len());
+    }
+    if total_bytes > MAX_TEST_VRL_BATCH_TOTAL_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "samples total {total_bytes} bytes; a batch parser test accepts at most {MAX_TEST_VRL_BATCH_TOTAL_BYTES} bytes in all"
+        )));
+    }
+    Ok(())
+}
+
+/// Request body for single-compile batch VRL testing against up to 20 sample logs.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TestVrlBatchRequest {
+    pub vrl_code: String,
+    /// Raw sample logs to evaluate in order (1..=20 samples).
+    pub samples: Vec<String>,
+    /// Optional extension VRL overlay run after `vrl_code`.
+    #[serde(default)]
+    pub extension_vrl: Option<String>,
+    /// Also validate each passing output against the embedded OCSF contract
+    /// (ignored when the deployment's schema profile is not OCSF).
+    #[serde(default)]
+    pub validate_ocsf: bool,
+    /// Opt-in automatic Rust post-VRL OCSF normalization (`ocsf_derive` + `ocsf_cast` +
+    /// `unmapped` spill) applied before OCSF contract validation so minimal custom VRL
+    /// parsers can be previewed identically to `nano-spool`'s auto-normalize pass.
+    #[serde(default)]
+    pub ocsf_auto_normalize: bool,
+}
+
+/// Index-aligned results for `POST /api/log-sources/test-vrl-batch`.
+#[derive(Debug, serde::Serialize, ToSchema)]
+pub struct TestVrlBatchResponse {
+    pub results: Vec<ParserTestResult>,
+}
+
+/// Test VRL against a batch of sample logs with a single VRL compilation
+#[utoipa::path(
+    post,
+    path = "/api/log-sources/test-vrl-batch",
+    tag = "log_sources",
+    request_body = TestVrlBatchRequest,
+    responses(
+        (status = 200, description = "Index-aligned VRL test results for each sample", body = TestVrlBatchResponse),
+        (status = 400, description = "Empty samples, more than 20 samples, or sample larger than the size limit"),
+        (status = 403, description = "Forbidden"),
+        (status = 429, description = "Too many parser tests running for this caller or server; retry after Retry-After"),
+    ),
+    security(("api_key" = []))
+)]
+pub async fn test_vrl_batch(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<TestVrlBatchRequest>,
+) -> Result<Json<TestVrlBatchResponse>, Response> {
+    ensure_permission(&auth, LOG_SOURCES_VIEW).map_err(IntoResponse::into_response)?;
+    validate_test_vrl_batch_samples(&request.samples).map_err(IntoResponse::into_response)?;
+
+    // Acquire ONE parser-test admission permit for the entire batch so the VRL
+    // parser compiles once across all samples without tripping per-user limits.
+    let permit = nanosiem_core::parsers::test_sandbox::admit(Some(&principal_key(&auth)))
+        .await
+        .map_err(refused)?;
+
+    let service = state.log_source_service.clone();
+    let validate_ocsf = request.validate_ocsf;
+    let auto_normalize = request.ocsf_auto_normalize;
+    let vrl_code = request.vrl_code;
+    let extension_vrl = request.extension_vrl;
+    let samples = request.samples;
+    let mut results = run_admitted(
+        permit,
+        nanosiem_core::parsers::test_sandbox::admitted(async move {
+            service
+                .test_vrl_chain_batch(
+                    &vrl_code,
+                    extension_vrl.as_deref(),
+                    &samples,
+                    validate_ocsf && !auto_normalize,
+                )
+                .await
+        }),
+    )
+    .await?
+    .map_err(parser_test_error)?;
+
+    if auto_normalize {
+        for result in &mut results {
+            apply_auto_normalize_and_ocsf_validation(result, validate_ocsf);
+        }
+    }
+
+    Ok(Json(TestVrlBatchResponse { results }))
 }
 
 /// A parser-test service error: busy workers are a 429 with `Retry-After`
@@ -2274,6 +2403,7 @@ pub async fn get_log_source_draft_status(
         validate_vrl,
         validate_namespace,
         test_vrl,
+        test_vrl_batch,
         test_vrl_live,
         deploy_all_log_sources,
         get_delivery_status,
@@ -2299,6 +2429,8 @@ pub async fn get_log_source_draft_status(
         ValidateNamespaceRequest,
         ValidateNamespaceResponse,
         TestVrlRequest,
+        TestVrlBatchRequest,
+        TestVrlBatchResponse,
         TestVrlLiveRequest,
         LiveTestResult,
         LogSourceVersion,
@@ -2454,6 +2586,71 @@ mod f036_scope_tests {
     fn f036_unrestricted_editor_is_unaffected() {
         let hr = source("hr_payroll", "hr_payroll");
         assert!(ensure_log_source_in_scope(&hr, &editor(&[])).is_ok());
+    }
+
+    #[test]
+    fn test_vrl_batch_sample_limits_enforce_empty_count_per_event_and_total_caps() {
+        assert!(matches!(
+            validate_test_vrl_batch_samples(&[]),
+            Err(ApiError::BadRequest(_))
+        ));
+        let ok_20 = vec!["hello".to_string(); MAX_TEST_VRL_BATCH_SAMPLES];
+        assert!(validate_test_vrl_batch_samples(&ok_20).is_ok());
+
+        let too_many = vec!["hello".to_string(); MAX_TEST_VRL_BATCH_SAMPLES + 1];
+        assert!(matches!(
+            validate_test_vrl_batch_samples(&too_many),
+            Err(ApiError::BadRequest(_))
+        ));
+
+        let too_big_single = vec!["x".repeat(MAX_TEST_SAMPLE_BYTES + 1)];
+        assert!(matches!(
+            validate_test_vrl_batch_samples(&too_big_single),
+            Err(ApiError::BadRequest(_))
+        ));
+
+        let too_big_total = vec!["x".repeat(MAX_TEST_SAMPLE_BYTES); 9];
+        assert!(matches!(
+            validate_test_vrl_batch_samples(&too_big_total),
+            Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn auto_normalize_helper_derives_ocsf_fields_and_runs_validation_for_passing_results() {
+        let mut res = ParserTestResult {
+            input: "raw".to_string(),
+            success: true,
+            output: Some(serde_json::json!({
+                "class_uid": 4002,
+                "activity_id": 3,
+                "time": 1786406400000_i64,
+                "http_request": { "http_method": "GET", "url": { "path": "/" } },
+                "extra_vendor_field": "kept_in_unmapped"
+            })),
+            error: None,
+            extracted_field_count: 5,
+            schema_validation: None,
+        };
+        apply_auto_normalize_and_ocsf_validation(&mut res, true);
+        assert!(res.schema_validation.is_some());
+        let out = res.output.as_ref().expect("normalized output");
+        assert_eq!(out["category_uid"], 4);
+        assert_eq!(out["type_uid"], 400203);
+        assert!(res.extracted_field_count >= 5);
+
+        let mut failed = ParserTestResult {
+            input: "raw".to_string(),
+            success: false,
+            output: None,
+            error: Some("compile error".to_string()),
+            extracted_field_count: 0,
+            schema_validation: None,
+        };
+        apply_auto_normalize_and_ocsf_validation(&mut failed, true);
+        assert!(!failed.success);
+        assert!(failed.schema_validation.is_none());
+        assert_eq!(failed.error.as_deref(), Some("compile error"));
     }
 }
 

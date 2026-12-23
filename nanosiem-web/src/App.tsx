@@ -103,6 +103,7 @@ import { CapabilityRoute } from '@/components/CapabilityRoute';
 import { SsoRouteGate } from '@/pages/Settings/SsoRouteGate';
 import { useRegisterSchemaHighlightFields } from '@/hooks/useRegisterSchemaHighlightFields';
 import { NotebookProvider } from '@/enterprise/contexts/NotebookContext';
+import { useAutomationNav } from '@/enterprise/pages/Automation/automation-nav';
 import { LayoutProvider } from '@/contexts/LayoutContext';
 import { CapabilitiesProvider } from '@/contexts/CapabilitiesProvider';
 import { ProtectedRoute } from '@/components/auth/ProtectedRoute';
@@ -181,6 +182,7 @@ const Matches = lazyWithRetryNamed(() => import('@/pages/Matches'), 'Matches');
 const RetroHunt = lazyWithRetryNamed(() => import('@/pages/RetroHunt'), 'RetroHunt');
 const LogSources = lazyWithRetryNamed(() => import('@/pages/LogSources'), 'LogSources');
 const Pipelines = lazyWithRetryNamed(() => import('@/pages/Pipelines'), 'Pipelines');
+const SiemMigrationHub = lazyWithRetryNamed(() => import('@/pages/SiemMigrationHub'), 'SiemMigrationHub');
 const IngestCredentials = lazyWithRetryNamed(() => import('@/pages/IngestCredentials'), 'IngestCredentials');
 const CloudPull = lazyWithRetryNamed(() => import('@/pages/CloudPull'), 'CloudPull');
 const Risk = lazyWithRetryNamed(() => import('@/enterprise/pages/Risk'), 'Risk');
@@ -192,6 +194,7 @@ const AutomationFlowsRoute = lazyWithRetryNamed(() => import('@/enterprise/pages
 const AutomationFlowRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Automation'), 'AutomationFlowRoute');
 const AutomationApprovalsRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Automation'), 'AutomationApprovalsRoute');
 const AutomationCapabilitiesRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Automation'), 'AutomationCapabilitiesRoute');
+const AutomationSettingsRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Automation'), 'AutomationSettingsRoute');
 // NAN-5545: Hunts workspace (enterprise); open builds resolve to the placeholder stub.
 const HuntsListRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Hunts'), 'HuntsListRoute');
 const HuntDetailRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Hunts'), 'HuntDetailRoute');
@@ -271,7 +274,6 @@ const MelodSettings = lazyWithRetryNamed(() => import('@/enterprise/pages/Settin
 const RetentionSettings = lazyWithRetryNamed(() => import('@/pages/Settings/RetentionSettings'), 'RetentionSettings');
 const RiskSettings = lazyWithRetryNamed(() => import('@/enterprise/pages/Settings/RiskSettings'), 'RiskSettings');
 const AgentLaneSettings = lazyWithRetryNamed(() => import('@/enterprise/pages/Settings/AgentLaneSettings'), 'AgentLaneSettings');
-const SoarSettings = lazyWithRetryNamed(() => import('@/enterprise/pages/Settings/SoarSettings'), 'SoarSettings');
 const OidcProvidersPage = lazyWithRetryNamed(() => import('@/enterprise/pages/Settings/OidcProviders'), 'OidcProvidersPage');
 const AuditLogPage = lazyWithRetryNamed(() => import('@/pages/Settings/AuditLog'), 'AuditLogPage');
 const AccessControlPage = lazyWithRetryNamed(() => import('@/pages/Settings/AccessControl'), 'AccessControlPage');
@@ -285,7 +287,6 @@ const EtchSettings = lazyWithRetryNamed(() => import('@/pages/Settings/EtchSetti
 const SourceScopes = lazyWithRetryNamed(() => import('@/pages/Settings/SourceScopes'), 'SourceScopes');
 const LookupUrls = lazyWithRetryNamed(() => import('@/pages/Settings/LookupUrls'), 'LookupUrls');
 const GdprAnonymization = lazyWithRetryNamed(() => import('@/pages/Settings/GdprAnonymization'), 'GdprAnonymizationPage');
-const AirgapImportPage = lazyWithRetryNamed(() => import('@/enterprise/airgap/AirgapImportPage'), 'AirgapImportPage');
 const LicenseSettings = lazyWithRetryNamed(() => import('@/enterprise/pages/Settings/License'), 'LicenseSettings');
 const EvidencePack = lazyWithRetryNamed(() => import('@/enterprise/pages/EvidencePack'), 'EvidencePack');
 
@@ -439,6 +440,29 @@ function ReportDetailRedirect() {
   const { id } = useParams();
   const target = id ? `/reports?report=${encodeURIComponent(id)}` : '/reports';
   return <Navigate to={target} replace />;
+}
+
+// Resolve `/automation` to the first Automation surface this user can open so
+// partial-permission users (e.g. playbooks:view-only or settings:system-only)
+// or deployments with SOAR switched off don't hit Access Denied or a disabled gate.
+function AutomationIndexRedirect() {
+  const { capabilities } = useCapabilities();
+  const { hasPermission, isDemoUser } = useAuth();
+  const { soarEnabled, soarLoading } = useAutomationNav();
+
+  if (capabilities.soar && hasPermission('soar:view') && soarLoading) {
+    return <ListPageLoadingFallback />;
+  }
+  if (capabilities.soar && hasPermission('soar:view') && soarEnabled) {
+    return <Navigate to="/automation/runs" replace />;
+  }
+  if (capabilities.playbooks && hasPermission('playbooks:view')) {
+    return <Navigate to="/playbooks" replace />;
+  }
+  if (!isDemoUser && capabilities.soar && (hasPermission('settings:system') || hasPermission('soar:view'))) {
+    return <Navigate to="/automation/settings" replace />;
+  }
+  return <Navigate to="/automation/runs" replace />;
 }
 
 // NAN-1111: the legacy /enrichments/:id deep-link used to render
@@ -816,7 +840,7 @@ function ProtectedAppRoutes() {
           {/* Automation (enterprise, NAN-4911 / NAN-4925): runs, flows,
               approvals, capabilities. Each route renders an "off" state
               itself; open builds render the paid-plan stub. */}
-          <Route path="/automation" element={<Navigate to="/automation/runs" replace />} />
+          <Route path="/automation" element={<AutomationIndexRedirect />} />
           {([
             ['/automation/runs', AutomationRunsRoute],
             ['/automation/runs/:id', AutomationRunsRoute],
@@ -834,11 +858,17 @@ function ProtectedAppRoutes() {
               } />
             } />
           ))}
-          <Route path="/settings/soar" element={
+          <Route path="/automation/settings" element={
             <PermissionRoute anyPermission={['settings:system', 'soar:view']} capability="soar" element={
               <Suspense fallback={<SettingsLoadingFallback />}>
-                <SoarSettings key={resetKey} />
+                <AutomationSettingsRoute key={resetKey} />
               </Suspense>
+            } />
+          } />
+          {/* Legacy path redirected into Automation → Settings while preserving RBAC / edition gating. */}
+          <Route path="/settings/soar" element={
+            <PermissionRoute anyPermission={['settings:system', 'soar:view']} capability="soar" element={
+              <QueryPreservingRedirect to="/automation/settings" />
             } />
           } />
           {/* NAN-3228: risk watchlists */}
@@ -936,8 +966,15 @@ function ProtectedAppRoutes() {
               automatically. Cases.tsx stays in the tree for the moment so
               we can revive if something turns out to need it. */}
           <Route path="/cases" element={<CasesRedirect />} />
-          {/* NAN-443: Playbooks library (Phase 2 — read-only) */}
+          {/* NAN-443: Playbooks library (under Automation nav; /automation/playbooks alias preserved) */}
           <Route path="/playbooks" element={
+            <PermissionRoute permission="playbooks:view" capability="playbooks" element={
+              <Suspense fallback={<ListPageLoadingFallback />}>
+                <Playbooks key={resetKey} />
+              </Suspense>
+            } />
+          } />
+          <Route path="/automation/playbooks" element={
             <PermissionRoute permission="playbooks:view" capability="playbooks" element={
               <Suspense fallback={<ListPageLoadingFallback />}>
                 <Playbooks key={resetKey} />
@@ -1078,9 +1115,17 @@ function ProtectedAppRoutes() {
               </Suspense>
             } />
           } />
+          {/* SIEM Migration Hub & Source Onboarding Tracker */}
+          <Route path="/ingestion/migration" element={
+            <PermissionRoute anyPermission={['log_sources:view', 'detections:view']} element={
+              <Suspense fallback={<ListPageLoadingFallback />}>
+                <SiemMigrationHub key={resetKey} />
+              </Suspense>
+            } />
+          } />
           {/* NAN-4922: Log Sources → Credentials replaced the Ingest tokens page. */}
           <Route path="/ingestion/ingest-tokens" element={<Navigate to="/ingestion/log-sources/credentials" replace />} />
-          <Route path="/ingestion/log-sources/onboarding" element={<Navigate to="/ingestion/log-sources" replace />} />
+          <Route path="/ingestion/log-sources/onboarding" element={<QueryPreservingRedirect to="/ingestion/migration?tab=onboarding" />} />
           {/* NAN-4922 (main's NAN-4847): one "Add source" flow; the old Add Feed wizard route redirects into it. */}
           <Route path="/ingestion/log-sources/new" element={
             <PermissionRoute permission={sourceOnboardingPermission(location.search)} element={
@@ -1249,12 +1294,9 @@ function ProtectedAppRoutes() {
               </Suspense>
             } />
           } />
+          {/* Air-gapped Import stub retired in favor of direct imports on Marketplace & License (UI-009). */}
           <Route path="/settings/airgap-import" element={
-            <PermissionRoute permission="settings:system" element={
-              <Suspense fallback={<SettingsLoadingFallback />}>
-                <AirgapImportPage key={resetKey} />
-              </Suspense>
-            } />
+            <Navigate to="/marketplace" replace />
           } />
           {/* NAN-5382: Evidence Pack (licensed `complianceExport`); the open
               build stubs the page and hides its Settings entry. */}
