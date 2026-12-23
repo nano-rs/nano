@@ -799,6 +799,98 @@ nano_cutover_pause_backfill() {
     ' >/dev/null 2>&1 || true
 }
 
+# Ensure the nano-spool image required by the in-place overlay is present locally BEFORE
+# starting the container (using the same license-API ephemeral registry login and lockfile
+# digest verification as install.sh / scripts/lib/backup-image.sh). Runs in a subshell so
+# temporary DOCKER_CONFIG credentials are always cleaned up on exit and never leak into the
+# parent shell or touch the user's ~/.docker/config.json.
+nano_cutover_ensure_spool_image() {
+    local install_dir="${NANO_INSTALL_DIR:-$PWD}" pull_lib="" prefix version ref edition
+    if [[ -r "${install_dir}/scripts/lib/image-pull.sh" ]]; then
+        pull_lib="${install_dir}/scripts/lib/image-pull.sh"
+    elif [[ -r "$(dirname "${BASH_SOURCE[0]}")/image-pull.sh" ]]; then
+        pull_lib="$(dirname "${BASH_SOURCE[0]}")/image-pull.sh"
+    else
+        return 0
+    fi
+    prefix=$(nano_cutover_env_value NANO_IMAGE_PREFIX)
+    prefix="${prefix:-ghcr.io/nano-rs/nano}"
+    version=$(nano_cutover_env_value NANO_VERSION)
+    [[ -n "$version" ]] || return 0
+    ref="${prefix}-ocsf:${version}"
+    edition=$(nano_cutover_env_value NANO_EDITION)
+
+    (
+        # shellcheck source=scripts/lib/image-pull.sh
+        . "$pull_lib"
+        trap 'nano_registry_cleanup' EXIT
+
+        local pull_lock="${NANO_PULL_LOCK:-}" env_lock lock path release
+        if [[ -z "$pull_lock" || ! -r "$pull_lock" ]]; then
+            pull_lock=""
+            env_lock="${NANO_IMAGES_LOCK:-$(nano_cutover_env_value NANO_IMAGES_LOCK)}"
+            for lock in \
+                ${env_lock:+"$env_lock"} \
+                images.lock \
+                images.enterprise.customer.lock \
+                deploy/release/images.enterprise.lock \
+                images.enterprise.lock; do
+                if [[ "$lock" == /* ]]; then
+                    path="$lock"
+                else
+                    path="${install_dir}/${lock}"
+                fi
+                [[ -f "$path" ]] || continue
+                release=$(sed -n 's/^# Release: v\{0,1\}//p' "$path" | awk 'NR == 1 {print $1}')
+                [[ "$release" == "${version#v}" ]] || continue
+                if awk -v r="${prefix}-ocsf" '$1 == r { found = 1 } END { exit !found }' "$path"; then
+                    pull_lock="$path"
+                    break
+                fi
+            done
+        fi
+        export NANO_PULL_LOCK="$pull_lock"
+        export NANO_PULL_TRUST_TAGS="${NANO_SKIP_IMAGE_VERIFY:-0}"
+
+        if [[ -z "$(nano_missing_images "$ref")" ]]; then
+            exit 0
+        fi
+        log "The nano-spool image is not on this host yet; pulling $ref"
+
+        if [[ "$edition" == enterprise || -n "$(nano_private_images "$ref")" ]]; then
+            local mode
+            mode=$(nano_cutover_env_value NANO_LICENSE_MODE)
+            if [[ "$mode" != offline && "$mode" != airgap ]]; then
+                case "$(nano_cutover_env_value AIRGAP_MODE | tr '[:upper:]' '[:lower:]')" in
+                    1|true|yes|on) mode=airgap ;;
+                esac
+            fi
+            # Read by nano_registry_login_if_needed (scripts/lib/image-pull.sh); not exported.
+            # shellcheck disable=SC2034
+            NANO_REGISTRY_LICENSE_MODE="$mode"
+            # shellcheck disable=SC2034
+            NANO_REGISTRY_LICENSE_URL="$(nano_cutover_env_value LICENSE_URL)"
+            # shellcheck disable=SC2034
+            NANO_REGISTRY_LICENSE_TOKEN="$(nano_cutover_env_value LICENSE_TOKEN)"
+            [[ -n "$NANO_REGISTRY_LICENSE_TOKEN" ]] || NANO_REGISTRY_LICENSE_TOKEN="$(nano_cutover_env_value DEPLOYMENT_TOKEN)"
+            # shellcheck disable=SC2034
+            NANO_REGISTRY_DEPLOYMENT_ID="$(nano_cutover_env_value NANO_DEPLOYMENT_ID)"
+            # shellcheck disable=SC2034
+            NANO_REGISTRY_PROXY="$(nano_cutover_env_value HTTPS_PROXY)"
+            [[ -n "$NANO_REGISTRY_LICENSE_URL" || -z "$NANO_REGISTRY_LICENSE_TOKEN" ]] \
+                || NANO_REGISTRY_LICENSE_URL="https://api.nano.rs/api/license/status"
+            if ! nano_registry_login_if_needed "$ref"; then
+                NANO_REGISTRY_LICENSE_TOKEN=""
+                warn "Could not get a registry pull credential from the license API for $ref."
+                exit 1
+            fi
+            NANO_REGISTRY_LICENSE_TOKEN=""
+        fi
+
+        nano_pull_images "$ref" || exit 1
+    )
+}
+
 nano_storage_cutover() {
     local step idx canary pending ch_kept_for_backfill=0 backfill_summary=""
     nano_cutover_lock_acquire
@@ -841,6 +933,8 @@ nano_storage_cutover() {
     log "Preflight passed: in-place switch of compose project with $NANO_CUTOVER_BASE_COMPOSE"
 
     if (( idx < 2 )); then
+        nano_cutover_ensure_spool_image \
+            || fail "Could not pull the nanostore image. ClickHouse still serves; nothing was changed. Retry: ./install.sh --cutover-to-nanostore"
         nano_cutover_ensure_tokens
         log "Starting the nanostore engine on volume nanostore_data (ClickHouse and Vector keep serving)"
         nano_cutover_dc nanostore up -d --no-deps nano-spool \
